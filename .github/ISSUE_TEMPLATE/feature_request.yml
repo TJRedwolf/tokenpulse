@@ -1,0 +1,29 @@
+name: 功能建议或新适配器需求（Feature Request）
+description: 提议新功能、新 AI 工具只读适配器或看板优化
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 需求类型
+      options:
+        - 新增 AI 工具只读适配器
+        - Hub 后端 / 统计接口增强
+        - 前端看板 / 可视化优化
+        - 部署 / CLI / 文档改进
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: 需求背景与预期效果
+      placeholder: 请描述使用场景与期望行为。
+    validations:
+      required: true
+  - type: textarea
+    id: log_format
+    attributes:
+      label: （如申请新适配器）本地日志路径与字段示例
+      description: 请勿包含真实 Prompt 正文或密钥，仅提供脱敏后的字段结构示例。
+      render: json

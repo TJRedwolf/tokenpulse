@@ -1,0 +1,39 @@
+name: 缺陷反馈（Bug Report）
+description: 报告 TokenPulse Hub、探针或前端看板中的异常问题
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量提供复现步骤与脱敏后的日志，切勿在 Issue 中粘贴真实 API Key、Prompt 正文或私有源码。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响模块
+      options:
+        - Hub 服务端（Go + PocketBase）
+        - Go 探针（tokenpulse-agent）
+        - React 前端看板（web）
+        - Docker / 安装脚本 / CI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本或部署方式
+      placeholder: 例如 v0.1.0 / Docker Compose / Linux amd64 二进制
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请描述如何复现该问题，以及实际结果与预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或报错输出
+      render: shell

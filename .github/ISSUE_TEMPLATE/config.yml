@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告
+    url: https://github.com/TJRedwolf/tokenpulse/security/advisories/new
+    about: 如涉及安全漏洞或隐私泄露风险，请勿公开提交 Issue，请通过 Security Advisory 私密上报。

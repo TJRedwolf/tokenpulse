@@ -152,9 +152,9 @@ type otlpExportRequest struct {
 		} `json:"resource"`
 		ScopeMetrics []struct {
 			Metrics []struct {
-				Name  string           `json:"name"`
-				Sum   *otlpMetricData  `json:"sum"`
-				Gauge *otlpMetricData  `json:"gauge"`
+				Name  string          `json:"name"`
+				Sum   *otlpMetricData `json:"sum"`
+				Gauge *otlpMetricData `json:"gauge"`
 			} `json:"metrics"`
 		} `json:"scopeMetrics"`
 	} `json:"resourceMetrics"`

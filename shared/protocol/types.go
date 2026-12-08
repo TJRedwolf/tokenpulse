@@ -75,11 +75,11 @@ type AnalyticsResponse struct {
 
 // KPISummary holds top-level aggregated metrics for the selected time range and filters.
 type KPISummary struct {
-	TotalTokens      int64   `json:"total_tokens"`
-	InputTokens      int64   `json:"input_tokens"`
-	OutputTokens     int64   `json:"output_tokens"`
-	CacheReadTokens  int64   `json:"cache_read_tokens"`
-	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	TotalTokens           int64   `json:"total_tokens"`
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheWriteTokens      int64   `json:"cache_write_tokens"`
 	TotalCostUSD          float64 `json:"total_cost_usd"`
 	RecordCount           int64   `json:"record_count"`
 	ActiveDevices         int     `json:"active_devices"`

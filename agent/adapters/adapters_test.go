@@ -24,9 +24,9 @@ func newMemStore() *memOffsetStore {
 	}
 }
 
-func (m *memOffsetStore) GetOffset(path string) int64     { return m.offsets[path] }
+func (m *memOffsetStore) GetOffset(path string) int64      { return m.offsets[path] }
 func (m *memOffsetStore) SetOffset(path string, off int64) { m.offsets[path] = off }
-func (m *memOffsetStore) DeviceID() string                { return m.deviceID }
+func (m *memOffsetStore) DeviceID() string                 { return m.deviceID }
 
 func assertNoSecretLeak(t *testing.T, recs []protocol.UsageRecordDTO) {
 	t.Helper()
