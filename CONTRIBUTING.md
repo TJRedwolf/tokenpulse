@@ -66,3 +66,63 @@ cd web && npm ci && npm run typecheck && npm run build && cd ..
 # 3. 安装脚本语法检查
 bash -n scripts/install.sh
 ```
+
+---
+
+## 四、本地开发与 Docker 调试（无需发 Release）
+
+日常开发或验证 Docker 打包时，**不需要**打 Git Tag 或触发 Release 流程，可按场景选择以下方式：
+
+### 1. 原生热调试（推荐日常开发）
+
+```bash
+# 终端 1：启动 Hub（8090 端口）
+go run ./hub serve --http=127.0.0.1:8090
+
+# 终端 2：启动前端 Vite 热更新（自动代理 /api 到 8090）
+cd web && npm run dev
+
+# 终端 3：本地运行探针检测与上报
+go run ./agent detect
+go run ./agent run --url http://127.0.0.1:8090 --token <DEVICE_TOKEN>
+```
+
+### 2. 本机 Docker 镜像调试（不改 `docker-compose.yml`、不推 GHCR）
+
+```bash
+# 构建本地 :dev 镜像
+docker build -f docker/Dockerfile.hub -t tokenpulse-hub:dev .
+docker build -f docker/Dockerfile.agent -t tokenpulse-agent:dev .
+
+# 单次验证容器内宿主机日志发现能力（不产生持久状态）
+docker run --rm \
+  -e AGENT_HOST_HOME=/host-home \
+  -v "$HOME:/host-home:ro" \
+  tokenpulse-agent:dev /tokenpulse-agent detect
+```
+
+如需用 Compose 编排本地构建版，可在仓库根目录新建 `docker-compose.override.yml`（已加入 `.gitignore`，不会入库）覆盖 `image` 与 `build:`：
+
+```yaml
+services:
+  tokenpulse-hub:
+    image: tokenpulse-hub:dev
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.hub
+```
+
+随后直接执行 `docker compose up -d --build` 即可。
+
+### 3. 远程测试机 / VPS 调试（无需发 Release）
+
+- **本机有 Docker**：本地构建后通过 SSH 管道直接导入远程 Docker：
+  ```bash
+  docker build -f docker/Dockerfile.agent -t tokenpulse-agent:dev .
+  docker save tokenpulse-agent:dev | gzip | ssh user@host 'gunzip | docker load'
+  ```
+- **本机无 Docker**：使用 `tar` / `rsync` 将源码同步至测试机后原地构建 `:dev` 镜像：
+  ```bash
+  tar --exclude='web/node_modules' --exclude='web/dist' -czf - shared hub agent web docker scripts go.mod go.sum \
+    | ssh user@host 'tar -xzf - -C /opt/tokenpulse && cd /opt/tokenpulse && docker build -f docker/Dockerfile.hub -t tokenpulse-hub:dev .'
+  ```
