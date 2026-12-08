@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/receiver"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
+	"github.com/TJRedwolf/tokenpulse/agent/updater"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/fsnotify/fsnotify"
 )
@@ -165,16 +167,20 @@ func statusCmd(args []string) error {
 	hubStatus := "unconfigured"
 	if cfg.HubURL != "" {
 		cli := client.New(cfg.HubURL, cfg.Token)
+		deployMode := updater.DetectDeployMode()
+		canSelfUpdate := updater.CanSelfUpdate(deployMode)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
-			DeviceID:     st.DeviceID(),
-			DeviceName:   cfg.DeviceName,
-			OS:           runtime.GOOS,
-			Arch:         runtime.GOARCH,
-			AgentVersion: version,
-			ActiveTools:  activeTools,
-			Timestamp:    time.Now().UTC(),
+			DeviceID:      st.DeviceID(),
+			DeviceName:    cfg.DeviceName,
+			OS:            runtime.GOOS,
+			Arch:          runtime.GOARCH,
+			AgentVersion:  version,
+			ActiveTools:   activeTools,
+			Timestamp:     time.Now().UTC(),
+			DeployMode:    deployMode,
+			CanSelfUpdate: &canSelfUpdate,
 		})
 		if err != nil {
 			hubStatus = fmt.Sprintf("unreachable (%v)", err)
@@ -215,6 +221,10 @@ func runCmd(args []string) error {
 	if err := st.Save(); err != nil {
 		return err
 	}
+
+	updater.CleanupOldBinary()
+	deployMode := updater.DetectDeployMode()
+	canSelfUpdate := updater.CanSelfUpdate(deployMode)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -363,6 +373,76 @@ func runCmd(args []string) error {
 	// Heartbeat & tool-detection refresh worker.
 	var cachedActiveTools []string
 	var lastDetectAt time.Time
+	var updating atomic.Bool
+
+	buildHeartbeatReq := func(offline bool, tools []string) protocol.HeartbeatRequest {
+		return protocol.HeartbeatRequest{
+			DeviceID:      st.DeviceID(),
+			DeviceName:    cfg.DeviceName,
+			OS:            runtime.GOOS,
+			Arch:          runtime.GOARCH,
+			AgentVersion:  version,
+			ActiveTools:   tools,
+			Offline:       offline,
+			Timestamp:     time.Now().UTC(),
+			DeployMode:    deployMode,
+			CanSelfUpdate: &canSelfUpdate,
+		}
+	}
+
+	reportUpdateStatus := func(tools []string, status, errMsg, targetVer string) {
+		if cfg.HubURL == "" {
+			return
+		}
+		req := buildHeartbeatReq(false, tools)
+		req.UpdateStatus = status
+		req.UpdateError = errMsg
+		req.UpdateTargetVersion = targetVer
+		rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := cli.Heartbeat(rCtx, req); err != nil {
+			log.Printf("report update status (%s) failed: %v", status, err)
+		}
+	}
+
+	startSelfUpdate := func(cmd protocol.AgentUpdateCommand, tools []string) {
+		defer updating.Store(false)
+
+		fail := func(err error) {
+			log.Printf("self-update to %s failed: %v", cmd.TargetVersion, err)
+			reportUpdateStatus(tools, protocol.UpdateStatusFailed, err.Error(), cmd.TargetVersion)
+		}
+
+		reportUpdateStatus(tools, protocol.UpdateStatusDownloading, "", cmd.TargetVersion)
+
+		u := updater.New(cli.BaseURL())
+		staged, err := u.Prepare(ctx, cmd)
+		if err != nil {
+			fail(err)
+			return
+		}
+
+		reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
+
+		if err := st.Save(); err != nil {
+			staged.Cleanup()
+			fail(fmt.Errorf("save state before update: %w", err))
+			return
+		}
+
+		res, err := staged.ApplyAndRestart()
+		if err != nil {
+			staged.Cleanup()
+			fail(err)
+			return
+		}
+
+		if res.RestartViaExit {
+			log.Printf("self-update to %s applied, exiting for service restart", cmd.TargetVersion)
+			stop()
+		}
+	}
+
 	sendHeartbeat := func() {
 		if lastDetectAt.IsZero() || time.Since(lastDetectAt) >= 5*time.Minute {
 			results, active := detectActiveTools(cfg, adapterList)
@@ -377,16 +457,19 @@ func runCmd(args []string) error {
 		}
 		hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if _, err := cli.Heartbeat(hbCtx, protocol.HeartbeatRequest{
-			DeviceID:     st.DeviceID(),
-			DeviceName:   cfg.DeviceName,
-			OS:           runtime.GOOS,
-			Arch:         runtime.GOARCH,
-			AgentVersion: version,
-			ActiveTools:  cachedActiveTools,
-			Timestamp:    time.Now().UTC(),
-		}); err != nil {
+		resp, err := cli.Heartbeat(hbCtx, buildHeartbeatReq(false, cachedActiveTools))
+		if err != nil {
 			log.Printf("heartbeat failed: %v", err)
+			return
+		}
+		if resp != nil && resp.UpdateCommand != nil {
+			cmd := *resp.UpdateCommand
+			if deployMode == protocol.DeployModeBinary &&
+				protocol.NormalizeVersion(cmd.TargetVersion) != protocol.NormalizeVersion(version) &&
+				updating.CompareAndSwap(false, true) {
+				toolsSnapshot := append([]string(nil), cachedActiveTools...)
+				go startSelfUpdate(cmd, toolsSnapshot)
+			}
 		}
 	}
 
@@ -455,16 +538,7 @@ func runCmd(args []string) error {
 			wg.Wait()
 			if cfg.HubURL != "" {
 				offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_, _ = cli.Heartbeat(offCtx, protocol.HeartbeatRequest{
-					DeviceID:     st.DeviceID(),
-					DeviceName:   cfg.DeviceName,
-					OS:           runtime.GOOS,
-					Arch:         runtime.GOARCH,
-					AgentVersion: version,
-					ActiveTools:  cachedActiveTools,
-					Offline:      true,
-					Timestamp:    time.Now().UTC(),
-				})
+				_, _ = cli.Heartbeat(offCtx, buildHeartbeatReq(true, cachedActiveTools))
 				cancel()
 			}
 			if err := st.Save(); err != nil {

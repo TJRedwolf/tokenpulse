@@ -2,6 +2,7 @@
 
 GO ?= go
 NPM ?= npm
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 test:
 	$(GO) test ./...
@@ -15,10 +16,10 @@ build-web:
 build-hub:
 	@if [ ! -d web/dist ]; then $(MAKE) build-web; fi
 	rm -rf hub/dist && cp -r web/dist hub/dist
-	$(GO) build -ldflags="-s -w" -tags embed_web -o bin/tokenpulse-hub ./hub
+	$(GO) build -ldflags="-s -w -X main.version=$(VERSION)" -tags embed_web -o bin/tokenpulse-hub ./hub
 
 build-agent:
-	$(GO) build -o bin/tokenpulse-agent ./agent
+	$(GO) build -ldflags="-s -w -X main.version=$(VERSION)" -o bin/tokenpulse-agent ./agent
 
 clean:
 	rm -rf bin/ dist/ hub/dist/ coverage.out

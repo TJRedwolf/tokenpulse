@@ -1,0 +1,228 @@
+package api
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/pocketbase/core"
+)
+
+func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if updatesSvc == nil {
+			return e.JSON(http.StatusOK, protocol.UpdatesResponse{})
+		}
+
+		outdated, err := countOutdatedVisibleDevices(e, updatesSvc.LatestVersion())
+		if err != nil {
+			return e.InternalServerError("Failed to inspect devices.", err)
+		}
+
+		resp := updatesSvc.GetUpdates(outdated)
+		if auth.IsGuest(e) {
+			resp.Hub.UpdateError = ""
+			resp.Hub.WebhookEnabled = false
+		}
+		return e.JSON(http.StatusOK, resp)
+	}
+}
+
+func handleCheckUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to check for updates.", nil)
+		}
+		if updatesSvc == nil {
+			return e.InternalServerError("Updates service unavailable.", nil)
+		}
+
+		_ = updatesSvc.CheckNow(e.Request.Context(), true)
+
+		outdated, err := countOutdatedVisibleDevices(e, updatesSvc.LatestVersion())
+		if err != nil {
+			return e.InternalServerError("Failed to inspect devices.", err)
+		}
+		return e.JSON(http.StatusOK, updatesSvc.GetUpdates(outdated))
+	}
+}
+
+func handleTriggerHubUpdate(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to update Hub.", nil)
+		}
+		if updatesSvc == nil {
+			return e.InternalServerError("Updates service unavailable.", nil)
+		}
+
+		req, err := bindOptionalTriggerUpdate(e)
+		if err != nil {
+			return e.BadRequestError("Invalid update request payload.", err)
+		}
+
+		targetVersion := strings.TrimSpace(req.TargetVersion)
+		if targetVersion == "" {
+			targetVersion = updatesSvc.LatestVersion()
+		}
+		if targetVersion == "" {
+			return e.BadRequestError("Target version is required.", nil)
+		}
+
+		resp, err := updatesSvc.TriggerHubUpdate(e.Request.Context(), targetVersion)
+		if err != nil {
+			switch {
+			case errors.Is(err, updates.ErrUpdateInProgress):
+				return e.JSON(http.StatusConflict, map[string]any{
+					"code":    http.StatusConflict,
+					"message": err.Error(),
+				})
+			case errors.Is(err, updates.ErrSelfUpdateDisabled), errors.Is(err, updates.ErrInvalidTargetVer):
+				return e.BadRequestError(err.Error(), err)
+			default:
+				return e.InternalServerError("Failed to trigger Hub update.", err)
+			}
+		}
+		return e.JSON(http.StatusOK, resp)
+	}
+}
+
+func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to update agents.", nil)
+		}
+
+		req, err := bindOptionalTriggerUpdate(e)
+		if err != nil {
+			return e.BadRequestError("Invalid update request payload.", err)
+		}
+
+		targetVersion := strings.TrimSpace(req.TargetVersion)
+		if targetVersion == "" && updatesSvc != nil {
+			targetVersion = updatesSvc.LatestVersion()
+		}
+		normTarget := protocol.NormalizeVersion(targetVersion)
+		if normTarget == "" {
+			return e.BadRequestError("Target version is required.", nil)
+		}
+
+		devices, err := e.App.FindAllRecords("devices")
+		if err != nil {
+			return e.InternalServerError("Failed to list devices.", err)
+		}
+
+		now := time.Now().UTC()
+		triggered, skipped := 0, 0
+		for _, d := range devices {
+			lastSeen := d.GetDateTime("last_seen").Time().UTC()
+			online := !d.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
+			isBinary := d.GetString("deploy_mode") == protocol.DeployModeBinary
+			canSelf := d.GetBool("can_self_update")
+			isNewer := protocol.IsNewerVersion(normTarget, d.GetString("agent_version"))
+
+			if online && isBinary && canSelf && isNewer {
+				d.Set("desired_version", normTarget)
+				d.Set("update_status", protocol.UpdateStatusPending)
+				d.Set("update_error", "")
+				if err := e.App.Save(d); err != nil {
+					return e.InternalServerError("Failed to schedule agent update.", err)
+				}
+				triggered++
+			} else {
+				skipped++
+			}
+		}
+
+		return e.JSON(http.StatusOK, protocol.TriggerUpdateResponse{
+			OK:            true,
+			TargetVersion: normTarget,
+			Status:        protocol.UpdateStatusPending,
+			Triggered:     triggered,
+			Skipped:       skipped,
+		})
+	}
+}
+
+func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		id := e.Request.PathValue("id")
+		device, err := e.App.FindRecordById("devices", id)
+		if err != nil || device == nil {
+			return e.NotFoundError("Device not found.", err)
+		}
+		if !auth.CanModifyDevice(e, device) {
+			return e.ForbiddenError("You do not have permission to update this device.", nil)
+		}
+
+		if device.GetString("deploy_mode") == protocol.DeployModeDocker {
+			return e.BadRequestError("Docker-deployed agent cannot self-update.", nil)
+		}
+		if !device.GetBool("can_self_update") {
+			return e.BadRequestError("Device does not support self-update.", nil)
+		}
+
+		req, err := bindOptionalTriggerUpdate(e)
+		if err != nil {
+			return e.BadRequestError("Invalid update request payload.", err)
+		}
+
+		targetVersion := strings.TrimSpace(req.TargetVersion)
+		if targetVersion == "" && updatesSvc != nil {
+			targetVersion = updatesSvc.LatestVersion()
+		}
+		normTarget := protocol.NormalizeVersion(targetVersion)
+		if normTarget == "" {
+			return e.BadRequestError("Target version is required.", nil)
+		}
+
+		device.Set("desired_version", normTarget)
+		device.Set("update_status", protocol.UpdateStatusPending)
+		device.Set("update_error", "")
+		if err := e.App.Save(device); err != nil {
+			return e.InternalServerError("Failed to schedule device update.", err)
+		}
+
+		return e.JSON(http.StatusOK, protocol.TriggerUpdateResponse{
+			OK:            true,
+			TargetVersion: normTarget,
+			Status:        protocol.UpdateStatusPending,
+			Triggered:     1,
+		})
+	}
+}
+
+func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (int, error) {
+	if latestVersion == "" {
+		return 0, nil
+	}
+	devices, err := findVisibleDevices(e)
+	if err != nil {
+		return 0, err
+	}
+	outdated := 0
+	for _, d := range devices {
+		agentVer := strings.TrimSpace(d.GetString("agent_version"))
+		if agentVer != "" && protocol.IsNewerVersion(latestVersion, agentVer) {
+			outdated++
+		}
+	}
+	return outdated, nil
+}
+
+func bindOptionalTriggerUpdate(e *core.RequestEvent) (protocol.TriggerUpdateRequest, error) {
+	var req protocol.TriggerUpdateRequest
+	if e.Request.Body == nil || e.Request.ContentLength == 0 {
+		return req, nil
+	}
+	err := e.BindBody(&req)
+	if errors.Is(err, io.EOF) {
+		return req, nil
+	}
+	return req, err
+}

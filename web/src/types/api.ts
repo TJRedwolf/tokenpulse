@@ -17,6 +17,7 @@ export interface AuthResponse {
 
 export interface PublicConfigResponse {
   public_readonly: boolean;
+  hub_version?: string;
 }
 
 export interface KPISummary {
@@ -72,6 +73,11 @@ export interface DeviceSummary {
   tags?: string[];
   owner?: string;
   owner_name?: string;
+  deploy_mode?: 'docker' | 'binary' | 'unknown' | string;
+  can_self_update?: boolean;
+  desired_version?: string;
+  update_status?: string;
+  update_error?: string;
 }
 
 export interface HeatmapDay {
@@ -128,6 +134,11 @@ export interface DeviceRecord {
   active_tools?: string[];
   last_seen?: string;
   online?: boolean;
+  deploy_mode?: 'docker' | 'binary' | 'unknown' | string;
+  can_self_update?: boolean;
+  desired_version?: string;
+  update_status?: string;
+  update_error?: string;
 }
 
 export interface CreateDeviceRequest {
@@ -169,4 +180,43 @@ export interface UpdatePriceRequest {
   cache_read_cost_per_token: number;
   cache_write_cost_per_token: number;
   is_override: boolean;
+}
+
+export interface ReleaseNoteDTO {
+  version: string;
+  tag_name: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at: string;
+}
+
+export interface HubUpdateInfo {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  deploy_mode: 'docker' | 'binary' | 'unknown' | string;
+  can_self_update: boolean;
+  webhook_enabled: boolean;
+  update_status?: string;
+  update_error?: string;
+}
+
+export interface UpdatesResponse {
+  hub: HubUpdateInfo;
+  latest_release?: ReleaseNoteDTO;
+  changelog?: ReleaseNoteDTO[];
+  checked_at?: string;
+  check_enabled: boolean;
+  check_error?: string;
+  outdated_devices: number;
+}
+
+export interface TriggerUpdateResponse {
+  ok: boolean;
+  target_version?: string;
+  status?: string;
+  message?: string;
+  triggered: number;
+  skipped: number;
 }

@@ -1,6 +1,7 @@
 # Stage 1: Cross-compile static Go binary on native build platform (zero QEMU)
 FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
 WORKDIR /src
+ARG VERSION=dev
 
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -9,7 +10,7 @@ COPY . .
 
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/tokenpulse-agent ./agent
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/tokenpulse-agent ./agent
 RUN mkdir -p /out/state && chmod 0777 /out/state
 
 # Stage 2: Minimal runtime image (< 15MB)
@@ -19,6 +20,7 @@ COPY --from=go-builder /out/tokenpulse-agent /tokenpulse-agent
 COPY --from=go-builder /out/state /var/lib/tokenpulse
 
 ENV HOME=/var/lib/tokenpulse
+ENV TOKENPULSE_DEPLOY_MODE=docker
 VOLUME ["/var/lib/tokenpulse"]
 
 ENTRYPOINT ["/tokenpulse-agent", "run"]

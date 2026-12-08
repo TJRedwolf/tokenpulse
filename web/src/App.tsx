@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, Check, Container, Copy, DollarSign, Languages, LogIn, LogOut, Menu, Moon, RefreshCw, Sun, Terminal } from 'lucide-react';
+import { Activity, ArrowUpCircle, Check, Container, Copy, DollarSign, Languages, LogIn, LogOut, Menu, Moon, RefreshCw, Sun, Terminal } from 'lucide-react';
 import { LoginModal } from '@/components/auth/LoginModal';
 import { LoginView } from '@/components/auth/LoginView';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
@@ -11,6 +11,7 @@ import { AddDeviceModal } from '@/components/devices/AddDeviceModal';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { EditDeviceModal } from '@/components/devices/EditDeviceModal';
 import { PricingModal } from '@/components/pricing/PricingModal';
+import { UpdatesModal } from '@/components/updates/UpdatesModal';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -25,8 +26,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { I18nProvider, useI18n } from '@/contexts/I18nContext';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
-import { ApiError, deleteDevice, fetchAnalytics } from '@/lib/api';
-import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary, TimeRange } from '@/types/api';
+import { ApiError, deleteDevice, fetchAnalytics, fetchUpdates } from '@/lib/api';
+import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary, TimeRange, UpdatesResponse } from '@/types/api';
 
 const VALID_RANGES = new Set<TimeRange>(['24h', '7d', '30d', '90d', '365d', 'all']);
 
@@ -78,6 +79,8 @@ function Dashboard() {
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
+  const [updatesOpen, setUpdatesOpen] = React.useState(false);
+  const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
@@ -110,6 +113,7 @@ function Dashboard() {
   const anyModalOpen =
     addOpen ||
     pricingOpen ||
+    updatesOpen ||
     loginModalOpen ||
     Boolean(editingDevice) ||
     Boolean(deletingDevice) ||
@@ -170,6 +174,20 @@ function Dashboard() {
   }, [loadAnalytics]);
 
   React.useEffect(() => {
+    const controller = new AbortController();
+    fetchUpdates(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setUpdatesInfo(res);
+        }
+      })
+      .catch(() => {
+        // non-blocking update check for header badge
+      });
+    return () => controller.abort();
+  }, [isAuthenticated]);
+
+  React.useEffect(() => {
     const timer = setInterval(() => {
       if (document.hidden || anyModalOpen) return;
       loadAnalytics();
@@ -218,6 +236,9 @@ function Dashboard() {
 
   const role = isGuest ? 'guest' : user?.role || 'member';
   const isAdmin = isAuthenticated && role === 'admin';
+  const hasUpdates = Boolean(
+    updatesInfo?.hub.update_available || (updatesInfo?.outdated_devices ?? 0) > 0
+  );
   const roleLabel =
     role === 'admin' ? t('role.admin') : role === 'guest' ? t('role.guest') : t('role.member');
   const userIdentity = isAuthenticated ? user?.name || user?.email || user?.username : undefined;
@@ -246,6 +267,22 @@ function Dashboard() {
             <Button variant="ghost" size="sm" onClick={() => setPricingOpen(true)}>
               <DollarSign className="h-3.5 w-3.5" />
               <span>{t('app.pricing')}</span>
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setUpdatesOpen(true)}
+              className="relative"
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              <span>{t('app.updates')}</span>
+              {hasUpdates && (
+                <span
+                  className="h-2 w-2 rounded-full bg-amber-500"
+                  aria-hidden="true"
+                />
+              )}
             </Button>
 
             <Button
@@ -350,6 +387,27 @@ function Dashboard() {
                 >
                   <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>{t('app.pricing')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setUpdatesOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <ArrowUpCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>{t('app.updates')}</span>
+                  </span>
+                  {hasUpdates && (
+                    <span
+                      className="h-2 w-2 rounded-full bg-amber-500"
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
 
                 <button
@@ -522,6 +580,17 @@ function Dashboard() {
         onOpenChange={setPricingOpen}
         onUpdated={loadAnalytics}
         canEdit={isAdmin}
+      />
+
+      <UpdatesModal
+        open={updatesOpen}
+        onOpenChange={setUpdatesOpen}
+        devices={data?.by_device ?? []}
+        isAdmin={isAdmin}
+        currentUserId={user?.id}
+        updatesInfo={updatesInfo}
+        onUpdatesChange={setUpdatesInfo}
+        onRefreshAnalytics={loadAnalytics}
       />
 
       <LoginModal

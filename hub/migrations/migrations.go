@@ -120,6 +120,11 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.JSONField{Name: "active_tools"})
 	addFieldIfMissing(&core.DateField{Name: "last_seen"})
 	addFieldIfMissing(&core.BoolField{Name: "offline"})
+	addFieldIfMissing(&core.TextField{Name: "deploy_mode"})
+	addFieldIfMissing(&core.BoolField{Name: "can_self_update"})
+	addFieldIfMissing(&core.TextField{Name: "desired_version"})
+	addFieldIfMissing(&core.TextField{Name: "update_status"})
+	addFieldIfMissing(&core.TextField{Name: "update_error"})
 
 	if isNew {
 		col.AddIndex("idx_devices_token_hash", true, "token_hash", "token_hash != ''")

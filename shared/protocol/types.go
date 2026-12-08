@@ -19,23 +19,54 @@ const (
 	ToolHook        = "hook"
 )
 
+// Agent and Hub deployment modes.
+const (
+	DeployModeDocker  = "docker"
+	DeployModeBinary  = "binary"
+	DeployModeUnknown = "unknown"
+)
+
+// Self-update status values reported by agents and hub.
+const (
+	UpdateStatusIdle        = ""
+	UpdateStatusPending     = "pending"
+	UpdateStatusDownloading = "downloading"
+	UpdateStatusApplying    = "applying"
+	UpdateStatusSucceeded   = "succeeded"
+	UpdateStatusFailed      = "failed"
+)
+
 // HeartbeatRequest is sent periodically by an agent to register or refresh its online status.
 type HeartbeatRequest struct {
-	DeviceID     string    `json:"device_id"`
-	DeviceName   string    `json:"device_name"`
-	OS           string    `json:"os,omitempty"`
-	Arch         string    `json:"arch,omitempty"`
-	AgentVersion string    `json:"agent_version,omitempty"`
-	ActiveTools  []string  `json:"active_tools,omitempty"`
-	Offline      bool      `json:"offline,omitempty"`
-	Timestamp    time.Time `json:"timestamp"`
+	DeviceID            string    `json:"device_id"`
+	DeviceName          string    `json:"device_name"`
+	OS                  string    `json:"os,omitempty"`
+	Arch                string    `json:"arch,omitempty"`
+	AgentVersion        string    `json:"agent_version,omitempty"`
+	ActiveTools         []string  `json:"active_tools,omitempty"`
+	Offline             bool      `json:"offline,omitempty"`
+	Timestamp           time.Time `json:"timestamp"`
+	DeployMode          string    `json:"deploy_mode,omitempty"`
+	CanSelfUpdate       *bool     `json:"can_self_update,omitempty"`
+	UpdateStatus        string    `json:"update_status,omitempty"`
+	UpdateError         string    `json:"update_error,omitempty"`
+	UpdateTargetVersion string    `json:"update_target_version,omitempty"`
+}
+
+// AgentUpdateCommand instructs an agent to self-update to a target version.
+type AgentUpdateCommand struct {
+	TargetVersion string `json:"target_version"`
+	DownloadURL   string `json:"download_url"`
+	ChecksumURL   string `json:"checksum_url,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
 }
 
 // HeartbeatResponse acknowledges a device heartbeat from the hub.
 type HeartbeatResponse struct {
-	OK         bool      `json:"ok"`
-	ServerTime time.Time `json:"server_time"`
-	Message    string    `json:"message,omitempty"`
+	OK            bool                `json:"ok"`
+	ServerTime    time.Time           `json:"server_time"`
+	Message       string              `json:"message,omitempty"`
+	UpdateCommand *AgentUpdateCommand `json:"update_command,omitempty"`
 }
 
 // UsageRecordDTO represents a single anonymized token-usage record transmitted from agent to hub.
@@ -119,22 +150,27 @@ type BreakdownItem struct {
 
 // DeviceSummary describes a reporting device and its aggregated usage.
 type DeviceSummary struct {
-	DeviceID     string     `json:"device_id"`
-	DeviceName   string     `json:"device_name"`
-	OS           string     `json:"os,omitempty"`
-	Arch         string     `json:"arch,omitempty"`
-	AgentVersion string     `json:"agent_version,omitempty"`
-	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
-	Online       bool       `json:"online"`
-	TotalTokens  int64      `json:"total_tokens"`
-	CostUSD      float64    `json:"cost_usd"`
-	TodayTokens  int64      `json:"today_tokens"`
-	TodayCostUSD float64    `json:"today_cost_usd"`
-	GroupName    string     `json:"group_name,omitempty"`
-	Tags         []string   `json:"tags,omitempty"`
-	Owner        string     `json:"owner,omitempty"`
-	OwnerName    string     `json:"owner_name,omitempty"`
-	ActiveTools  []string   `json:"active_tools,omitempty"`
+	DeviceID       string     `json:"device_id"`
+	DeviceName     string     `json:"device_name"`
+	OS             string     `json:"os,omitempty"`
+	Arch           string     `json:"arch,omitempty"`
+	AgentVersion   string     `json:"agent_version,omitempty"`
+	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	Online         bool       `json:"online"`
+	TotalTokens    int64      `json:"total_tokens"`
+	CostUSD        float64    `json:"cost_usd"`
+	TodayTokens    int64      `json:"today_tokens"`
+	TodayCostUSD   float64    `json:"today_cost_usd"`
+	GroupName      string     `json:"group_name,omitempty"`
+	Tags           []string   `json:"tags,omitempty"`
+	Owner          string     `json:"owner,omitempty"`
+	OwnerName      string     `json:"owner_name,omitempty"`
+	ActiveTools    []string   `json:"active_tools,omitempty"`
+	DeployMode     string     `json:"deploy_mode,omitempty"`
+	CanSelfUpdate  bool       `json:"can_self_update,omitempty"`
+	DesiredVersion string     `json:"desired_version,omitempty"`
+	UpdateStatus   string     `json:"update_status,omitempty"`
+	UpdateError    string     `json:"update_error,omitempty"`
 }
 
 // HeatmapDay represents daily activity totals for a calendar heatmap.
@@ -164,17 +200,22 @@ type FilterOptions struct {
 
 // DeviceDTO represents a device returned by the Hub device management API.
 type DeviceDTO struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	Owner        string     `json:"owner"`
-	GroupName    string     `json:"group_name,omitempty"`
-	Tags         []string   `json:"tags,omitempty"`
-	OS           string     `json:"os,omitempty"`
-	Arch         string     `json:"arch,omitempty"`
-	AgentVersion string     `json:"agent_version,omitempty"`
-	ActiveTools  []string   `json:"active_tools,omitempty"`
-	LastSeen     *time.Time `json:"last_seen,omitempty"`
-	Online       bool       `json:"online"`
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	Owner          string     `json:"owner"`
+	GroupName      string     `json:"group_name,omitempty"`
+	Tags           []string   `json:"tags,omitempty"`
+	OS             string     `json:"os,omitempty"`
+	Arch           string     `json:"arch,omitempty"`
+	AgentVersion   string     `json:"agent_version,omitempty"`
+	ActiveTools    []string   `json:"active_tools,omitempty"`
+	LastSeen       *time.Time `json:"last_seen,omitempty"`
+	Online         bool       `json:"online"`
+	DeployMode     string     `json:"deploy_mode,omitempty"`
+	CanSelfUpdate  bool       `json:"can_self_update,omitempty"`
+	DesiredVersion string     `json:"desired_version,omitempty"`
+	UpdateStatus   string     `json:"update_status,omitempty"`
+	UpdateError    string     `json:"update_error,omitempty"`
 }
 
 // CreateDeviceRequest creates a new device and issues a one-time Bearer token.
@@ -220,4 +261,52 @@ type UpdateModelPriceRequest struct {
 	CacheReadCostPerToken  float64 `json:"cache_read_cost_per_token"`
 	CacheWriteCostPerToken float64 `json:"cache_write_cost_per_token"`
 	IsOverride             *bool   `json:"is_override,omitempty"`
+}
+
+// ReleaseNoteDTO describes a GitHub release entry for the Update Center changelog.
+type ReleaseNoteDTO struct {
+	Version     string    `json:"version"`
+	TagName     string    `json:"tag_name"`
+	Name        string    `json:"name"`
+	Body        string    `json:"body"`
+	HTMLURL     string    `json:"html_url"`
+	PublishedAt time.Time `json:"published_at"`
+}
+
+// HubUpdateInfo describes the Hub's current version, update availability, and self-update capability.
+type HubUpdateInfo struct {
+	CurrentVersion  string `json:"current_version"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available"`
+	DeployMode      string `json:"deploy_mode"`
+	CanSelfUpdate   bool   `json:"can_self_update"`
+	WebhookEnabled  bool   `json:"webhook_enabled"`
+	UpdateStatus    string `json:"update_status,omitempty"`
+	UpdateError     string `json:"update_error,omitempty"`
+}
+
+// UpdatesResponse is the payload returned by GET /api/tokenpulse/updates.
+type UpdatesResponse struct {
+	Hub             HubUpdateInfo    `json:"hub"`
+	LatestRelease   *ReleaseNoteDTO  `json:"latest_release,omitempty"`
+	Changelog       []ReleaseNoteDTO `json:"changelog,omitempty"`
+	CheckedAt       *time.Time       `json:"checked_at,omitempty"`
+	CheckEnabled    bool             `json:"check_enabled"`
+	CheckError      string           `json:"check_error,omitempty"`
+	OutdatedDevices int              `json:"outdated_devices"`
+}
+
+// TriggerUpdateRequest requests an update for the Hub or one or more agents.
+type TriggerUpdateRequest struct {
+	TargetVersion string `json:"target_version,omitempty"`
+}
+
+// TriggerUpdateResponse reports the outcome of an update trigger request.
+type TriggerUpdateResponse struct {
+	OK            bool   `json:"ok"`
+	TargetVersion string `json:"target_version,omitempty"`
+	Status        string `json:"status,omitempty"`
+	Message       string `json:"message,omitempty"`
+	Triggered     int    `json:"triggered"`
+	Skipped       int    `json:"skipped"`
 }

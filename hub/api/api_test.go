@@ -12,6 +12,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/api"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
@@ -22,6 +23,7 @@ type testEnv struct {
 	app        *tests.TestApp
 	handler    http.Handler
 	pricingSvc *pricing.Service
+	updatesSvc *updates.Service
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -44,11 +46,14 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("LoadFromDB: %v", err)
 	}
 
+	updatesSvc := updates.NewService(app, "0.2.0")
+	updatesSvc.SetCheckEnabled(false)
+
 	r, err := apis.NewRouter(app)
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
-	api.Register(r, pricingSvc)
+	api.Register(r, pricingSvc, updatesSvc)
 
 	mux, err := r.BuildMux()
 	if err != nil {
@@ -59,6 +64,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		app:        app,
 		handler:    mux,
 		pricingSvc: pricingSvc,
+		updatesSvc: updatesSvc,
 	}
 }
 
@@ -737,5 +743,201 @@ func TestHeartbeatGracefulOfflineAndRecovery(t *testing.T) {
 	_ = json.Unmarshal(devsRecovered.Body.Bytes(), &listRecovered)
 	if len(listRecovered) != 1 || !listRecovered[0].Online {
 		t.Fatalf("expected device online after recovery heartbeat, got %+v", listRecovered)
+	}
+}
+
+func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "admin@example.com", "admin", "core", true)
+	_, aliceTok := env.createUser(t, "alice@example.com", "member", "alpha", false)
+
+	// Mock GitHub Releases API for updatesSvc.
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"v0.3.0","name":"v0.3.0","body":"release notes","html_url":"https://example.com/v0.3.0","published_at":"2026-04-01T00:00:00Z"}
+		]`))
+	}))
+	defer ghSrv.Close()
+	env.updatesSvc.SetAPIBaseURL(ghSrv.URL)
+	env.updatesSvc.SetCheckEnabled(true)
+
+	// 1. public-config includes hub_version.
+	pubResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
+	if pubResp.Code != http.StatusOK {
+		t.Fatalf("public-config status=%d", pubResp.Code)
+	}
+	var pubCfg map[string]any
+	_ = json.Unmarshal(pubResp.Body.Bytes(), &pubCfg)
+	if pubCfg["hub_version"] != "0.2.0" {
+		t.Fatalf("expected hub_version=0.2.0, got %v", pubCfg["hub_version"])
+	}
+
+	// 2. Non-admin cannot check or trigger hub/agents updates.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/check", aliceTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin updates/check, got %d", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/hub", aliceTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin updates/hub, got %d", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", aliceTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin updates/agents, got %d", rec.Code)
+	}
+
+	// 3. Admin triggers check -> discovers 0.3.0.
+	checkResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/check", adminTok, nil)
+	if checkResp.Code != http.StatusOK {
+		t.Fatalf("admin updates/check status=%d body=%s", checkResp.Code, checkResp.Body.String())
+	}
+	var updResp protocol.UpdatesResponse
+	_ = json.Unmarshal(checkResp.Body.Bytes(), &updResp)
+	if !updResp.Hub.UpdateAvailable || updResp.Hub.LatestVersion != "0.3.0" {
+		t.Fatalf("expected LatestVersion=0.3.0 UpdateAvailable=true, got %+v", updResp.Hub)
+	}
+
+	// 4. Create binary & docker devices for Alice.
+	binCreate := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "Alice Binary"})
+	var binDev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(binCreate.Body.Bytes(), &binDev)
+
+	docCreate := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "Alice Docker"})
+	var docDev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(docCreate.Body.Bytes(), &docDev)
+
+	canSelfTrue := true
+	canSelfFalse := false
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", binDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      binDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeBinary,
+		CanSelfUpdate: &canSelfTrue,
+		Timestamp:     time.Now().UTC(),
+	})
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", docDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      docDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeDocker,
+		CanSelfUpdate: &canSelfFalse,
+		Timestamp:     time.Now().UTC(),
+	})
+
+	// Docker device update must be rejected with 400.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+docDev.DeviceID+"/update", aliceTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for docker device update, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Admin bulk update targets only online binary device with can_self_update.
+	bulkResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, nil)
+	if bulkResp.Code != http.StatusOK {
+		t.Fatalf("updates/agents status=%d body=%s", bulkResp.Code, bulkResp.Body.String())
+	}
+	var bulkResult protocol.TriggerUpdateResponse
+	_ = json.Unmarshal(bulkResp.Body.Bytes(), &bulkResult)
+	if bulkResult.Triggered != 1 || bulkResult.Skipped != 1 || bulkResult.TargetVersion != "0.3.0" {
+		t.Fatalf("unexpected bulk update result: %+v", bulkResult)
+	}
+
+	// 5. Heartbeat receives UpdateCommand when pending.
+	hbCmdResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", binDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     binDev.DeviceID,
+		OS:           "linux",
+		Arch:         "amd64",
+		AgentVersion: "0.2.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	var hbCmd protocol.HeartbeatResponse
+	_ = json.Unmarshal(hbCmdResp.Body.Bytes(), &hbCmd)
+	if hbCmd.UpdateCommand == nil || hbCmd.UpdateCommand.TargetVersion != "0.3.0" {
+		t.Fatalf("expected UpdateCommand for 0.3.0, got %+v", hbCmd.UpdateCommand)
+	}
+
+	// 6. Agent reports downloading -> Hub does not re-issue UpdateCommand.
+	hbDlResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", binDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:            binDev.DeviceID,
+		AgentVersion:        "0.2.0",
+		UpdateStatus:        protocol.UpdateStatusDownloading,
+		UpdateTargetVersion: "0.3.0",
+		Timestamp:           time.Now().UTC(),
+	})
+	var hbDl protocol.HeartbeatResponse
+	_ = json.Unmarshal(hbDlResp.Body.Bytes(), &hbDl)
+	if hbDl.UpdateCommand != nil {
+		t.Fatalf("expected nil UpdateCommand while downloading, got %+v", hbDl.UpdateCommand)
+	}
+
+	// 7. Agent reports failed -> clears desired_version, preserves update_error.
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", binDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:            binDev.DeviceID,
+		AgentVersion:        "0.2.0",
+		UpdateStatus:        protocol.UpdateStatusFailed,
+		UpdateError:         "checksum mismatch",
+		UpdateTargetVersion: "0.3.0",
+		Timestamp:           time.Now().UTC(),
+	})
+
+	devsResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+	var devs []protocol.DeviceDTO
+	_ = json.Unmarshal(devsResp.Body.Bytes(), &devs)
+	var binDTO protocol.DeviceDTO
+	for _, d := range devs {
+		if d.ID == binDev.DeviceID {
+			binDTO = d
+		}
+	}
+	if binDTO.UpdateStatus != protocol.UpdateStatusFailed || binDTO.UpdateError != "checksum mismatch" || binDTO.DesiredVersion != "" {
+		t.Fatalf("unexpected device DTO after failure: %+v", binDTO)
+	}
+
+	// 8. Guest access in public_readonly mode hides update_error and webhook_enabled.
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env.updatesSvc.SetDeployInfo(protocol.DeployModeDocker, false)
+	env.updatesSvc.SetWebhook("https://updater.example.com/hook", "tok")
+
+	guestUpd := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", "", nil)
+	if guestUpd.Code != http.StatusOK {
+		t.Fatalf("guest updates status=%d", guestUpd.Code)
+	}
+	var guestUpdResp protocol.UpdatesResponse
+	_ = json.Unmarshal(guestUpd.Body.Bytes(), &guestUpdResp)
+	if guestUpdResp.Hub.WebhookEnabled || guestUpdResp.Hub.UpdateError != "" {
+		t.Fatalf("expected guest updates to hide webhook_enabled and update_error, got %+v", guestUpdResp.Hub)
+	}
+	if guestUpdResp.OutdatedDevices != 2 {
+		t.Fatalf("expected 2 outdated devices, got %d", guestUpdResp.OutdatedDevices)
+	}
+
+	guestAn := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", "", nil)
+	var guestAnResp protocol.AnalyticsResponse
+	_ = json.Unmarshal(guestAn.Body.Bytes(), &guestAnResp)
+	for _, d := range guestAnResp.ByDevice {
+		if d.UpdateError != "" {
+			t.Fatalf("expected guest analytics to hide UpdateError, got %q", d.UpdateError)
+		}
+	}
+
+	// 9. Re-trigger single device update and report new agent version -> succeeded.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+binDev.DeviceID+"/update", aliceTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("single device update status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", binDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     binDev.DeviceID,
+		AgentVersion: "0.3.0",
+		Timestamp:    time.Now().UTC(),
+	})
+
+	devsAfter := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+	var devsAfterList []protocol.DeviceDTO
+	_ = json.Unmarshal(devsAfter.Body.Bytes(), &devsAfterList)
+	for _, d := range devsAfterList {
+		if d.ID == binDev.DeviceID {
+			if d.UpdateStatus != protocol.UpdateStatusSucceeded || d.UpdateError != "" || d.DesiredVersion != "" {
+				t.Fatalf("expected succeeded and cleared error/desired_version, got %+v", d)
+			}
+		}
 	}
 }

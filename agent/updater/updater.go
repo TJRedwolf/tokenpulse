@@ -1,0 +1,436 @@
+package updater
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+const (
+	maxArchiveSize  = 100 << 20 // 100 MiB
+	maxChecksumSize = 1 << 20   // 1 MiB
+	githubReleases  = "/TJRedwolf/tokenpulse/releases/"
+)
+
+var allowedGitHubRedirectHosts = map[string]struct{}{
+	"github.com":                            {},
+	"objects.githubusercontent.com":         {},
+	"release-assets.githubusercontent.com":  {},
+	"github-releases.githubusercontent.com": {},
+}
+
+// ApplyResult describes how the caller should proceed after ApplyAndRestart.
+type ApplyResult struct {
+	RestartViaExit bool
+}
+
+// StagedUpdate holds a verified, extracted binary ready to replace the running executable.
+type StagedUpdate struct {
+	TmpPath string
+	ExePath string
+}
+
+// Cleanup removes the staged temporary binary if it has not been moved into place.
+func (s *StagedUpdate) Cleanup() {
+	if s != nil && s.TmpPath != "" {
+		_ = os.Remove(s.TmpPath)
+	}
+}
+
+// ApplyAndRestart atomically replaces the executable and restarts the process.
+func (s *StagedUpdate) ApplyAndRestart() (ApplyResult, error) {
+	if s == nil || s.TmpPath == "" || s.ExePath == "" {
+		return ApplyResult{}, errors.New("invalid staged update")
+	}
+	return applyAndRestart(s.TmpPath, s.ExePath)
+}
+
+// Updater downloads, verifies, and applies agent self-updates.
+type Updater struct {
+	hubBaseURL string
+	httpClient *http.Client
+	exePath    string
+	binaryName string
+}
+
+// New creates an Updater configured with the Hub base URL for same-origin /downloads/ validation.
+func New(hubBaseURL string) *Updater {
+	trimmed := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/")
+	return &Updater{
+		hubBaseURL: trimmed,
+		httpClient: newSafeHTTPClient(trimmed, 5*time.Minute),
+		binaryName: platformBinaryName,
+	}
+}
+
+func newSafeHTTPClient(hubBaseURL string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return validateRedirectURL(req.URL, hubBaseURL)
+		},
+	}
+}
+
+// ValidateDownloadURL checks that rawURL is either a same-origin /downloads/ URL on hubBaseURL
+// or an official HTTPS GitHub release URL for TJRedwolf/tokenpulse.
+func ValidateDownloadURL(rawURL, hubBaseURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("download url is empty")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid download url: %w", err)
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return errors.New("download url must include scheme and host")
+	}
+	if hasDotDotSegment(u.Path) {
+		return errors.New("download url path must not contain '..'")
+	}
+
+	if strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Host, "github.com") &&
+		strings.HasPrefix(u.Path, githubReleases) &&
+		len(u.Path) > len(githubReleases) {
+		return nil
+	}
+
+	hubBaseURL = strings.TrimSpace(hubBaseURL)
+	if hubBaseURL != "" {
+		hubU, hubErr := url.Parse(hubBaseURL)
+		if hubErr == nil && hubU.Host != "" &&
+			(strings.EqualFold(hubU.Scheme, "http") || strings.EqualFold(hubU.Scheme, "https")) {
+			basePrefix := strings.TrimRight(hubU.Path, "/") + "/downloads/"
+			if strings.EqualFold(u.Scheme, hubU.Scheme) &&
+				strings.EqualFold(u.Host, hubU.Host) &&
+				strings.HasPrefix(u.Path, basePrefix) &&
+				len(u.Path) > len(basePrefix) {
+				return nil
+			}
+		}
+	}
+
+	return fmt.Errorf("disallowed download url: %s", rawURL)
+}
+
+func validateRedirectURL(u *url.URL, hubBaseURL string) error {
+	if u == nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("invalid redirect url")
+	}
+	if hubBaseURL != "" {
+		if hubU, err := url.Parse(strings.TrimSpace(hubBaseURL)); err == nil && hubU.Host != "" {
+			if strings.EqualFold(u.Scheme, hubU.Scheme) && strings.EqualFold(u.Host, hubU.Host) {
+				return nil
+			}
+		}
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("redirect to non-https url %q rejected", u.String())
+	}
+	if _, ok := allowedGitHubRedirectHosts[strings.ToLower(u.Host)]; !ok {
+		return fmt.Errorf("redirect to untrusted host %q rejected", u.Host)
+	}
+	return nil
+}
+
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// Prepare downloads the update archive, verifies its SHA-256 checksum, and extracts the binary
+// into a temporary file in the executable's directory.
+func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) (*StagedUpdate, error) {
+	if err := ValidateDownloadURL(cmd.DownloadURL, u.hubBaseURL); err != nil {
+		return nil, err
+	}
+
+	exePath := u.exePath
+	if exePath == "" {
+		var err error
+		exePath, err = ResolvedExecutable()
+		if err != nil {
+			return nil, fmt.Errorf("resolve executable: %w", err)
+		}
+	}
+
+	dlURL, err := url.Parse(strings.TrimSpace(cmd.DownloadURL))
+	if err != nil {
+		return nil, fmt.Errorf("parse download url: %w", err)
+	}
+	archiveName := path.Base(dlURL.Path)
+
+	expectedSHA, err := u.resolveExpectedSHA256(ctx, cmd, archiveName)
+	if err != nil {
+		return nil, err
+	}
+
+	dlPath, actualSHA, err := u.downloadArchive(ctx, cmd.DownloadURL)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(dlPath)
+
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		return nil, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", archiveName, actualSHA, expectedSHA)
+	}
+
+	binName := u.binaryName
+	if binName == "" {
+		binName = platformBinaryName
+	}
+
+	destDir := filepath.Dir(exePath)
+	var tmpPath string
+	lowerPath := strings.ToLower(dlURL.Path)
+	switch {
+	case strings.HasSuffix(lowerPath, ".tar.gz"), strings.HasSuffix(lowerPath, ".tgz"):
+		tmpPath, err = extractFromTarGz(dlPath, binName, destDir)
+	case strings.HasSuffix(lowerPath, ".zip"):
+		tmpPath, err = extractFromZip(dlPath, binName, destDir)
+	default:
+		return nil, fmt.Errorf("unsupported archive format: %s", archiveName)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &StagedUpdate{
+		TmpPath: tmpPath,
+		ExePath: exePath,
+	}, nil
+}
+
+func (u *Updater) resolveExpectedSHA256(ctx context.Context, cmd protocol.AgentUpdateCommand, archiveName string) (string, error) {
+	if raw := strings.ToLower(strings.TrimSpace(cmd.SHA256)); raw != "" {
+		if !isHexSHA256(raw) {
+			return "", fmt.Errorf("invalid sha256 value: %q", cmd.SHA256)
+		}
+		return raw, nil
+	}
+
+	checksumURL := strings.TrimSpace(cmd.ChecksumURL)
+	if checksumURL == "" {
+		return "", errors.New("missing expected sha256 or checksum_url")
+	}
+	if err := ValidateDownloadURL(checksumURL, u.hubBaseURL); err != nil {
+		return "", fmt.Errorf("invalid checksum url: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := u.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch checksums: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("fetch checksums returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumSize))
+	if err != nil {
+		return "", fmt.Errorf("read checksums: %w", err)
+	}
+	return parseChecksums(body, archiveName)
+}
+
+func parseChecksums(data []byte, archiveName string) (string, error) {
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		sum := strings.ToLower(fields[0])
+		if !isHexSHA256(sum) {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		name = path.Base(strings.ReplaceAll(name, "\\", "/"))
+		if name == archiveName {
+			return sum, nil
+		}
+	}
+	return "", fmt.Errorf("checksum not found for %s", archiveName)
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (u *Updater) downloadArchive(ctx context.Context, rawURL string) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := u.httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("download archive: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", fmt.Errorf("download archive returned status %d", resp.StatusCode)
+	}
+
+	tmpFile, err := os.CreateTemp("", "tokenpulse-agent-dl-*")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxArchiveSize+1))
+	if err != nil {
+		return "", "", fmt.Errorf("write archive: %w", err)
+	}
+	if n > maxArchiveSize {
+		return "", "", fmt.Errorf("archive exceeds %d byte limit", maxArchiveSize)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", "", err
+	}
+
+	cleanup = false
+	return tmpPath, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func extractFromTarGz(archivePath, targetName, destDir string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return "", fmt.Errorf("open gzip: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("read tar: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if path.Base(filepath.ToSlash(hdr.Name)) != targetName {
+			continue
+		}
+		return writeTempBinary(destDir, tr)
+	}
+	return "", fmt.Errorf("binary %q not found in tar.gz archive", targetName)
+}
+
+func extractFromZip(archivePath, targetName, destDir string) (string, error) {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("open zip: %w", err)
+	}
+	defer zr.Close()
+
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() {
+			continue
+		}
+		if path.Base(filepath.ToSlash(zf.Name)) != targetName {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return "", fmt.Errorf("open zip entry: %w", err)
+		}
+		tmpPath, writeErr := writeTempBinary(destDir, rc)
+		_ = rc.Close()
+		return tmpPath, writeErr
+	}
+	return "", fmt.Errorf("binary %q not found in zip archive", targetName)
+}
+
+func writeTempBinary(destDir string, r io.Reader) (string, error) {
+	tmpFile, err := os.CreateTemp(destDir, ".tokenpulse-agent-new-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	n, err := io.Copy(tmpFile, io.LimitReader(r, maxArchiveSize+1))
+	if err != nil {
+		return "", fmt.Errorf("extract binary: %w", err)
+	}
+	if n > maxArchiveSize {
+		return "", fmt.Errorf("extracted binary exceeds %d byte limit", maxArchiveSize)
+	}
+	if err := tmpFile.Chmod(0o755); err != nil {
+		return "", fmt.Errorf("chmod binary: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return "", fmt.Errorf("sync binary: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+
+	cleanup = false
+	return tmpPath, nil
+}

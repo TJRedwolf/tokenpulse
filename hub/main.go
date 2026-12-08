@@ -13,10 +13,13 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/api"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 )
+
+var version = "dev"
 
 func main() {
 	app := pocketbase.New()
@@ -32,6 +35,7 @@ func setupApp(app core.App) error {
 	migrations.Register(app)
 
 	pricingSvc := pricing.NewService(app)
+	updatesSvc := updates.NewService(app, version)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
@@ -41,8 +45,9 @@ func setupApp(app core.App) error {
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		pricingSvc.StartSyncLoop(ctx)
+		updatesSvc.StartCheckLoop(ctx)
 
-		api.Register(se.Router, pricingSvc)
+		api.Register(se.Router, pricingSvc, updatesSvc)
 
 		se.Router.GET("/install.sh", func(e *core.RequestEvent) error {
 			data, err := readFirstExisting("/scripts/install.sh", "scripts/install.sh")

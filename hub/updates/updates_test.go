@@ -1,0 +1,353 @@
+package updates_test
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+func TestCheckNow_ReleasesETagAndChangelog(t *testing.T) {
+	var hits atomic.Int32
+	var gotIfNoneMatch string
+	var gotAuth string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotIfNoneMatch = r.Header.Get("If-None-Match")
+		gotAuth = r.Header.Get("Authorization")
+		if gotIfNoneMatch == `"etag-v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"etag-v1"`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"v0.5.0-rc.1","name":"RC","prerelease":true,"draft":false,"published_at":"2026-04-05T00:00:00Z"},
+			{"tag_name":"v0.5.0","name":"Draft","prerelease":false,"draft":true,"published_at":"2026-04-05T00:00:00Z"},
+			{"tag_name":"v0.1.0","name":"v0.1.0","body":"init","html_url":"https://example.com/0.1.0","published_at":"2026-01-01T00:00:00Z"},
+			{"tag_name":"v0.2.0","name":"v0.2.0","body":"two","html_url":"https://example.com/0.2.0","published_at":"2026-02-01T00:00:00Z"},
+			{"tag_name":"v0.3.0","name":"v0.3.0","body":"three","html_url":"https://example.com/0.3.0","published_at":"2026-03-01T00:00:00Z"},
+			{"tag_name":"v0.4.0","name":"v0.4.0","body":"four","html_url":"https://example.com/0.4.0","published_at":"2026-04-01T00:00:00Z"}
+		]`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("TOKENPULSE_GITHUB_TOKEN", "ghp_test123")
+	svc := updates.NewService(nil, "0.2.0")
+	svc.SetAPIBaseURL(srv.URL)
+
+	if err := svc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("CheckNow #1: %v", err)
+	}
+	if gotAuth != "Bearer ghp_test123" {
+		t.Fatalf("expected Bearer token header, got %q", gotAuth)
+	}
+
+	resp := svc.GetUpdates(2)
+	if !resp.Hub.UpdateAvailable || resp.Hub.LatestVersion != "0.4.0" {
+		t.Fatalf("expected UpdateAvailable=true LatestVersion=0.4.0, got %+v", resp.Hub)
+	}
+	if resp.OutdatedDevices != 2 {
+		t.Fatalf("expected OutdatedDevices=2, got %d", resp.OutdatedDevices)
+	}
+	if len(resp.Changelog) != 2 || resp.Changelog[0].Version != "0.4.0" || resp.Changelog[1].Version != "0.3.0" {
+		t.Fatalf("unexpected changelog for (0.2.0, 0.4.0]: %+v", resp.Changelog)
+	}
+
+	// Second non-manual check should send If-None-Match and handle 304 Not Modified.
+	if err := svc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("CheckNow #2 (304): %v", err)
+	}
+	if gotIfNoneMatch != `"etag-v1"` {
+		t.Fatalf("expected If-None-Match=\"etag-v1\", got %q", gotIfNoneMatch)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 server hits, got %d", hits.Load())
+	}
+
+	// Manual check within 1m cooldown should be skipped without hitting server.
+	if err := svc.CheckNow(context.Background(), true); err != nil {
+		t.Fatalf("CheckNow manual cooldown: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected manual check within cooldown not to hit server, got %d hits", hits.Load())
+	}
+
+	// Up-to-date service should return latest 3 releases in Changelog.
+	upToDate := updates.NewService(nil, "0.4.0")
+	upToDate.SetAPIBaseURL(srv.URL)
+	if err := upToDate.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("upToDate CheckNow: %v", err)
+	}
+	upResp := upToDate.GetUpdates(0)
+	if upResp.Hub.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false for 0.4.0")
+	}
+	if len(upResp.Changelog) != 3 || upResp.Changelog[0].Version != "0.4.0" || upResp.Changelog[2].Version != "0.2.0" {
+		t.Fatalf("expected latest 3 releases when up-to-date, got %+v", upResp.Changelog)
+	}
+}
+
+func TestResolveAgentDownload(t *testing.T) {
+	dlDir := t.TempDir()
+	archiveName := "tokenpulse-agent_linux_amd64.tar.gz"
+	if err := os.WriteFile(filepath.Join(dlDir, archiveName), []byte("archive-bytes"), 0o644); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+	expectedSHA := strings.Repeat("a", 64)
+	checksumContent := fmt.Sprintf("%s  %s\n", expectedSHA, archiveName)
+	if err := os.WriteFile(filepath.Join(dlDir, "checksums.txt"), []byte(checksumContent), 0o644); err != nil {
+		t.Fatalf("write checksums: %v", err)
+	}
+
+	svc := updates.NewService(nil, "v0.2.0")
+	svc.SetDownloadsDirs([]string{dlDir})
+
+	// Matching Hub version & local file present -> Hub /downloads URL + SHA256.
+	cmd, err := svc.ResolveAgentDownload("https://hub.example.com/", "0.2.0", "linux", "amd64")
+	if err != nil {
+		t.Fatalf("ResolveAgentDownload local: %v", err)
+	}
+	if cmd.DownloadURL != "https://hub.example.com/downloads/"+archiveName {
+		t.Fatalf("unexpected DownloadURL: %s", cmd.DownloadURL)
+	}
+	if cmd.ChecksumURL != "https://hub.example.com/downloads/checksums.txt" {
+		t.Fatalf("unexpected ChecksumURL: %s", cmd.ChecksumURL)
+	}
+	if cmd.SHA256 != expectedSHA {
+		t.Fatalf("expected SHA256=%s, got %s", expectedSHA, cmd.SHA256)
+	}
+
+	// Different target version -> GitHub Releases URL.
+	cmdGH, err := svc.ResolveAgentDownload("https://hub.example.com", "0.3.0", "windows", "arm64")
+	if err != nil {
+		t.Fatalf("ResolveAgentDownload github: %v", err)
+	}
+	wantDL := "https://github.com/TJRedwolf/tokenpulse/releases/download/v0.3.0/tokenpulse-agent_windows_arm64.zip"
+	if cmdGH.DownloadURL != wantDL {
+		t.Fatalf("expected %s, got %s", wantDL, cmdGH.DownloadURL)
+	}
+	if cmdGH.ChecksumURL != "https://github.com/TJRedwolf/tokenpulse/releases/download/v0.3.0/checksums.txt" {
+		t.Fatalf("unexpected github ChecksumURL: %s", cmdGH.ChecksumURL)
+	}
+}
+
+func TestTriggerHubUpdate_DockerWebhook(t *testing.T) {
+	var gotAuth string
+	var gotBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", r.Method)
+		}
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	svc := updates.NewService(nil, "0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.0"); err == nil {
+		t.Fatalf("expected error when docker webhook is not configured")
+	}
+
+	svc.SetWebhook(srv.URL, "wh-secret")
+	if !svc.WebhookEnabled() {
+		t.Fatalf("expected WebhookEnabled=true")
+	}
+
+	resp, err := svc.TriggerHubUpdate(context.Background(), "v0.3.0")
+	if err != nil {
+		t.Fatalf("TriggerHubUpdate webhook: %v", err)
+	}
+	if !resp.OK || resp.TargetVersion != "0.3.0" || resp.Triggered != 1 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if gotAuth != "Bearer wh-secret" {
+		t.Fatalf("expected Bearer wh-secret, got %q", gotAuth)
+	}
+	if gotBody["target_version"] != "0.3.0" || gotBody["component"] != "hub" {
+		t.Fatalf("unexpected webhook payload: %+v", gotBody)
+	}
+}
+
+func TestTriggerHubSelfUpdate_BinarySuccess(t *testing.T) {
+	tmpDir := t.TempDir()
+	binName := "tokenpulse-hub"
+	ext := ".tar.gz"
+	if runtime.GOOS == "windows" {
+		binName = "tokenpulse-hub.exe"
+		ext = ".zip"
+	}
+	execPath := filepath.Join(tmpDir, binName)
+	if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatalf("write old binary: %v", err)
+	}
+
+	newContent := []byte("new-hub-binary-v0.3.0")
+	archiveName := fmt.Sprintf("tokenpulse-hub_%s_%s%s", runtime.GOOS, runtime.GOARCH, ext)
+	archiveBytes := buildTestArchive(t, archiveName, binName, newContent)
+	sum := sha256.Sum256(archiveBytes)
+	checksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0.3.0/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		case "/v0.3.0/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exited := make(chan struct{}, 1)
+	svc := updates.NewService(nil, "0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeBinary, true)
+	svc.SetReleaseDownloadBaseURL(srv.URL)
+	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
+	svc.SetExitFunc(func() { exited <- struct{}{} })
+
+	if err := svc.TriggerHubSelfUpdate(context.Background(), "v0.3.0"); err != nil {
+		t.Fatalf("TriggerHubSelfUpdate: %v", err)
+	}
+
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for exitFunc")
+	}
+
+	gotBytes, err := os.ReadFile(execPath)
+	if err != nil {
+		t.Fatalf("read replaced binary: %v", err)
+	}
+	if !bytes.Equal(gotBytes, newContent) {
+		t.Fatalf("expected replaced binary %q, got %q", newContent, gotBytes)
+	}
+	status := svc.GetUpdates(0).Hub
+	if status.UpdateStatus != updates.UpdateStatusRestarting || status.UpdateError != "" {
+		t.Fatalf("expected restarting status without error, got %+v", status)
+	}
+}
+
+func TestTriggerHubSelfUpdate_SHA256Mismatch(t *testing.T) {
+	tmpDir := t.TempDir()
+	binName := "tokenpulse-hub"
+	ext := ".tar.gz"
+	if runtime.GOOS == "windows" {
+		binName = "tokenpulse-hub.exe"
+		ext = ".zip"
+	}
+	execPath := filepath.Join(tmpDir, binName)
+	if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatalf("write old binary: %v", err)
+	}
+
+	archiveName := fmt.Sprintf("tokenpulse-hub_%s_%s%s", runtime.GOOS, runtime.GOARCH, ext)
+	archiveBytes := buildTestArchive(t, archiveName, binName, []byte("tampered"))
+	wrongChecksums := fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), archiveName)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0.3.0/checksums.txt":
+			_, _ = w.Write([]byte(wrongChecksums))
+		case "/v0.3.0/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var exited atomic.Bool
+	svc := updates.NewService(nil, "0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeBinary, true)
+	svc.SetReleaseDownloadBaseURL(srv.URL)
+	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
+	svc.SetExitFunc(func() { exited.Store(true) })
+
+	if err := svc.TriggerHubSelfUpdate(context.Background(), "0.3.0"); err != nil {
+		t.Fatalf("TriggerHubSelfUpdate: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.GetUpdates(0).Hub.UpdateStatus == protocol.UpdateStatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if exited.Load() {
+		t.Fatalf("exitFunc must not be called on sha256 mismatch")
+	}
+	gotBytes, _ := os.ReadFile(execPath)
+	if string(gotBytes) != "old-binary" {
+		t.Fatalf("binary must remain untouched on mismatch, got %q", gotBytes)
+	}
+	status := svc.GetUpdates(0).Hub
+	if status.UpdateStatus != protocol.UpdateStatusFailed || !strings.Contains(status.UpdateError, "sha256 mismatch") {
+		t.Fatalf("expected failed status with sha256 mismatch, got %+v", status)
+	}
+}
+
+func buildTestArchive(t *testing.T, archiveName, binName string, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if strings.HasSuffix(archiveName, ".zip") {
+		zw := zip.NewWriter(&buf)
+		fw, err := zw.Create(binName)
+		if err != nil {
+			t.Fatalf("zip create: %v", err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatalf("zip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zip close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	hdr := &tar.Header{
+		Name: binName,
+		Mode: 0o755,
+		Size: int64(len(content)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatalf("tar header: %v", err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatalf("tar write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}

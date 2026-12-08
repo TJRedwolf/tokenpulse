@@ -59,6 +59,11 @@ func New(baseURL, token string) *Client {
 	}
 }
 
+// BaseURL returns the normalized Hub base URL.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
 // Heartbeat sends a device heartbeat to POST /api/tokenpulse/heartbeat.
 func (c *Client) Heartbeat(ctx context.Context, req protocol.HeartbeatRequest) (*protocol.HeartbeatResponse, error) {
 	if c.baseURL == "" {

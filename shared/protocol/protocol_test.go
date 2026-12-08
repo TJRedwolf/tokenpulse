@@ -108,3 +108,98 @@ func TestValidateUsageRecord(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeVersion(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"v1.2.3", "1.2.3"},
+		{"V1.2.3", "1.2.3"},
+		{"  v2.0.0-rc.1  ", "2.0.0-rc.1"},
+		{"1.0.0", "1.0.0"},
+		{"dev", "dev"},
+	}
+
+	for _, tc := range tests {
+		if got := NormalizeVersion(tc.in); got != tc.want {
+			t.Errorf("NormalizeVersion(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	tests := []struct {
+		a    string
+		b    string
+		want int
+	}{
+		// Equal versions
+		{"1.2.3", "1.2.3", 0},
+		{"v1.2.3", "1.2.3", 0},
+		{"V1.2.3", "v1.2.3", 0},
+		{"v1.2.3+build.1", "1.2.3+build.2", 0},
+		{"dev", "dev", 0},
+		{"", "invalid", 0},
+
+		// Core version ordering
+		{"1.2.3", "1.2.4", -1},
+		{"1.2.4", "1.2.3", 1},
+		{"1.2.0", "1.10.0", -1},
+		{"2.0.0", "1.9.9", 1},
+
+		// Prerelease ordering per SemVer 2.0.0
+		{"1.0.0-alpha", "1.0.0", -1},
+		{"1.0.0", "1.0.0-alpha", 1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta", -1},
+		{"1.0.0-alpha.beta", "1.0.0-beta", -1},
+		{"1.0.0-beta", "1.0.0-beta.2", -1},
+		{"1.0.0-beta.2", "1.0.0-beta.11", -1},
+		{"1.0.0-beta.11", "1.0.0-rc.1", -1},
+		{"1.0.0-rc.1", "1.0.0", -1},
+		{"1.0.0-1", "1.0.0-alpha", -1},
+		{"1.0.0-alpha", "1.0.0-1", 1},
+		{"1.0.0-rc.1", "1.0.0-rc.1", 0},
+
+		// Invalid / dev versions are lower than any valid semver
+		{"dev", "0.0.1", -1},
+		{"0.0.1", "dev", 1},
+		{"invalid", "1.0.0", -1},
+		{"1.0.0", "1.0", 1},
+		{"1.0.0-", "1.0.0", -1},
+		{"-1.0.0", "1.0.0", -1},
+	}
+
+	for _, tc := range tests {
+		if got := CompareVersions(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestIsNewerVersion(t *testing.T) {
+	tests := []struct {
+		latest  string
+		current string
+		want    bool
+	}{
+		{"v1.2.0", "v1.1.0", true},
+		{"1.2.0", "v1.2.0", false},
+		{"v1.1.0", "v1.2.0", false},
+		{"v1.2.0", "dev", true},
+		{"dev", "v1.2.0", false},
+		{"dev", "dev", false},
+		{"v1.2.0", "v1.2.0-rc.1", true},
+		{"v1.2.0-rc.2", "v1.2.0-rc.1", true},
+		{"v1.2.0-rc.1", "v1.2.0", false},
+	}
+
+	for _, tc := range tests {
+		if got := IsNewerVersion(tc.latest, tc.current); got != tc.want {
+			t.Errorf("IsNewerVersion(%q, %q) = %v, want %v", tc.latest, tc.current, got, tc.want)
+		}
+	}
+}

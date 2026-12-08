@@ -7,8 +7,10 @@ import type {
   DeviceRecord,
   ModelPrice,
   PublicConfigResponse,
+  TriggerUpdateResponse,
   UpdateDeviceRequest,
   UpdatePriceRequest,
+  UpdatesResponse,
 } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -128,5 +130,44 @@ export async function updatePricing(payload: UpdatePriceRequest): Promise<ModelP
   return request<ModelPrice>('/api/tokenpulse/pricing', {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchUpdates(signal?: AbortSignal): Promise<UpdatesResponse> {
+  return request<UpdatesResponse>('/api/tokenpulse/updates', { signal });
+}
+
+export async function checkUpdates(): Promise<UpdatesResponse> {
+  return request<UpdatesResponse>('/api/tokenpulse/updates/check', {
+    method: 'POST',
+  });
+}
+
+export async function triggerHubUpdate(targetVersion?: string): Promise<TriggerUpdateResponse> {
+  return request<TriggerUpdateResponse>('/api/tokenpulse/updates/hub', {
+    method: 'POST',
+    body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
+  });
+}
+
+export async function triggerDeviceUpdate(
+  deviceId: string,
+  targetVersion?: string
+): Promise<TriggerUpdateResponse> {
+  return request<TriggerUpdateResponse>(
+    `/api/tokenpulse/devices/${encodeURIComponent(deviceId)}/update`,
+    {
+      method: 'POST',
+      body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
+    }
+  );
+}
+
+export async function triggerAllAgentsUpdate(
+  targetVersion?: string
+): Promise<TriggerUpdateResponse> {
+  return request<TriggerUpdateResponse>('/api/tokenpulse/updates/agents', {
+    method: 'POST',
+    body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
   });
 }

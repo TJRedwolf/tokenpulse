@@ -1,4 +1,4 @@
-import { Laptop, Pencil, Plus, Server, Trash2 } from 'lucide-react';
+import { Container, Laptop, Pencil, Plus, Server, Terminal, Trash2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -122,15 +122,53 @@ export function DeviceGrid({
                     )}
                   </div>
 
-                  {/* Group & Tags */}
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
-                    {(d.tags ?? []).map((tag) => (
-                      <Badge key={tag} variant="outline">
-                        #{tag}
-                      </Badge>
-                    ))}
-                  </div>
+                  {/* Group, Tags, Deploy Mode & Update Status */}
+                  {(d.group_name ||
+                    (d.tags && d.tags.length > 0) ||
+                    d.deploy_mode === 'docker' ||
+                    d.deploy_mode === 'binary' ||
+                    d.update_status === 'pending' ||
+                    d.update_status === 'downloading' ||
+                    d.update_status === 'applying' ||
+                    d.update_status === 'failed') && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {d.deploy_mode === 'docker' && (
+                        <Badge variant="secondary">
+                          <Container className="h-3 w-3" />
+                          {t('device.deployDocker')}
+                        </Badge>
+                      )}
+                      {d.deploy_mode === 'binary' && (
+                        <Badge variant="secondary">
+                          <Terminal className="h-3 w-3" />
+                          {t('device.deployBinary')}
+                        </Badge>
+                      )}
+                      {d.update_status === 'downloading' && (
+                        <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>
+                      )}
+                      {d.update_status === 'applying' && (
+                        <Badge variant="warning">{t('device.updateStatus.applying')}</Badge>
+                      )}
+                      {d.update_status === 'pending' && (
+                        <Badge variant="warning">{t('device.updateStatus.pending')}</Badge>
+                      )}
+                      {d.update_status === 'failed' && (
+                        <Badge
+                          variant="destructive"
+                          title={d.update_error || undefined}
+                        >
+                          {t('device.updateStatus.failed')}
+                        </Badge>
+                      )}
+                      {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
+                      {(d.tags ?? []).map((tag) => (
+                        <Badge key={tag} variant="outline">
+                          #{tag}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Active Tools */}
                   {d.active_tools && d.active_tools.length > 0 && (

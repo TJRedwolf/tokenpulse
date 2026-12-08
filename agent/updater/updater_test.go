@@ -1,0 +1,434 @@
+package updater
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+type fakeFileInfo struct {
+	os.FileInfo
+}
+
+func TestDetectDeployMode(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	noStat := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	noRead := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+
+	tests := []struct {
+		name     string
+		getenv   func(string) string
+		stat     func(string) (os.FileInfo, error)
+		readFile func(string) ([]byte, error)
+		want     string
+	}{
+		{
+			name:     "env docker",
+			getenv:   func(k string) string { return " DOCKER " },
+			stat:     noStat,
+			readFile: noRead,
+			want:     protocol.DeployModeDocker,
+		},
+		{
+			name:   "env binary overrides dockerenv",
+			getenv: func(k string) string { return "binary" },
+			stat: func(p string) (os.FileInfo, error) {
+				if p == "/.dockerenv" {
+					return fakeFileInfo{}, nil
+				}
+				return nil, os.ErrNotExist
+			},
+			readFile: noRead,
+			want:     protocol.DeployModeBinary,
+		},
+		{
+			name:   "dockerenv file",
+			getenv: noEnv,
+			stat: func(p string) (os.FileInfo, error) {
+				if p == "/.dockerenv" {
+					return fakeFileInfo{}, nil
+				}
+				return nil, os.ErrNotExist
+			},
+			readFile: noRead,
+			want:     protocol.DeployModeDocker,
+		},
+		{
+			name:   "podman containerenv file",
+			getenv: noEnv,
+			stat: func(p string) (os.FileInfo, error) {
+				if p == "/run/.containerenv" {
+					return fakeFileInfo{}, nil
+				}
+				return nil, os.ErrNotExist
+			},
+			readFile: noRead,
+			want:     protocol.DeployModeDocker,
+		},
+		{
+			name:   "cgroup containerd",
+			getenv: noEnv,
+			stat:   noStat,
+			readFile: func(p string) ([]byte, error) {
+				if p == "/proc/1/cgroup" {
+					return []byte("0::/system.slice/containerd.service\n"), nil
+				}
+				return nil, os.ErrNotExist
+			},
+			want: protocol.DeployModeDocker,
+		},
+		{
+			name:   "cgroup kubepods",
+			getenv: noEnv,
+			stat:   noStat,
+			readFile: func(p string) ([]byte, error) {
+				return []byte("12:pids:/kubepods/burstable/pod123\n"), nil
+			},
+			want: protocol.DeployModeDocker,
+		},
+		{
+			name:     "default binary",
+			getenv:   noEnv,
+			stat:     noStat,
+			readFile: noRead,
+			want:     protocol.DeployModeBinary,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := detectDeployModeWith(tc.getenv, tc.stat, tc.readFile)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanSelfUpdateForPath(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "tokenpulse-agent")
+
+	if canSelfUpdateForPath(protocol.DeployModeDocker, exePath) {
+		t.Fatal("expected docker mode to disallow self-update")
+	}
+	if !canSelfUpdateForPath(protocol.DeployModeBinary, exePath) {
+		t.Fatal("expected writable binary dir to allow self-update")
+	}
+	if canSelfUpdateForPath(protocol.DeployModeBinary, filepath.Join(dir, "missing", "tokenpulse-agent")) {
+		t.Fatal("expected non-existent dir to disallow self-update")
+	}
+}
+
+func TestValidateDownloadURL(t *testing.T) {
+	hub := "https://hub.example.com:8443"
+
+	allowed := []string{
+		"https://hub.example.com:8443/downloads/tokenpulse-agent_linux_amd64.tar.gz",
+		"https://github.com/TJRedwolf/tokenpulse/releases/download/v1.2.3/tokenpulse-agent_linux_amd64.tar.gz",
+	}
+	for _, u := range allowed {
+		if err := ValidateDownloadURL(u, hub); err != nil {
+			t.Errorf("expected %q to be allowed, got error: %v", u, err)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"http://github.com/TJRedwolf/tokenpulse/releases/download/v1.2.3/a.tar.gz",
+		"https://github.com/other/repo/releases/download/v1.2.3/a.tar.gz",
+		"https://evil.com/downloads/a.tar.gz",
+		"https://hub.example.com:8443/api/tokenpulse/updates",
+		"https://hub.example.com:8443/downloads/",
+		"https://hub.example.com:8443/downloads/../secret.tar.gz",
+		"file:///tmp/a.tar.gz",
+	}
+	for _, u := range rejected {
+		if err := ValidateDownloadURL(u, hub); err == nil {
+			t.Errorf("expected %q to be rejected", u)
+		}
+	}
+}
+
+func TestValidateRedirectURL(t *testing.T) {
+	hub := "https://hub.example.com"
+
+	allowed := []string{
+		"https://hub.example.com/downloads/file.tar.gz",
+		"https://github.com/TJRedwolf/tokenpulse/releases/download/v1.0.0/file.tar.gz",
+		"https://objects.githubusercontent.com/github-production-release-asset-2e65be/file.tar.gz",
+		"https://release-assets.githubusercontent.com/some/asset",
+		"https://github-releases.githubusercontent.com/some/asset",
+	}
+	for _, raw := range allowed {
+		u, _ := url.Parse(raw)
+		if err := validateRedirectURL(u, hub); err != nil {
+			t.Errorf("expected redirect %q to be allowed, got: %v", raw, err)
+		}
+	}
+
+	rejected := []string{
+		"http://objects.githubusercontent.com/file.tar.gz",
+		"https://evil.example.com/file.tar.gz",
+	}
+	for _, raw := range rejected {
+		u, _ := url.Parse(raw)
+		if err := validateRedirectURL(u, hub); err == nil {
+			t.Errorf("expected redirect %q to be rejected", raw)
+		}
+	}
+}
+
+func buildTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header: %v", err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("tar write: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create: %v", err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip write: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestPrepareTarGzAndChecksumURL(t *testing.T) {
+	payload := []byte("#!/bin/sh\necho updated\n")
+	archiveBytes := buildTarGz(t, map[string][]byte{
+		"tokenpulse-agent_1.0.0/tokenpulse-agent": payload,
+	})
+	archiveSum := sha256Hex(archiveBytes)
+	archiveName := "tokenpulse-agent_linux_amd64.tar.gz"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		case "/downloads/checksums.txt":
+			_, _ = fmt.Fprintf(w, "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n%s  %s\n", archiveSum, archiveName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "tokenpulse-agent")
+
+	u := New(srv.URL)
+	u.exePath = exePath
+	u.binaryName = "tokenpulse-agent"
+
+	staged, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "v1.0.0",
+		DownloadURL:   srv.URL + "/downloads/" + archiveName,
+		ChecksumURL:   srv.URL + "/downloads/checksums.txt",
+	})
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	defer staged.Cleanup()
+
+	got, err := os.ReadFile(staged.TmpPath)
+	if err != nil {
+		t.Fatalf("read staged binary: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("extracted payload mismatch: got %q, want %q", got, payload)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(staged.TmpPath)
+		if err != nil {
+			t.Fatalf("stat staged: %v", err)
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("expected executable permissions, got %v", info.Mode().Perm())
+		}
+	}
+}
+
+func TestPrepareZipAndDirectSHA256(t *testing.T) {
+	payload := []byte("MZ-fake-windows-binary")
+	archiveBytes := buildZip(t, map[string][]byte{
+		"tokenpulse-agent.exe": payload,
+	})
+	archiveSum := sha256Hex(archiveBytes)
+	archiveName := "tokenpulse-agent_windows_amd64.zip"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/downloads/"+archiveName {
+			_, _ = w.Write(archiveBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	u := New(srv.URL)
+	u.exePath = filepath.Join(dir, "tokenpulse-agent.exe")
+	u.binaryName = "tokenpulse-agent.exe"
+
+	staged, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "v1.0.0",
+		DownloadURL:   srv.URL + "/downloads/" + archiveName,
+		SHA256:        strings.ToUpper(archiveSum),
+	})
+	if err != nil {
+		t.Fatalf("Prepare zip failed: %v", err)
+	}
+	defer staged.Cleanup()
+
+	got, err := os.ReadFile(staged.TmpPath)
+	if err != nil {
+		t.Fatalf("read staged: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("zip payload mismatch")
+	}
+}
+
+func TestPrepareSHA256MismatchAborts(t *testing.T) {
+	archiveBytes := buildTarGz(t, map[string][]byte{
+		"tokenpulse-agent": []byte("tampered"),
+	})
+	archiveName := "tokenpulse-agent_linux_amd64.tar.gz"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	u := New(srv.URL)
+	u.exePath = filepath.Join(dir, "tokenpulse-agent")
+	u.binaryName = "tokenpulse-agent"
+
+	_, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "v1.0.0",
+		DownloadURL:   srv.URL + "/downloads/" + archiveName,
+		SHA256:        strings.Repeat("a", 64),
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got: %v", err)
+	}
+}
+
+func TestPrepareRejectsDisallowedRedirect(t *testing.T) {
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("evil"))
+	}))
+	defer evil.Close()
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/payload.tar.gz", http.StatusFound)
+	}))
+	defer hub.Close()
+
+	u := New(hub.URL)
+	u.exePath = filepath.Join(t.TempDir(), "tokenpulse-agent")
+	u.binaryName = "tokenpulse-agent"
+
+	_, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "v1.0.0",
+		DownloadURL:   hub.URL + "/downloads/tokenpulse-agent_linux_amd64.tar.gz",
+		SHA256:        strings.Repeat("a", 64),
+	})
+	if err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("expected redirect rejection error, got: %v", err)
+	}
+}
+
+func TestAtomicReplaceServiceManager(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix service-manager exit path test")
+	}
+	t.Setenv("INVOCATION_ID", "unit-test-invocation")
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "tokenpulse-agent")
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(dir, ".tokenpulse-agent-new-123")
+	if err := os.WriteFile(tmpPath, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	staged := &StagedUpdate{
+		TmpPath: tmpPath,
+		ExePath: exePath,
+	}
+	res, err := staged.ApplyAndRestart()
+	if err != nil {
+		t.Fatalf("ApplyAndRestart failed: %v", err)
+	}
+	if !res.RestartViaExit {
+		t.Fatal("expected RestartViaExit=true when INVOCATION_ID is set")
+	}
+
+	got, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read replaced exe: %v", err)
+	}
+	if string(got) != "new-binary" {
+		t.Fatalf("got %q, want %q", got, "new-binary")
+	}
+	if _, err := os.Stat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tmpPath to be renamed away, stat err=%v", err)
+	}
+}

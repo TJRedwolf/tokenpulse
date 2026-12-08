@@ -205,23 +205,33 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			rangeAgg := rangeByDev[d.Id]
 			todayAgg := todayByDev[d.Id]
 
+			updateError := d.GetString("update_error")
+			if isGuest {
+				updateError = ""
+			}
+
 			summary := protocol.DeviceSummary{
-				DeviceID:     d.Id,
-				DeviceName:   d.GetString("name"),
-				OS:           d.GetString("os"),
-				Arch:         d.GetString("arch"),
-				AgentVersion: d.GetString("agent_version"),
-				LastSeenAt:   lastSeenPtr,
-				Online:       online,
-				TotalTokens:  rangeAgg.TotalTokens,
-				CostUSD:      rangeAgg.CostUSD,
-				TodayTokens:  todayAgg.TotalTokens,
-				TodayCostUSD: todayAgg.CostUSD,
-				GroupName:    d.GetString("group_name"),
-				Tags:         decodeStringSlice(d.Get("tags")),
-				Owner:        d.GetString("owner"),
-				OwnerName:    ownerName,
-				ActiveTools:  decodeStringSlice(d.Get("active_tools")),
+				DeviceID:       d.Id,
+				DeviceName:     d.GetString("name"),
+				OS:             d.GetString("os"),
+				Arch:           d.GetString("arch"),
+				AgentVersion:   d.GetString("agent_version"),
+				LastSeenAt:     lastSeenPtr,
+				Online:         online,
+				TotalTokens:    rangeAgg.TotalTokens,
+				CostUSD:        rangeAgg.CostUSD,
+				TodayTokens:    todayAgg.TotalTokens,
+				TodayCostUSD:   todayAgg.CostUSD,
+				GroupName:      d.GetString("group_name"),
+				Tags:           decodeStringSlice(d.Get("tags")),
+				Owner:          d.GetString("owner"),
+				OwnerName:      ownerName,
+				ActiveTools:    decodeStringSlice(d.Get("active_tools")),
+				DeployMode:     d.GetString("deploy_mode"),
+				CanSelfUpdate:  d.GetBool("can_self_update"),
+				DesiredVersion: d.GetString("desired_version"),
+				UpdateStatus:   d.GetString("update_status"),
+				UpdateError:    updateError,
 			}
 			allFilterDevices = append(allFilterDevices, summary)
 

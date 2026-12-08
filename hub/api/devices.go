@@ -201,17 +201,22 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		lastSeenPtr = &t
 	}
 	return protocol.DeviceDTO{
-		ID:           rec.Id,
-		Name:         rec.GetString("name"),
-		Owner:        rec.GetString("owner"),
-		GroupName:    rec.GetString("group_name"),
-		Tags:         decodeStringSlice(rec.Get("tags")),
-		OS:           rec.GetString("os"),
-		Arch:         rec.GetString("arch"),
-		AgentVersion: rec.GetString("agent_version"),
-		ActiveTools:  decodeStringSlice(rec.Get("active_tools")),
-		LastSeen:     lastSeenPtr,
-		Online:       !rec.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
+		ID:             rec.Id,
+		Name:           rec.GetString("name"),
+		Owner:          rec.GetString("owner"),
+		GroupName:      rec.GetString("group_name"),
+		Tags:           decodeStringSlice(rec.Get("tags")),
+		OS:             rec.GetString("os"),
+		Arch:           rec.GetString("arch"),
+		AgentVersion:   rec.GetString("agent_version"),
+		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),
+		LastSeen:       lastSeenPtr,
+		Online:         !rec.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
+		DeployMode:     rec.GetString("deploy_mode"),
+		CanSelfUpdate:  rec.GetBool("can_self_update"),
+		DesiredVersion: rec.GetString("desired_version"),
+		UpdateStatus:   rec.GetString("update_status"),
+		UpdateError:    rec.GetString("update_error"),
 	}
 }
 

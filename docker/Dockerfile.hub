@@ -11,6 +11,7 @@ RUN npm run build
 # Stage 2: Cross-compile static Go binaries on native build platform (zero QEMU)
 FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
 WORKDIR /src
+ARG VERSION=dev
 
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -23,12 +24,12 @@ RUN apk add --no-cache zip && \
     mkdir -p /out/pb_data /out/downloads && \
     for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
       os="${target%/*}"; arch="${target#*/}"; \
-      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o /tmp/tokenpulse-agent ./agent && \
+      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent ./agent && \
       tar -czf "/out/downloads/tokenpulse-agent_${os}_${arch}.tar.gz" -C /tmp tokenpulse-agent && \
       rm -f /tmp/tokenpulse-agent; \
     done && \
     for arch in amd64 arm64; do \
-      CGO_ENABLED=0 GOOS="windows" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o /tmp/tokenpulse-agent.exe ./agent && \
+      CGO_ENABLED=0 GOOS="windows" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent.exe ./agent && \
       (cd /tmp && zip -q "/out/downloads/tokenpulse-agent_windows_${arch}.zip" tokenpulse-agent.exe) && \
       rm -f /tmp/tokenpulse-agent.exe; \
     done && \
@@ -36,7 +37,7 @@ RUN apk add --no-cache zip && \
 
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -tags embed_web -o /out/tokenpulse-hub ./hub
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -tags embed_web -o /out/tokenpulse-hub ./hub
 
 # Stage 3: Minimal runtime image
 FROM gcr.io/distroless/static-debian12:nonroot
@@ -46,6 +47,8 @@ COPY --from=go-builder --chown=65532:65532 /out/pb_data /pb_data
 COPY --from=go-builder /src/scripts/install.sh /scripts/install.sh
 COPY --from=go-builder /src/scripts/install.ps1 /scripts/install.ps1
 COPY --from=go-builder /out/downloads /downloads
+
+ENV TOKENPULSE_DEPLOY_MODE=docker
 
 EXPOSE 8090
 VOLUME ["/pb_data"]
