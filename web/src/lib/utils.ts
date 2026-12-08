@@ -24,8 +24,7 @@ export function formatUSD(n: number | undefined | null): string {
 
 export function formatPercent(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '0.0%';
-  const pct = n <= 1 && n > 0 ? n * 100 : n;
-  return `${pct.toFixed(1)}%`;
+  return `${(n * 100).toFixed(1)}%`;
 }
 
 export function formatRelativeTime(
@@ -33,8 +32,12 @@ export function formatRelativeTime(
   locale: 'zh' | 'en' = 'zh'
 ): string {
   if (!iso) return locale === 'zh' ? '从未' : 'Never';
-  const ts = new Date(iso).getTime();
+  const date = new Date(iso);
+  const ts = date.getTime();
   if (Number.isNaN(ts)) return locale === 'zh' ? '未知' : 'Unknown';
+  if (ts <= 0 || date.getUTCFullYear() <= 1) {
+    return locale === 'zh' ? '从未' : 'Never';
+  }
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return locale === 'zh' ? `${diffSec}秒前` : `${diffSec}s ago`;
   if (diffSec < 3600) {

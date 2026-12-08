@@ -164,6 +164,11 @@ const zh = {
   'pricing.overrideRate': '覆盖单价',
   'pricing.loadFailed': '加载定价失败',
   'pricing.saveFailed': '保存覆盖单价失败',
+
+  // ErrorBoundary
+  'errorBoundary.title': '页面渲染出现异常',
+  'errorBoundary.desc': '渲染面板时发生意外错误，请重试或刷新页面。',
+  'errorBoundary.retry': '重试',
 } as const;
 
 export type TranslationKey = keyof typeof zh;
@@ -315,6 +320,10 @@ const en: Record<TranslationKey, string> = {
   'pricing.overrideRate': 'Override rate',
   'pricing.loadFailed': 'Failed to load pricing',
   'pricing.saveFailed': 'Failed to save override',
+
+  'errorBoundary.title': 'Something went wrong',
+  'errorBoundary.desc': 'An unexpected error occurred while rendering the dashboard.',
+  'errorBoundary.retry': 'Retry',
 };
 
 const DICTS: Record<Locale, Record<TranslationKey, string>> = { zh, en };

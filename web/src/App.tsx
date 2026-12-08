@@ -20,18 +20,57 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { I18nProvider, useI18n } from '@/contexts/I18nContext';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { ApiError, deleteDevice, fetchAnalytics } from '@/lib/api';
-import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary } from '@/types/api';
+import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary, TimeRange } from '@/types/api';
+
+const VALID_RANGES = new Set<TimeRange>(['24h', '7d', '30d', '90d', '365d', 'all']);
+
+function parseQueryFromUrl(): AnalyticsQuery {
+  if (typeof window === 'undefined') return { range: '30d' };
+  const params = new URLSearchParams(window.location.search);
+  const rawRange = params.get('range') as TimeRange | null;
+  const range: TimeRange = rawRange && VALID_RANGES.has(rawRange) ? rawRange : '30d';
+  const q: AnalyticsQuery = { range };
+  const group = params.get('group');
+  const owner = params.get('owner');
+  const device = params.get('device');
+  const tool = params.get('tool');
+  const model = params.get('model');
+  if (group) q.group = group;
+  if (owner) q.owner = owner;
+  if (device) q.device = device;
+  if (tool) q.tool = tool;
+  if (model) q.model = model;
+  return q;
+}
+
+function syncQueryToUrl(q: AnalyticsQuery) {
+  if (typeof window === 'undefined') return;
+  const params = new URLSearchParams();
+  if (q.range && q.range !== '30d') params.set('range', q.range);
+  if (q.group) params.set('group', q.group);
+  if (q.owner) params.set('owner', q.owner);
+  if (q.device) params.set('device', q.device);
+  if (q.tool) params.set('tool', q.tool);
+  if (q.model) params.set('model', q.model);
+  const qs = params.toString();
+  const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+  const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (nextUrl !== currentUrl) {
+    window.history.replaceState(null, '', nextUrl);
+  }
+}
 
 function Dashboard() {
   const { user, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale, t } = useI18n();
 
-  const [query, setQuery] = React.useState<AnalyticsQuery>({ range: '30d' });
+  const [query, setQuery] = React.useState<AnalyticsQuery>(parseQueryFromUrl);
   const [data, setData] = React.useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -42,31 +81,76 @@ function Dashboard() {
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
 
+  const anyModalOpen =
+    addOpen || pricingOpen || Boolean(editingDevice) || Boolean(deletingDevice);
+
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    syncQueryToUrl(query);
+  }, [query]);
+
+  React.useEffect(() => {
+    const onPopState = () => setQuery(parseQueryFromUrl());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const loadAnalytics = React.useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchAnalytics(query);
+      const res = await fetchAnalytics(query, controller.signal);
+      if (controller.signal.aborted) return;
       setData(res);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
         logout();
         return;
       }
       setError(err instanceof Error ? err.message : t('app.loadFailed'));
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
-  }, [query, logout]);
+  }, [query, logout, t]);
 
   React.useEffect(() => {
     loadAnalytics();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadAnalytics]);
 
   React.useEffect(() => {
-    const timer = setInterval(loadAnalytics, 30_000);
+    const timer = setInterval(() => {
+      if (document.hidden || anyModalOpen) return;
+      loadAnalytics();
+    }, 30_000);
     return () => clearInterval(timer);
-  }, [loadAnalytics]);
+  }, [loadAnalytics, anyModalOpen]);
+
+  React.useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden && !anyModalOpen) {
+        loadAnalytics();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [loadAnalytics, anyModalOpen]);
 
   async function confirmDelete() {
     if (!deletingDevice) return;
@@ -143,28 +227,60 @@ function Dashboard() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
-        <FilterBar query={query} filters={data?.filters} onChange={setQuery} />
+        <ErrorBoundary onReset={loadAnalytics}>
+          <FilterBar query={query} filters={data?.filters} onChange={setQuery} />
 
-        {error && (
-          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
-            {error}
-          </div>
-        )}
+          {error && (
+            <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
+              {error}
+            </div>
+          )}
 
-        <KpiCards kpi={data?.kpi} devices={data?.by_device} />
+          <KpiCards
+            kpi={data?.kpi}
+            devices={data?.by_device}
+            loading={loading && !data}
+          />
 
-        <TrendChart data={data?.timeseries ?? []} />
+          {!data && loading ? (
+            <div className="space-y-5">
+              <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4">
+                <div className="h-4 w-40 rounded bg-muted" />
+                <div className="mt-2 h-3 w-64 rounded bg-muted" />
+                <div className="mt-6 h-52 rounded bg-muted/60" />
+              </div>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <div className="h-[300px] animate-pulse rounded-lg border border-border bg-card p-4">
+                  <div className="h-4 w-32 rounded bg-muted" />
+                  <div className="mt-6 h-48 rounded bg-muted/60" />
+                </div>
+                <div className="h-[300px] animate-pulse rounded-lg border border-border bg-card p-4">
+                  <div className="h-4 w-32 rounded bg-muted" />
+                  <div className="mt-6 h-48 rounded bg-muted/60" />
+                </div>
+              </div>
+              <div className="h-[200px] animate-pulse rounded-lg border border-border bg-card p-4">
+                <div className="h-4 w-44 rounded bg-muted" />
+                <div className="mt-6 h-28 rounded bg-muted/60" />
+              </div>
+            </div>
+          ) : (
+            <>
+              <TrendChart data={data?.timeseries ?? []} />
 
-        <BreakdownCharts byTool={data?.by_tool ?? []} byModel={data?.by_model ?? []} />
+              <BreakdownCharts byTool={data?.by_tool ?? []} byModel={data?.by_model ?? []} />
 
-        <ActivityHeatmap data={data?.heatmap ?? []} />
+              <ActivityHeatmap data={data?.heatmap ?? []} />
 
-        <DeviceGrid
-          devices={data?.by_device ?? []}
-          onAddDevice={() => setAddOpen(true)}
-          onEditDevice={(d) => setEditingDevice(d)}
-          onDeleteDevice={(d) => setDeletingDevice(d)}
-        />
+              <DeviceGrid
+                devices={data?.by_device ?? []}
+                onAddDevice={() => setAddOpen(true)}
+                onEditDevice={(d) => setEditingDevice(d)}
+                onDeleteDevice={(d) => setDeletingDevice(d)}
+              />
+            </>
+          )}
+        </ErrorBoundary>
       </main>
 
       {/* Modals */}

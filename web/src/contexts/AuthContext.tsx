@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { loginWithPassword } from '@/lib/api';
+import { ApiError, loginWithPassword, refreshAuth } from '@/lib/api';
 import type { UserRecord } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -41,6 +41,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(null);
     setUser(null);
   }, []);
+
+  React.useEffect(() => {
+    if (!localStorage.getItem(TOKEN_KEY)) return;
+    let cancelled = false;
+    refreshAuth()
+      .then((res) => {
+        if (cancelled) return;
+        localStorage.setItem(TOKEN_KEY, res.token);
+        localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+        setToken(res.token);
+        setUser(res.record);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          logout();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [logout]);
 
   return (
     <AuthContext.Provider

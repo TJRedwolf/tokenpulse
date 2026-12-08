@@ -7,10 +7,31 @@ import type { DeviceSummary, KPISummary } from '@/types/api';
 interface KpiCardsProps {
   kpi?: KPISummary;
   devices?: DeviceSummary[];
+  loading?: boolean;
 }
 
-export function KpiCards({ kpi, devices = [] }: KpiCardsProps) {
+export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) {
   const { t } = useI18n();
+
+  if (loading) {
+    return (
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <Card key={i}>
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between">
+                <div className="h-3.5 w-24 animate-pulse rounded bg-muted" />
+                <div className="h-4 w-4 animate-pulse rounded bg-muted" />
+              </div>
+              <div className="mt-3 h-7 w-28 animate-pulse rounded bg-muted" />
+              <div className="mt-2 h-3 w-36 animate-pulse rounded bg-muted" />
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+    );
+  }
+
   const totalTokens = kpi?.total_tokens ?? 0;
   const inputTokens = kpi?.input_tokens ?? 0;
   const outputTokens = kpi?.output_tokens ?? 0;
@@ -21,12 +42,12 @@ export function KpiCards({ kpi, devices = [] }: KpiCardsProps) {
     kpi?.cache_hit_rate !== undefined
       ? kpi.cache_hit_rate
       : inputTokens + cacheRead > 0
-      ? (cacheRead / (inputTokens + cacheRead)) * 100
+      ? cacheRead / (inputTokens + cacheRead)
       : 0;
 
   const cacheSavings = kpi?.cache_savings_usd ?? 0;
-  const onlineCount = devices.filter((d) => d.online).length || (kpi?.active_devices ?? 0);
-  const totalDeviceCount = devices.length || (kpi?.active_devices ?? 0);
+  const onlineCount = devices.filter((d) => d.online).length;
+  const totalDeviceCount = devices.length;
   const burnRate = kpi?.burn_rate_tokens_per_hour ?? 0;
 
   const cards = [

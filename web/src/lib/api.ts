@@ -61,7 +61,16 @@ export async function loginWithPassword(
   });
 }
 
-export async function fetchAnalytics(query: AnalyticsQuery): Promise<AnalyticsResponse> {
+export async function refreshAuth(): Promise<AuthResponse> {
+  return request<AuthResponse>('/api/collections/users/auth-refresh', {
+    method: 'POST',
+  });
+}
+
+export async function fetchAnalytics(
+  query: AnalyticsQuery,
+  signal?: AbortSignal
+): Promise<AnalyticsResponse> {
   const params = new URLSearchParams();
   params.set('range', query.range);
   if (query.group) params.set('group', query.group);
@@ -69,7 +78,9 @@ export async function fetchAnalytics(query: AnalyticsQuery): Promise<AnalyticsRe
   if (query.device) params.set('device', query.device);
   if (query.tool) params.set('tool', query.tool);
   if (query.model) params.set('model', query.model);
-  return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`);
+  return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`, {
+    signal,
+  });
 }
 
 export async function fetchDevices(): Promise<DeviceRecord[]> {
