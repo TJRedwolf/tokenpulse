@@ -15,13 +15,35 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const { locale, t } = useI18n();
   const isDark = theme === 'dark';
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = React.useState(740);
+
+  React.useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      if (el.clientWidth > 0) {
+        setContainerWidth(el.clientWidth);
+      }
+    };
+    updateWidth();
+
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const cellSize = Math.min(21, Math.max(13, Math.floor((containerWidth - 44) / 53)));
+  const cellGap = cellSize >= 17 ? 3 : 2;
+  const innerWidth = Math.max(containerWidth, 32 + 53 * cellSize + 12);
+  const chartHeight = 24 + 7 * cellSize + 8;
 
   React.useEffect(() => {
     const el = scrollRef.current;
     if (el) {
       el.scrollLeft = el.scrollWidth;
     }
-  }, [data]);
+  }, [data, innerWidth]);
 
   const { option, emptyCell, scaleColors, thresholds } = React.useMemo(() => {
     const end = new Date();
@@ -122,15 +144,13 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         ],
       },
       calendar: {
-        top: 22,
-        left: 30,
-        right: 10,
-        bottom: 6,
-        cellSize: [13, 13],
+        top: 24,
+        left: 32,
+        cellSize: [cellSize, cellSize],
         range,
         itemStyle: {
           borderRadius: 2,
-          borderWidth: 2,
+          borderWidth: cellGap,
           borderColor,
           color: empty,
         },
@@ -151,7 +171,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           data: seriesData,
           itemStyle: {
             borderRadius: 2,
-            borderWidth: 2,
+            borderWidth: cellGap,
             borderColor,
           },
         },
@@ -164,7 +184,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       scaleColors: colors,
       thresholds: [t1, t2, t3] as const,
     };
-  }, [data, isDark, locale, t]);
+  }, [data, isDark, locale, t, cellSize, cellGap]);
 
   const [t1, t2, t3] = thresholds;
   const legendItems = [
@@ -196,8 +216,8 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       </CardHeader>
       <CardContent>
         <div ref={scrollRef} className="overflow-x-auto no-scrollbar">
-          <div className="min-w-[740px]">
-            <EChartBox option={option} height={128} />
+          <div style={{ width: innerWidth }}>
+            <EChartBox option={option} height={chartHeight} />
           </div>
         </div>
       </CardContent>
