@@ -14,6 +14,15 @@
 
 ---
 
+## 核心功能
+
+- **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图、工具/模型/设备分布图（支持点击图表下钻筛选）与活跃热力图，支持筛选条件 URL 同步、中英文切换及深浅主题。
+- **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view` 共享团队汇总视图；管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
+- **自动定价与自定义覆盖**：Hub 定时同步 LiteLLM 模型定价清单（含内置兜底费率），并支持管理员在界面中配置自定义单价覆盖。
+- **一键部署引导**：Hub 内置 `/install.sh`、`/install.ps1` 与 `/downloads/{file}`，网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制带 Token 的一键安装命令或 Docker Compose 片段。
+
+---
+
 ## 目录结构
 
 ```text
@@ -78,18 +87,19 @@ Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1)。
 
 **方式 B：Docker 只读挂载模式**
 
-通过 `AGENT_SCAN_ROOTS` 将宿主机日志目录以 `:ro` 只读挂载进容器：
+通过 `AGENT_SCAN_ROOTS` 将宿主机日志目录以 `:ro` 只读挂载进容器，并挂载 `agent_state:/var/lib/tokenpulse` 持久化断点续传与离线队列（完整 9 工具挂载示例见 [docker-compose.yml](./docker-compose.yml)）：
 
 ```yaml
 environment:
   TOKENPULSE_URL: http://tokenpulse-hub:8090
   TOKENPULSE_TOKEN: <DEVICE_TOKEN>
   TOKENPULSE_NAME: my-linux-box
-  AGENT_SCAN_ROOTS: claude-code=/host/claude,codex=/host/codex,gemini-cli=/host/gemini
+  AGENT_SCAN_ROOTS: claude-code=/mnt/claude,codex=/mnt/codex,gemini-cli=/mnt/gemini
 volumes:
-  - ~/.claude:/host/claude:ro
-  - ~/.codex:/host/codex:ro
-  - ~/.gemini:/host/gemini:ro
+  - ~/.claude:/mnt/claude:ro
+  - ~/.codex:/mnt/codex:ro
+  - ~/.gemini/tmp:/mnt/gemini:ro
+  - agent_state:/var/lib/tokenpulse
 ```
 
 **探针常用子命令**
@@ -98,6 +108,7 @@ volumes:
 tokenpulse-agent detect   # 检测本机已安装的 AI 工具与日志可读状态
 tokenpulse-agent run      # 启动常驻采集与上报
 tokenpulse-agent status   # 查看连接状态、今日上报数与离线队列
+tokenpulse-agent version  # 查看探针版本
 ```
 
 ---
@@ -105,14 +116,17 @@ tokenpulse-agent status   # 查看连接状态、今日上报数与离线队列
 ## 本地开发与测试
 
 ```bash
-# 运行全部 Go 单元测试（shared / hub / agent）
-go test -count=1 ./shared/... ./hub/... ./agent/...
+# Go 代码格式化、静态检查与竞态单元测试（shared / hub / agent）
+gofmt -w ./shared ./hub ./agent
+go vet ./...
+go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
-# 前端类型检查与构建
-cd web && npm install && npx tsc --noEmit && npm run build && cd ..
+# 前端类型检查与生产构建
+cd web && npm ci && npm run typecheck && npm run build && cd ..
 
-# 编译内嵌前端的 Hub 单二进制
-make build-hub
+# 编译内嵌前端的 Hub 单二进制与 Agent 二进制
+make build-web && make build-hub
+make build-agent
 ./bin/tokenpulse-hub serve --http=0.0.0.0:8090
 ```
 
@@ -125,3 +139,11 @@ make build-hub
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
 ```
+
+---
+
+## 参与贡献与开发文档
+
+- 贡献流程与提交规范：[CONTRIBUTING.md](./CONTRIBUTING.md)
+- AI 编程代理与开发约束指南：[AGENTS.md](./AGENTS.md)
+- 安全漏洞报告规范：[SECURITY.md](./SECURITY.md)

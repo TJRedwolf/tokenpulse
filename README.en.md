@@ -2,15 +2,24 @@
 
 [简体中文](./README.md) | English
 
-**TokenPulse** is a lightweight, self-hosted AI usage monitoring platform (inspired by Beszel's Hub + Agent architecture) for tracking token consumption across multiple devices and team members.
+**TokenPulse** is a lightweight, self-hosted AI usage monitoring platform (inspired by Beszel's Hub + Agent architecture) that collects token consumption across multiple devices via 100% read-only agents, supporting both personal multi-device tracking and team-wide aggregation.
 
 ---
 
 ## Core Principles
 
-- **100% Read-Only & Non-Intrusive**: The agent never proxies traffic or modifies AI tool configurations.
-- **Privacy-First Anonymization**: Prompts, responses, source code, and API keys are never read or transmitted. Only anonymized metadata (timestamps, device ID, tool, model, token counts, and one-way SHA-256 project/session hashes) is reported.
-- **Simple Self-Hosting**: Single-binary or single-container Hub with an embedded React dashboard; Agent supports single-binary (Linux/macOS/Windows) and read-only Docker deployment.
+- **100% Read-Only & Non-Intrusive**: The agent never proxies or intercepts traffic and never modifies any AI tool configuration files.
+- **Privacy-First Anonymization**: Prompts, AI responses, source code, and API keys are never read or transmitted. Only anonymized metadata (timestamps, device ID, tool, model, token counts, and one-way SHA-256 project/session hashes) is reported.
+- **Simple Self-Hosting**: The Hub runs as a single static binary (with an embedded React UI) or a single container; the Agent supports single-binary (Linux / macOS / Windows) and read-only Docker deployment.
+
+---
+
+## Key Features
+
+- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down filtering), activity heatmap, URL-synced filters, English/Chinese localization, and dark/light themes.
+- **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view`; admins can manage all devices and custom pricing overrides, while members manage their own devices with read-only pricing access.
+- **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest (with built-in fallback rates) and supports admin-configured per-model price overrides.
+- **One-Click Device Onboarding**: The Hub serves `/install.sh`, `/install.ps1`, and `/downloads/{file}`, and the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
 
 ---
 
@@ -19,7 +28,12 @@
 ```text
 tokenpulse/
 ├── hub/                  # Go + PocketBase server (SQLite WAL, auth, LiteLLM pricing sync, go:embed UI)
-├── agent/                # Pure Go read-only agent (adapters, OTLP/hook receiver, offline store, CLI)
+├── agent/                # Pure Go read-only agent (zero-dependency single binary)
+│   ├── adapters/         # Pluggable read-only AI tool log adapters + declarative YAML/JSON rules
+│   ├── receiver/         # Optional passive local receiver (OTLP /v1/metrics and lightweight /hook)
+│   ├── store/            # Persistent resume offsets and offline retry queue
+│   ├── config/           # 0600-permission config & AGENT_SCAN_ROOTS container path mapping
+│   └── client/           # Hub heartbeat & idempotent batch ingest client
 ├── shared/               # Shared protocol DTOs and privacy validation
 ├── web/                  # React + Vite + TypeScript + Tailwind CSS + ECharts dashboard
 ├── docker/               # Multi-stage Dockerfiles (Dockerfile.hub & Dockerfile.agent)
@@ -29,30 +43,107 @@ tokenpulse/
 
 ---
 
-## Supported Tools & Extensions
+## Supported AI Tools & Extensions
 
-- Built-in read-only adapters: `claude-code`, `codex`, `gemini-cli`, `opencode`, `cline` / `roo-code`.
-- Declarative YAML/JSON custom log rules.
-- Optional passive local HTTP receiver (`--listen 127.0.0.1:4318`) for OTLP JSON (`/v1/metrics`) and lightweight JSON hooks (`/hook`).
+Built-in read-only log adapters:
+- `claude-code` (`~/.claude/projects/**/*.jsonl`, including `cache_read` / `cache_creation`)
+- `codex` (`.jsonl` and `.jsonl.zst` under `~/.codex/sessions` and `~/.codex/archived_sessions`)
+- `gemini-cli` (`~/.gemini/tmp/**/chats/*.json`)
+- `opencode` (`~/.local/share/opencode/opencode.db` SQLite and legacy JSON logs)
+- `cline` / `roo-code` (VS Code `globalStorage` task history and stats)
+- `antigravity` (`~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain`)
+- `pi` (`~/.pi/agent/sessions/**/*.jsonl`)
+- `hermes` (`~/.hermes/cron/usage_audit.jsonl` and `~/.hermes/state.db`)
+- `cc-switch` (`~/.cc-switch/cc-switch.db`)
+
+Extensions:
+- **Declarative Custom Rules**: Parse custom local logs via YAML/JSON path globs and field mappings.
+- **Passive Local HTTP Receiver**: Optionally listen on `--listen 127.0.0.1:4318` to accept OTLP JSON (`/v1/metrics`) or lightweight JSON hooks (`/hook`), subject to the same anonymization and length validation.
 
 ---
 
 ## Quick Start
 
-```bash
-# Start Hub via Docker Compose
-docker compose up -d tokenpulse-hub
+### 1. Start the Hub Server (Docker Compose)
 
-# Local development & tests
-go test -count=1 ./shared/... ./hub/... ./agent/...
-make build-hub
+```bash
+docker compose up -d tokenpulse-hub
+```
+
+The Hub listens on `http://localhost:8090` by default with data persisted in the `pb_data` volume. Log in to the dashboard and use **Add Device** to generate a pre-configured **Docker Compose** snippet or **one-line install command**.
+
+### 2. Deploy the Agent
+
+**Option A: One-line Installer (Linux / macOS)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.sh | bash -s -- \
+  --url http://your-hub:8090 \
+  --token <DEVICE_TOKEN> \
+  --name my-macbook
+```
+
+For Windows PowerShell, use [scripts/install.ps1](./scripts/install.ps1).
+
+**Option B: Read-Only Docker Mount**
+
+Mount host log directories as `:ro` via `AGENT_SCAN_ROOTS` and persist state in `agent_state:/var/lib/tokenpulse` (see [docker-compose.yml](./docker-compose.yml) for the full 9-tool mapping):
+
+```yaml
+environment:
+  TOKENPULSE_URL: http://tokenpulse-hub:8090
+  TOKENPULSE_TOKEN: <DEVICE_TOKEN>
+  TOKENPULSE_NAME: my-linux-box
+  AGENT_SCAN_ROOTS: claude-code=/mnt/claude,codex=/mnt/codex,gemini-cli=/mnt/gemini
+volumes:
+  - ~/.claude:/mnt/claude:ro
+  - ~/.codex:/mnt/codex:ro
+  - ~/.gemini/tmp:/mnt/gemini:ro
+  - agent_state:/var/lib/tokenpulse
+```
+
+**Agent CLI Subcommands**
+
+```bash
+tokenpulse-agent detect   # Detect installed AI tools and readable log files
+tokenpulse-agent run      # Start continuous collection and reporting
+tokenpulse-agent status   # Show connectivity, today's uploads, and offline queue
+tokenpulse-agent version  # Print agent version
+```
+
+---
+
+## Local Development & Testing
+
+```bash
+# Format, vet, and run Go tests with race detector (shared / hub / agent)
+gofmt -w ./shared ./hub ./agent
+go vet ./...
+go test -race -count=1 ./shared/... ./hub/... ./agent/...
+
+# Frontend typecheck and production build
+cd web && npm ci && npm run typecheck && npm run build && cd ..
+
+# Build Hub (with embedded frontend) and Agent binaries
+make build-web && make build-hub
+make build-agent
 ./bin/tokenpulse-hub serve --http=0.0.0.0:8090
 ```
 
-Agent CLI commands:
+---
+
+## Releases
+
+Pushing a `v*` tag triggers [.github/workflows/release.yml](./.github/workflows/release.yml) to build `linux/amd64` + `linux/arm64` Docker images for GHCR and publish cross-platform binaries via GoReleaser:
 
 ```bash
-tokenpulse-agent detect
-tokenpulse-agent run --url http://127.0.0.1:8090 --token <DEVICE_TOKEN> --name my-device
-tokenpulse-agent status
+git tag v0.1.0 && git push origin v0.1.0
 ```
+
+---
+
+## Contributing & Documentation
+
+- Contribution guidelines & commit conventions: [CONTRIBUTING.md](./CONTRIBUTING.md)
+- AI coding agent & architecture guide: [AGENTS.md](./AGENTS.md)
+- Security policy: [SECURITY.md](./SECURITY.md)
