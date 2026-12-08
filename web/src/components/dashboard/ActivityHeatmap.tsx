@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -23,7 +23,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     }
   }, [data]);
 
-  const option = React.useMemo<EChartsOption>(() => {
+  const { option, emptyCell, scaleColors, thresholds } = React.useMemo(() => {
     const end = new Date();
     end.setHours(0, 0, 0, 0);
     const start = new Date(end);
@@ -38,10 +38,14 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     const range: [string, string] = [fmtDate(start), fmtDate(end)];
 
     const dayMap = new Map<string, HeatmapDay>();
+    const positive: number[] = [];
     let maxTokens = 0;
     for (const d of data) {
       dayMap.set(d.date.slice(0, 10), d);
-      if (d.total_tokens > maxTokens) maxTokens = d.total_tokens;
+      if (d.total_tokens > 0) {
+        positive.push(d.total_tokens);
+        if (d.total_tokens > maxTokens) maxTokens = d.total_tokens;
+      }
     }
 
     const seriesData: Array<[string, number]> = [];
@@ -54,20 +58,40 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     }
 
     const effectiveMax = Math.max(maxTokens, 4);
-    const t1 = Math.max(1, Math.round(effectiveMax * 0.25));
-    const t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
-    const t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+    let t1: number;
+    let t2: number;
+    let t3: number;
 
-    const emptyCell = isDark ? '#18181b' : '#f4f4f5';
-    const scaleColors = isDark
-      ? ['#064e3b', '#065f46', '#059669', '#10b981']
+    if (positive.length >= 4) {
+      positive.sort((a, b) => a - b);
+      const quantile = (q: number) => {
+        const idx = Math.min(positive.length - 1, Math.floor((positive.length - 1) * q));
+        return Math.round(positive[idx]);
+      };
+      t1 = Math.max(1, quantile(0.25));
+      t2 = Math.max(t1 + 1, quantile(0.5));
+      t3 = Math.max(t2 + 1, quantile(0.75));
+      if (t3 >= effectiveMax) {
+        t1 = Math.max(1, Math.round(effectiveMax * 0.25));
+        t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
+        t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+      }
+    } else {
+      t1 = Math.max(1, Math.round(effectiveMax * 0.25));
+      t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
+      t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+    }
+
+    const empty = isDark ? '#18181b' : '#f4f4f5';
+    const colors = isDark
+      ? ['#064e3b', '#047857', '#10b981', '#34d399']
       : ['#d1fae5', '#6ee7b7', '#10b981', '#047857'];
-    const borderColor = isDark ? '#09090b' : '#ffffff';
+    const borderColor = isDark ? '#111113' : '#fafafa';
     const textColor = isDark ? '#a1a1aa' : '#71717a';
     const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
     const tooltipBg = isDark ? '#111113' : '#ffffff';
 
-    return {
+    const chartOption: EChartsOption = {
       tooltip: {
         backgroundColor: tooltipBg,
         borderColor: tooltipBorder,
@@ -85,34 +109,30 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         },
       },
       visualMap: {
-        show: true,
+        show: false,
         min: 0,
         max: effectiveMax,
         type: 'piecewise',
-        orient: 'horizontal',
-        right: 16,
-        bottom: 0,
-        textStyle: { color: textColor, fontSize: 10 },
         pieces: [
-          { value: 0, color: emptyCell, label: '0' },
-          { gt: 0, lte: t1, color: scaleColors[0] },
-          { gt: t1, lte: t2, color: scaleColors[1] },
-          { gt: t2, lte: t3, color: scaleColors[2] },
-          { gt: t3, color: scaleColors[3] },
+          { value: 0, color: empty },
+          { gt: 0, lte: t1, color: colors[0] },
+          { gt: t1, lte: t2, color: colors[1] },
+          { gt: t2, lte: t3, color: colors[2] },
+          { gt: t3, color: colors[3] },
         ],
       },
       calendar: {
-        top: 24,
-        left: 34,
-        right: 16,
-        bottom: 36,
-        cellSize: ['auto', 13],
+        top: 22,
+        left: 30,
+        right: 10,
+        bottom: 6,
+        cellSize: [13, 13],
         range,
         itemStyle: {
           borderRadius: 2,
           borderWidth: 2,
           borderColor,
-          color: emptyCell,
+          color: empty,
         },
         yearLabel: { show: false },
         monthLabel: { color: textColor, fontSize: 10, nameMap: locale === 'zh' ? 'ZH' : 'EN' },
@@ -137,18 +157,47 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         },
       ],
     };
+
+    return {
+      option: chartOption,
+      emptyCell: empty,
+      scaleColors: colors,
+      thresholds: [t1, t2, t3] as const,
+    };
   }, [data, isDark, locale, t]);
+
+  const [t1, t2, t3] = thresholds;
+  const legendItems = [
+    { color: emptyCell, title: '0' },
+    { color: scaleColors[0], title: `1 – ${formatTokens(t1)}` },
+    { color: scaleColors[1], title: `${formatTokens(t1 + 1)} – ${formatTokens(t2)}` },
+    { color: scaleColors[2], title: `${formatTokens(t2 + 1)} – ${formatTokens(t3)}` },
+    { color: scaleColors[3], title: `> ${formatTokens(t3)}` },
+  ];
 
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
         <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
-        <CardDescription>{t('chart.heatmapDesc')}</CardDescription>
+        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>{locale === 'zh' ? '少' : 'Less'}</span>
+          <div className="flex items-center gap-1">
+            {legendItems.map((item) => (
+              <span
+                key={item.title}
+                title={item.title}
+                className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
+                style={{ backgroundColor: item.color }}
+              />
+            ))}
+          </div>
+          <span>{locale === 'zh' ? '多' : 'More'}</span>
+        </div>
       </CardHeader>
       <CardContent>
         <div ref={scrollRef} className="overflow-x-auto no-scrollbar">
-          <div className="min-w-[700px]">
-            <EChartBox option={option} height={175} />
+          <div className="min-w-[740px]">
+            <EChartBox option={option} height={128} />
           </div>
         </div>
       </CardContent>
