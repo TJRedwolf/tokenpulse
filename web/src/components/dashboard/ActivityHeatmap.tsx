@@ -1,7 +1,6 @@
 import * as React from 'react';
-import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { EChartBox } from '@/components/charts/EChartBox';
+import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
@@ -16,12 +15,18 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const { locale, t } = useI18n();
   const isDark = theme === 'dark';
 
-  const option = React.useMemo<echarts.EChartsOption>(() => {
+  const option = React.useMemo<EChartsOption>(() => {
     const end = new Date();
-    const start = new Date();
+    end.setHours(0, 0, 0, 0);
+    const start = new Date(end);
     start.setDate(end.getDate() - 364);
 
-    const fmtDate = (d: Date) => d.toISOString().slice(0, 10);
+    const fmtDate = (d: Date) => {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
     const range: [string, string] = [fmtDate(start), fmtDate(end)];
 
     const dayMap = new Map<string, HeatmapDay>();
@@ -40,6 +45,11 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       cursor.setDate(cursor.getDate() + 1);
     }
 
+    const effectiveMax = Math.max(maxTokens, 4);
+    const t1 = Math.max(1, Math.round(effectiveMax * 0.25));
+    const t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
+    const t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+
     const emptyCell = isDark ? '#161b24' : '#f1f5f9';
     const borderColor = isDark ? '#090b0f' : '#ffffff';
     const textColor = isDark ? '#94a3b8' : '#64748b';
@@ -54,7 +64,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           const [date, val] = (p as { value: [string, number] }).value;
           const entry = dayMap.get(date);
           return [
-            `<b>${date}</b>`,
+            `<b>${escapeHtml(date)}</b>`,
             `${t('common.tokens')}: ${formatTokens(val)}`,
             entry ? `${t('common.cost')}: ${formatUSD(entry.cost_usd)}` : '',
           ]
@@ -65,7 +75,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       visualMap: {
         show: true,
         min: 0,
-        max: Math.max(maxTokens, 1000),
+        max: effectiveMax,
         type: 'piecewise',
         orient: 'horizontal',
         right: 16,
@@ -73,10 +83,10 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         textStyle: { color: textColor, fontSize: 10 },
         pieces: [
           { value: 0, color: emptyCell, label: '0' },
-          { gt: 0, lte: Math.max(1000, maxTokens * 0.25), color: '#064e3b' },
-          { gt: Math.max(1000, maxTokens * 0.25), lte: Math.max(5000, maxTokens * 0.5), color: '#047857' },
-          { gt: Math.max(5000, maxTokens * 0.5), lte: Math.max(10000, maxTokens * 0.75), color: '#10b981' },
-          { gt: Math.max(10000, maxTokens * 0.75), color: '#34d399' },
+          { gt: 0, lte: t1, color: '#064e3b' },
+          { gt: t1, lte: t2, color: '#047857' },
+          { gt: t2, lte: t3, color: '#10b981' },
+          { gt: t3, color: '#34d399' },
         ],
       },
       calendar: {

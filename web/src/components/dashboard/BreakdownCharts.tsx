@@ -1,16 +1,19 @@
 import * as React from 'react';
-import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { EChartBox } from '@/components/charts/EChartBox';
+import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { formatTokens, formatUSD } from '@/lib/utils';
+import { cn, formatTokens, formatUSD } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
 
 interface BreakdownChartsProps {
   byTool: BreakdownItem[];
   byModel: BreakdownItem[];
+  onSelectTool?: (tool: string) => void;
+  onSelectModel?: (model: string) => void;
 }
+
+type BreakdownMetric = 'tokens' | 'cost';
 
 const PALETTE = [
   '#3b82f6',
@@ -23,12 +26,70 @@ const PALETTE = [
   '#6366f1',
 ];
 
-export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
+function MetricToggle({
+  metric,
+  onChange,
+  tokensLabel,
+  costLabel,
+}: {
+  metric: BreakdownMetric;
+  onChange: (next: BreakdownMetric) => void;
+  tokensLabel: string;
+  costLabel: string;
+}) {
+  return (
+    <div className="inline-flex shrink-0 rounded-md border border-border bg-muted/40 p-0.5 text-xs">
+      <button
+        type="button"
+        onClick={() => onChange('tokens')}
+        className={cn(
+          'rounded-sm px-2 py-0.5 font-medium transition-colors',
+          metric === 'tokens'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground'
+        )}
+      >
+        {tokensLabel}
+      </button>
+      <button
+        type="button"
+        onClick={() => onChange('cost')}
+        className={cn(
+          'rounded-sm px-2 py-0.5 font-medium transition-colors',
+          metric === 'cost'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground'
+        )}
+      >
+        {costLabel}
+      </button>
+    </div>
+  );
+}
+
+export function BreakdownCharts({
+  byTool,
+  byModel,
+  onSelectTool,
+  onSelectModel,
+}: BreakdownChartsProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
   const isDark = theme === 'dark';
+  const [metric, setMetric] = React.useState<BreakdownMetric>('tokens');
 
-  const toolOption = React.useMemo<echarts.EChartsOption>(() => {
+  const topModels = React.useMemo(
+    () =>
+      [...byModel]
+        .sort((a, b) =>
+          metric === 'tokens' ? b.total_tokens - a.total_tokens : b.cost_usd - a.cost_usd
+        )
+        .slice(0, 8)
+        .reverse(),
+    [byModel, metric]
+  );
+
+  const toolOption = React.useMemo<EChartsOption>(() => {
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const borderColor = isDark ? '#11141b' : '#ffffff';
     const gridLine = isDark ? '#1e2430' : '#e2e8f0';
@@ -42,13 +103,13 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
         formatter: (p: unknown) => {
           const item = p as { name: string; value: number; percent: number; dataIndex: number };
           const row = byTool[item.dataIndex];
+          const tokensText = row ? formatTokens(row.total_tokens) : formatTokens(item.value);
+          const costText = row ? formatUSD(row.cost_usd) : formatUSD(item.value);
           return [
-            `<b>${item.name}</b>`,
-            `${t('common.tokens')}: ${formatTokens(item.value)} (${item.percent}%)`,
-            row ? `${t('common.cost')}: ${formatUSD(row.cost_usd)}` : '',
-          ]
-            .filter(Boolean)
-            .join('<br/>');
+            `<b>${escapeHtml(item.name)}</b>`,
+            `${t('common.tokens')}: ${tokensText}${metric === 'tokens' ? ` (${item.percent}%)` : ''}`,
+            `${t('common.cost')}: ${costText}${metric === 'cost' ? ` (${item.percent}%)` : ''}`,
+          ].join('<br/>');
         },
       },
       legend: {
@@ -67,22 +128,18 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
           avoidLabelOverlap: true,
           itemStyle: { borderRadius: 4, borderColor, borderWidth: 2 },
           label: { show: false },
-          data: byTool.map((t) => ({
-            name: t.label || t.key,
-            value: t.total_tokens,
+          data: byTool.map((item) => ({
+            name: item.label || item.key,
+            value: metric === 'tokens' ? item.total_tokens : item.cost_usd,
           })),
         },
       ],
     };
-  }, [byTool, isDark, t]);
+  }, [byTool, isDark, metric, t]);
 
-  const modelOption = React.useMemo<echarts.EChartsOption>(() => {
+  const modelOption = React.useMemo<EChartsOption>(() => {
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridLine = isDark ? '#1e2430' : '#e2e8f0';
-    const topModels = [...byModel]
-      .sort((a, b) => b.total_tokens - a.total_tokens)
-      .slice(0, 8)
-      .reverse();
 
     return {
       tooltip: {
@@ -98,7 +155,7 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
           const row = topModels[idx];
           if (!row) return '';
           return [
-            `<b>${row.label || row.key}</b>`,
+            `<b>${escapeHtml(row.label || row.key)}</b>`,
             `${t('common.tokens')}: ${formatTokens(row.total_tokens)}`,
             `${t('common.cost')}: ${formatUSD(row.cost_usd)}`,
           ].join('<br/>');
@@ -111,7 +168,7 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
         axisLabel: {
           color: textColor,
           fontSize: 11,
-          formatter: (v: number) => formatTokens(v),
+          formatter: (v: number) => (metric === 'tokens' ? formatTokens(v) : formatUSD(v)),
         },
       },
       yAxis: {
@@ -129,21 +186,51 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
         {
           type: 'bar',
           data: topModels.map((m, idx) => ({
-            value: m.total_tokens,
+            value: metric === 'tokens' ? m.total_tokens : m.cost_usd,
             itemStyle: { color: PALETTE[idx % PALETTE.length], borderRadius: [0, 4, 4, 0] },
           })),
           barMaxWidth: 18,
         },
       ],
     };
-  }, [byModel, isDark, t]);
+  }, [topModels, isDark, metric, t]);
+
+  const handleToolClick = React.useCallback(
+    (params: unknown) => {
+      if (!onSelectTool) return;
+      const idx = (params as { dataIndex?: number })?.dataIndex;
+      if (typeof idx !== 'number') return;
+      const row = byTool[idx];
+      if (row) onSelectTool(row.key);
+    },
+    [byTool, onSelectTool]
+  );
+
+  const handleModelClick = React.useCallback(
+    (params: unknown) => {
+      if (!onSelectModel) return;
+      const idx = (params as { dataIndex?: number })?.dataIndex;
+      if (typeof idx !== 'number') return;
+      const row = topModels[idx];
+      if (row) onSelectModel(row.key);
+    },
+    [topModels, onSelectModel]
+  );
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
-        <CardHeader>
-          <CardTitle>{t('chart.toolTitle')}</CardTitle>
-          <CardDescription>{t('chart.toolDesc')}</CardDescription>
+        <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
+          <div>
+            <CardTitle>{t('chart.toolTitle')}</CardTitle>
+            <CardDescription>{t('chart.toolDesc')}</CardDescription>
+          </div>
+          <MetricToggle
+            metric={metric}
+            onChange={setMetric}
+            tokensLabel={t('common.tokens')}
+            costLabel={t('common.cost')}
+          />
         </CardHeader>
         <CardContent>
           {byTool.length === 0 ? (
@@ -151,15 +238,27 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
               {t('chart.toolEmpty')}
             </div>
           ) : (
-            <EChartBox option={toolOption} height={260} />
+            <EChartBox
+              option={toolOption}
+              height={260}
+              onClick={onSelectTool ? handleToolClick : undefined}
+            />
           )}
         </CardContent>
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>{t('chart.modelTitle')}</CardTitle>
-          <CardDescription>{t('chart.modelDesc')}</CardDescription>
+        <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
+          <div>
+            <CardTitle>{t('chart.modelTitle')}</CardTitle>
+            <CardDescription>{t('chart.modelDesc')}</CardDescription>
+          </div>
+          <MetricToggle
+            metric={metric}
+            onChange={setMetric}
+            tokensLabel={t('common.tokens')}
+            costLabel={t('common.cost')}
+          />
         </CardHeader>
         <CardContent>
           {byModel.length === 0 ? (
@@ -167,7 +266,11 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
               {t('chart.modelEmpty')}
             </div>
           ) : (
-            <EChartBox option={modelOption} height={260} />
+            <EChartBox
+              option={modelOption}
+              height={260}
+              onClick={onSelectModel ? handleModelClick : undefined}
+            />
           )}
         </CardContent>
       </Card>

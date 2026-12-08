@@ -1,32 +1,129 @@
 import * as React from 'react';
-import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { EChartBox } from '@/components/charts/EChartBox';
+import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
-import type { TimeseriesPoint } from '@/types/api';
+import type { TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
   data: TimeseriesPoint[];
+  range?: TimeRange;
 }
 
-export function TrendChart({ data }: TrendChartProps) {
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+function emptyPoint(timestamp: string): TimeseriesPoint {
+  return {
+    timestamp,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 0,
+    cost_usd: 0,
+  };
+}
+
+function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): TimeseriesPoint[] {
+  if (data.length === 0) return data;
+
+  const now = new Date();
+
+  if (range === '24h') {
+    const pointMap = new Map<string, TimeseriesPoint>();
+    const parsedMs: number[] = [];
+    for (const pt of data) {
+      const parsed = new Date(pt.timestamp);
+      if (!Number.isNaN(parsed.getTime())) {
+        const hourMs = Date.UTC(
+          parsed.getUTCFullYear(),
+          parsed.getUTCMonth(),
+          parsed.getUTCDate(),
+          parsed.getUTCHours()
+        );
+        const key = `${new Date(hourMs).toISOString().slice(0, 13)}:00Z`;
+        pointMap.set(key, pt);
+        parsedMs.push(hourMs);
+      } else {
+        pointMap.set(pt.timestamp, pt);
+      }
+    }
+    const currentHourMs = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+      now.getUTCHours()
+    );
+    const startMs = Math.min(currentHourMs - 23 * HOUR_MS, ...parsedMs);
+    const endMs = Math.max(currentHourMs, ...parsedMs);
+    const filled: TimeseriesPoint[] = [];
+    for (let ms = startMs; ms <= endMs; ms += HOUR_MS) {
+      const key = `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
+      filled.push(pointMap.get(key) ?? emptyPoint(key));
+    }
+    return filled;
+  }
+
+  if (range === '7d' || range === '30d' || range === '90d') {
+    const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
+    const pointMap = new Map<string, TimeseriesPoint>();
+    const parsedMs: number[] = [];
+    for (const pt of data) {
+      const dayKey = pt.timestamp.slice(0, 10);
+      pointMap.set(dayKey, pt);
+      const ms = Date.parse(`${dayKey}T00:00:00Z`);
+      if (!Number.isNaN(ms)) {
+        parsedMs.push(ms);
+      }
+    }
+    const currentDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const startMs = Math.min(currentDayMs - (days - 1) * DAY_MS, ...parsedMs);
+    const endMs = Math.max(currentDayMs, ...parsedMs);
+    const filled: TimeseriesPoint[] = [];
+    for (let ms = startMs; ms <= endMs; ms += DAY_MS) {
+      const key = new Date(ms).toISOString().slice(0, 10);
+      filled.push(pointMap.get(key) ?? emptyPoint(key));
+    }
+    return filled;
+  }
+
+  return data;
+}
+
+function formatBucketDisplay(ts: string): { axisLabel: string; tooltipLabel: string } {
+  if (ts.length > 10) {
+    const d = new Date(ts);
+    if (!Number.isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      return {
+        axisLabel: `${m}-${day} ${hh}:${mm}`,
+        tooltipLabel: `${y}-${m}-${day} ${hh}:${mm}`,
+      };
+    }
+  }
+  return { axisLabel: ts, tooltipLabel: ts };
+}
+
+export function TrendChart({ data, range }: TrendChartProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
   const isDark = theme === 'dark';
 
-  const option = React.useMemo<echarts.EChartsOption>(() => {
+  const seriesData = React.useMemo(() => fillMissingBuckets(data, range), [data, range]);
+
+  const option = React.useMemo<EChartsOption>(() => {
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const gridLine = isDark ? '#1e2430' : '#e2e8f0';
     const tooltipBg = isDark ? '#11141b' : '#ffffff';
 
-    const labels = data.map((p) => {
-      if (p.timestamp.length > 10) {
-        return p.timestamp.slice(5, 16).replace('T', ' ');
-      }
-      return p.timestamp;
-    });
+    const displays = seriesData.map((p) => formatBucketDisplay(p.timestamp));
+    const labels = displays.map((d) => d.axisLabel);
 
     return {
       tooltip: {
@@ -39,10 +136,11 @@ export function TrendChart({ data }: TrendChartProps) {
           const items = Array.isArray(params) ? params : [];
           if (!items.length) return '';
           const idx = (items[0] as { dataIndex: number }).dataIndex;
-          const pt = data[idx];
-          if (!pt) return '';
+          const pt = seriesData[idx];
+          const display = displays[idx];
+          if (!pt || !display) return '';
           return [
-            `<div style="font-weight:600;margin-bottom:4px">${pt.timestamp}</div>`,
+            `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(display.tooltipLabel)}</div>`,
             `<div>${t('chart.series.input')}: <b>${formatTokens(pt.input_tokens)}</b></div>`,
             `<div>${t('chart.series.output')}: <b>${formatTokens(pt.output_tokens)}</b></div>`,
             `<div>${t('chart.series.cacheRead')}: <b>${formatTokens(pt.cache_read_tokens)}</b></div>`,
@@ -94,28 +192,28 @@ export function TrendChart({ data }: TrendChartProps) {
           name: t('chart.series.input'),
           type: 'bar',
           stack: 'tokens',
-          data: data.map((d) => d.input_tokens),
+          data: seriesData.map((d) => d.input_tokens),
           itemStyle: { color: '#3b82f6' },
         },
         {
           name: t('chart.series.output'),
           type: 'bar',
           stack: 'tokens',
-          data: data.map((d) => d.output_tokens),
+          data: seriesData.map((d) => d.output_tokens),
           itemStyle: { color: '#8b5cf6' },
         },
         {
           name: t('chart.series.cacheRead'),
           type: 'bar',
           stack: 'tokens',
-          data: data.map((d) => d.cache_read_tokens),
+          data: seriesData.map((d) => d.cache_read_tokens),
           itemStyle: { color: '#10b981' },
         },
         {
           name: t('chart.series.cacheWrite'),
           type: 'bar',
           stack: 'tokens',
-          data: data.map((d) => d.cache_write_tokens),
+          data: seriesData.map((d) => d.cache_write_tokens),
           itemStyle: { color: '#f59e0b' },
         },
         {
@@ -125,13 +223,13 @@ export function TrendChart({ data }: TrendChartProps) {
           smooth: true,
           symbol: 'circle',
           symbolSize: 5,
-          data: data.map((d) => Number(d.cost_usd.toFixed(4))),
+          data: seriesData.map((d) => Number(d.cost_usd.toFixed(4))),
           lineStyle: { color: '#f43f5e', width: 2 },
           itemStyle: { color: '#f43f5e' },
         },
       ],
     };
-  }, [data, isDark, t]);
+  }, [seriesData, isDark, t]);
 
   return (
     <Card>
