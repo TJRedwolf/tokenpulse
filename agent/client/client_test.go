@@ -186,3 +186,28 @@ func TestClientIngestPreValidatesRecords(t *testing.T) {
 		t.Fatalf("unexpected mixed outcome: called=%d received=%d resp=%+v", called.Load(), receivedCount.Load(), resp)
 	}
 }
+
+func TestParseRetryAfterCapped(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"", 0},
+		{"   ", 0},
+		{"0", 0},
+		{"-10", 0},
+		{"not-a-number", 0},
+		{"1", 1 * time.Second},
+		{"120", 120 * time.Second},
+		{"300", 5 * time.Minute},
+		{"301", maxRetryAfter},
+		{"86400", maxRetryAfter},
+		{"99999999999999999999999", maxRetryAfter},
+		{"-99999999999999999999999", 0},
+	}
+	for _, tc := range tests {
+		if got := parseRetryAfter(tc.raw); got != tc.want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}

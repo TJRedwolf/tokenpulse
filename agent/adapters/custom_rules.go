@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -124,7 +125,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				if state != nil && state.GetOffset(path) == info.Size() {
 					continue
 				}
-				data, err := os.ReadFile(path)
+				data, err := readFileBounded(path, maxReadFileBytes)
 				if err != nil {
 					continue
 				}
@@ -134,7 +135,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				recs := extractCustomJSON(deviceID, toolName, path, rule.Fields, data)
 				records = append(records, recs...)
 				if state != nil {
-					state.SetOffset(path, info.Size())
+					state.SetOffset(path, int64(len(data)))
 				}
 			default: // "jsonl"
 				_ = scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
@@ -155,8 +156,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 }
 
 func extractCustomJSON(deviceID, toolName, path string, fields config.CustomRuleFields, data []byte) []protocol.UsageRecordDTO {
-	trimmed := strings.TrimSpace(string(data))
-	if strings.HasPrefix(trimmed, "[") {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
 		var items []map[string]any
 		if err := json.Unmarshal(data, &items); err != nil {
 			return nil

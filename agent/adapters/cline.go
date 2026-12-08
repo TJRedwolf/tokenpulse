@@ -16,7 +16,7 @@ import (
 // ClineAdapter reads anonymized token usage from Cline and Roo Code VS Code extension storage.
 type ClineAdapter struct {
 	mu       sync.Mutex
-	uiCounts map[string]int
+	uiStates map[string]*fileEmittedIndices
 }
 
 func (a *ClineAdapter) Name() string {
@@ -121,6 +121,7 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeUI := make(map[string]struct{})
 
 	for _, taskDir := range taskDirs {
 		if ctx.Err() != nil {
@@ -130,151 +131,165 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		taskID := filepath.Base(taskDir)
 		tool := clineToolFromPath(taskDir)
 
-		var uiInfo os.FileInfo
-		var uiStatErr error
-		uiUnchanged := tf.uiMessages == ""
-		if !uiUnchanged {
-			uiInfo, uiStatErr = os.Stat(tf.uiMessages)
-			if state != nil && uiStatErr == nil && state.GetOffset(tf.uiMessages) == uiInfo.Size() {
-				uiUnchanged = true
+		if tf.uiMessages != "" {
+			activeUI[tf.uiMessages] = struct{}{}
+			uiInfo, uiStatErr := os.Stat(tf.uiMessages)
+			if uiStatErr != nil {
+				continue
 			}
-		}
-
-		var metaInfo os.FileInfo
-		var metaStatErr error
-		metaUnchanged := tf.taskMetadata == ""
-		if !metaUnchanged {
-			metaInfo, metaStatErr = os.Stat(tf.taskMetadata)
-			if state != nil && metaStatErr == nil && state.GetOffset(tf.taskMetadata) == metaInfo.Size() {
-				metaUnchanged = true
+			if state != nil && state.GetOffset(tf.uiMessages) == uiInfo.Size() {
+				continue
 			}
-		}
 
-		if state != nil && uiUnchanged && metaUnchanged {
+			data, err := readFileBounded(tf.uiMessages, maxReadFileBytes)
+			if err != nil {
+				continue
+			}
+			var msgs []clineUIMessage
+			if json.Unmarshal(data, &msgs) != nil {
+				continue
+			}
+
+			var metaModel string
+			if tf.taskMetadata != "" {
+				if metaData, err := readFileBounded(tf.taskMetadata, maxReadFileBytes); err == nil {
+					var m clineTaskMetadata
+					if json.Unmarshal(metaData, &m) == nil {
+						for _, mu := range m.ModelUsage {
+							if mu.ModelID != "" {
+								metaModel = mu.ModelID
+								break
+							}
+							if mu.Model != "" {
+								metaModel = mu.Model
+								break
+							}
+						}
+					}
+				}
+			}
+
+			a.mu.Lock()
+			prev := a.uiStates[tf.uiMessages]
+			var emitted map[int]struct{}
+			if prev != nil && len(msgs) >= prev.lastLen {
+				emitted = make(map[int]struct{}, len(prev.emitted))
+				for idx := range prev.emitted {
+					emitted[idx] = struct{}{}
+				}
+			} else {
+				emitted = make(map[int]struct{})
+			}
+			a.mu.Unlock()
+
+			for i, m := range msgs {
+				if _, already := emitted[i]; already {
+					continue
+				}
+				if m.Say != "api_req_started" || m.Text == "" {
+					continue
+				}
+				var payload clineAPIReqPayload
+				if json.Unmarshal([]byte(m.Text), &payload) != nil {
+					continue
+				}
+				model := payload.Model
+				if model == "" {
+					model = metaModel
+				}
+				if model == "" {
+					model = tool
+				}
+				rec, ok := buildRecord(
+					deviceID,
+					tool,
+					model,
+					taskID,
+					fmt.Sprintf("ui-%d", i),
+					"",
+					payload.TokensIn,
+					payload.TokensOut,
+					payload.CacheReads,
+					payload.CacheWrites,
+					parseTimestamp(m.TS),
+				)
+				if ok {
+					records = append(records, rec)
+					emitted[i] = struct{}{}
+				}
+			}
+
+			a.mu.Lock()
+			if a.uiStates == nil {
+				a.uiStates = make(map[string]*fileEmittedIndices)
+			}
+			a.uiStates[tf.uiMessages] = &fileEmittedIndices{
+				lastLen: len(msgs),
+				emitted: emitted,
+			}
+			a.mu.Unlock()
+			if state != nil {
+				state.SetOffset(tf.uiMessages, int64(len(data)))
+			}
 			continue
 		}
 
-		var meta *clineTaskMetadata
-		var metaModel string
+		// Only fall back to task_metadata.json when ui_messages.json does not exist.
 		if tf.taskMetadata != "" {
-			if data, err := os.ReadFile(tf.taskMetadata); err == nil {
-				var m clineTaskMetadata
-				if json.Unmarshal(data, &m) == nil {
-					meta = &m
-					for _, mu := range m.ModelUsage {
-						if mu.ModelID != "" {
-							metaModel = mu.ModelID
-							break
-						}
-						if mu.Model != "" {
-							metaModel = mu.Model
-							break
-						}
-					}
+			metaInfo, metaStatErr := os.Stat(tf.taskMetadata)
+			if metaStatErr != nil {
+				continue
+			}
+			if state != nil && state.GetOffset(tf.taskMetadata) == metaInfo.Size() {
+				continue
+			}
+			data, err := readFileBounded(tf.taskMetadata, maxReadFileBytes)
+			if err != nil {
+				continue
+			}
+			var meta clineTaskMetadata
+			if json.Unmarshal(data, &meta) != nil {
+				continue
+			}
+			for i, mu := range meta.ModelUsage {
+				model := mu.ModelID
+				if model == "" {
+					model = mu.Model
+				}
+				if model == "" {
+					model = tool
+				}
+				rec, ok := buildRecord(
+					deviceID,
+					tool,
+					model,
+					taskID,
+					fmt.Sprintf("meta-%d", i),
+					"",
+					mu.TotalTokensIn,
+					mu.TotalTokensOut,
+					mu.TotalCacheReads,
+					mu.TotalCacheWrites,
+					metaInfo.ModTime(),
+				)
+				if ok {
+					records = append(records, rec)
 				}
 			}
+			if state != nil {
+				state.SetOffset(tf.taskMetadata, int64(len(data)))
+			}
 		}
+	}
 
-		emittedFromUI := false
-		if tf.uiMessages != "" && uiStatErr == nil {
-			if !uiUnchanged || state == nil {
-				if data, err := os.ReadFile(tf.uiMessages); err == nil {
-					var msgs []clineUIMessage
-					if json.Unmarshal(data, &msgs) == nil {
-						a.mu.Lock()
-						prevCount := a.uiCounts[tf.uiMessages]
-						a.mu.Unlock()
-						if len(msgs) < prevCount {
-							prevCount = 0
-						}
-						for i, m := range msgs {
-							if i < prevCount {
-								if m.Say == "api_req_started" && m.Text != "" {
-									emittedFromUI = true
-								}
-								continue
-							}
-							if m.Say != "api_req_started" || m.Text == "" {
-								continue
-							}
-							var payload clineAPIReqPayload
-							if json.Unmarshal([]byte(m.Text), &payload) != nil {
-								continue
-							}
-							model := payload.Model
-							if model == "" {
-								model = metaModel
-							}
-							if model == "" {
-								model = tool
-							}
-							rec, ok := buildRecord(
-								deviceID,
-								tool,
-								model,
-								taskID,
-								fmt.Sprintf("ui-%d", i),
-								"",
-								payload.TokensIn,
-								payload.TokensOut,
-								payload.CacheReads,
-								payload.CacheWrites,
-								parseTimestamp(m.TS),
-							)
-							if ok {
-								records = append(records, rec)
-								emittedFromUI = true
-							}
-						}
-						a.mu.Lock()
-						if a.uiCounts == nil {
-							a.uiCounts = make(map[string]int)
-						}
-						a.uiCounts[tf.uiMessages] = len(msgs)
-						a.mu.Unlock()
-						if state != nil {
-							state.SetOffset(tf.uiMessages, int64(len(data)))
-						}
-					}
-				}
-			} else {
-				// Already processed ui_messages.json for this task.
-				emittedFromUI = true
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for path := range a.uiStates {
+			if _, ok := activeUI[path]; !ok {
+				delete(a.uiStates, path)
 			}
 		}
-
-		if !emittedFromUI && tf.taskMetadata != "" && meta != nil && metaStatErr == nil {
-			if !metaUnchanged || state == nil {
-				for i, mu := range meta.ModelUsage {
-					model := mu.ModelID
-					if model == "" {
-						model = mu.Model
-					}
-					if model == "" {
-						model = tool
-					}
-					rec, ok := buildRecord(
-						deviceID,
-						tool,
-						model,
-						taskID,
-						fmt.Sprintf("meta-%d", i),
-						"",
-						mu.TotalTokensIn,
-						mu.TotalTokensOut,
-						mu.TotalCacheReads,
-						mu.TotalCacheWrites,
-						metaInfo.ModTime(),
-					)
-					if ok {
-						records = append(records, rec)
-					}
-				}
-				if state != nil {
-					state.SetOffset(tf.taskMetadata, metaInfo.Size())
-				}
-			}
-		}
+		a.mu.Unlock()
 	}
 
 	return records, nil

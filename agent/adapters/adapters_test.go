@@ -982,15 +982,34 @@ func TestHermesStateDBWALAndSessionTracking(t *testing.T) {
 		t.Fatalf("expected only new session s2, got %+v (err=%v)", recs2, err)
 	}
 
-	// Update s1 tokens; only s1 should be re-emitted.
+	// Update s1 tokens; only positive delta for s1 should be emitted with a new DedupKey.
 	if _, err := db.Exec(`UPDATE sessions SET output_tokens = 90 WHERE id = 's1'`); err != nil {
 		t.Fatalf("update s1: %v", err)
 	}
 	_ = db.Close()
 
 	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs3) != 1 || recs3[0].OutputTokens != 90 {
-		t.Fatalf("expected updated s1 only, got %+v (err=%v)", recs3, err)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 0 || recs3[0].OutputTokens != 40 {
+		t.Fatalf("expected positive delta (0 in, 40 out) for s1, got %+v (err=%v)", recs3, err)
+	}
+	if recs3[0].DedupKey == recs1[0].DedupKey {
+		t.Fatalf("expected delta emission to have distinct DedupKey, got identical %s", recs3[0].DedupKey)
+	}
+
+	// Delete state.db and collect again; stale seen entry should be pruned.
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatalf("remove db: %v", err)
+	}
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	if _, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil {
+		t.Fatalf("Collect after delete: %v", err)
+	}
+	adapter.mu.Lock()
+	remaining := len(adapter.seen)
+	adapter.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected stale seen entries to be pruned, got %d", remaining)
 	}
 }
 
@@ -1105,5 +1124,350 @@ func TestGeminiCLIInvalidJSONAndIncrementalMessages(t *testing.T) {
 	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 70 {
 		t.Fatalf("expected 1 record after truncate reset, got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestClineInPlaceUpdateNoFallbackDoubleCountAndPrune(t *testing.T) {
+	dir := t.TempDir()
+	taskDir := filepath.Join(dir, "saoudrizwan.claude-dev", "tasks", "task-inplace")
+	uiPath := filepath.Join(taskDir, "ui_messages.json")
+	metaPath := filepath.Join(taskDir, "task_metadata.json")
+
+	// Both ui_messages.json (0 tokens so far) and task_metadata.json exist.
+	// Must NOT fall back to task_metadata.json when ui_messages.json exists.
+	writeFixture(t, uiPath, `[
+		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1733054405000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":0,\"tokensOut\":0}"}
+	]`)
+	writeFixture(t, metaPath, `{
+		"model_usage": [
+			{"model_id":"claude-sonnet-4","total_tokens_in":250,"total_tokens_out":60}
+		]
+	}`)
+
+	adapter := &ClineAdapter{}
+	st := newMemStore()
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 1: %v", err)
+	}
+	if len(recs1) != 0 {
+		t.Fatalf("expected 0 records when ui_messages.json exists with 0-token entry (no fallback to task_metadata.json), got %+v", recs1)
+	}
+
+	// Update index 1 in-place (len(msgs) stays 2) with non-zero tokens.
+	writeFixture(t, uiPath, `[
+		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1733054405000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":250,\"tokensOut\":60}"}
+	]`)
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 2: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].InputTokens != 250 || recs2[0].OutputTokens != 60 {
+		t.Fatalf("expected 1 in-place updated record, got %+v", recs2)
+	}
+	assertNoSecretLeak(t, recs2)
+
+	// Delete ui_messages.json and verify uiStates map is pruned.
+	if err := os.Remove(uiPath); err != nil {
+		t.Fatalf("remove ui_messages.json: %v", err)
+	}
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("remove task_metadata.json: %v", err)
+	}
+	if _, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil {
+		t.Fatalf("Collect 3: %v", err)
+	}
+	adapter.mu.Lock()
+	remaining := len(adapter.uiStates)
+	adapter.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected uiStates to be pruned after file deletion, got %d", remaining)
+	}
+}
+
+func TestGeminiCLIInPlaceUpdateAndPrune(t *testing.T) {
+	dir := t.TempDir()
+	chatPath := filepath.Join(dir, "projhash1", "chats", "session-inplace.json")
+	writeFixture(t, chatPath, `{
+		"sessionId": "s-inplace",
+		"messages": [
+			{"id":"m1","timestamp":"2026-12-01T12:00:00Z","type":"user"},
+			{"id":"m2","timestamp":"2026-12-01T12:00:03Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":0,"output":0,"cached":0}}
+		]
+	}`)
+
+	adapter := &GeminiCLIAdapter{}
+	st := newMemStore()
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 0 {
+		t.Fatalf("expected 0 records on 0-token message, got %+v (err=%v)", recs1, err)
+	}
+
+	// In-place token update at index 1 while len(messages) remains 2.
+	writeFixture(t, chatPath, `{
+		"sessionId": "s-inplace",
+		"messages": [
+			{"id":"m1","timestamp":"2026-12-01T12:00:00Z","type":"user"},
+			{"id":"m2","timestamp":"2026-12-01T12:00:03Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":150,"output":30,"cached":20}}
+		]
+	}`)
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 2: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].InputTokens != 130 || recs2[0].OutputTokens != 30 || recs2[0].CacheReadTokens != 20 {
+		t.Fatalf("expected 1 in-place updated gemini record, got %+v", recs2)
+	}
+
+	// Delete file and verify msgStates map is pruned.
+	if err := os.Remove(chatPath); err != nil {
+		t.Fatalf("remove chat file: %v", err)
+	}
+	if _, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil {
+		t.Fatalf("Collect 3: %v", err)
+	}
+	adapter.mu.Lock()
+	remaining := len(adapter.msgStates)
+	adapter.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected msgStates to be pruned after file deletion, got %d", remaining)
+	}
+}
+
+func TestClaudeCodeDefersStreamingUntilStopReason(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "proj", "stream.jsonl")
+	partial1 := `{"type":"assistant","sessionId":"s-stream","timestamp":"2026-12-01T10:00:00Z","message":{"id":"msg-stream-1","model":"claude-sonnet-4-20250514","stop_reason":null,"usage":{"input_tokens":100,"output_tokens":3}}}` + "\n"
+	partial2 := `{"type":"assistant","sessionId":"s-stream","timestamp":"2026-12-01T10:00:01Z","message":{"id":"msg-stream-1","model":"claude-sonnet-4-20250514","stop_reason":"","usage":{"input_tokens":100,"output_tokens":12}}}` + "\n"
+	writeFixture(t, logPath, partial1+partial2)
+
+	adapter := &ClaudeCodeAdapter{}
+	st := newMemStore()
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 1: %v", err)
+	}
+	if len(recs1) != 0 {
+		t.Fatalf("expected 0 records while stop_reason is null/empty, got %+v", recs1)
+	}
+
+	// Append terminal streaming chunk with stop_reason="end_turn".
+	terminal := `{"type":"assistant","sessionId":"s-stream","timestamp":"2026-12-01T10:00:02Z","message":{"id":"msg-stream-1","model":"claude-sonnet-4-20250514","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":85}}}` + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	_, _ = f.WriteString(terminal)
+	_ = f.Close()
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 2: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].OutputTokens != 85 {
+		t.Fatalf("expected 1 terminal record with output_tokens=85, got %+v", recs2)
+	}
+	assertNoSecretLeak(t, recs2)
+}
+
+func TestCodexModelPrefilterPeekAndMetaCache(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rollout-cache.jsonl")
+	prefix := strings.Join([]string{
+		`{"timestamp":"2026-12-01T11:00:00Z","type":"session_meta","payload":{"id":"sess-cache-1","cwd":"/repo/a"}}`,
+		`{"timestamp":"2026-12-01T11:00:01Z","type":"model_switch","model":"gpt-5.3-codex"}`,
+	}, "\n") + "\n"
+	tail1 := `{"timestamp":"2026-12-01T11:00:02Z","type":"event_msg","id":"e1","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":20}}}}` + "\n"
+	writeFixture(t, logPath, prefix+tail1)
+
+	// Cold resume from len(prefix): peekCodexSessionMeta must pick up top-level entry.Model.
+	st := newMemStore()
+	st.SetOffset(logPath, int64(len(prefix)))
+
+	adapter := &CodexAdapter{}
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 1 || recs1[0].Model != "gpt-5.3-codex" {
+		t.Fatalf("expected model gpt-5.3-codex from peekCodexSessionMeta, got %+v (err=%v)", recs1, err)
+	}
+
+	// Verify metaCache was populated.
+	adapter.mu.Lock()
+	cached, ok := adapter.metaCache[logPath]
+	adapter.mu.Unlock()
+	if !ok || cached.model != "gpt-5.3-codex" || cached.sessionID != "sess-cache-1" || cached.cwd != "/repo/a" {
+		t.Fatalf("unexpected metaCache entry: %+v (ok=%v)", cached, ok)
+	}
+
+	// Append a Payload.Info.Model update and another token_count; incremental collect uses cache + updates it.
+	tail2 := strings.Join([]string{
+		`{"timestamp":"2026-12-01T11:00:03Z","type":"event_msg","payload":{"info":{"model":"gpt-5.4-codex"}}}`,
+		`{"timestamp":"2026-12-01T11:00:04Z","type":"event_msg","id":"e2","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"output_tokens":10}}}}`,
+	}, "\n") + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	_, _ = f.WriteString(tail2)
+	_ = f.Close()
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 1 || recs2[0].Model != "gpt-5.4-codex" {
+		t.Fatalf("expected updated model gpt-5.4-codex via codexPrefilter, got %+v (err=%v)", recs2, err)
+	}
+
+	// Resetting offset to 0 must invalidate cache and re-read from start.
+	writeFixture(t, logPath, strings.Join([]string{
+		`{"timestamp":"2026-12-01T12:00:00Z","type":"session_meta","payload":{"id":"sess-new","cwd":"/repo/b","model":"o4-mini"}}`,
+		`{"timestamp":"2026-12-01T12:00:01Z","type":"event_msg","id":"e3","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":5}}}}`,
+	}, "\n")+"\n")
+	st.SetOffset(logPath, 0)
+
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].Model != "o4-mini" || recs3[0].SessionHash != protocol.HashOneWay("sess-new") {
+		t.Fatalf("expected fresh metadata after offset=0 invalidation, got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestCCSwitchNaNInfAndZeroNullTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cc-switch.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, model TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd TEXT, session_id TEXT, created_at INTEGER);`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO proxy_request_logs VALUES ('req-nan','claude-sonnet-4-5',100,20,0,0,'NaN','s1',0)`,
+		`INSERT INTO proxy_request_logs VALUES ('req-inf','claude-sonnet-4-5',110,25,0,0,'Inf','s1',NULL)`,
+		`INSERT INTO proxy_request_logs VALUES ('req-ninf','claude-sonnet-4-5',120,30,0,0,'-Infinity','s1',0)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("insert failed: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	adapter := &CCSwitchAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 1: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 records with 0/NULL created_at, got %d: %+v", len(recs), recs)
+	}
+	for _, r := range recs {
+		if r.CostUSD != nil {
+			t.Fatalf("expected NaN/Inf cost to be rejected (nil CostUSD), got %v", *r.CostUSD)
+		}
+	}
+	assertNoSecretLeak(t, recs)
+
+	// Second collect on unchanged DB must skip via stat signature cache and return 0.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged db, got %d (err=%v)", len(recs2), err)
+	}
+}
+
+func TestOpenCodeSQLiteZeroNullTimestampAndSigCache(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER, time_updated INTEGER, data TEXT NOT NULL);`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	payload := `{"model":{"id":"gpt-5"},"tokens":{"input":50,"output":10}}`
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_zero','ses_0',0,0,?)`, payload); err != nil {
+		t.Fatalf("insert zero: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_null','ses_0',NULL,NULL,?)`, payload); err != nil {
+		t.Fatalf("insert null: %v", err)
+	}
+	_ = db.Close()
+
+	adapter := &OpenCodeAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 1: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records for 0/NULL time_updated, got %d: %+v", len(recs), recs)
+	}
+	assertNoSecretLeak(t, recs)
+
+	// Unchanged DB returns 0 (both stat cache and seen-at-0 dedup protect against re-emission).
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on second collect, got %d (err=%v)", len(recs2), err)
+	}
+}
+
+func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
+	dsn := sqliteReadOnlyDSN("/tmp/100%?a#b/state.db")
+	want := "file:/tmp/100%25%3Fa%23b/state.db?mode=ro&_pragma=busy_timeout(3000)"
+	if dsn != want {
+		t.Fatalf("sqliteReadOnlyDSN = %q, want %q", dsn, want)
+	}
+
+	// Oversized JSONL line skipped while advancing offset.
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "bounds.jsonl")
+	line1 := `{"id":"1"}` + "\n"
+	oversized := `{"big":"` + strings.Repeat("x", 200) + `"}` + "\n"
+	line3 := `{"id":"3"}` + "\n"
+	content := line1 + oversized + line3
+	writeFixture(t, jsonlPath, content)
+
+	st := newMemStore()
+	var got []string
+	err := scanJSONLIncrementalFilteredWithLimit(context.Background(), jsonlPath, st, 64, nil, func(line []byte, _ int64) error {
+		got = append(got, string(line))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scanJSONLIncrementalFilteredWithLimit: %v", err)
+	}
+	if len(got) != 2 || got[0] != `{"id":"1"}` || got[1] != `{"id":"3"}` {
+		t.Fatalf("expected lines 1 and 3 (skipping oversized line 2), got %v", got)
+	}
+	if st.GetOffset(jsonlPath) != int64(len(content)) {
+		t.Fatalf("expected offset %d, got %d", len(content), st.GetOffset(jsonlPath))
+	}
+
+	// readFileBounded rejects files over the cap.
+	bigPath := filepath.Join(dir, "big.json")
+	writeFixture(t, bigPath, strings.Repeat("a", 128))
+	if _, err := readFileBounded(bigPath, 64); err != errFileTooLarge {
+		t.Fatalf("expected errFileTooLarge, got %v", err)
+	}
+	if data, err := readFileBounded(bigPath, 128); err != nil || len(data) != 128 {
+		t.Fatalf("expected exact-limit read to succeed, got len=%d err=%v", len(data), err)
+	}
+
+	// CustomRules JSON array with leading whitespace sets offset to len(data).
+	arrPath := filepath.Join(dir, "array.json")
+	arrContent := "  \n  [{\"model\":\"m-arr\",\"in\":11,\"out\":22}]"
+	writeFixture(t, arrPath, arrContent)
+	custom := NewCustomRulesAdapter([]config.CustomRule{{
+		Name:   "arr-test",
+		Glob:   arrPath,
+		Format: "json",
+		Fields: config.CustomRuleFields{Model: "model", InputTokens: "in", OutputTokens: "out"},
+	}})
+	recs, err := custom.Collect(context.Background(), nil, st)
+	if err != nil || len(recs) != 1 || recs[0].Model != "m-arr" || recs[0].InputTokens != 11 {
+		t.Fatalf("expected 1 record from JSON array, got %+v (err=%v)", recs, err)
+	}
+	if st.GetOffset(arrPath) != int64(len(arrContent)) {
+		t.Fatalf("expected offset %d, got %d", len(arrContent), st.GetOffset(arrPath))
 	}
 }

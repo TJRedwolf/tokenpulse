@@ -405,8 +405,20 @@ func runCmd(args []string) error {
 		}
 	}
 
+	type pendingSelfUpdate struct {
+		cmd    protocol.AgentUpdateCommand
+		tools  []string
+		staged *updater.StagedUpdate
+	}
+	applyUpdateCh := make(chan pendingSelfUpdate, 1)
+
 	startSelfUpdate := func(cmd protocol.AgentUpdateCommand, tools []string) {
-		defer updating.Store(false)
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				updating.Store(false)
+			}
+		}()
 
 		fail := func(err error) {
 			log.Printf("self-update to %s failed: %v", cmd.TargetVersion, err)
@@ -424,22 +436,11 @@ func runCmd(args []string) error {
 
 		reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
 
-		if err := st.Save(); err != nil {
+		select {
+		case applyUpdateCh <- pendingSelfUpdate{cmd: cmd, tools: tools, staged: staged}:
+			handedOff = true
+		case <-ctx.Done():
 			staged.Cleanup()
-			fail(fmt.Errorf("save state before update: %w", err))
-			return
-		}
-
-		res, err := staged.ApplyAndRestart()
-		if err != nil {
-			staged.Cleanup()
-			fail(err)
-			return
-		}
-
-		if res.RestartViaExit {
-			log.Printf("self-update to %s applied, exiting for service restart", cmd.TargetVersion)
-			stop()
 		}
 	}
 
@@ -492,7 +493,9 @@ func runCmd(args []string) error {
 			st.Enqueue(recs)
 			triggerFlush()
 		})
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			log.Printf("passive receiver listening on %s", cfg.Receiver.Listen)
 			if err := recv.Start(ctx); err != nil {
 				log.Printf("receiver stopped: %v", err)
@@ -531,6 +534,32 @@ func runCmd(args []string) error {
 		}
 
 		select {
+		case upd := <-applyUpdateCh:
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+			if dw != nil {
+				_ = dw.close()
+			}
+			stop()
+			wg.Wait()
+			if err := st.Save(); err != nil {
+				upd.staged.Cleanup()
+				log.Printf("self-update to %s failed: save state before update: %v", upd.cmd.TargetVersion, err)
+				reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, fmt.Sprintf("save state before update: %v", err), upd.cmd.TargetVersion)
+				return err
+			}
+			res, err := upd.staged.ApplyAndRestart()
+			if err != nil {
+				upd.staged.Cleanup()
+				log.Printf("self-update to %s failed: %v", upd.cmd.TargetVersion, err)
+				reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, err.Error(), upd.cmd.TargetVersion)
+				return err
+			}
+			if res.RestartViaExit {
+				log.Printf("self-update to %s applied, exiting for service restart", upd.cmd.TargetVersion)
+			}
+			return nil
 		case <-ctx.Done():
 			if debounceTimer != nil {
 				debounceTimer.Stop()
@@ -557,6 +586,9 @@ func runCmd(args []string) error {
 					_ = dw.close()
 				}
 				continue
+			}
+			if ev.Has(fsnotify.Remove|fsnotify.Rename) && dw != nil {
+				dw.removePath(ev.Name)
 			}
 			if !ev.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename) {
 				continue
@@ -600,11 +632,12 @@ func runCmd(args []string) error {
 
 func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 	const batchLimit = 500
+	limit := batchLimit
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		batch, token := st.PeekBatchWithToken(batchLimit)
+		batch, token := st.PeekBatchWithToken(limit)
 		if len(batch) == 0 {
 			return
 		}
@@ -618,9 +651,16 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 						statusErr.StatusCode, st.QueueLen(), err)
 					return
 				case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-					log.Printf("dropping non-retryable poison-pill batch (%d records, status=%d): %v",
-						len(batch), statusErr.StatusCode, err)
+					if len(batch) > 1 {
+						limit = len(batch) / 2
+						log.Printf("ingest batch rejected (%d records, status=%d), splitting batch to %d: %v",
+							len(batch), statusErr.StatusCode, limit, err)
+						continue
+					}
+					log.Printf("dropping non-retryable poison-pill record (status=%d): %v",
+						statusErr.StatusCode, err)
 					st.AckBatchToken(token, len(batch))
+					limit = batchLimit
 					continue
 				}
 			}
@@ -639,6 +679,7 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 		if resp.Accepted > 0 {
 			st.RecordSent(resp.Accepted)
 		}
+		limit = batchLimit
 	}
 }
 
@@ -683,6 +724,45 @@ func (dw *dirWatcher) close() error {
 	return err
 }
 
+func (dw *dirWatcher) removePath(path string) {
+	cleanPath := filepath.Clean(path)
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return
+	}
+	for p := range dw.watched {
+		if p == cleanPath || isPathUnder(p, cleanPath) {
+			_ = dw.watcher.Remove(p)
+			delete(dw.watched, p)
+		}
+	}
+}
+
+func (dw *dirWatcher) pruneMissing(paths []string) {
+	var missing []string
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil || !info.IsDir() {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return
+	}
+	for _, p := range missing {
+		if _, ok := dw.watched[p]; ok {
+			_ = dw.watcher.Remove(p)
+			delete(dw.watched, p)
+		}
+	}
+}
+
 func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
 	dw.mu.Lock()
 	if dw.watcher == nil {
@@ -704,7 +784,13 @@ func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
 		nextRoots[res.Tool] = cleaned
 	}
 	dw.toolRoots = nextRoots
+	watchedSnapshot := make([]string, 0, len(dw.watched))
+	for p := range dw.watched {
+		watchedSnapshot = append(watchedSnapshot, p)
+	}
 	dw.mu.Unlock()
+
+	dw.pruneMissing(watchedSnapshot)
 
 	for _, root := range rootsToWatch {
 		dw.watchTree(root)

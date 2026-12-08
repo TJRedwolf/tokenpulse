@@ -32,6 +32,8 @@ func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 		CreationFlags: windowsDetachedProcess | windowsCreateNewProcessGroup,
 	}
 	if err := cmd.Start(); err != nil {
+		_ = os.Remove(exePath)
+		_ = os.Rename(oldPath, exePath)
 		return ApplyResult{}, err
 	}
 	if cmd.Process != nil {

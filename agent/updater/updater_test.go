@@ -432,3 +432,71 @@ func TestAtomicReplaceServiceManager(t *testing.T) {
 		t.Fatalf("expected tmpPath to be renamed away, stat err=%v", err)
 	}
 }
+
+func TestExtractFromZipSkipsNonRegularFiles(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	symHdr := &zip.FileHeader{Name: "tokenpulse-agent"}
+	symHdr.SetMode(os.ModeSymlink | 0o777)
+	w, err := zw.CreateHeader(symHdr)
+	if err != nil {
+		t.Fatalf("CreateHeader symlink: %v", err)
+	}
+	if _, err := w.Write([]byte("/etc/passwd")); err != nil {
+		t.Fatalf("write symlink target: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "symlink.zip")
+	if err := os.WriteFile(zipPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if _, err := extractFromZip(zipPath, "tokenpulse-agent", dir); err == nil {
+		t.Fatal("expected extractFromZip to skip symlink entry and return not found")
+	}
+}
+
+func TestApplyAndRestartUnixRestoresBackupOnExecFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix exec rollback test")
+	}
+	t.Setenv("INVOCATION_ID", "")
+	t.Setenv("XPC_SERVICE_NAME", "")
+
+	origExec := execFunc
+	execFunc = func(argv0 string, argv []string, envv []string) error {
+		return errors.New("simulated exec failure")
+	}
+	t.Cleanup(func() { execFunc = origExec })
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "tokenpulse-agent")
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(dir, ".tokenpulse-agent-new-456")
+	if err := os.WriteFile(tmpPath, []byte("bad-new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	staged := &StagedUpdate{
+		TmpPath: tmpPath,
+		ExePath: exePath,
+	}
+	if _, err := staged.ApplyAndRestart(); err == nil {
+		t.Fatal("expected error when exec fails")
+	}
+
+	got, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read restored exe: %v", err)
+	}
+	if string(got) != "old-binary" {
+		t.Fatalf("expected original binary to be restored, got %q", got)
+	}
+}

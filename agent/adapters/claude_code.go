@@ -38,15 +38,25 @@ type claudeLogEntry struct {
 	Timestamp string `json:"timestamp"`
 	UUID      string `json:"uuid"`
 	Message   *struct {
-		ID    string `json:"id"`
-		Model string `json:"model"`
-		Usage *struct {
+		ID         string          `json:"id"`
+		Model      string          `json:"model"`
+		StopReason json.RawMessage `json:"stop_reason"`
+		Usage      *struct {
 			InputTokens              int64 `json:"input_tokens"`
 			OutputTokens             int64 `json:"output_tokens"`
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
+}
+
+func isClaudeStreamingPartial(stopReason json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(stopReason)
+	if len(trimmed) == 0 {
+		// Field omitted: non-streaming / historical entry.
+		return false
+	}
+	return bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`))
 }
 
 func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
@@ -77,6 +87,9 @@ func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state O
 				return nil // Skip malformed line without aborting file.
 			}
 			if entry.Message == nil || entry.Message.Usage == nil {
+				return nil
+			}
+			if isClaudeStreamingPartial(entry.Message.StopReason) {
 				return nil
 			}
 			if entry.Message.Model == "" || entry.Message.Model == "<synthetic>" {

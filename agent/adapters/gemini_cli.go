@@ -16,7 +16,7 @@ import (
 // GeminiCLIAdapter reads anonymized token usage from Gemini CLI local chat session JSON files.
 type GeminiCLIAdapter struct {
 	mu        sync.Mutex
-	msgCounts map[string]int
+	msgStates map[string]*fileEmittedIndices
 }
 
 func (a *GeminiCLIAdapter) Name() string {
@@ -68,11 +68,13 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeFiles := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
 		}
+		activeFiles[path] = struct{}{}
 		info, err := os.Stat(path)
 		if err != nil {
 			continue
@@ -81,7 +83,7 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			continue
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := readFileBounded(path, maxReadFileBytes)
 		if err != nil {
 			continue
 		}
@@ -100,14 +102,20 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		}
 
 		a.mu.Lock()
-		prevCount := a.msgCounts[path]
-		a.mu.Unlock()
-		if len(session.Messages) < prevCount {
-			prevCount = 0
+		prev := a.msgStates[path]
+		var emitted map[int]struct{}
+		if prev != nil && len(session.Messages) >= prev.lastLen {
+			emitted = make(map[int]struct{}, len(prev.emitted))
+			for idx := range prev.emitted {
+				emitted[idx] = struct{}{}
+			}
+		} else {
+			emitted = make(map[int]struct{})
 		}
+		a.mu.Unlock()
 
 		for i, msg := range session.Messages {
-			if i < prevCount {
+			if _, already := emitted[i]; already {
 				continue
 			}
 			var in, out, cached int64
@@ -156,19 +164,33 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			)
 			if ok {
 				records = append(records, rec)
+				emitted[i] = struct{}{}
 			}
 		}
 
 		a.mu.Lock()
-		if a.msgCounts == nil {
-			a.msgCounts = make(map[string]int)
+		if a.msgStates == nil {
+			a.msgStates = make(map[string]*fileEmittedIndices)
 		}
-		a.msgCounts[path] = len(session.Messages)
+		a.msgStates[path] = &fileEmittedIndices{
+			lastLen: len(session.Messages),
+			emitted: emitted,
+		}
 		a.mu.Unlock()
 
 		if state != nil {
 			state.SetOffset(path, int64(len(data)))
 		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for path := range a.msgStates {
+			if _, ok := activeFiles[path]; !ok {
+				delete(a.msgStates, path)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil

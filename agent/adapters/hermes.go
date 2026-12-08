@@ -16,10 +16,17 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type hermesSessionWatermark struct {
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
 // HermesAdapter is a read-only adapter for Hermes Agent (~/.hermes/cron/usage_audit.jsonl and ~/.hermes/state.db).
 type HermesAdapter struct {
 	mu   sync.Mutex
-	seen map[string]int64
+	seen map[string]map[string]hermesSessionWatermark
 }
 
 func (a *HermesAdapter) Name() string {
@@ -51,6 +58,7 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{})
 
 	for _, path := range files {
 		if ctx.Err() != nil {
@@ -108,9 +116,20 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 				return nil
 			})
 		case "state.db":
+			activeDBs[path] = struct{}{}
 			dbRecs := a.collectHermesStateDB(ctx, path, deviceID, state)
 			records = append(records, dbRecs...)
 		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.seen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.seen, dbPath)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil
@@ -180,13 +199,21 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		tsExpr = "COALESCE(started_at, 0)"
 	}
 
-	q := fmt.Sprintf(`SELECT id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), %s, %s, %s FROM sessions WHERE COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0`, crExpr, cwExpr, tsExpr)
+	q := fmt.Sprintf(`SELECT id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), %s, %s, %s FROM sessions WHERE COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0 OR %s > 0 OR %s > 0`, crExpr, cwExpr, tsExpr, crExpr, cwExpr)
 	sRows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return nil
 	}
 	defer sRows.Close()
 
+	a.mu.Lock()
+	prevDBSeen := make(map[string]hermesSessionWatermark, len(a.seen[dbPath]))
+	for k, v := range a.seen[dbPath] {
+		prevDBSeen[k] = v
+	}
+	a.mu.Unlock()
+
+	nextSeen := make(map[string]hermesSessionWatermark, len(prevDBSeen))
 	var out []protocol.UsageRecordDTO
 	for sRows.Next() {
 		var id, model string
@@ -198,30 +225,68 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		if strings.TrimSpace(model) == "" {
 			continue
 		}
-		totalTok := inTok + outTok + crTok + cwTok
-		key := dbPath + "|" + id
-		a.mu.Lock()
-		prevTok, seenBefore := a.seen[key]
-		a.mu.Unlock()
-		if seenBefore && prevTok == totalTok {
-			continue
+		if inTok < 0 {
+			inTok = 0
 		}
+		if outTok < 0 {
+			outTok = 0
+		}
+		if crTok < 0 {
+			crTok = 0
+		}
+		if cwTok < 0 {
+			cwTok = 0
+		}
+
+		curWM := hermesSessionWatermark{
+			input:      inTok,
+			output:     outTok,
+			cacheRead:  crTok,
+			cacheWrite: cwTok,
+		}
+		nextSeen[id] = curWM
+
+		var emitIn, emitOut, emitCR, emitCW int64
+		if prev, seenBefore := prevDBSeen[id]; seenBefore {
+			if inTok > prev.input {
+				emitIn = inTok - prev.input
+			}
+			if outTok > prev.output {
+				emitOut = outTok - prev.output
+			}
+			if crTok > prev.cacheRead {
+				emitCR = crTok - prev.cacheRead
+			}
+			if cwTok > prev.cacheWrite {
+				emitCW = cwTok - prev.cacheWrite
+			}
+			if emitIn == 0 && emitOut == 0 && emitCR == 0 && emitCW == 0 {
+				continue
+			}
+		} else {
+			emitIn, emitOut, emitCR, emitCW = inTok, outTok, crTok, cwTok
+		}
+
+		totalTok := inTok + outTok + crTok + cwTok
+		msgID := fmt.Sprintf("%s-%d", id, totalTok)
 		ts := parseTimestamp(tsRaw)
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolHermes, model, id, id, "", inTok, outTok, crTok, cwTok, ts); ok {
+		if rec, ok := buildRecord(deviceID, protocol.ToolHermes, model, id, msgID, "", emitIn, emitOut, emitCR, emitCW, ts); ok {
 			out = append(out, rec)
-			a.mu.Lock()
-			if a.seen == nil {
-				a.seen = make(map[string]int64)
-			}
-			a.seen[key] = totalTok
-			a.mu.Unlock()
 		}
 	}
-	if state != nil && sig != 0 && sRows.Err() == nil && ctx.Err() == nil {
-		state.SetOffset(dbPath, sig)
+	if sRows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.seen == nil {
+			a.seen = make(map[string]map[string]hermesSessionWatermark)
+		}
+		a.seen[dbPath] = nextSeen
+		a.mu.Unlock()
+		if state != nil && sig != 0 {
+			state.SetOffset(dbPath, sig)
+		}
 	}
 	return out
 }

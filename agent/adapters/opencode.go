@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,10 +22,16 @@ type sqliteWatermarkSeen struct {
 	ids map[string]struct{}
 }
 
+type sqliteSigCacheEntry struct {
+	sig       sqliteFileSig
+	watermark int64
+}
+
 // OpenCodeAdapter reads anonymized token usage from OpenCode local SQLite DB (opencode.db) and legacy JSON/JSONL logs.
 type OpenCodeAdapter struct {
 	mu     sync.Mutex
 	dbSeen map[string]sqliteWatermarkSeen
+	dbSigs map[string]sqliteSigCacheEntry
 }
 
 func (a *OpenCodeAdapter) Name() string {
@@ -125,6 +132,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{})
 
 	for _, path := range files {
 		if ctx.Err() != nil {
@@ -132,6 +140,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		}
 		lower := strings.ToLower(path)
 		if filepath.Base(lower) == "opencode.db" {
+			activeDBs[path] = struct{}{}
 			dbRecs := a.collectOpenCodeSQLite(ctx, path, deviceID, state)
 			records = append(records, dbRecs...)
 			continue
@@ -157,7 +166,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 			continue
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := readFileBounded(path, maxReadFileBytes)
 		if err != nil {
 			continue
 		}
@@ -170,10 +179,40 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		}
 	}
 
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSeen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSeen, dbPath)
+			}
+		}
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
 	return records, nil
 }
 
 func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
+	}
+
 	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return nil
@@ -192,16 +231,7 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 		return nil
 	}
 
-	var watermark int64
-	if state != nil {
-		watermark = state.GetOffset(dbPath)
-	}
-
-	op := ">"
-	if watermark > 0 {
-		op = ">="
-	}
-	query := fmt.Sprintf("SELECT id, session_id, time_created, time_updated, data FROM %s WHERE time_updated %s ? ORDER BY time_updated ASC", tableName, op)
+	query := fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s WHERE COALESCE(time_updated, 0) >= ? ORDER BY COALESCE(time_updated, 0) ASC", tableName)
 	rows, err := db.QueryContext(ctx, query, watermark)
 	if err != nil {
 		return nil
@@ -231,7 +261,7 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 		if err := rows.Scan(&msgID, &sessionID, &timeCreated, &timeUpdated, &dataStr); err != nil {
 			continue
 		}
-		if watermark > 0 && timeUpdated == watermark && prevSeen.ts == watermark {
+		if timeUpdated == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
 			if _, seen := prevSeen.ids[msgID]; seen {
 				continue
 			}
@@ -249,14 +279,20 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {
-		if maxUpdated > 0 && len(atMaxIDs) > 0 {
-			a.mu.Lock()
+		a.mu.Lock()
+		if len(atMaxIDs) > 0 {
 			if a.dbSeen == nil {
 				a.dbSeen = make(map[string]sqliteWatermarkSeen)
 			}
 			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxUpdated, ids: atMaxIDs}
-			a.mu.Unlock()
 		}
+		if hasSig {
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxUpdated}
+		}
+		a.mu.Unlock()
 		if state != nil && maxUpdated > watermark {
 			state.SetOffset(dbPath, maxUpdated)
 		}
@@ -334,7 +370,7 @@ func parseOpenCodeEntry(deviceID, path, fallbackMsgID, overrideSessionID string,
 	}
 
 	rec, ok := buildRecord(deviceID, protocol.ToolOpenCode, model, sessionID, msgID, projectPath, in, out, cacheRead, cacheWrite, ts)
-	if ok && e.Cost > 0 {
+	if ok && !math.IsNaN(e.Cost) && !math.IsInf(e.Cost, 0) && e.Cost > 0 {
 		c := e.Cost
 		rec.CostUSD = &c
 	}

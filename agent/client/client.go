@@ -19,6 +19,7 @@ import (
 const (
 	defaultBatchSize  = 500
 	defaultMaxRetries = 3
+	maxRetryAfter     = 5 * time.Minute
 )
 
 // HTTPStatusError represents a non-2xx HTTP response from the TokenPulse Hub.
@@ -218,9 +219,18 @@ func parseRetryAfter(raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	secs, err := strconv.Atoi(raw)
-	if err != nil || secs <= 0 {
+	secs, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+			return maxRetryAfter
+		}
 		return 0
+	}
+	if secs <= 0 {
+		return 0
+	}
+	if secs > int64(maxRetryAfter/time.Second) {
+		return maxRetryAfter
 	}
 	return time.Duration(secs) * time.Second
 }

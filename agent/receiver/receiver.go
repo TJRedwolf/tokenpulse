@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,6 +70,10 @@ func (r *Receiver) Handler() http.Handler {
 
 // Start runs the HTTP server until ctx is cancelled.
 func (r *Receiver) Start(ctx context.Context) error {
+	if !isLoopbackListenAddr(r.listenAddr) {
+		log.Printf("WARNING: passive receiver binding to non-loopback address %q; /hook and /v1/metrics are unauthenticated", r.listenAddr)
+	}
+
 	srv := &http.Server{
 		Addr:              r.listenAddr,
 		Handler:           r.Handler(),
@@ -341,15 +347,16 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	}
 
 	var records []protocol.UsageRecordDTO
-	for i, k := range order {
+	for _, k := range order {
 		agg := grouped[k]
 		ts := time.Now().UTC()
+		projectHash := protocol.HashOneWay(k.project)
 		var msgID string
 		if k.tsNano > 0 {
 			ts = time.Unix(0, k.tsNano).UTC()
-			msgID = fmt.Sprintf("otlp-%d-%d", k.tsNano, i)
+			msgID = fmt.Sprintf("otlp|%d|%s|%s", k.tsNano, k.model, projectHash)
 		} else {
-			msgID = fmt.Sprintf("otlp-0-%d-%d", i, r.seq.Add(1))
+			msgID = fmt.Sprintf("otlp|0|%s|%s|%d", k.model, projectHash, r.seq.Add(1))
 		}
 		rec := protocol.UsageRecordDTO{
 			DedupKey:         protocol.MakeDedupKey(r.deviceID, k.tool, k.sessionID, msgID),
@@ -359,7 +366,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			OutputTokens:     agg.out,
 			CacheReadTokens:  agg.cacheRead,
 			CacheWriteTokens: agg.cacheWrite,
-			ProjectHash:      protocol.HashOneWay(k.project),
+			ProjectHash:      projectHash,
 			SessionHash:      protocol.HashOneWay(k.sessionID),
 			RecordedAt:       ts,
 		}
@@ -506,6 +513,22 @@ func clampUTF8Bytes(s string, maxBytes int) string {
 		n += size
 	}
 	return s[:n]
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

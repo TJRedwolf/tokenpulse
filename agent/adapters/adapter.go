@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -57,8 +58,96 @@ func DefaultAdapters() []AgentAdapter {
 	}
 }
 
+const (
+	maxJSONLLineBytes = 16 * 1024 * 1024 // 16 MiB per JSONL line
+	maxReadFileBytes  = 64 * 1024 * 1024 // 64 MiB per full-file JSON read
+)
+
+var errFileTooLarge = errors.New("file exceeds maximum read size")
+
+type fileEmittedIndices struct {
+	lastLen int
+	emitted map[int]struct{}
+}
+
+type sqliteFileSig struct {
+	dbSize   int64
+	dbMtime  int64
+	walExist bool
+	walSize  int64
+	walMtime int64
+}
+
+func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return sqliteFileSig{}, false
+	}
+	sig := sqliteFileSig{
+		dbSize:  info.Size(),
+		dbMtime: info.ModTime().UnixNano(),
+	}
+	if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+		sig.walExist = true
+		sig.walSize = walInfo.Size()
+		sig.walMtime = walInfo.ModTime().UnixNano()
+	}
+	return sig, true
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		return nil, errFileTooLarge
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errFileTooLarge
+	}
+	return data, nil
+}
+
+// readLineBounded reads a single '\n'-delimited line up to maxBytes without
+// unbounded memory growth. If a line exceeds maxBytes, its remaining bytes up to
+// '\n' (or EOF) are drained and discarded, n reports the exact byte length read,
+// and oversized is true.
+func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, oversized bool, hasNewline bool, err error) {
+	var buf []byte
+	for {
+		frag, rerr := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			n += int64(len(frag))
+			if !oversized {
+				if len(buf)+len(frag) > maxBytes {
+					oversized = true
+					buf = nil
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+			if frag[len(frag)-1] == '\n' {
+				hasNewline = true
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, n, oversized, hasNewline, rerr
+	}
+}
+
 func sqliteReadOnlyDSN(dbPath string) string {
 	slashed := filepath.ToSlash(dbPath)
+	slashed = strings.ReplaceAll(slashed, "%", "%25")
 	slashed = strings.ReplaceAll(slashed, "?", "%3F")
 	slashed = strings.ReplaceAll(slashed, "#", "%23")
 	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
@@ -210,6 +299,13 @@ func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, h
 // handleLine when prefilter is non-nil and returns false for the trimmed line.
 // Offsets still advance past skipped complete lines.
 func scanJSONLIncrementalFiltered(ctx context.Context, path string, state OffsetStore, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
+	return scanJSONLIncrementalFilteredWithLimit(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+}
+
+func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, state OffsetStore, maxLineBytes int, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
+	if maxLineBytes <= 0 {
+		maxLineBytes = maxJSONLLineBytes
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -243,19 +339,23 @@ func scanJSONLIncrementalFiltered(ctx context.Context, path string, state Offset
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			hasNewline := bytes.HasSuffix(line, []byte("\n"))
-			trimmed := bytes.TrimSpace(line)
-			if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
-				// Incomplete line at EOF; do not advance offset past it.
-				break
-			}
-			lineStart := curOffset
-			curOffset += int64(len(line))
-			if len(trimmed) > 0 && (prefilter == nil || prefilter(trimmed)) {
-				if err := handleLine(trimmed, lineStart); err != nil {
-					return err
+		line, n, oversized, hasNewline, readErr := readLineBounded(reader, maxLineBytes)
+		if n > 0 {
+			if oversized {
+				// Skip oversized line while advancing offset so we don't stall.
+				curOffset += n
+			} else {
+				trimmed := bytes.TrimSpace(line)
+				if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
+					// Incomplete line at EOF; do not advance offset past it.
+					break
+				}
+				lineStart := curOffset
+				curOffset += n
+				if len(trimmed) > 0 && (prefilter == nil || prefilter(trimmed)) {
+					if err := handleLine(trimmed, lineStart); err != nil {
+						return err
+					}
 				}
 			}
 		}

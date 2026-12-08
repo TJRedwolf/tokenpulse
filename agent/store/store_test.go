@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,5 +209,62 @@ func TestStorePruneMissingOffsetsAndConcurrentSave(t *testing.T) {
 	<-done
 	if err := st.Save(); err != nil {
 		t.Fatalf("final Save: %v", err)
+	}
+}
+
+func TestStoreCorruptedStateRecovery(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	corruptContent := []byte("{not valid json")
+	if err := os.WriteFile(statePath, corruptContent, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	st, err := OpenWithMaxQueue(statePath, 10)
+	if err != nil {
+		t.Fatalf("expected corrupted state recovery without error, got: %v", err)
+	}
+	if st.DeviceID() == "" {
+		t.Fatal("expected freshly generated DeviceID after recovery")
+	}
+	if !st.Dirty() {
+		t.Fatal("expected recovered store to be dirty")
+	}
+	if st.QueueLen() != 0 {
+		t.Fatalf("expected empty queue, got %d", st.QueueLen())
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var backupPath string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "state.json.corrupt.") {
+			backupPath = filepath.Join(dir, e.Name())
+			break
+		}
+	}
+	if backupPath == "" {
+		t.Fatalf("expected backup file matching state.json.corrupt.<ts>, entries=%v", entries)
+	}
+	gotBackup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("ReadFile backup: %v", err)
+	}
+	if string(gotBackup) != string(corruptContent) {
+		t.Fatalf("backup content = %q, want %q", gotBackup, corruptContent)
+	}
+
+	// Saving fresh state should succeed and reload cleanly.
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save after recovery: %v", err)
+	}
+	reloaded, err := OpenWithMaxQueue(statePath, 10)
+	if err != nil {
+		t.Fatalf("reload after recovery: %v", err)
+	}
+	if reloaded.DeviceID() != st.DeviceID() {
+		t.Fatalf("reloaded DeviceID = %q, want %q", reloaded.DeviceID(), st.DeviceID())
 	}
 }

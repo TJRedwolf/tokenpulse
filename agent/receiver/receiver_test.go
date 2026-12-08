@@ -383,3 +383,92 @@ func TestStartShutdown(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestOTLPDedupKeyDistinctAcrossModelsAndProjects(t *testing.T) {
+	var got []protocol.UsageRecordDTO
+	recv := New("127.0.0.1:0", "dev-1", func(recs []protocol.UsageRecordDTO) {
+		got = append(got, recs...)
+	})
+
+	send := func(model, project string) {
+		payload := map[string]any{
+			"resourceMetrics": []any{
+				map[string]any{
+					"resource": map[string]any{
+						"attributes": []any{
+							map[string]any{"key": "service.name", "value": map[string]any{"stringValue": "codex"}},
+						},
+					},
+					"scopeMetrics": []any{
+						map[string]any{
+							"metrics": []any{
+								map[string]any{
+									"name": "gen_ai.client.token.usage",
+									"sum": map[string]any{
+										"aggregationTemporality": 1,
+										"dataPoints": []any{
+											map[string]any{
+												"timeUnixNano": "1733054400123456789",
+												"asInt":        "100",
+												"attributes": []any{
+													map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": model}},
+													map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
+													map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-shared"}},
+													map[string]any{"key": "project.path", "value": map[string]any{"stringValue": project}},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(raw))
+		w := httptest.NewRecorder()
+		recv.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+	}
+
+	// Separate requests with the exact same tsNano and session.id but different model/project.
+	send("o3", "/proj/a")
+	send("gpt-5", "/proj/a")
+	send("o3", "/proj/b")
+	send("o3", "/proj/a") // retry of the first
+
+	if len(got) != 4 {
+		t.Fatalf("expected 4 records, got %d", len(got))
+	}
+	if got[0].DedupKey == got[1].DedupKey {
+		t.Fatalf("different models collided on DedupKey: %s", got[0].DedupKey)
+	}
+	if got[0].DedupKey == got[2].DedupKey {
+		t.Fatalf("different projects collided on DedupKey: %s", got[0].DedupKey)
+	}
+	if got[1].DedupKey == got[2].DedupKey {
+		t.Fatalf("different model+project collided on DedupKey: %s", got[1].DedupKey)
+	}
+	if got[0].DedupKey != got[3].DedupKey {
+		t.Fatalf("retry of identical OTLP record changed DedupKey: %s vs %s", got[0].DedupKey, got[3].DedupKey)
+	}
+}
+
+func TestIsLoopbackListenAddr(t *testing.T) {
+	loopback := []string{"127.0.0.1:4318", "127.0.0.1:0", "[::1]:4318", "localhost:4318", "LOCALHOST:4318"}
+	for _, addr := range loopback {
+		if !isLoopbackListenAddr(addr) {
+			t.Errorf("expected %q to be loopback", addr)
+		}
+	}
+	nonLoopback := []string{"0.0.0.0:4318", ":4318", "[::]:4318", "192.168.1.10:4318", "example.com:4318", "invalid"}
+	for _, addr := range nonLoopback {
+		if isLoopbackListenAddr(addr) {
+			t.Errorf("expected %q to be non-loopback", addr)
+		}
+	}
+}

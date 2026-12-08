@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -71,7 +73,18 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	if err == nil {
 		if len(data) > 0 {
 			if err := json.Unmarshal(data, &s.state); err != nil {
-				return nil, err
+				backupPath := fmt.Sprintf("%s.corrupt.%d", path, s.nowFn().Unix())
+				if renameErr := os.Rename(path, backupPath); renameErr != nil {
+					log.Printf("warning: corrupted state file %s (%v); failed to rename to %s: %v; initializing fresh state", path, err, backupPath, renameErr)
+				} else {
+					log.Printf("warning: corrupted state file %s (%v); backed up to %s and initializing fresh state", path, err, backupPath)
+				}
+				s.state = persistedState{
+					Offsets:   make(map[string]FileOffset),
+					DailySent: make(map[string]int64),
+				}
+				s.version++
+				s.dirty = true
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

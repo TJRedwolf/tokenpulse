@@ -27,12 +27,16 @@ const (
 	githubReleases  = "/TJRedwolf/tokenpulse/releases/"
 )
 
-var allowedGitHubRedirectHosts = map[string]struct{}{
-	"github.com":                            {},
-	"objects.githubusercontent.com":         {},
-	"release-assets.githubusercontent.com":  {},
-	"github-releases.githubusercontent.com": {},
-}
+var (
+	execFunc func(argv0 string, argv []string, envv []string) error
+
+	allowedGitHubRedirectHosts = map[string]struct{}{
+		"github.com":                            {},
+		"objects.githubusercontent.com":         {},
+		"release-assets.githubusercontent.com":  {},
+		"github-releases.githubusercontent.com": {},
+	}
+)
 
 // ApplyResult describes how the caller should proceed after ApplyAndRestart.
 type ApplyResult struct {
@@ -383,7 +387,7 @@ func extractFromZip(archivePath, targetName, destDir string) (string, error) {
 	defer zr.Close()
 
 	for _, zf := range zr.File {
-		if zf.FileInfo().IsDir() {
+		if !zf.Mode().IsRegular() {
 			continue
 		}
 		if path.Base(filepath.ToSlash(zf.Name)) != targetName {
