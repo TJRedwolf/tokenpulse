@@ -118,22 +118,22 @@ type BreakdownItem struct {
 
 // DeviceSummary describes a reporting device and its aggregated usage.
 type DeviceSummary struct {
-	DeviceID     string    `json:"device_id"`
-	DeviceName   string    `json:"device_name"`
-	OS           string    `json:"os,omitempty"`
-	Arch         string    `json:"arch,omitempty"`
-	AgentVersion string    `json:"agent_version,omitempty"`
+	DeviceID     string     `json:"device_id"`
+	DeviceName   string     `json:"device_name"`
+	OS           string     `json:"os,omitempty"`
+	Arch         string     `json:"arch,omitempty"`
+	AgentVersion string     `json:"agent_version,omitempty"`
 	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
-	Online       bool      `json:"online"`
-	TotalTokens  int64     `json:"total_tokens"`
-	CostUSD      float64   `json:"cost_usd"`
-	TodayTokens  int64     `json:"today_tokens"`
-	TodayCostUSD float64   `json:"today_cost_usd"`
-	GroupName    string    `json:"group_name,omitempty"`
-	Tags         []string  `json:"tags,omitempty"`
-	Owner        string    `json:"owner,omitempty"`
-	OwnerName    string    `json:"owner_name,omitempty"`
-	ActiveTools  []string  `json:"active_tools,omitempty"`
+	Online       bool       `json:"online"`
+	TotalTokens  int64      `json:"total_tokens"`
+	CostUSD      float64    `json:"cost_usd"`
+	TodayTokens  int64      `json:"today_tokens"`
+	TodayCostUSD float64    `json:"today_cost_usd"`
+	GroupName    string     `json:"group_name,omitempty"`
+	Tags         []string   `json:"tags,omitempty"`
+	Owner        string     `json:"owner,omitempty"`
+	OwnerName    string     `json:"owner_name,omitempty"`
+	ActiveTools  []string   `json:"active_tools,omitempty"`
 }
 
 // HeatmapDay represents daily activity totals for a calendar heatmap.
@@ -163,17 +163,17 @@ type FilterOptions struct {
 
 // DeviceDTO represents a device returned by the Hub device management API.
 type DeviceDTO struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	Owner        string    `json:"owner"`
-	GroupName    string    `json:"group_name,omitempty"`
-	Tags         []string  `json:"tags,omitempty"`
-	OS           string    `json:"os,omitempty"`
-	Arch         string    `json:"arch,omitempty"`
-	AgentVersion string    `json:"agent_version,omitempty"`
-	ActiveTools  []string  `json:"active_tools,omitempty"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Owner        string     `json:"owner"`
+	GroupName    string     `json:"group_name,omitempty"`
+	Tags         []string   `json:"tags,omitempty"`
+	OS           string     `json:"os,omitempty"`
+	Arch         string     `json:"arch,omitempty"`
+	AgentVersion string     `json:"agent_version,omitempty"`
+	ActiveTools  []string   `json:"active_tools,omitempty"`
 	LastSeen     *time.Time `json:"last_seen,omitempty"`
-	Online       bool      `json:"online"`
+	Online       bool       `json:"online"`
 }
 
 // CreateDeviceRequest creates a new device and issues a one-time Bearer token.
