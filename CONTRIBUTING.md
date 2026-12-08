@@ -26,10 +26,10 @@
 
 ### 2. 提交信息与 PR 标题规范（Conventional Commits）
 
-Commit 与 PR 标题均需符合格式（当前默认使用**中文简述**）：
+Commit 与 PR 标题均需符合格式（中英文简述均可）：
 
 ```text
-<type>(<scope>): <中文简述>
+<type>(<scope>): <简述 / summary>
 ```
 
 - **常用 `type`**：
@@ -45,6 +45,7 @@ Commit 与 PR 标题均需符合格式（当前默认使用**中文简述**）�
 示例：
 - `feat(agent): 新增某工具本地日志只读适配器`
 - `fix(hub): 修复多维筛选时跨时区统计偏差`
+- `docs(readme): align English documentation with Chinese README`
 - `ci: 添加安全扫描与 PR 标题校验工作流`
 
 ---

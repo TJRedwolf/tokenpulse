@@ -147,3 +147,9 @@ git tag v0.1.0 && git push origin v0.1.0
 - 贡献流程与提交规范：[CONTRIBUTING.md](./CONTRIBUTING.md)
 - AI 编程代理与开发约束指南：[AGENTS.md](./AGENTS.md)
 - 安全漏洞报告规范：[SECURITY.md](./SECURITY.md)
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

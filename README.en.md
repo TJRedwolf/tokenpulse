@@ -147,3 +147,9 @@ git tag v0.1.0 && git push origin v0.1.0
 - Contribution guidelines & commit conventions: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - AI coding agent & architecture guide: [AGENTS.md](./AGENTS.md)
 - Security policy: [SECURITY.md](./SECURITY.md)
+
+---
+
+## License
+
+This project is open-sourced under the [MIT License](./LICENSE).

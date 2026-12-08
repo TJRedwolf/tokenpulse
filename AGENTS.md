@@ -21,7 +21,7 @@ AI 编码代理（Claude Code、Codex、Cursor、Copilot、Antigravity 等）在
 - 发现文档与代码不一致时，向用户报告，不要自行“修正”。
 - `AGENTS.md`、`CLAUDE.md`、`CONTRIBUTING.md`、`.github/` 只在用户明确要求时修改。
 - 必须如实汇报：没跑的检查、失败的测试、跳过的步骤都要直说。
-- 默认用中文与用户沟通。
+- 默认跟随用户语言沟通（支持中英文）。
 
 ## 3. 身份与署名（红线）
 
@@ -69,7 +69,7 @@ git add <路径> ...               # 禁止 git add -A / git add .
 git diff --cached                # 只能包含本次任务的改动
 
 # 5. 提交（格式见第 6 节）
-git commit -m "<type>(<scope>): <中文摘要>"
+git commit -m "<type>(<scope>): <摘要 / summary>"
 ```
 
 - 在功能分支上还要看 `git log --oneline HEAD..origin/main`（fork 场景为 `upstream/main`）；`main` 改到了同一批文件时提醒用户。
@@ -77,17 +77,18 @@ git commit -m "<type>(<scope>): <中文摘要>"
 
 ## 6. Commit 信息
 
-格式 `<type>(<scope>): <中文摘要>`，scope 可省略。PR 标题同样受 `.github/workflows/pr-lint.yml` 校验。
+格式 `<type>(<scope>): <摘要 / summary>`，scope 可省略。PR 标题同样受 `.github/workflows/pr-lint.yml` 校验。
 
 - **type**：`feat` `fix` `docs` `refactor` `perf` `test` `build` `ci` `style` `chore` `revert`。
 - **scope**：常用模块名，如 `hub`、`agent`、`web`、`shared`、`docker`、`ci`、`docs`。
-- **摘要**：中文，一行说清用户能感知的变化，不加句号；有关键技术细节变动时不可一笔带过。
+- **摘要**：中英文均可，一行说清用户能感知的变化，不加句号；有关键技术细节变动时不可一笔带过。
 - **保持简洁**：一行摘要能说清就不写正文；正文只写“为什么这么改”，几行以内，不罗列改了哪些文件。
 - 一个 commit 只做一件事：不用分号串多个前缀，不夹带无关的重构、格式化或依赖升级。
 
 ```text
 feat(agent): 新增工具本地日志只读适配器
 fix(hub): 修复统计聚合跨时区偏差
+docs(readme): align English documentation with Chinese README
 ```
 
 ## 7. 禁止入库
@@ -158,6 +159,6 @@ make build-agent
 
 ## 10. PR（仅在用户要求时提供模板）
 
-- 标题必须符合 commit 格式（`<type>(<scope>): <中文简述>`）以通过 `.github/workflows/pr-lint.yml`。
+- 标题必须符合 commit 格式（`<type>(<scope>): <简述 / summary>`，中英文均可）以通过 `.github/workflows/pr-lint.yml`。
 - 按 `.github/PULL_REQUEST_TEMPLATE.md` 填写正文，不写 AI 署名（见第 3 节）。
 - 禁止代用户创建 PR，最多为其提供标题与正文，待确认项由用户自行勾选并创建。
