@@ -83,3 +83,34 @@ func TestStoreOffsetsQueueAndCounters(t *testing.T) {
 		t.Fatalf("unexpected reloaded state: queue=%d sent=%d", reloaded.QueueLen(), reloaded.TodaySent())
 	}
 }
+
+func TestStoreDirtyTracking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !st.Dirty() {
+		t.Fatalf("expected newly generated device id to mark store dirty")
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if st.Dirty() {
+		t.Fatalf("expected store clean after Save")
+	}
+
+	st.SetOffset("/tmp/a.jsonl", 42)
+	if !st.Dirty() {
+		t.Fatalf("expected SetOffset to mark store dirty")
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Setting the same offset again should not mark store dirty.
+	st.SetOffset("/tmp/a.jsonl", 42)
+	if st.Dirty() {
+		t.Fatalf("expected identical SetOffset to keep store clean")
+	}
+}

@@ -145,9 +145,11 @@ func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry)
 			if !match(path, d) {
 				return nil
 			}
-			if f, err := os.Open(path); err == nil {
-				_ = f.Close()
-				readableAny = true
+			if !readableAny {
+				if f, err := os.Open(path); err == nil {
+					_ = f.Close()
+					readableAny = true
+				}
 			}
 			if _, ok := seen[path]; !ok {
 				seen[path] = struct{}{}

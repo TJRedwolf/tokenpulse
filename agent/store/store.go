@@ -39,6 +39,7 @@ type Store struct {
 	path         string
 	maxQueueSize int
 	state        persistedState
+	dirty        bool
 	nowFn        func() time.Time
 }
 
@@ -81,6 +82,7 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	}
 	if s.state.DeviceID == "" {
 		s.state.DeviceID = generateDeviceID()
+		s.dirty = true
 	}
 
 	return s, nil
@@ -107,12 +109,20 @@ func (s *Store) DeviceID() string {
 	return s.state.DeviceID
 }
 
+// Dirty reports whether the store has unsaved changes since the last Save.
+func (s *Store) Dirty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
+}
+
 // SetDeviceID overrides the stored device identifier.
 func (s *Store) SetDeviceID(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id != "" {
+	if id != "" && s.state.DeviceID != id {
 		s.state.DeviceID = id
+		s.dirty = true
 	}
 }
 
@@ -133,10 +143,14 @@ func (s *Store) SetOffset(path string, offset int64) {
 	if offset < 0 {
 		offset = 0
 	}
+	if prev, ok := s.state.Offsets[path]; ok && prev.Offset == offset {
+		return
+	}
 	s.state.Offsets[path] = FileOffset{
 		Offset:    offset,
 		UpdatedAt: s.nowFn().UTC(),
 	}
+	s.dirty = true
 }
 
 // Enqueue appends records to the offline pending queue, dropping the oldest entries
@@ -156,6 +170,7 @@ func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
 		copy(trimmed, s.state.Queue[excess:])
 		s.state.Queue = trimmed
 	}
+	s.dirty = true
 }
 
 // PeekBatch returns up to limit queued records without removing them.
@@ -184,13 +199,17 @@ func (s *Store) AckBatch(n int) {
 	defer s.mu.Unlock()
 
 	if n >= len(s.state.Queue) {
-		s.state.Queue = nil
+		if len(s.state.Queue) > 0 {
+			s.state.Queue = nil
+			s.dirty = true
+		}
 		return
 	}
 	remaining := len(s.state.Queue) - n
 	next := make([]protocol.UsageRecordDTO, remaining)
 	copy(next, s.state.Queue[n:])
 	s.state.Queue = next
+	s.dirty = true
 }
 
 // QueueLen returns the number of pending records in the offline queue.
@@ -218,6 +237,7 @@ func (s *Store) RecordSent(count int) {
 			delete(s.state.DailySent, day)
 		}
 	}
+	s.dirty = true
 }
 
 // TodaySent returns the number of records uploaded today (UTC).
@@ -266,5 +286,11 @@ func (s *Store) Save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, s.path)
+	if err := os.Rename(tmpName, s.path); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.dirty = false
+	s.mu.Unlock()
+	return nil
 }

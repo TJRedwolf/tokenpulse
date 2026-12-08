@@ -188,6 +188,10 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			continue
 		}
 
+		if info, statErr := os.Stat(path); statErr == nil && state != nil && state.GetOffset(path) == info.Size() {
+			continue
+		}
+
 		// If resuming from a non-zero offset, peek the first line for session_meta.
 		if state != nil && state.GetOffset(path) > 0 {
 			if sid, scwd, smodel := peekCodexSessionMeta(path); sid != "" || scwd != "" || smodel != "" {
@@ -226,7 +230,7 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLi
 	}
 	defer f.Close()
 
-	zr, err := zstd.NewReader(f)
+	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		return err
 	}

@@ -235,16 +235,24 @@ func runCmd(args []string) error {
 		if cfg.HubURL != "" {
 			flushQueue(ctx, cli, st)
 		}
-		if err := st.Save(); err != nil {
-			log.Printf("state save error: %v", err)
+		if st.Dirty() {
+			if err := st.Save(); err != nil {
+				log.Printf("state save error: %v", err)
+			}
 		}
 	}
+
+	var cachedActiveTools []string
+	var lastDetectAt time.Time
 
 	sendHeartbeat := func() {
 		if cfg.HubURL == "" {
 			return
 		}
-		_, activeTools := detectActiveTools(cfg, adapterList)
+		if lastDetectAt.IsZero() || time.Since(lastDetectAt) >= 5*time.Minute {
+			_, cachedActiveTools = detectActiveTools(cfg, adapterList)
+			lastDetectAt = time.Now()
+		}
 		hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if _, err := cli.Heartbeat(hbCtx, protocol.HeartbeatRequest{
@@ -253,7 +261,7 @@ func runCmd(args []string) error {
 			OS:           runtime.GOOS,
 			Arch:         runtime.GOARCH,
 			AgentVersion: version,
-			ActiveTools:  activeTools,
+			ActiveTools:  cachedActiveTools,
 			Timestamp:    time.Now().UTC(),
 		}); err != nil {
 			log.Printf("heartbeat failed: %v", err)
@@ -319,6 +327,13 @@ func runCmd(args []string) error {
 			runCycle()
 		case ev, ok := <-watchEvents:
 			if !ok {
+				if watcher != nil {
+					_ = watcher.Close()
+					watcher = nil
+				}
+				continue
+			}
+			if !ev.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename) {
 				continue
 			}
 			if ev.Has(fsnotify.Create) {
@@ -327,13 +342,20 @@ func runCmd(args []string) error {
 				}
 			}
 			if debounceTimer == nil {
-				debounceTimer = time.NewTimer(500 * time.Millisecond)
+				debounceTimer = time.NewTimer(2 * time.Second)
 				debounceCh = debounceTimer.C
 			} else {
-				debounceTimer.Reset(500 * time.Millisecond)
+				debounceTimer.Reset(2 * time.Second)
 			}
 		case err, ok := <-watchErrors:
-			if ok && err != nil {
+			if !ok {
+				if watcher != nil {
+					_ = watcher.Close()
+					watcher = nil
+				}
+				continue
+			}
+			if err != nil {
 				log.Printf("fsnotify error: %v", err)
 			}
 		case <-debounceCh:

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -103,7 +104,7 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 				return nil
 			})
 		case "state.db":
-			dbRecs := collectHermesStateDB(ctx, path, deviceID)
+			dbRecs := collectHermesStateDB(ctx, path, deviceID, state)
 			records = append(records, dbRecs...)
 		}
 	}
@@ -111,7 +112,18 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 	return records, nil
 }
 
-func collectHermesStateDB(ctx context.Context, dbPath, deviceID string) []protocol.UsageRecordDTO {
+func collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var sig int64
+	if info, statErr := os.Stat(dbPath); statErr == nil {
+		sig = info.ModTime().UnixNano() ^ info.Size()
+		if sig == 0 {
+			sig = info.Size() + 1
+		}
+		if state != nil && state.GetOffset(dbPath) == sig {
+			return nil
+		}
+	}
+
 	dsn := sqliteReadOnlyDSN(dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -186,6 +198,9 @@ func collectHermesStateDB(ctx context.Context, dbPath, deviceID string) []protoc
 		if rec, ok := buildRecord(deviceID, protocol.ToolHermes, model, id, id, "", inTok, outTok, crTok, cwTok, ts); ok {
 			out = append(out, rec)
 		}
+	}
+	if state != nil && sig != 0 {
+		state.SetOffset(dbPath, sig)
 	}
 	return out
 }

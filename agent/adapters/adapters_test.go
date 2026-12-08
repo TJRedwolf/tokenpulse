@@ -613,3 +613,47 @@ func TestAgentHostHomeResolution(t *testing.T) {
 		t.Fatalf("unexpected record: %+v", recs[0])
 	}
 }
+
+func TestHermesStateDBIncrementalSkip(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sessions (
+		id TEXT PRIMARY KEY,
+		model TEXT,
+		input_tokens INTEGER,
+		output_tokens INTEGER,
+		started_at INTEGER
+	)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions (id, model, input_tokens, output_tokens, started_at) VALUES ('s1', 'gpt-4o', 100, 50, 1700000000)`); err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	adapter := &HermesAdapter{}
+	state := newMemStore()
+
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, state)
+	if err != nil {
+		t.Fatalf("first Collect error: %v", err)
+	}
+	if len(recs1) != 1 {
+		t.Fatalf("expected 1 record on first collect, got %d", len(recs1))
+	}
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, state)
+	if err != nil {
+		t.Fatalf("second Collect error: %v", err)
+	}
+	if len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged second collect, got %d", len(recs2))
+	}
+}

@@ -117,6 +117,24 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		taskID := filepath.Base(taskDir)
 		tool := clineToolFromPath(taskDir)
 
+		if state != nil {
+			uiUnchanged := tf.uiMessages == ""
+			if !uiUnchanged {
+				if info, err := os.Stat(tf.uiMessages); err == nil && state.GetOffset(tf.uiMessages) == info.Size() {
+					uiUnchanged = true
+				}
+			}
+			metaUnchanged := tf.taskMetadata == ""
+			if !metaUnchanged {
+				if info, err := os.Stat(tf.taskMetadata); err == nil && state.GetOffset(tf.taskMetadata) == info.Size() {
+					metaUnchanged = true
+				}
+			}
+			if uiUnchanged && metaUnchanged {
+				continue
+			}
+		}
+
 		var meta *clineTaskMetadata
 		var metaModel string
 		if tf.taskMetadata != "" {
