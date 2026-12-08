@@ -4,7 +4,6 @@ project_name: tokenpulse
 
 before:
   hooks:
-    - go mod tidy
     - sh -c 'cd web && ([ -d node_modules ] || npm ci) && npm run build'
     - sh -c 'rm -rf hub/dist && cp -r web/dist hub/dist'
 
@@ -43,20 +42,20 @@ builds:
 
 archives:
   - id: agent
-    builds:
+    ids:
       - tokenpulse-agent
     name_template: "tokenpulse-agent_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
   - id: hub
-    builds:
+    ids:
       - tokenpulse-hub
     name_template: "tokenpulse-hub_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: "checksums.txt"
@@ -94,7 +93,7 @@ release:
   footer: |
     ---
     ### Docker 镜像
-    - Hub: `ghcr.io/tjredwolf/tokenpulse-hub:v{{ .Version }}`
-    - Agent: `ghcr.io/tjredwolf/tokenpulse-agent:v{{ .Version }}`
+    - Hub: `ghcr.io/tjredwolf/tokenpulse-hub:{{ .Version }}`
+    - Agent: `ghcr.io/tjredwolf/tokenpulse-agent:{{ .Version }}`
 
     > 完整更新记录：{{ .PreviousTag }}...{{ .Tag }}

@@ -5,7 +5,7 @@ NPM ?= npm
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 test:
-	$(GO) test ./...
+	$(GO) test -race -count=1 ./shared/... ./hub/... ./agent/...
 
 test-shared:
 	$(GO) test -v ./shared/...
@@ -13,13 +13,12 @@ test-shared:
 build-web:
 	cd web && ([ -d node_modules ] || $(NPM) ci) && $(NPM) run build
 
-build-hub:
-	@if [ ! -d web/dist ]; then $(MAKE) build-web; fi
+build-hub: build-web
 	rm -rf hub/dist && cp -r web/dist hub/dist
-	$(GO) build -ldflags="-s -w -X main.version=$(VERSION)" -tags embed_web -o bin/tokenpulse-hub ./hub
+	$(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -tags embed_web -o bin/tokenpulse-hub ./hub
 
 build-agent:
-	$(GO) build -ldflags="-s -w -X main.version=$(VERSION)" -o bin/tokenpulse-agent ./agent
+	$(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/tokenpulse-agent ./agent
 
 clean:
-	rm -rf bin/ dist/ hub/dist/ coverage.out
+	rm -rf bin/ dist/ hub/dist/ web/dist/ coverage.out

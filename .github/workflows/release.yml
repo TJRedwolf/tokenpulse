@@ -5,14 +5,15 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 jobs:
   docker:
     name: Build & Push Docker Images
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -23,9 +24,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -45,7 +43,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -63,6 +61,8 @@ jobs:
   goreleaser:
     name: Release Multi-Platform Binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -79,11 +79,9 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build web frontend
+      - name: Install web dependencies
         working-directory: web
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

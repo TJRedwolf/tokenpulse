@@ -9,7 +9,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Cross-compile static Go binaries on native build platform (zero QEMU)
-FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 WORKDIR /src
 ARG VERSION=dev
 
