@@ -8,8 +8,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -498,5 +500,55 @@ func TestApplyAndRestartUnixRestoresBackupOnExecFailure(t *testing.T) {
 	}
 	if string(got) != "old-binary" {
 		t.Fatalf("expected original binary to be restored, got %q", got)
+	}
+}
+
+func TestDockerCanSelfUpdateAndTriggerWebhookUpdate(t *testing.T) {
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", "")
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN", "")
+	if CanSelfUpdate(protocol.DeployModeDocker) {
+		t.Fatal("expected CanSelfUpdate(docker)=false when webhook URL is unset")
+	}
+	if err := TriggerWebhookUpdate(context.Background(), "0.2.0", "0.3.0"); err == nil {
+		t.Fatal("expected error when webhook URL is unset")
+	}
+
+	var gotAuth string
+	var gotBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", r.Method)
+		}
+		gotAuth = r.Header.Get("Authorization")
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", srv.URL+"/v1/update")
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN", "secret-hook-token")
+
+	if !CanSelfUpdate(protocol.DeployModeDocker) {
+		t.Fatal("expected CanSelfUpdate(docker)=true when webhook URL is set")
+	}
+	if err := TriggerWebhookUpdate(context.Background(), "0.2.0", "0.3.0"); err != nil {
+		t.Fatalf("TriggerWebhookUpdate failed: %v", err)
+	}
+	if gotAuth != "Bearer secret-hook-token" {
+		t.Fatalf("got auth %q, want %q", gotAuth, "Bearer secret-hook-token")
+	}
+	if gotBody["component"] != "agent" || gotBody["current_version"] != "0.2.0" || gotBody["target_version"] != "0.3.0" {
+		t.Fatalf("unexpected webhook payload: %+v", gotBody)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("upstream down"))
+	}))
+	defer failSrv.Close()
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", failSrv.URL)
+	if err := TriggerWebhookUpdate(context.Background(), "0.2.0", "0.3.0"); err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected HTTP 502 error, got %v", err)
 	}
 }

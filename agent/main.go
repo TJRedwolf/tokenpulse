@@ -425,6 +425,16 @@ func runCmd(args []string) error {
 			reportUpdateStatus(tools, protocol.UpdateStatusFailed, err.Error(), cmd.TargetVersion)
 		}
 
+		if deployMode == protocol.DeployModeDocker {
+			reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
+			if err := updater.TriggerWebhookUpdate(ctx, version, cmd.TargetVersion); err != nil {
+				fail(err)
+				return
+			}
+			log.Printf("triggered docker updater webhook for version %s; waiting for container recreation", cmd.TargetVersion)
+			return
+		}
+
 		reportUpdateStatus(tools, protocol.UpdateStatusDownloading, "", cmd.TargetVersion)
 
 		u := updater.New(cli.BaseURL())
@@ -465,7 +475,8 @@ func runCmd(args []string) error {
 		}
 		if resp != nil && resp.UpdateCommand != nil {
 			cmd := *resp.UpdateCommand
-			if deployMode == protocol.DeployModeBinary &&
+			if canSelfUpdate &&
+				(deployMode == protocol.DeployModeBinary || deployMode == protocol.DeployModeDocker) &&
 				protocol.NormalizeVersion(cmd.TargetVersion) != protocol.NormalizeVersion(version) &&
 				updating.CompareAndSwap(false, true) {
 				toolsSnapshot := append([]string(nil), cachedActiveTools...)

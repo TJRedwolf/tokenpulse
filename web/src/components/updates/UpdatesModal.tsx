@@ -553,7 +553,7 @@ export function UpdatesModal({
 
   const updatableOnlineBinaryDevices = devices.filter(
     (d) =>
-      d.deploy_mode === 'binary' &&
+      (d.deploy_mode === 'binary' || d.deploy_mode === 'docker') &&
       Boolean(d.can_self_update) &&
       d.online &&
       isOutdatedVersion(d.agent_version, latestVersion)
@@ -636,6 +636,9 @@ export function UpdatesModal({
                     <Server className="h-4 w-4 text-muted-foreground" />
                     <h3 className="text-sm font-semibold">{t('updates.hubSection')}</h3>
                     {hub && <DeployModeBadge mode={hub.deploy_mode} />}
+                    {hub?.deploy_mode === 'docker' && hub?.webhook_enabled && (
+                      <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
+                    )}
                     {hub?.update_status && (
                       <UpdateStatusBadge status={hub.update_status} error={hub.update_error} />
                     )}
@@ -794,10 +797,11 @@ export function UpdatesModal({
                       const outdated = isOutdatedVersion(d.agent_version, latestVersion);
                       const isBinary = d.deploy_mode === 'binary';
                       const isDocker = d.deploy_mode === 'docker';
+                      const canSelf = Boolean(d.can_self_update);
                       const canPush =
                         canManage &&
-                        isBinary &&
-                        Boolean(d.can_self_update) &&
+                        (isBinary || isDocker) &&
+                        canSelf &&
                         d.online &&
                         outdated;
                       const isPushing = Boolean(updatingDeviceIds[d.device_id]);
@@ -824,6 +828,9 @@ export function UpdatesModal({
                                 {formatVersionLabel(d.agent_version)}
                               </span>
                               <DeployModeBadge mode={d.deploy_mode} />
+                              {isDocker && canSelf && (
+                                <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
+                              )}
                               <UpdateStatusBadge
                                 status={d.update_status}
                                 error={d.update_error}
@@ -831,13 +838,13 @@ export function UpdatesModal({
                             </div>
 
                             <div className="flex items-center gap-2">
-                              {isDocker ? (
+                              {isDocker && !canSelf ? (
                                 <Button size="sm" variant="outline" disabled>
                                   {t('updates.selfUpdateDisabled')}
                                 </Button>
                               ) : (
                                 canManage &&
-                                isBinary &&
+                                (isBinary || isDocker) &&
                                 outdated && (
                                   <Button
                                     size="sm"
@@ -859,7 +866,7 @@ export function UpdatesModal({
                             </p>
                           )}
 
-                          {isDocker && outdated && (
+                          {isDocker && !canSelf && outdated && (
                             <div className="mt-2.5 space-y-2">
                               <p className="text-[11px] text-muted-foreground">
                                 {t('updates.dockerNoSelfUpdate')}

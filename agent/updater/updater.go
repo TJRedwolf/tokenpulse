@@ -3,10 +3,12 @@ package updater
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -437,4 +439,50 @@ func writeTempBinary(destDir string, r io.Reader) (string, error) {
 
 	cleanup = false
 	return tmpPath, nil
+}
+
+// TriggerWebhookUpdate sends an HTTP POST notification to the configured Docker updater webhook.
+func TriggerWebhookUpdate(ctx context.Context, currentVersion, targetVersion string) error {
+	return triggerWebhookUpdateWithClient(ctx, &http.Client{Timeout: 30 * time.Second}, currentVersion, targetVersion)
+}
+
+func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client, currentVersion, targetVersion string) error {
+	webhookURL, webhookToken := UpdaterWebhookConfig()
+	if webhookURL == "" {
+		return errors.New("updater webhook URL is not configured")
+	}
+
+	payload, err := json.Marshal(map[string]string{
+		"component":       "agent",
+		"current_version": currentVersion,
+		"target_version":  targetVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal webhook payload: %w", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build webhook request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "tokenpulse-agent/"+currentVersion)
+	if webhookToken != "" {
+		req.Header.Set("Authorization", "Bearer "+webhookToken)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("webhook request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
 }

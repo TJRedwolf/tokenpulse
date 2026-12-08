@@ -86,14 +86,24 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			ServerTime: now,
 		}
 		curStatus := device.GetString("update_status")
+		dm := device.GetString("deploy_mode")
 		if desired != "" &&
-			device.GetString("deploy_mode") == protocol.DeployModeBinary &&
 			curStatus != protocol.UpdateStatusDownloading &&
-			curStatus != protocol.UpdateStatusApplying &&
-			updatesSvc != nil {
-			hubBaseURL := resolveHubBaseURL(e)
-			if cmd, err := updatesSvc.ResolveAgentDownload(hubBaseURL, desired, device.GetString("os"), device.GetString("arch")); err == nil {
-				resp.UpdateCommand = cmd
+			curStatus != protocol.UpdateStatusApplying {
+			switch dm {
+			case protocol.DeployModeBinary:
+				if updatesSvc != nil {
+					hubBaseURL := resolveHubBaseURL(e)
+					if cmd, err := updatesSvc.ResolveAgentDownload(hubBaseURL, desired, device.GetString("os"), device.GetString("arch")); err == nil {
+						resp.UpdateCommand = cmd
+					}
+				}
+			case protocol.DeployModeDocker:
+				if device.GetBool("can_self_update") {
+					resp.UpdateCommand = &protocol.AgentUpdateCommand{
+						TargetVersion: desired,
+					}
+				}
 			}
 		}
 

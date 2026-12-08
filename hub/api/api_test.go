@@ -944,6 +944,44 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 			}
 		}
 	}
+
+	// 10. Docker device with can_self_update=true (webhook configured) can trigger updates & receives UpdateCommand.
+	canSelfTrue = true
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", docDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      docDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeDocker,
+		CanSelfUpdate: &canSelfTrue,
+		Timestamp:     time.Now().UTC(),
+	})
+
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+docDev.DeviceID+"/update", aliceTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for docker device with webhook, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	dockerHbResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", docDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      docDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeDocker,
+		CanSelfUpdate: &canSelfTrue,
+		Timestamp:     time.Now().UTC(),
+	})
+	var dockerHb protocol.HeartbeatResponse
+	_ = json.Unmarshal(dockerHbResp.Body.Bytes(), &dockerHb)
+	if dockerHb.UpdateCommand == nil || dockerHb.UpdateCommand.TargetVersion != "0.3.0" {
+		t.Fatalf("expected UpdateCommand for docker webhook device, got %+v", dockerHb.UpdateCommand)
+	}
+
+	bulkDockerResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, nil)
+	var bulkDockerResult protocol.TriggerUpdateResponse
+	_ = json.Unmarshal(bulkDockerResp.Body.Bytes(), &bulkDockerResult)
+	if bulkDockerResult.Triggered != 1 || bulkDockerResult.Skipped != 1 {
+		t.Fatalf("expected docker webhook device included in bulk update (triggered=1, skipped=1), got %+v", bulkDockerResult)
+	}
 }
 
 func TestShareTeamViewSymmetry(t *testing.T) {

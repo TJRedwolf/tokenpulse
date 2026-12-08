@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,16 +56,44 @@ func ResolvedExecutable() (string, error) {
 	return resolved, nil
 }
 
-// CanSelfUpdate reports whether the agent can replace its own binary in place.
-func CanSelfUpdate(deployMode string) bool {
-	if deployMode != protocol.DeployModeBinary {
+// UpdaterWebhookConfig returns the configured updater webhook URL and optional bearer token
+// from TOKENPULSE_UPDATER_WEBHOOK_URL and TOKENPULSE_UPDATER_WEBHOOK_TOKEN.
+func UpdaterWebhookConfig() (webhookURL, token string) {
+	rawURL := strings.TrimSpace(os.Getenv("TOKENPULSE_UPDATER_WEBHOOK_URL"))
+	if !isHTTPURL(rawURL) {
+		return "", ""
+	}
+	return rawURL, strings.TrimSpace(os.Getenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN"))
+}
+
+func isHTTPURL(raw string) bool {
+	if raw == "" {
 		return false
 	}
-	exe, err := ResolvedExecutable()
+	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	return isDirWritable(filepath.Dir(exe))
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
+// CanSelfUpdate reports whether the agent can update itself via in-place binary replacement
+// or a configured Docker updater webhook.
+func CanSelfUpdate(deployMode string) bool {
+	switch deployMode {
+	case protocol.DeployModeBinary:
+		exe, err := ResolvedExecutable()
+		if err != nil {
+			return false
+		}
+		return isDirWritable(filepath.Dir(exe))
+	case protocol.DeployModeDocker:
+		webhookURL, _ := UpdaterWebhookConfig()
+		return webhookURL != ""
+	default:
+		return false
+	}
 }
 
 func canSelfUpdateForPath(deployMode, exePath string) bool {

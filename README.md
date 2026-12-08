@@ -98,12 +98,16 @@ tokenpulse/
 ### 1. 启动 Hub 服务端（Docker Compose）
 
 ```bash
+# 默认：同时启动 Hub 与 Watchtower 伴生容器（支持在 Web 面板一键更新 Hub）
+docker compose pull && docker compose up -d
+
+# 可选不装 Watchtower（追求最小权限，后续手动执行 docker compose 更新）：
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
+默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`docker-compose.yml` 默认附带 `watchtower` 伴生服务（仅在 Docker 内网通信、不暴露宿主机端口，用于响应面板的一键更新 Webhook；需挂载宿主机 `/var/run/docker.sock`），建议在 `.env` 中设置随机 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
 
 ### 2. 部署探针（Agent）
 

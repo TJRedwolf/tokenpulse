@@ -98,12 +98,16 @@ tokenpulse/
 ### 1. Start the Hub Server (Docker Compose)
 
 ```bash
+# Default: start Hub + Watchtower sidecar (enables one-click Hub updates from the Web panel)
+docker compose pull && docker compose up -d
+
+# Optional without Watchtower (least privilege; update Hub manually via docker compose):
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
 
 Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
-The Hub listens on `http://localhost:8090` by default with data persisted in the `pb_data` volume. Log in to the dashboard and use **Add Device** to generate a pre-configured **Docker Compose** snippet or **one-line install command**.
+The Hub listens on `http://localhost:8090` by default with data persisted in the `pb_data` volume. `docker-compose.yml` includes an optional `watchtower` sidecar (internal Docker network only, no host ports exposed, mounts `/var/run/docker.sock`) to handle one-click Hub updates via `TOKENPULSE_UPDATER_WEBHOOK_URL` / `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` — set a strong `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` for production. Log in to the dashboard and use **Add Device** to generate a pre-configured **Docker Compose** snippet or **one-line install command**.
 
 ### 2. Deploy the Agent
 

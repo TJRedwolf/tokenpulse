@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -86,7 +87,7 @@ func handleTriggerHubUpdate(updatesSvc *updates.Service) func(*core.RequestEvent
 			case errors.Is(err, updates.ErrSelfUpdateDisabled), errors.Is(err, updates.ErrInvalidTargetVer):
 				return e.BadRequestError(err.Error(), err)
 			default:
-				return e.InternalServerError("Failed to trigger Hub update.", err)
+				return e.InternalServerError(fmt.Sprintf("Failed to trigger Hub update: %v", err), err)
 			}
 		}
 		return e.JSON(http.StatusOK, resp)
@@ -126,11 +127,12 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			for _, d := range devices {
 				online := isDeviceOnline(d, now)
-				isBinary := d.GetString("deploy_mode") == protocol.DeployModeBinary
+				dm := d.GetString("deploy_mode")
+				isSupported := dm == protocol.DeployModeBinary || dm == protocol.DeployModeDocker
 				canSelf := d.GetBool("can_self_update")
 				isNewer := protocol.IsNewerVersion(normTarget, d.GetString("agent_version"))
 
-				if online && isBinary && canSelf && isNewer {
+				if online && isSupported && canSelf && isNewer {
 					d.Set("desired_version", normTarget)
 					d.Set("update_status", protocol.UpdateStatusPending)
 					d.Set("update_error", "")
@@ -168,10 +170,10 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			return e.ForbiddenError("You do not have permission to update this device.", nil)
 		}
 
-		if device.GetString("deploy_mode") == protocol.DeployModeDocker {
-			return e.BadRequestError("Docker-deployed agent cannot self-update.", nil)
-		}
 		if !device.GetBool("can_self_update") {
+			if device.GetString("deploy_mode") == protocol.DeployModeDocker {
+				return e.BadRequestError("Docker-deployed agent requires TOKENPULSE_UPDATER_WEBHOOK_URL to enable panel updates.", nil)
+			}
 			return e.BadRequestError("Device does not support self-update.", nil)
 		}
 

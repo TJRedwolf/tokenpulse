@@ -21,6 +21,15 @@ interface AddDeviceModalProps {
   onCreated: () => void;
 }
 
+function generateWebhookToken(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
+}
+
 function escapeYamlDoubleQuoted(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
@@ -93,6 +102,8 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const [error, setError] = React.useState<string | null>(null);
   const [created, setCreated] = React.useState<CreateDeviceResponse | null>(null);
   const [tab, setTab] = React.useState('docker');
+  const [includeWatchtower, setIncludeWatchtower] = React.useState(true);
+  const [webhookToken, setWebhookToken] = React.useState(generateWebhookToken);
 
   const hubUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8090';
 
@@ -103,6 +114,8 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
     setError(null);
     setCreated(null);
     setTab('docker');
+    setIncludeWatchtower(true);
+    setWebhookToken(generateWebhookToken());
     onOpenChange(false);
   }
 
@@ -135,7 +148,41 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const yamlDeviceToken = escapeYamlDoubleQuoted(deviceToken);
   const yamlDeviceName = escapeYamlDoubleQuoted(deviceName);
 
-  const dockerComposeSnippet = `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
+  const dockerComposeSnippet = includeWatchtower
+    ? `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
+services:
+  tokenpulse-agent:
+    image: ghcr.io/tjredwolf/tokenpulse-agent:latest
+    container_name: tokenpulse-agent
+    restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    environment:
+      TOKENPULSE_URL: "${yamlHubUrl}"
+      TOKENPULSE_TOKEN: "${yamlDeviceToken}"
+      TOKENPULSE_NAME: "${yamlDeviceName}"
+      AGENT_HOST_HOME: "/host-home"
+      TOKENPULSE_UPDATER_WEBHOOK_URL: "http://watchtower:8080/v1/update"
+      TOKENPULSE_UPDATER_WEBHOOK_TOKEN: "${webhookToken}"
+    volumes:
+      - ~:/host-home:ro
+      - agent_state:/var/lib/tokenpulse
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: tokenpulse-agent-watchtower
+    restart: unless-stopped
+    command: --http-api-update --label-enable --cleanup --no-startup-message
+    environment:
+      WATCHTOWER_HTTP_API_TOKEN: "${webhookToken}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  agent_state:
+EOF
+docker compose pull && docker compose up -d`
+    : `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
 services:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
@@ -244,10 +291,29 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
                 </TabsTrigger>
               </TabsList>
 
-              <TabsContent value="docker" className="space-y-2">
+              <TabsContent value="docker" className="space-y-2.5">
                 <p className="text-xs text-muted-foreground">
                   {t('addDevice.dockerHint')}
                 </p>
+                <label className="flex items-start gap-2 rounded-md border border-border bg-muted/30 p-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeWatchtower}
+                    onChange={(e) => setIncludeWatchtower(e.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                  />
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium text-foreground">
+                      {t('addDevice.includeWatchtower')}
+                    </div>
+                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                      {t('addDevice.includeWatchtowerPros')}
+                    </div>
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {t('addDevice.includeWatchtowerCons')}
+                    </div>
+                  </div>
+                </label>
                 <CopyBlock code={dockerComposeSnippet} />
               </TabsContent>
 
