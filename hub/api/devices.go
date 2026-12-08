@@ -129,7 +129,16 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 		return e.ForbiddenError("You do not have permission to delete this device.", nil)
 	}
 
-	if err := e.App.Delete(device); err != nil {
+	err = e.App.RunInTransaction(func(txApp core.App) error {
+		if _, err := txApp.DB().
+			NewQuery("DELETE FROM usage_records WHERE device = {:device}").
+			Bind(dbx.Params{"device": device.Id}).
+			Execute(); err != nil {
+			return err
+		}
+		return txApp.Delete(device)
+	})
+	if err != nil {
 		return e.InternalServerError("Failed to delete device.", err)
 	}
 

@@ -599,3 +599,73 @@ func TestPublicReadOnlyMode(t *testing.T) {
 		t.Fatalf("expected 401 for guest pricing update, got %d", r.Code)
 	}
 }
+
+func TestDeleteDeviceWithUsageRecords(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-del@example.com", "member", "alpha", false)
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
+		Name: "Temp Workstation",
+	})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode device: %v", err)
+	}
+
+	now := time.Now().UTC()
+	ingestResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records: []protocol.UsageRecordDTO{
+			{
+				DedupKey:     "del_rec_1",
+				Tool:         protocol.ToolCodex,
+				Model:        "gpt-5",
+				InputTokens:  500,
+				OutputTokens: 100,
+				RecordedAt:   now.Add(-5 * time.Minute),
+			},
+			{
+				DedupKey:     "del_rec_2",
+				Tool:         protocol.ToolClaudeCode,
+				Model:        "claude-sonnet-4-20250514",
+				InputTokens:  800,
+				OutputTokens: 200,
+				RecordedAt:   now.Add(-2 * time.Minute),
+			},
+		},
+	})
+	if ingestResp.Code != http.StatusOK {
+		t.Fatalf("ingest status=%d body=%s", ingestResp.Code, ingestResp.Body.String())
+	}
+
+	anBefore := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", aliceTok, nil)
+	var before protocol.AnalyticsResponse
+	_ = json.Unmarshal(anBefore.Body.Bytes(), &before)
+	if before.KPI.RecordCount != 2 {
+		t.Fatalf("expected 2 records before delete, got %d", before.KPI.RecordCount)
+	}
+
+	delResp := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/devices/"+dev.DeviceID, aliceTok, nil)
+	if delResp.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting device with usage records, got %d body=%s", delResp.Code, delResp.Body.String())
+	}
+
+	anAfter := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", aliceTok, nil)
+	var after protocol.AnalyticsResponse
+	_ = json.Unmarshal(anAfter.Body.Bytes(), &after)
+	if after.KPI.RecordCount != 0 || len(after.ByDevice) != 0 {
+		t.Fatalf("expected 0 records and 0 devices after cascade delete, got records=%d devices=%d", after.KPI.RecordCount, len(after.ByDevice))
+	}
+
+	// Old device token must be immediately revoked.
+	hbAfter := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:  dev.DeviceID,
+		Timestamp: time.Now().UTC(),
+	})
+	if hbAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked device token, got %d", hbAfter.Code)
+	}
+}

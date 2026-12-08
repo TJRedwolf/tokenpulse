@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, DollarSign, Languages, LogIn, LogOut, Menu, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Activity, Check, Container, Copy, DollarSign, Languages, LogIn, LogOut, Menu, Moon, RefreshCw, Sun, Terminal } from 'lucide-react';
 import { LoginModal } from '@/components/auth/LoginModal';
 import { LoginView } from '@/components/auth/LoginView';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { ErrorBoundary } from '@/components/ui/error-boundary';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { I18nProvider, useI18n } from '@/contexts/I18nContext';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
@@ -81,6 +82,10 @@ function Dashboard() {
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
+  const [deletedDeviceName, setDeletedDeviceName] = React.useState<string | null>(null);
+  const [uninstallTab, setUninstallTab] = React.useState('docker');
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const [menuOpen, setMenuOpen] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -103,7 +108,12 @@ function Dashboard() {
   }, [menuOpen]);
 
   const anyModalOpen =
-    addOpen || pricingOpen || loginModalOpen || Boolean(editingDevice) || Boolean(deletingDevice);
+    addOpen ||
+    pricingOpen ||
+    loginModalOpen ||
+    Boolean(editingDevice) ||
+    Boolean(deletingDevice) ||
+    Boolean(deletedDeviceName);
 
   const abortRef = React.useRef<AbortController | null>(null);
 
@@ -180,14 +190,29 @@ function Dashboard() {
   async function confirmDelete() {
     if (!deletingDevice) return;
     setDeleting(true);
+    setDeleteError(null);
+    const removedName = deletingDevice.device_name || deletingDevice.device_id;
     try {
       await deleteDevice(deletingDevice.device_id);
       setDeletingDevice(null);
+      setUninstallTab('docker');
+      setCopiedKey(null);
+      setDeletedDeviceName(removedName);
       loadAnalytics();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('app.deleteFailed'));
+      setDeleteError(err instanceof Error ? err.message : t('app.deleteFailed'));
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function copyUninstallCmd(key: string, cmd: string) {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors in restricted contexts
     }
   }
 
@@ -465,7 +490,10 @@ function Dashboard() {
                   if (isAuthenticated) setEditingDevice(d);
                 }}
                 onDeleteDevice={(d) => {
-                  if (isAuthenticated) setDeletingDevice(d);
+                  if (isAuthenticated) {
+                    setDeleteError(null);
+                    setDeletingDevice(d);
+                  }
                 }}
               />
             </>
@@ -507,10 +535,18 @@ function Dashboard() {
       <Dialog
         open={Boolean(deletingDevice)}
         onOpenChange={(open) => {
-          if (!open) setDeletingDevice(null);
+          if (!open) {
+            setDeletingDevice(null);
+            setDeleteError(null);
+          }
         }}
       >
-        <DialogContent onClose={() => setDeletingDevice(null)}>
+        <DialogContent
+          onClose={() => {
+            setDeletingDevice(null);
+            setDeleteError(null);
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{t('app.deleteDeviceTitle')}</DialogTitle>
             <DialogDescription>
@@ -521,13 +557,128 @@ function Dashboard() {
               {t('app.deleteDeviceConfirmSuffix')}
             </DialogDescription>
           </DialogHeader>
+          {deleteError && (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {deleteError}
+            </div>
+          )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeletingDevice(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setDeletingDevice(null);
+                setDeleteError(null);
+              }}
+            >
               {t('common.cancel')}
             </Button>
             <Button variant="destructive" onClick={confirmDelete} disabled={deleting}>
               {deleting ? t('common.deleting') : t('common.delete')}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deletedDeviceName)}
+        onOpenChange={(open) => {
+          if (!open) setDeletedDeviceName(null);
+        }}
+      >
+        <DialogContent className="max-w-2xl" onClose={() => setDeletedDeviceName(null)}>
+          <DialogHeader>
+            <DialogTitle>{t('app.deleteDeviceDoneTitle')}</DialogTitle>
+            <DialogDescription>
+              {t('app.deleteDeviceDoneDesc', { name: deletedDeviceName ?? '' })}
+            </DialogDescription>
+          </DialogHeader>
+          <Tabs value={uninstallTab} onValueChange={setUninstallTab}>
+            <TabsList>
+              <TabsTrigger value="docker" className="gap-1.5">
+                <Container className="h-3.5 w-3.5" />
+                {t('app.uninstallDocker')}
+              </TabsTrigger>
+              <TabsTrigger value="binary" className="gap-1.5">
+                <Terminal className="h-3.5 w-3.5" />
+                {t('app.uninstallBinary')}
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="docker">
+              {(() => {
+                const cmd = 'cd ~/tokenpulse-agent && docker compose down -v && cd ~ && rm -rf ~/tokenpulse-agent';
+                return (
+                  <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => copyUninstallCmd('docker', cmd)}
+                      className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+                    >
+                      {copiedKey === 'docker' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-500" />
+                          {t('common.copied')}
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          {t('common.copy')}
+                        </>
+                      )}
+                    </Button>
+                    <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
+                      {cmd}
+                    </pre>
+                  </div>
+                );
+              })()}
+            </TabsContent>
+
+            <TabsContent value="binary" className="space-y-3">
+              {[
+                {
+                  key: 'unix',
+                  label: t('addDevice.linuxMac'),
+                  cmd: 'systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; launchctl unload ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
+                },
+                {
+                  key: 'win',
+                  label: t('addDevice.windows'),
+                  cmd: 'Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse" -ErrorAction SilentlyContinue',
+                },
+              ].map((item) => (
+                <div key={item.key}>
+                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">{item.label}</p>
+                  <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => copyUninstallCmd(item.key, item.cmd)}
+                      className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+                    >
+                      {copiedKey === item.key ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-500" />
+                          {t('common.copied')}
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          {t('common.copy')}
+                        </>
+                      )}
+                    </Button>
+                    <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
+                      {item.cmd}
+                    </pre>
+                  </div>
+                </div>
+              ))}
+            </TabsContent>
+          </Tabs>
+          <DialogFooter>
+            <Button onClick={() => setDeletedDeviceName(null)}>{t('common.done')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

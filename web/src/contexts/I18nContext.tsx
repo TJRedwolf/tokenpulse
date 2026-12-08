@@ -38,7 +38,11 @@ const zh = {
   'app.deleteFailed': '删除设备失败',
   'app.deleteDeviceTitle': '删除设备',
   'app.deleteDeviceConfirmPrefix': '确定要移除设备 ',
-  'app.deleteDeviceConfirmSuffix': ' 吗？该设备的探针 Token 将立即失效。',
+  'app.deleteDeviceConfirmSuffix': ' 吗？该设备的历史用量记录将被一并清空，探针 Token 也将立即失效。',
+  'app.deleteDeviceDoneTitle': '设备已删除',
+  'app.deleteDeviceDoneDesc': '设备「{name}」及其历史用量记录已清空，探针 Token 已失效。由于探针为单向上报，如需停止目标机器上的残留进程，可复制下方命令卸载：',
+  'app.uninstallDocker': 'Docker 卸载',
+  'app.uninstallBinary': '二进制卸载',
 
   // Login
   'login.subtitle': '登录以查看 AI 编程工具 Token 用量监控',
@@ -208,7 +212,11 @@ const en: Record<TranslationKey, string> = {
   'app.deleteFailed': 'Failed to delete device',
   'app.deleteDeviceTitle': 'Delete Device',
   'app.deleteDeviceConfirmPrefix': 'Are you sure you want to remove ',
-  'app.deleteDeviceConfirmSuffix': '? Its agent token will be revoked immediately.',
+  'app.deleteDeviceConfirmSuffix': '? All historical usage records for this device will also be deleted, and its agent token will be revoked immediately.',
+  'app.deleteDeviceDoneTitle': 'Device Removed',
+  'app.deleteDeviceDoneDesc': 'Device "{name}" and its historical usage records have been cleared, and its agent token is revoked. Since agents push one-way, run the command below on the target machine to stop and remove the agent:',
+  'app.uninstallDocker': 'Docker Uninstall',
+  'app.uninstallBinary': 'Binary Uninstall',
 
   'login.subtitle': 'Sign in to view AI coding token telemetry',
   'login.modalTitle': 'Admin Sign In',

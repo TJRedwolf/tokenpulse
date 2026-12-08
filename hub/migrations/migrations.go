@@ -150,11 +150,16 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 
 	addFieldIfMissing(&core.TextField{Name: "dedup_key", Required: true})
 	addFieldIfMissing(&core.RelationField{
-		Name:         "device",
-		CollectionId: devicesColID,
-		MaxSelect:    1,
-		Required:     true,
+		Name:          "device",
+		CollectionId:  devicesColID,
+		MaxSelect:     1,
+		Required:      true,
+		CascadeDelete: true,
 	})
+	if f, ok := col.Fields.GetByName("device").(*core.RelationField); ok && !f.CascadeDelete {
+		f.CascadeDelete = true
+		changed = true
+	}
 	addFieldIfMissing(&core.RelationField{
 		Name:         "owner",
 		CollectionId: usersColID,
