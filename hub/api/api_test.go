@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -979,8 +981,8 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 	bulkDockerResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, nil)
 	var bulkDockerResult protocol.TriggerUpdateResponse
 	_ = json.Unmarshal(bulkDockerResp.Body.Bytes(), &bulkDockerResult)
-	if bulkDockerResult.Triggered != 1 || bulkDockerResult.Skipped != 1 {
-		t.Fatalf("expected docker webhook device included in bulk update (triggered=1, skipped=1), got %+v", bulkDockerResult)
+	if bulkDockerResult.Triggered != 1 || bulkDockerResult.Skipped != 0 {
+		t.Fatalf("expected docker webhook device included in bulk update (triggered=1, skipped=0), got %+v", bulkDockerResult)
 	}
 }
 
@@ -1157,5 +1159,226 @@ func TestUpdatesValidationAndGuestCheckError(t *testing.T) {
 	_ = json.Unmarshal(guestUpd.Body.Bytes(), &guestUpdResp)
 	if guestUpdResp.CheckError != "" {
 		t.Fatalf("expected guest CheckError to be cleared, got %q", guestUpdResp.CheckError)
+	}
+}
+
+func TestAgentUpdateHardeningAndGuards(t *testing.T) {
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "hardening-admin@example.com", "admin", "core", true)
+
+	// Configure updatesSvc with currentVersion=0.3.0 and a local /downloads dir so ResolveAgentDownload
+	// returns a same-origin /downloads URL when target == 0.3.0.
+	dlDir := t.TempDir()
+	archiveName := "tokenpulse-agent_linux_amd64.tar.gz"
+	if err := os.WriteFile(filepath.Join(dlDir, archiveName), []byte("dummy-archive"), 0o644); err != nil {
+		t.Fatalf("write dummy archive: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "checksums.txt"), []byte("deadbeef  "+archiveName+"\n"), 0o644); err != nil {
+		t.Fatalf("write checksums: %v", err)
+	}
+	env.updatesSvc = updates.NewService("0.3.0")
+	env.updatesSvc.SetCheckEnabled(false)
+	env.updatesSvc.SetDownloadsDirs([]string{dlDir})
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"tag_name":"v0.3.0","name":"v0.3.0","body":"notes","html_url":"https://example.com/v0.3.0","published_at":"2026-04-01T00:00:00Z"}]`))
+	}))
+	defer ghSrv.Close()
+	env.updatesSvc.SetAPIBaseURL(ghSrv.URL)
+	env.updatesSvc.SetCheckEnabled(true)
+
+	r, err := apis.NewRouter(env.app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	api.Register(r, env.pricingSvc, env.updatesSvc)
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatalf("BuildMux: %v", err)
+	}
+	env.handler = mux
+
+	// Trigger check so LatestVersion is 0.3.0.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/check", adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("updates/check status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	createDev := func(name string) protocol.CreateDeviceResponse {
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: name})
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("create device %s: status=%d", name, resp.Code)
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(resp.Body.Bytes(), &out)
+		return out
+	}
+
+	canSelfTrue := true
+	sendHB := func(dev protocol.CreateDeviceResponse, ver, deployMode string, offline bool) {
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:      dev.DeviceID,
+			OS:            "linux",
+			Arch:          "amd64",
+			AgentVersion:  ver,
+			DeployMode:    deployMode,
+			CanSelfUpdate: &canSelfTrue,
+			Offline:       offline,
+			Timestamp:     time.Now().UTC(),
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("heartbeat %s status=%d body=%s", dev.DeviceID, resp.Code, resp.Body.String())
+		}
+	}
+
+	// Devices:
+	// 1. outdatedDev (0.2.0, online, binary)
+	// 2. upToDateDev (0.3.0, online, binary)
+	// 3. newerDev (0.4.0, online, binary)
+	// 4. devBuildDev ("DEV", online, binary)
+	// 5. offlineDev (0.2.0, offline, binary)
+	// 6. inProgressDev (0.2.0, online, binary, downloading)
+	outdatedDev := createDev("Outdated")
+	upToDateDev := createDev("UpToDate")
+	newerDev := createDev("Newer")
+	devBuildDev := createDev("DevBuild")
+	offlineDev := createDev("Offline")
+	inProgressDev := createDev("InProgress")
+
+	sendHB(outdatedDev, "0.2.0", protocol.DeployModeBinary, false)
+	sendHB(upToDateDev, "0.3.0", protocol.DeployModeBinary, false)
+	sendHB(newerDev, "0.4.0", protocol.DeployModeBinary, false)
+	sendHB(devBuildDev, "DEV", protocol.DeployModeBinary, false)
+	sendHB(offlineDev, "0.2.0", protocol.DeployModeBinary, true)
+	sendHB(inProgressDev, "0.2.0", protocol.DeployModeBinary, false)
+
+	// 1. countOutdatedVisibleDevices ignores "DEV" devices: only outdatedDev, offlineDev, inProgressDev (3) are outdated.
+	updResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", adminTok, nil)
+	var upd protocol.UpdatesResponse
+	_ = json.Unmarshal(updResp.Body.Bytes(), &upd)
+	if upd.OutdatedDevices != 3 {
+		t.Fatalf("expected OutdatedDevices=3 (excluding dev/0.3.0/0.4.0), got %d", upd.OutdatedDevices)
+	}
+
+	// 2. Trigger guards on single device:
+	// - offline -> 400
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+offlineDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for offline device update, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// - already at target (0.3.0) -> 400
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+upToDateDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for up-to-date device, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// - ahead of target (0.4.0) -> 400
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+newerDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for newer device, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// - "DEV" device -> allowed (200) on single-device trigger
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+devBuildDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for dev device single update, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// Clear devBuildDev desired_version so it stays clean for bulk test.
+	devRec, _ := env.app.FindRecordById("devices", devBuildDev.DeviceID)
+	devRec.Set("desired_version", "")
+	devRec.Set("update_status", "")
+	devRec.Set("update_started_at", "")
+	_ = env.app.Save(devRec)
+
+	// - inProgressDev: trigger -> downloading -> 409 Conflict
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+inProgressDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 triggering inProgressDev, got %d", rec.Code)
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", inProgressDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:            inProgressDev.DeviceID,
+		AgentVersion:        "0.2.0",
+		UpdateStatus:        protocol.UpdateStatusDownloading,
+		UpdateTargetVersion: "0.3.0",
+		Timestamp:           time.Now().UTC(),
+	})
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+inProgressDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for downloading device, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Bulk update skipped count:
+	// outdatedDev -> triggered (1)
+	// offlineDev, inProgressDev -> skipped (2)
+	// upToDateDev, newerDev, devBuildDev -> ignored (not counted in skipped)
+	bulkResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"})
+	if bulkResp.Code != http.StatusOK {
+		t.Fatalf("bulk update status=%d body=%s", bulkResp.Code, bulkResp.Body.String())
+	}
+	var bulkRes protocol.TriggerUpdateResponse
+	_ = json.Unmarshal(bulkResp.Body.Bytes(), &bulkRes)
+	if bulkRes.Triggered != 1 || bulkRes.Skipped != 2 {
+		t.Fatalf("expected Triggered=1 Skipped=2, got %+v", bulkRes)
+	}
+
+	// Verify update_started_at was set on outdatedDev.
+	outdatedRec, err := env.app.FindRecordById("devices", outdatedDev.DeviceID)
+	if err != nil {
+		t.Fatalf("find outdatedDev: %v", err)
+	}
+	if outdatedRec.GetDateTime("update_started_at").Time().IsZero() {
+		t.Fatalf("expected update_started_at to be set after scheduling update")
+	}
+
+	// 4. LAN/Docker DownloadURL uses request Host/Scheme, NOT TOKENPULSE_PUBLIC_URL.
+	t.Setenv("TOKENPULSE_PUBLIC_URL", "https://public.example.com")
+	hbBody, _ := json.Marshal(protocol.HeartbeatRequest{
+		DeviceID:     outdatedDev.DeviceID,
+		OS:           "linux",
+		Arch:         "amd64",
+		AgentVersion: "0.2.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	hbReq := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/heartbeat", bytes.NewReader(hbBody))
+	hbReq.Host = "hub-internal:8090"
+	hbReq.Header.Set("Content-Type", "application/json")
+	hbReq.Header.Set("Authorization", "Bearer "+outdatedDev.DeviceToken)
+	hbRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(hbRec, hbReq)
+	if hbRec.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d", hbRec.Code)
+	}
+	var hbCmdResp protocol.HeartbeatResponse
+	_ = json.Unmarshal(hbRec.Body.Bytes(), &hbCmdResp)
+	if hbCmdResp.UpdateCommand == nil || !strings.HasPrefix(hbCmdResp.UpdateCommand.DownloadURL, "http://hub-internal:8090/downloads/") {
+		t.Fatalf("expected same-origin internal DownloadURL, got %+v", hbCmdResp.UpdateCommand)
+	}
+
+	// 5. Prevent Agent downgrade: outdatedDev has desired=0.3.0, reports agent_version=0.4.0 -> succeeded, cleared.
+	hbUpResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", outdatedDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     outdatedDev.DeviceID,
+		AgentVersion: "0.4.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	var hbUp protocol.HeartbeatResponse
+	_ = json.Unmarshal(hbUpResp.Body.Bytes(), &hbUp)
+	if hbUp.UpdateCommand != nil {
+		t.Fatalf("expected nil UpdateCommand when agent_version >= desired_version, got %+v", hbUp.UpdateCommand)
+	}
+	outdatedAfter, _ := env.app.FindRecordById("devices", outdatedDev.DeviceID)
+	if outdatedAfter.GetString("update_status") != protocol.UpdateStatusSucceeded ||
+		outdatedAfter.GetString("desired_version") != "" ||
+		!outdatedAfter.GetDateTime("update_started_at").Time().IsZero() {
+		t.Fatalf("expected succeeded and cleared desired_version/update_started_at, got status=%q desired=%q started=%v",
+			outdatedAfter.GetString("update_status"), outdatedAfter.GetString("desired_version"), outdatedAfter.GetDateTime("update_started_at"))
+	}
+
+	// 6. Stuck update timeout recovery: set inProgressDev's update_started_at to 11 minutes ago.
+	staleRec, _ := env.app.FindRecordById("devices", inProgressDev.DeviceID)
+	staleRec.Set("update_started_at", time.Now().UTC().Add(-11*time.Minute))
+	if err := env.app.Save(staleRec); err != nil {
+		t.Fatalf("save stale update_started_at: %v", err)
+	}
+	// Normal heartbeat without UpdateStatus should time out the stuck update.
+	sendHB(inProgressDev, "0.2.0", protocol.DeployModeBinary, false)
+	staleAfter, _ := env.app.FindRecordById("devices", inProgressDev.DeviceID)
+	if staleAfter.GetString("update_status") != protocol.UpdateStatusFailed ||
+		staleAfter.GetString("update_error") != "Update timed out without completion" ||
+		staleAfter.GetString("desired_version") != "" ||
+		!staleAfter.GetDateTime("update_started_at").Time().IsZero() {
+		t.Fatalf("expected timed out update to fail and clear fields, got status=%q err=%q desired=%q started=%v",
+			staleAfter.GetString("update_status"), staleAfter.GetString("update_error"),
+			staleAfter.GetString("desired_version"), staleAfter.GetDateTime("update_started_at"))
 	}
 }

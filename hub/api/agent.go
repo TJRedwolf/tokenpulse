@@ -1,9 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -30,54 +30,126 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 		}
 
 		now := time.Now().UTC()
-		device.Set("last_seen", now)
-		device.Set("offline", req.Offline)
-		if strings.TrimSpace(req.OS) != "" {
-			device.Set("os", strings.TrimSpace(req.OS))
+		setClauses := []string{
+			"last_seen = {:last_seen}",
+			"offline = {:offline}",
 		}
-		if strings.TrimSpace(req.Arch) != "" {
-			device.Set("arch", strings.TrimSpace(req.Arch))
+		params := dbx.Params{
+			"id":        device.Id,
+			"last_seen": now.Format(sqliteTimeLayout),
+			"offline":   req.Offline,
 		}
-		if strings.TrimSpace(req.AgentVersion) != "" {
-			device.Set("agent_version", strings.TrimSpace(req.AgentVersion))
+
+		osVal := device.GetString("os")
+		if v := strings.TrimSpace(req.OS); v != "" {
+			osVal = v
+			setClauses = append(setClauses, "os = {:os}")
+			params["os"] = v
+		}
+		archVal := device.GetString("arch")
+		if v := strings.TrimSpace(req.Arch); v != "" {
+			archVal = v
+			setClauses = append(setClauses, "arch = {:arch}")
+			params["arch"] = v
+		}
+		reqAgentVer := strings.TrimSpace(req.AgentVersion)
+		if reqAgentVer != "" {
+			setClauses = append(setClauses, "agent_version = {:agent_version}")
+			params["agent_version"] = reqAgentVer
 		}
 		if req.ActiveTools != nil {
-			device.Set("active_tools", req.ActiveTools)
+			toolsJSON, err := json.Marshal(req.ActiveTools)
+			if err != nil {
+				return e.BadRequestError("Invalid active_tools payload.", err)
+			}
+			setClauses = append(setClauses, "active_tools = {:active_tools}")
+			params["active_tools"] = string(toolsJSON)
 		}
-		if dm := strings.TrimSpace(req.DeployMode); dm != "" {
-			device.Set("deploy_mode", dm)
+		dm := device.GetString("deploy_mode")
+		if v := strings.TrimSpace(req.DeployMode); v != "" {
+			dm = v
+			setClauses = append(setClauses, "deploy_mode = {:deploy_mode}")
+			params["deploy_mode"] = v
 		}
+		canSelfUpdate := device.GetBool("can_self_update")
 		if req.CanSelfUpdate != nil {
-			device.Set("can_self_update", *req.CanSelfUpdate)
+			canSelfUpdate = *req.CanSelfUpdate
+			setClauses = append(setClauses, "can_self_update = {:can_self_update}")
+			params["can_self_update"] = canSelfUpdate
 		}
 		// Never overwrite user-customized device name.
 
 		desired := strings.TrimSpace(device.GetString("desired_version"))
+		curStatus := strings.TrimSpace(device.GetString("update_status"))
 		if desired != "" {
 			normDesired := protocol.NormalizeVersion(desired)
-			if strings.TrimSpace(req.AgentVersion) != "" && protocol.NormalizeVersion(req.AgentVersion) == normDesired {
-				device.Set("update_status", protocol.UpdateStatusSucceeded)
-				device.Set("update_error", "")
-				device.Set("desired_version", "")
-				desired = ""
+			transitioned := false
+			nextStatus := curStatus
+			nextError := device.GetString("update_error")
+			nextDesired := desired
+			nextStartedAt := ""
+			updateStartedAtSet := false
+
+			if reqAgentVer != "" && ((updates.IsValidSemVer(reqAgentVer) && protocol.CompareVersions(reqAgentVer, normDesired) >= 0) || protocol.NormalizeVersion(reqAgentVer) == normDesired) {
+				nextStatus = protocol.UpdateStatusSucceeded
+				nextError = ""
+				nextDesired = ""
+				nextStartedAt = ""
+				updateStartedAtSet = true
+				transitioned = true
 			} else if status := strings.TrimSpace(req.UpdateStatus); status != "" {
 				reqTarget := protocol.NormalizeVersion(req.UpdateTargetVersion)
 				if reqTarget == "" || reqTarget == normDesired {
 					switch status {
 					case protocol.UpdateStatusDownloading, protocol.UpdateStatusApplying:
-						device.Set("update_status", status)
-						device.Set("update_error", "")
+						nextStatus = status
+						nextError = ""
+						nextStartedAt = now.Format(sqliteTimeLayout)
+						updateStartedAtSet = true
+						transitioned = true
 					case protocol.UpdateStatusFailed:
-						device.Set("update_status", protocol.UpdateStatusFailed)
-						device.Set("update_error", strings.TrimSpace(req.UpdateError))
-						device.Set("desired_version", "")
-						desired = ""
+						nextStatus = protocol.UpdateStatusFailed
+						nextError = strings.TrimSpace(req.UpdateError)
+						nextDesired = ""
+						nextStartedAt = ""
+						updateStartedAtSet = true
+						transitioned = true
 					}
 				}
 			}
+
+			if !transitioned && (curStatus == protocol.UpdateStatusDownloading || curStatus == protocol.UpdateStatusApplying) {
+				startedAt := device.GetDateTime("update_started_at").Time().UTC()
+				if !startedAt.IsZero() && now.Sub(startedAt) > deviceUpdateTimeout {
+					nextStatus = protocol.UpdateStatusFailed
+					nextError = "Update timed out without completion"
+					nextDesired = ""
+					nextStartedAt = ""
+					updateStartedAtSet = true
+					transitioned = true
+				}
+			}
+
+			if transitioned {
+				setClauses = append(setClauses,
+					"desired_version = {:desired_version}",
+					"update_status = {:update_status}",
+					"update_error = {:update_error}",
+				)
+				params["desired_version"] = nextDesired
+				params["update_status"] = nextStatus
+				params["update_error"] = nextError
+				if updateStartedAtSet {
+					setClauses = append(setClauses, "update_started_at = {:update_started_at}")
+					params["update_started_at"] = nextStartedAt
+				}
+				desired = nextDesired
+				curStatus = nextStatus
+			}
 		}
 
-		if err := e.App.Save(device); err != nil {
+		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
 			return e.InternalServerError("Failed to update device heartbeat.", err)
 		}
 
@@ -85,21 +157,19 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			OK:         true,
 			ServerTime: now,
 		}
-		curStatus := device.GetString("update_status")
-		dm := device.GetString("deploy_mode")
 		if desired != "" &&
 			curStatus != protocol.UpdateStatusDownloading &&
 			curStatus != protocol.UpdateStatusApplying {
 			switch dm {
 			case protocol.DeployModeBinary:
 				if updatesSvc != nil {
-					hubBaseURL := resolveHubBaseURL(e)
-					if cmd, err := updatesSvc.ResolveAgentDownload(hubBaseURL, desired, device.GetString("os"), device.GetString("arch")); err == nil {
+					hubBaseURL := resolveRequestBaseURL(e)
+					if cmd, err := updatesSvc.ResolveAgentDownload(hubBaseURL, desired, osVal, archVal); err == nil {
 						resp.UpdateCommand = cmd
 					}
 				}
 			case protocol.DeployModeDocker:
-				if device.GetBool("can_self_update") {
+				if canSelfUpdate {
 					resp.UpdateCommand = &protocol.AgentUpdateCommand{
 						TargetVersion: desired,
 					}
@@ -111,9 +181,9 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 	}
 }
 
-func resolveHubBaseURL(e *core.RequestEvent) string {
-	if u := strings.TrimSpace(os.Getenv("TOKENPULSE_PUBLIC_URL")); u != "" {
-		return strings.TrimRight(u, "/")
+func resolveRequestBaseURL(e *core.RequestEvent) string {
+	if e == nil || e.Request == nil {
+		return ""
 	}
 	scheme := "http"
 	if e.Request.TLS != nil {

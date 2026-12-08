@@ -17,6 +17,14 @@ interface DeviceGridProps {
   onSelectDevice?: (deviceId: string) => void;
 }
 
+function formatAgentVersion(v?: string): string {
+  if (!v) return '';
+  const trimmed = v.trim();
+  if (!trimmed) return '';
+  if (trimmed.toLowerCase() === 'dev') return 'dev';
+  return /^[vV]/.test(trimmed) ? trimmed : `v${trimmed}`;
+}
+
 export function DeviceGrid({
   devices,
   onAddDevice,
@@ -213,7 +221,7 @@ export function DeviceGrid({
 
                   <div className="mt-2.5 flex items-center justify-between text-[11px] text-muted-foreground">
                     <span className="truncate">
-                      {[d.os, d.arch, d.agent_version ? `v${d.agent_version}` : '']
+                      {[d.os, d.arch, formatAgentVersion(d.agent_version)]
                         .filter(Boolean)
                         .join(' · ') || t('device.awaitingHeartbeat')}
                     </span>

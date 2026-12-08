@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	maxHubArchiveBytes int64 = 256 << 20 // 256 MiB
-	selfUpdateTimeout        = 5 * time.Minute
+	maxHubArchiveBytes   int64 = 256 << 20 // 256 MiB
+	selfUpdateTimeout          = 5 * time.Minute
+	webhookUpdateTimeout       = 3 * time.Minute
+	webhookGraceWindow         = 2 * time.Second
 )
 
 // TriggerHubUpdate initiates a Hub update via Docker webhook or binary self-update
@@ -41,16 +43,59 @@ func (s *Service) TriggerHubUpdate(ctx context.Context, targetVersion string) (p
 		if !s.WebhookEnabled() {
 			return protocol.TriggerUpdateResponse{}, ErrSelfUpdateDisabled
 		}
-		if err := s.triggerWebhookUpdate(ctx, normTarget); err != nil {
-			return protocol.TriggerUpdateResponse{}, err
+		s.selfMu.Lock()
+		if s.updating {
+			s.selfMu.Unlock()
+			return protocol.TriggerUpdateResponse{}, ErrUpdateInProgress
 		}
-		return protocol.TriggerUpdateResponse{
-			OK:            true,
-			TargetVersion: normTarget,
-			Status:        protocol.UpdateStatusPending,
-			Message:       "Updater webhook triggered.",
-			Triggered:     1,
-		}, nil
+		s.updating = true
+		s.updateStatus = protocol.UpdateStatusApplying
+		s.updateError = ""
+		s.selfMu.Unlock()
+
+		errCh := make(chan error, 1)
+		go func() {
+			whCtx, cancel := context.WithTimeout(context.Background(), webhookUpdateTimeout)
+			defer cancel()
+
+			err := s.triggerWebhookUpdate(whCtx, normTarget)
+			s.selfMu.Lock()
+			s.updating = false
+			if err != nil {
+				s.updateStatus = protocol.UpdateStatusFailed
+				s.updateError = err.Error()
+			} else {
+				s.updateStatus = UpdateStatusRestarting
+				s.updateError = ""
+			}
+			s.selfMu.Unlock()
+			errCh <- err
+		}()
+
+		timer := time.NewTimer(webhookGraceWindow)
+		defer timer.Stop()
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return protocol.TriggerUpdateResponse{}, err
+			}
+			return protocol.TriggerUpdateResponse{
+				OK:            true,
+				TargetVersion: normTarget,
+				Status:        UpdateStatusRestarting,
+				Message:       "Updater webhook triggered.",
+				Triggered:     1,
+			}, nil
+		case <-timer.C:
+			return protocol.TriggerUpdateResponse{
+				OK:            true,
+				TargetVersion: normTarget,
+				Status:        protocol.UpdateStatusApplying,
+				Message:       "Updater webhook triggered.",
+				Triggered:     1,
+			}, nil
+		}
 
 	case protocol.DeployModeBinary:
 		if !s.CanSelfUpdate() {
@@ -91,10 +136,7 @@ func (s *Service) triggerWebhookUpdate(ctx context.Context, targetVersion string
 		return fmt.Errorf("marshal webhook payload: %w", err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, apiRequestTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build webhook request: %w", err)
 	}
@@ -157,7 +199,9 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 	defer cancel()
 
 	archiveName := archiveFilename("tokenpulse-hub", runtime.GOOS, runtime.GOARCH)
+	s.mu.RLock()
 	dlBase := strings.TrimRight(s.releaseDownloadBaseURL, "/")
+	s.mu.RUnlock()
 	checksumURL := fmt.Sprintf("%s/v%s/checksums.txt", dlBase, normTarget)
 	archiveURL := fmt.Sprintf("%s/v%s/%s", dlBase, normTarget, archiveName)
 
@@ -177,14 +221,13 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 		return
 	}
 
-	archiveData, err := s.downloadBytes(ctx, archiveURL, maxHubArchiveBytes)
+	dlPath, actualSHA, err := s.downloadToTempFile(ctx, archiveURL, maxHubArchiveBytes)
 	if err != nil {
 		s.setSelfUpdateFailed(fmt.Errorf("download archive %s: %w", archiveName, err))
 		return
 	}
+	defer os.Remove(dlPath)
 
-	actualSum := sha256.Sum256(archiveData)
-	actualSHA := hex.EncodeToString(actualSum[:])
 	if !strings.EqualFold(actualSHA, expectedSHA) {
 		s.setSelfUpdateFailed(fmt.Errorf("sha256 mismatch for %s: expected %s, got %s", archiveName, expectedSHA, actualSHA))
 		return
@@ -206,13 +249,14 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 		binName = "tokenpulse-hub.exe"
 	}
 
-	tmpPath, err := extractBinaryToTempFile(archiveName, archiveData, filepath.Dir(execPath), binName)
+	tmpPath, err := extractBinaryToTempFile(archiveName, dlPath, filepath.Dir(execPath), binName)
 	if err != nil {
 		s.setSelfUpdateFailed(fmt.Errorf("extract binary: %w", err))
 		return
 	}
 
-	if err := replaceBinaryAtomically(tmpPath, execPath, runtime.GOOS == "windows"); err != nil {
+	hadOld, err := replaceBinaryWithBackup(tmpPath, execPath)
+	if err != nil {
 		_ = os.Remove(tmpPath)
 		s.setSelfUpdateFailed(fmt.Errorf("replace binary: %w", err))
 		return
@@ -221,9 +265,54 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 	s.setSelfUpdateStatus(UpdateStatusRestarting)
 	time.Sleep(500 * time.Millisecond)
 
-	if s.exitFunc != nil {
-		s.exitFunc()
+	if err := s.restartProcess(execPath, hadOld); err != nil {
+		s.setSelfUpdateFailed(fmt.Errorf("restart binary: %w", err))
+		return
 	}
+}
+
+func (s *Service) downloadToTempFile(ctx context.Context, rawURL string, limit int64) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "tokenpulse-hub/"+s.currentVersion)
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+	}
+
+	tmpFile, err := os.CreateTemp("", "tokenpulse-hub-archive-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create temp archive: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		cleanup()
+		return "", "", err
+	}
+	if n > limit {
+		cleanup()
+		return "", "", fmt.Errorf("response exceeded size limit of %d bytes", limit)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("close temp archive: %w", err)
+	}
+	return tmpPath, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func (s *Service) downloadBytes(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
@@ -253,19 +342,29 @@ func (s *Service) downloadBytes(ctx context.Context, rawURL string, limit int64)
 	return data, nil
 }
 
-func extractBinaryToTempFile(archiveName string, archiveData []byte, destDir, binName string) (string, error) {
+func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("open archive: %w", err)
+	}
+	defer f.Close()
+
 	var binReader io.Reader
 	var closer io.Closer
 
 	if strings.HasSuffix(archiveName, ".zip") {
-		zr, err := zip.NewReader(bytes.NewReader(archiveData), int64(len(archiveData)))
+		info, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("stat zip: %w", err)
+		}
+		zr, err := zip.NewReader(f, info.Size())
 		if err != nil {
 			return "", fmt.Errorf("open zip: %w", err)
 		}
 		var found *zip.File
-		for _, f := range zr.File {
-			if !f.FileInfo().IsDir() && filepath.Base(f.Name) == binName {
-				found = f
+		for _, zf := range zr.File {
+			if !zf.FileInfo().IsDir() && filepath.Base(zf.Name) == binName {
+				found = zf
 				break
 			}
 		}
@@ -279,7 +378,7 @@ func extractBinaryToTempFile(archiveName string, archiveData []byte, destDir, bi
 		binReader = rc
 		closer = rc
 	} else {
-		gzr, err := gzip.NewReader(bytes.NewReader(archiveData))
+		gzr, err := gzip.NewReader(f)
 		if err != nil {
 			return "", fmt.Errorf("open gzip: %w", err)
 		}
@@ -333,29 +432,15 @@ func extractBinaryToTempFile(archiveName string, archiveData []byte, destDir, bi
 		cleanup()
 		return "", fmt.Errorf("chmod temp binary: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("sync temp binary: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("close temp binary: %w", err)
 	}
 	return tmpPath, nil
-}
-
-func replaceBinaryAtomically(tmpPath, execPath string, isWindows bool) error {
-	if isWindows {
-		oldPath := execPath + ".old"
-		_ = os.Remove(oldPath)
-		if _, err := os.Stat(execPath); err == nil {
-			if err := os.Rename(execPath, oldPath); err != nil {
-				return err
-			}
-		}
-		if err := os.Rename(tmpPath, execPath); err != nil {
-			_ = os.Rename(oldPath, execPath)
-			return err
-		}
-		return nil
-	}
-	return os.Rename(tmpPath, execPath)
 }
 
 func isSafeVersionString(v string) bool {

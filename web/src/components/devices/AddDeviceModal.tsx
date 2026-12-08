@@ -157,6 +157,7 @@ services:
     restart: unless-stopped
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.scope=tokenpulse-agent"
     environment:
       TOKENPULSE_URL: "${yamlHubUrl}"
       TOKENPULSE_TOKEN: "${yamlDeviceToken}"
@@ -172,7 +173,7 @@ services:
     image: containrrr/watchtower:latest
     container_name: tokenpulse-agent-watchtower
     restart: unless-stopped
-    command: --http-api-update --label-enable --cleanup --no-startup-message
+    command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-agent
     environment:
       DOCKER_API_VERSION: "1.44"
       WATCHTOWER_HTTP_API_TOKEN: "${webhookToken}"

@@ -165,6 +165,7 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.TextField{Name: "desired_version"})
 	addFieldIfMissing(&core.TextField{Name: "update_status"})
 	addFieldIfMissing(&core.TextField{Name: "update_error"})
+	addFieldIfMissing(&core.DateField{Name: "update_started_at"})
 
 	if addIndexIfMissing(col, "idx_devices_token_hash", true, "token_hash", "token_hash != ''") {
 		changed = true

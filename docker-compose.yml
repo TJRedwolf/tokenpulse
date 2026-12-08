@@ -10,6 +10,7 @@ services:
     restart: unless-stopped
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.scope=tokenpulse-hub"
     ports:
       - "8090:8090"
     volumes:
@@ -20,6 +21,7 @@ services:
       # Built-in Watchtower webhook for one-click Hub updates from the Web panel.
       # Remove watchtower below (or clear this URL) if you prefer manual docker compose updates.
       - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
+      # SECURITY: Override this default token in .env (e.g. `openssl rand -hex 32`) for production.
       - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
 
   # Optional sidecar for one-click Hub updates from the Web panel (not exposed on host ports).
@@ -29,7 +31,7 @@ services:
     image: containrrr/watchtower:latest
     container_name: tokenpulse-watchtower
     restart: unless-stopped
-    command: --http-api-update --label-enable --cleanup --no-startup-message
+    command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-hub
     environment:
       - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}
       - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
@@ -48,6 +50,10 @@ services:
   #   restart: unless-stopped
   #   labels:
   #     - "com.centurylinklabs.watchtower.enable=true"
+  #     # Watchtower scope: keep a separate scope (e.g. "tokenpulse-agent") with its own Watchtower sidecar,
+  #     # or set to "tokenpulse-hub" to share the Hub's Watchtower (note: an update will restart both Hub and Agent).
+  #     # Using an explicit scope prevents Watchtower from restarting unrelated containers on the host.
+  #     - "com.centurylinklabs.watchtower.scope=tokenpulse-agent"
   #   depends_on:
   #     - tokenpulse-hub
   #   environment:

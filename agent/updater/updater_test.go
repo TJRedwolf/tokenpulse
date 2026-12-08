@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -550,5 +551,54 @@ func TestDockerCanSelfUpdateAndTriggerWebhookUpdate(t *testing.T) {
 	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", failSrv.URL)
 	if err := TriggerWebhookUpdate(context.Background(), "0.2.0", "0.3.0"); err == nil || !strings.Contains(err.Error(), "HTTP 502") {
 		t.Fatalf("expected HTTP 502 error, got %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestTriggerWebhookUpdateTimeoutAndCancel(t *testing.T) {
+	if webhookTimeout != 3*time.Minute {
+		t.Fatalf("webhookTimeout = %v, want 3m", webhookTimeout)
+	}
+
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", "http://watchtower.local/v1/update")
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN", "tok")
+
+	var gotRemaining time.Duration
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			if !ok {
+				t.Fatal("expected request context to have a deadline")
+			}
+			gotRemaining = time.Until(deadline)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if err := triggerWebhookUpdateWithClient(context.Background(), client, "0.2.0", "0.3.0"); err != nil {
+		t.Fatalf("triggerWebhookUpdateWithClient failed: %v", err)
+	}
+	if gotRemaining < 2*time.Minute+50*time.Second || gotRemaining > 3*time.Minute+5*time.Second {
+		t.Fatalf("expected request deadline ~3m from now, got %v", gotRemaining)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := TriggerWebhookUpdate(ctx, "0.2.0", "0.3.0"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

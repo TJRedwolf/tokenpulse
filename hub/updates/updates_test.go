@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -179,7 +180,7 @@ func TestTriggerHubUpdate_DockerWebhook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TriggerHubUpdate webhook: %v", err)
 	}
-	if !resp.OK || resp.TargetVersion != "0.3.0" || resp.Triggered != 1 {
+	if !resp.OK || resp.TargetVersion != "0.3.0" || resp.Triggered != 1 || resp.Status != updates.UpdateStatusRestarting {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 	if gotAuth != "Bearer wh-secret" {
@@ -385,5 +386,263 @@ func TestValidationSemVerAndPlatformTokens(t *testing.T) {
 	}
 	if _, err := svc.ResolveAgentDownload("https://hub.example.com", "0.3.0", "linux", "amd64/evil"); err == nil {
 		t.Fatalf("expected ResolveAgentDownload to reject invalid goarch")
+	}
+}
+
+func TestCheckNow_PerPage30FailedRetryAndDevVersion(t *testing.T) {
+	var hits atomic.Int32
+	var gotPerPage string
+	failNext := atomic.Bool{}
+	failNext.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotPerPage = r.URL.Query().Get("per_page")
+		if failNext.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("boom"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"v0.4.0","name":"v0.4.0","body":"four","html_url":"https://example.com/0.4.0","published_at":"2026-04-01T00:00:00Z"}
+		]`))
+	}))
+	defer srv.Close()
+
+	svc := updates.NewService("dev")
+	svc.SetAPIBaseURL(srv.URL)
+
+	// Failed manual check should NOT start cooldown.
+	if err := svc.CheckNow(context.Background(), true); err == nil {
+		t.Fatalf("expected error on 500 response")
+	}
+	if gotPerPage != "30" {
+		t.Fatalf("expected per_page=30, got %q", gotPerPage)
+	}
+
+	// Immediate retry after failure must hit the server.
+	failNext.Store(false)
+	if err := svc.CheckNow(context.Background(), true); err != nil {
+		t.Fatalf("expected immediate retry to succeed, got %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 server hits (no cooldown after failure), got %d", hits.Load())
+	}
+
+	// dev version must report UpdateAvailable=false while still populating LatestVersion & Changelog.
+	resp := svc.GetUpdates(0)
+	if resp.Hub.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false for dev version")
+	}
+	if resp.Hub.LatestVersion != "0.4.0" || len(resp.Changelog) != 1 {
+		t.Fatalf("expected LatestVersion=0.4.0 and 1 changelog entry, got latest=%q changelog=%d", resp.Hub.LatestVersion, len(resp.Changelog))
+	}
+
+	// Case-insensitive "DEV" should also report UpdateAvailable=false.
+	svcUpper := updates.NewService("DEV")
+	svcUpper.SetAPIBaseURL(srv.URL)
+	if err := svcUpper.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("CheckNow DEV: %v", err)
+	}
+	if svcUpper.GetUpdates(0).Hub.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false for DEV version")
+	}
+}
+
+func TestTriggerHubUpdate_DockerWebhookAsyncAndLock(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	svc := updates.NewService("0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+	svc.SetWebhook(srv.URL, "secret")
+
+	// Exceeds 2s grace window -> returns applying and holds lock until webhook finishes.
+	resp, err := svc.TriggerHubUpdate(context.Background(), "0.3.0")
+	if err != nil {
+		t.Fatalf("TriggerHubUpdate slow webhook: %v", err)
+	}
+	if resp.Status != protocol.UpdateStatusApplying {
+		t.Fatalf("expected status %q after grace window, got %q", protocol.UpdateStatusApplying, resp.Status)
+	}
+
+	// Concurrent trigger while in-flight must return ErrUpdateInProgress.
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.0"); !errors.Is(err, updates.ErrUpdateInProgress) {
+		t.Fatalf("expected ErrUpdateInProgress, got %v", err)
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.GetUpdates(0).Hub.UpdateStatus == updates.UpdateStatusRestarting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := svc.GetUpdates(0).Hub.UpdateStatus; got != updates.UpdateStatusRestarting {
+		t.Fatalf("expected status %q after webhook completion, got %q", updates.UpdateStatusRestarting, got)
+	}
+}
+
+func TestTriggerHubUpdate_DockerWebhookFastFailureClearsLock(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	svc := updates.NewService("0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+	svc.SetWebhook(srv.URL, "")
+
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.0"); err == nil {
+		t.Fatalf("expected error on 502 webhook response")
+	}
+	status := svc.GetUpdates(0).Hub
+	if status.UpdateStatus != protocol.UpdateStatusFailed || status.UpdateError == "" {
+		t.Fatalf("expected failed status with error, got %+v", status)
+	}
+
+	// Lock must be cleared so a retry succeeds.
+	fail.Store(false)
+	resp, err := svc.TriggerHubUpdate(context.Background(), "0.3.0")
+	if err != nil {
+		t.Fatalf("expected retry after failure to succeed, got %v", err)
+	}
+	if resp.Status != updates.UpdateStatusRestarting {
+		t.Fatalf("expected status %q, got %q", updates.UpdateStatusRestarting, resp.Status)
+	}
+}
+
+func TestTriggerHubSelfUpdate_ExecAndRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix exec rollback test")
+	}
+	t.Setenv("INVOCATION_ID", "")
+	t.Setenv("XPC_SERVICE_NAME", "")
+
+	tmpDir := t.TempDir()
+	binName := "tokenpulse-hub"
+	execPath := filepath.Join(tmpDir, binName)
+	if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatalf("write old binary: %v", err)
+	}
+
+	newContent := []byte("new-hub-binary-v0.3.0")
+	archiveName := fmt.Sprintf("tokenpulse-hub_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	archiveBytes := buildTestArchive(t, archiveName, binName, newContent)
+	sum := sha256.Sum256(archiveBytes)
+	checksums := fmt.Sprintf("# comment line\n%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0.3.0/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		case "/v0.3.0/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	execCalled := make(chan string, 1)
+	svc := updates.NewService("0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeBinary, true)
+	svc.SetReleaseDownloadBaseURL(srv.URL)
+	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
+	svc.SetExecFunc(func(argv0 string, argv []string, envv []string) error {
+		execCalled <- argv0
+		return errors.New("simulated exec failure")
+	})
+
+	if err := svc.TriggerHubSelfUpdate(context.Background(), "0.3.0"); err != nil {
+		t.Fatalf("TriggerHubSelfUpdate: %v", err)
+	}
+
+	select {
+	case got := <-execCalled:
+		if got != execPath {
+			t.Fatalf("expected execFunc called with %q, got %q", execPath, got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for execFunc")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.GetUpdates(0).Hub.UpdateStatus == protocol.UpdateStatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	gotBytes, err := os.ReadFile(execPath)
+	if err != nil {
+		t.Fatalf("read rolled-back binary: %v", err)
+	}
+	if string(gotBytes) != "old-binary" {
+		t.Fatalf("expected old-binary to be restored on exec failure, got %q", gotBytes)
+	}
+}
+
+func TestSecurity_RedirectWhitelistAndURLAndChecksumValidation(t *testing.T) {
+	// Untrusted redirect must be blocked.
+	untrustedTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer untrustedTarget.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, untrustedTarget.URL+"/evil", http.StatusFound)
+	}))
+	defer apiSrv.Close()
+
+	svc := updates.NewService("0.2.0")
+	svc.SetAPIBaseURL(apiSrv.URL)
+	if err := svc.CheckNow(context.Background(), false); err == nil || !strings.Contains(err.Error(), "untrusted") {
+		t.Fatalf("expected untrusted redirect error, got %v", err)
+	}
+
+	// isHTTPURL requires valid scheme and non-empty host.
+	for _, bad := range []string{"", "http://", "https:///path", "ftp://example.com/hook"} {
+		svc.SetWebhook(bad, "")
+		if svc.WebhookEnabled() {
+			t.Fatalf("expected WebhookEnabled=false for %q", bad)
+		}
+	}
+	svc.SetWebhook("https://watchtower.local:8080/v1/update", "")
+	if !svc.WebhookEnabled() {
+		t.Fatalf("expected WebhookEnabled=true for valid https URL")
+	}
+
+	// parseChecksumForFile must skip # comments and reject non-hex 64-char strings.
+	dlDir := t.TempDir()
+	archiveName := "tokenpulse-agent_linux_amd64.tar.gz"
+	if err := os.WriteFile(filepath.Join(dlDir, archiveName), []byte("archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badHex := strings.Repeat("z", 64)
+	if err := os.WriteFile(filepath.Join(dlDir, "checksums.txt"), []byte("# header\n"+badHex+"  "+archiveName+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetDownloadsDirs([]string{dlDir})
+	cmd, err := svc.ResolveAgentDownload("https://hub.example.com", "0.2.0", "linux", "amd64")
+	if err != nil {
+		t.Fatalf("ResolveAgentDownload: %v", err)
+	}
+	if cmd.SHA256 != "" {
+		t.Fatalf("expected non-hex checksum to be rejected, got %q", cmd.SHA256)
 	}
 }

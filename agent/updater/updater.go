@@ -27,6 +27,7 @@ const (
 	maxArchiveSize  = 100 << 20 // 100 MiB
 	maxChecksumSize = 1 << 20   // 1 MiB
 	githubReleases  = "/TJRedwolf/tokenpulse/releases/"
+	webhookTimeout  = 3 * time.Minute
 )
 
 var (
@@ -443,7 +444,7 @@ func writeTempBinary(destDir string, r io.Reader) (string, error) {
 
 // TriggerWebhookUpdate sends an HTTP POST notification to the configured Docker updater webhook.
 func TriggerWebhookUpdate(ctx context.Context, currentVersion, targetVersion string) error {
-	return triggerWebhookUpdateWithClient(ctx, &http.Client{Timeout: 30 * time.Second}, currentVersion, targetVersion)
+	return triggerWebhookUpdateWithClient(ctx, &http.Client{Timeout: webhookTimeout}, currentVersion, targetVersion)
 }
 
 func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client, currentVersion, targetVersion string) error {
@@ -461,7 +462,7 @@ func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client
 		return fmt.Errorf("marshal webhook payload: %w", err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, webhookTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))

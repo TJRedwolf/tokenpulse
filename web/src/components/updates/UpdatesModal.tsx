@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Container,
   Copy,
   ExternalLink,
@@ -50,6 +52,12 @@ const AGENT_DOCKER_CMD_UNIX =
   'C=tokenpulse-agent; DIR="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\')"; FILES="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\')"; SVC="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.service"}}\')"; cd "$DIR" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose pull "$SVC" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose up -d "$SVC"';
 const AGENT_DOCKER_CMD_WIN =
   '$c = \'tokenpulse-agent\'; $dir = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\'; $files = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\'; $svc = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.service"}}\'; if ($dir -and $svc) { Push-Location $dir; $env:COMPOSE_PATH_SEPARATOR = \',\'; if ($files) { $env:COMPOSE_FILE = $files }; docker compose pull $svc; docker compose up -d $svc; Pop-Location }';
+
+const ACTIVE_UPDATE_STATUSES = new Set(['pending', 'downloading', 'applying', 'restarting']);
+
+function isUpdateInProgress(status?: string): boolean {
+  return Boolean(status && ACTIVE_UPDATE_STATUSES.has(status));
+}
 
 function isSafeHttpUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://');
@@ -125,6 +133,7 @@ function compareVersions(a?: string, b?: string): number {
 
 function isOutdatedVersion(current?: string, latest?: string): boolean {
   if (!latest) return false;
+  if (current && current.trim().toLowerCase() === 'dev') return false;
   return compareVersions(latest, current) > 0;
 }
 
@@ -210,19 +219,29 @@ function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[
 function SafeMarkdown({ content }: { content: string }) {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
+  let listType: 'ul' | 'ol' | null = null;
   let listItems: string[] = [];
   let quoteLines: string[] = [];
+  let inCodeBlock = false;
+  let codeLines: string[] = [];
 
   const flushList = (key: string) => {
-    if (listItems.length === 0) return;
+    if (listItems.length === 0 || !listType) return;
+    const ListTag = listType;
     blocks.push(
-      <ul key={key} className="my-1.5 list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+      <ListTag
+        key={key}
+        className={`my-1.5 space-y-1 pl-5 text-xs text-muted-foreground ${
+          listType === 'ol' ? 'list-decimal' : 'list-disc'
+        }`}
+      >
         {listItems.map((item, i) => (
           <li key={`${key}-li-${i}`}>{renderInlineMarkdown(item, `${key}-li-${i}`)}</li>
         ))}
-      </ul>
+      </ListTag>
     );
     listItems = [];
+    listType = null;
   };
 
   const flushQuote = (key: string) => {
@@ -240,12 +259,57 @@ function SafeMarkdown({ content }: { content: string }) {
     quoteLines = [];
   };
 
+  const flushCodeBlock = (key: string) => {
+    if (!inCodeBlock) return;
+    blocks.push(
+      <pre
+        key={key}
+        className="my-1.5 overflow-x-auto rounded-md border border-border bg-muted/60 p-2.5 font-mono text-[11px] leading-relaxed text-foreground"
+      >
+        <code>{codeLines.join('\n')}</code>
+      </pre>
+    );
+    inCodeBlock = false;
+    codeLines = [];
+  };
+
   lines.forEach((rawLine, i) => {
     const trimmed = rawLine.trim();
 
+    if (trimmed.startsWith('```')) {
+      if (inCodeBlock) {
+        flushCodeBlock(`code-${i}`);
+      } else {
+        flushList(`l-before-code-${i}`);
+        flushQuote(`q-before-code-${i}`);
+        inCodeBlock = true;
+        codeLines = [];
+      }
+      return;
+    }
+
+    if (inCodeBlock) {
+      codeLines.push(rawLine);
+      return;
+    }
+
     if (/^[-*]\s+/.test(trimmed)) {
       flushQuote(`q-before-${i}`);
+      if (listType && listType !== 'ul') {
+        flushList(`l-switch-${i}`);
+      }
+      listType = 'ul';
       listItems.push(trimmed.replace(/^[-*]\s+/, ''));
+      return;
+    }
+
+    if (/^\d+\.\s+/.test(trimmed)) {
+      flushQuote(`q-before-${i}`);
+      if (listType && listType !== 'ol') {
+        flushList(`l-switch-${i}`);
+      }
+      listType = 'ol';
+      listItems.push(trimmed.replace(/^\d+\.\s+/, ''));
       return;
     }
 
@@ -296,6 +360,7 @@ function SafeMarkdown({ content }: { content: string }) {
     );
   });
 
+  flushCodeBlock('code-end');
   flushList('l-end');
   flushQuote('q-end');
 
@@ -379,6 +444,7 @@ export function UpdatesModal({
   const [updatingDeviceIds, setUpdatingDeviceIds] = React.useState<Record<string, boolean>>({});
   const [updatingAllAgents, setUpdatingAllAgents] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [showOlderReleases, setShowOlderReleases] = React.useState(false);
 
   const pollTimerRef = React.useRef<number | null>(null);
   const pollSessionRef = React.useRef(0);
@@ -412,12 +478,37 @@ export function UpdatesModal({
     if (open) {
       setConfirmHubOpen(false);
       setActionMsg(null);
+      setShowOlderReleases(false);
       void loadUpdates();
     } else {
       stopPolling();
       setReconnecting(false);
     }
   }, [open, loadUpdates, stopPolling]);
+
+  const hasActiveUpdate =
+    isUpdateInProgress(updatesInfo?.hub.update_status) ||
+    devices.some((d) => isUpdateInProgress(d.update_status));
+
+  React.useEffect(() => {
+    if (!open || !hasActiveUpdate || reconnecting) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      void fetchUpdates()
+        .then((res) => {
+          if (!cancelled) onUpdatesChange(res);
+        })
+        .catch(() => {
+          // ignore transient polling errors during live progress refresh
+        });
+      onRefreshAnalytics?.();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, hasActiveUpdate, reconnecting, onUpdatesChange, onRefreshAnalytics]);
 
   async function handleCheckNow() {
     setChecking(true);
@@ -426,6 +517,21 @@ export function UpdatesModal({
     try {
       const res = await checkUpdates();
       onUpdatesChange(res);
+      if (!res.check_error) {
+        if (res.hub.update_available && res.hub.latest_version) {
+          setActionMsg(
+            t('updates.checkResultAvailable', {
+              version: formatVersionLabel(res.hub.latest_version),
+            })
+          );
+        } else {
+          setActionMsg(
+            t('updates.checkResultUpToDate', {
+              version: formatVersionLabel(res.hub.current_version),
+            })
+          );
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : t('updates.checkFailed'));
     } finally {
@@ -439,7 +545,7 @@ export function UpdatesModal({
     setReconnecting(true);
     let attempts = 0;
     let sawDisconnect = false;
-    const maxAttempts = 30;
+    const maxAttempts = 100;
 
     const scheduleNext = () => {
       pollTimerRef.current = window.setTimeout(async () => {
@@ -457,7 +563,23 @@ export function UpdatesModal({
             setActionMsg(t('updates.reconnected'));
             await loadUpdates();
             onRefreshAnalytics?.();
+            window.setTimeout(() => {
+              window.location.reload();
+            }, 1500);
             return;
+          }
+          try {
+            const upd = await fetchUpdates();
+            if (pollSessionRef.current !== sessionId) return;
+            onUpdatesChange(upd);
+            if (upd.hub.update_status === 'failed') {
+              stopPolling();
+              setReconnecting(false);
+              setError(upd.hub.update_error || t('updates.hubTriggerFailed'));
+              return;
+            }
+          } catch {
+            sawDisconnect = true;
           }
         } catch {
           // Expected while hub is restarting
@@ -471,7 +593,7 @@ export function UpdatesModal({
           return;
         }
         scheduleNext();
-      }, 2000);
+      }, 3000);
     };
 
     scheduleNext();
@@ -556,6 +678,7 @@ export function UpdatesModal({
       (d.deploy_mode === 'binary' || d.deploy_mode === 'docker') &&
       Boolean(d.can_self_update) &&
       d.online &&
+      !isUpdateInProgress(d.update_status) &&
       isOutdatedVersion(d.agent_version, latestVersion)
   );
 
@@ -798,13 +921,23 @@ export function UpdatesModal({
                       const isBinary = d.deploy_mode === 'binary';
                       const isDocker = d.deploy_mode === 'docker';
                       const canSelf = Boolean(d.can_self_update);
+                      const inProgress = isUpdateInProgress(d.update_status);
                       const canPush =
                         canManage &&
                         (isBinary || isDocker) &&
                         canSelf &&
                         d.online &&
+                        !inProgress &&
                         outdated;
                       const isPushing = Boolean(updatingDeviceIds[d.device_id]);
+                      const binaryDisabledReason =
+                        isBinary && outdated && !inProgress
+                          ? !d.online
+                            ? t('updates.binaryOfflineHint')
+                            : !canSelf
+                              ? t('updates.binaryUnwritableHint')
+                              : undefined
+                          : undefined;
 
                       return (
                         <div
@@ -846,15 +979,17 @@ export function UpdatesModal({
                                 canManage &&
                                 (isBinary || isDocker) &&
                                 outdated && (
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    disabled={!canPush || isPushing}
-                                    onClick={() => handleDeviceUpdate(d.device_id)}
-                                  >
-                                    <ArrowUpCircle className="h-3.5 w-3.5" />
-                                    {isPushing ? t('updates.pushing') : t('updates.pushUpdate')}
-                                  </Button>
+                                  <span title={binaryDisabledReason}>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={!canPush || isPushing}
+                                      onClick={() => handleDeviceUpdate(d.device_id)}
+                                    >
+                                      <ArrowUpCircle className="h-3.5 w-3.5" />
+                                      {isPushing ? t('updates.pushing') : t('updates.pushUpdate')}
+                                    </Button>
+                                  </span>
                                 )
                               )}
                             </div>
@@ -863,6 +998,12 @@ export function UpdatesModal({
                           {d.update_status === 'failed' && d.update_error && (
                             <p className="mt-2 break-all text-[11px] text-destructive">
                               {d.update_error}
+                            </p>
+                          )}
+
+                          {binaryDisabledReason && (
+                            <p className="mt-2 text-[11px] text-muted-foreground">
+                              {binaryDisabledReason}
                             </p>
                           )}
 
@@ -931,7 +1072,7 @@ export function UpdatesModal({
                   <p className="mt-2 text-xs text-muted-foreground">{t('updates.noChangelog')}</p>
                 ) : (
                   <div className="mt-3 space-y-4">
-                    {releases.map((rel) => (
+                    {(showOlderReleases ? releases : releases.slice(0, 1)).map((rel) => (
                       <div
                         key={rel.tag_name || rel.version}
                         className="border-t border-border pt-3 first:border-t-0 first:pt-0"
@@ -969,6 +1110,26 @@ export function UpdatesModal({
                         )}
                       </div>
                     ))}
+                    {releases.length > 1 && (
+                      <div className="border-t border-border pt-3">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setShowOlderReleases((prev) => !prev)}
+                          className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          {showOlderReleases ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          {showOlderReleases
+                            ? t('updates.hideOlderReleases')
+                            : t('updates.showOlderReleases', { count: releases.length - 1 })}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

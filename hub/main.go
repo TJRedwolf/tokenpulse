@@ -22,6 +22,8 @@ import (
 var version = "dev"
 
 func main() {
+	updates.CleanupOldBinary()
+
 	app := pocketbase.New()
 	if err := setupApp(app); err != nil {
 		log.Fatal(err)

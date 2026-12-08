@@ -224,6 +224,29 @@ export function Dashboard() {
   }, [isAuthenticated]);
 
   React.useEffect(() => {
+    let activeController: AbortController | null = null;
+    const timer = setInterval(() => {
+      if (document.hidden || anyModalOpen) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      fetchUpdates(controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setUpdatesInfo(res);
+          }
+        })
+        .catch(() => {
+          // non-blocking periodic update check for header badge
+        });
+    }, 10 * 60 * 1000);
+    return () => {
+      clearInterval(timer);
+      activeController?.abort();
+    };
+  }, [anyModalOpen, isAuthenticated]);
+
+  React.useEffect(() => {
     const timer = setInterval(() => {
       if (document.hidden || anyModalOpen) return;
       loadAnalytics();

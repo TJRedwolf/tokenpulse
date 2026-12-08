@@ -11,8 +11,11 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
+
+const deviceUpdateTimeout = 10 * time.Minute
 
 func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
@@ -126,17 +129,28 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		triggered, skipped := 0, 0
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			for _, d := range devices {
+				agentVer := strings.TrimSpace(d.GetString("agent_version"))
+				if strings.EqualFold(agentVer, "dev") || !protocol.IsNewerVersion(normTarget, agentVer) {
+					continue
+				}
+
 				online := isDeviceOnline(d, now)
 				dm := d.GetString("deploy_mode")
 				isSupported := dm == protocol.DeployModeBinary || dm == protocol.DeployModeDocker
 				canSelf := d.GetBool("can_self_update")
-				isNewer := protocol.IsNewerVersion(normTarget, d.GetString("agent_version"))
+				inProgress := isDeviceUpdateInProgress(d, now)
 
-				if online && isSupported && canSelf && isNewer {
-					d.Set("desired_version", normTarget)
-					d.Set("update_status", protocol.UpdateStatusPending)
-					d.Set("update_error", "")
-					if err := txApp.Save(d); err != nil {
+				if online && isSupported && canSelf && !inProgress {
+					if _, err := txApp.DB().
+						NewQuery("UPDATE devices SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at} WHERE id = {:id}").
+						Bind(dbx.Params{
+							"desired":    normTarget,
+							"status":     protocol.UpdateStatusPending,
+							"err":        "",
+							"started_at": now.Format(sqliteTimeLayout),
+							"id":         d.Id,
+						}).
+						Execute(); err != nil {
 						return err
 					}
 					triggered++
@@ -177,6 +191,17 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			return e.BadRequestError("Device does not support self-update.", nil)
 		}
 
+		now := time.Now().UTC()
+		if isDeviceUpdateInProgress(device, now) {
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": "Device update is already in progress.",
+			})
+		}
+		if !isDeviceOnline(device, now) {
+			return e.BadRequestError("Device is offline.", nil)
+		}
+
 		req, err := bindOptionalTriggerUpdate(e)
 		if err != nil {
 			return e.BadRequestError("Invalid update request payload.", err)
@@ -194,10 +219,21 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			return e.BadRequestError("Invalid target version.", nil)
 		}
 
-		device.Set("desired_version", normTarget)
-		device.Set("update_status", protocol.UpdateStatusPending)
-		device.Set("update_error", "")
-		if err := e.App.Save(device); err != nil {
+		agentVer := strings.TrimSpace(device.GetString("agent_version"))
+		if agentVer != "" && !strings.EqualFold(agentVer, "dev") && !protocol.IsNewerVersion(normTarget, agentVer) {
+			return e.BadRequestError("Device is already at or ahead of target version.", nil)
+		}
+
+		if _, err := e.App.DB().
+			NewQuery("UPDATE devices SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at} WHERE id = {:id}").
+			Bind(dbx.Params{
+				"desired":    normTarget,
+				"status":     protocol.UpdateStatusPending,
+				"err":        "",
+				"started_at": now.Format(sqliteTimeLayout),
+				"id":         device.Id,
+			}).
+			Execute(); err != nil {
 			return e.InternalServerError("Failed to schedule device update.", err)
 		}
 
@@ -208,6 +244,24 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			Triggered:     1,
 		})
 	}
+}
+
+func isDeviceUpdateInProgress(device *core.Record, now time.Time) bool {
+	if device == nil {
+		return false
+	}
+	if strings.TrimSpace(device.GetString("desired_version")) == "" {
+		return false
+	}
+	status := strings.TrimSpace(device.GetString("update_status"))
+	if status != protocol.UpdateStatusDownloading && status != protocol.UpdateStatusApplying {
+		return false
+	}
+	startedAt := device.GetDateTime("update_started_at").Time().UTC()
+	if !startedAt.IsZero() && now.Sub(startedAt) > deviceUpdateTimeout {
+		return false
+	}
+	return true
 }
 
 func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (int, error) {
@@ -221,7 +275,7 @@ func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (in
 	outdated := 0
 	for _, d := range devices {
 		agentVer := strings.TrimSpace(d.GetString("agent_version"))
-		if agentVer != "" && protocol.IsNewerVersion(latestVersion, agentVer) {
+		if agentVer != "" && !strings.EqualFold(agentVer, "dev") && protocol.IsNewerVersion(latestVersion, agentVer) {
 			outdated++
 		}
 	}

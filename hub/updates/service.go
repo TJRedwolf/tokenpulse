@@ -3,12 +3,14 @@ package updates
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +26,7 @@ import (
 const (
 	defaultGitHubAPIBase             = "https://api.github.com"
 	defaultReleaseDownloadBase       = "https://github.com/TJRedwolf/tokenpulse/releases/download"
-	releaseRepoPath                  = "/repos/TJRedwolf/tokenpulse/releases?per_page=15"
+	releaseRepoPath                  = "/repos/TJRedwolf/tokenpulse/releases?per_page=30"
 	checkInterval                    = 6 * time.Hour
 	manualCheckCooldown              = time.Minute
 	apiRequestTimeout                = 30 * time.Second
@@ -78,8 +80,10 @@ type Service struct {
 	webhookURL   string
 	webhookToken string
 
-	execPathFunc func() (string, error)
-	exitFunc     func()
+	execPathFunc   func() (string, error)
+	exitFunc       func()
+	exitFuncCustom bool
+	execFunc       func(argv0 string, argv []string, envv []string) error
 
 	mu               sync.RWMutex
 	releases         []protocol.ReleaseNoteDTO
@@ -111,11 +115,10 @@ func NewService(currentVersion string) *Service {
 		checkEnabled = false
 	}
 
-	return &Service{
+	svc := &Service{
 		currentVersion:         ver,
 		deployMode:             mode,
 		canSelfUpdate:          canSelf,
-		httpClient:             &http.Client{},
 		apiBaseURL:             defaultGitHubAPIBase,
 		releaseDownloadBaseURL: defaultReleaseDownloadBase,
 		downloadsDirs:          []string{"/downloads", "downloads"},
@@ -133,6 +136,10 @@ func NewService(currentVersion string) *Service {
 			os.Exit(0)
 		},
 	}
+	svc.httpClient = &http.Client{
+		CheckRedirect: svc.checkRedirect,
+	}
+	return svc
 }
 
 // SetHTTPClient overrides the HTTP client used for GitHub API and artifact downloads (for tests).
@@ -144,11 +151,15 @@ func (s *Service) SetHTTPClient(c *http.Client) {
 
 // SetAPIBaseURL overrides the GitHub API base URL (for tests).
 func (s *Service) SetAPIBaseURL(baseURL string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.apiBaseURL = strings.TrimRight(baseURL, "/")
 }
 
 // SetReleaseDownloadBaseURL overrides the GitHub Releases download base URL (for tests).
 func (s *Service) SetReleaseDownloadBaseURL(baseURL string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.releaseDownloadBaseURL = strings.TrimRight(baseURL, "/")
 }
 
@@ -173,6 +184,24 @@ func (s *Service) SetExecPathFunc(fn func() (string, error)) {
 // SetExitFunc overrides process termination after self-update (for tests).
 func (s *Service) SetExitFunc(fn func()) {
 	s.exitFunc = fn
+	s.exitFuncCustom = true
+}
+
+// SetExecFunc overrides syscall.Exec after self-update on Unix (for tests).
+func (s *Service) SetExecFunc(fn func(argv0 string, argv []string, envv []string) error) {
+	s.execFunc = fn
+}
+
+// CleanupOldBinary removes any leftover <exe>.old file from a previous self-update.
+func CleanupOldBinary() {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	_ = os.Remove(exe + ".old")
 }
 
 // SetWebhook configures the Docker updater webhook URL and optional bearer token (for tests).
@@ -269,7 +298,6 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.lastCheckAttempt = now
 	etag := s.etag
 	apiBase := s.apiBaseURL
 	token := s.githubToken
@@ -301,6 +329,7 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 
 	if resp.StatusCode == http.StatusNotModified {
 		s.mu.Lock()
+		s.lastCheckAttempt = now
 		s.checkedAt = &now
 		s.checkError = ""
 		s.mu.Unlock()
@@ -364,6 +393,7 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 	if newETag != "" {
 		s.etag = newETag
 	}
+	s.lastCheckAttempt = now
 	s.checkedAt = &now
 	s.checkError = ""
 	s.mu.Unlock()
@@ -435,7 +465,9 @@ func (s *Service) GetUpdates(outdatedDevices int) protocol.UpdatesResponse {
 	updateAvail := false
 	if latestCopy != nil {
 		latestVer = latestCopy.Version
-		updateAvail = protocol.IsNewerVersion(latestVer, s.currentVersion)
+		if !strings.EqualFold(s.currentVersion, "dev") {
+			updateAvail = protocol.IsNewerVersion(latestVer, s.currentVersion)
+		}
 	}
 
 	return protocol.UpdatesResponse{
@@ -513,17 +545,26 @@ func archiveFilename(binaryName, goos, goarch string) string {
 func parseChecksumForFile(checksums []byte, filename string) (string, bool) {
 	scanner := bufio.NewScanner(strings.NewReader(string(checksums)))
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
 		sum := strings.TrimSpace(fields[0])
 		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
-		if name == filename && len(sum) == 64 {
+		if name == filename && len(sum) == 64 && isHexString(sum) {
 			return strings.ToLower(sum), true
 		}
 	}
 	return "", false
+}
+
+func isHexString(s string) bool {
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func detectDeployMode() string {
@@ -568,6 +609,55 @@ func isExecutableDirWritable(execFn func() (string, error)) bool {
 }
 
 func isHTTPURL(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
+func (s *Service) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil || !s.isAllowedRedirectURL(req.URL) {
+		target := ""
+		if req != nil && req.URL != nil {
+			target = req.URL.String()
+		}
+		return fmt.Errorf("redirect to untrusted URL %q blocked", target)
+	}
+	return nil
+}
+
+func (s *Service) isAllowedRedirectURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		switch strings.ToLower(u.Host) {
+		case "github.com",
+			"objects.githubusercontent.com",
+			"release-assets.githubusercontent.com",
+			"github-releases.githubusercontent.com":
+			return true
+		}
+	}
+	s.mu.RLock()
+	bases := []string{s.apiBaseURL, s.releaseDownloadBaseURL}
+	s.mu.RUnlock()
+	for _, rawBase := range bases {
+		if rawBase == "" {
+			continue
+		}
+		base, err := url.Parse(rawBase)
+		if err != nil || base.Scheme == "" || base.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host) {
+			return true
+		}
+	}
+	return false
 }
