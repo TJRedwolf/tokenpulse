@@ -1,0 +1,205 @@
+package adapters
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
+)
+
+// ZCodeAdapter is a read-only adapter for ZCode CLI SQLite database (~/.zcode/cli/db/db.sqlite).
+type ZCodeAdapter struct {
+	mu     sync.Mutex
+	dbSeen map[string]sqliteWatermarkSeen
+	dbSigs map[string]sqliteSigCacheEntry
+}
+
+func (a *ZCodeAdapter) Name() string {
+	return protocol.ToolZCode
+}
+
+func zcodeDefaultRoots() []string {
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("ZCODE_HOME")); v != "" {
+		roots = append(roots, filepath.Join(v, "cli", "db"))
+	}
+	roots = append(roots, "~/.zcode/cli/db")
+	return roots
+}
+
+func isZCodeDBFile(_ string, d fs.DirEntry) bool {
+	return !d.IsDir() && strings.EqualFold(d.Name(), "db.sqlite")
+}
+
+func (a *ZCodeAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, zcodeDefaultRoots(), isZCodeDBFile)
+}
+
+func (a *ZCodeAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, zcodeDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isZCodeDBFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{}, len(files))
+
+	for _, dbPath := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		activeDBs[dbPath] = struct{}{}
+		records = append(records, a.collectZCodeDB(ctx, dbPath, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSeen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSeen, dbPath)
+			}
+		}
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var tableName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='model_usage'").Scan(&tableName); err != nil {
+		return nil
+	}
+
+	var sessionTable string
+	hasSessionTable := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='session'").Scan(&sessionTable) == nil
+
+	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), COALESCE(m.started_at, 0),
+		COALESCE(m.input_tokens, 0), COALESCE(m.output_tokens, 0), COALESCE(m.reasoning_tokens, 0),
+		COALESCE(m.cache_read_input_tokens, 0), COALESCE(m.cache_creation_input_tokens, 0), ''
+		FROM model_usage m
+		WHERE m.status = 'completed' AND COALESCE(m.started_at, 0) >= ?
+		ORDER BY COALESCE(m.started_at, 0) ASC, m.id ASC`
+	if hasSessionTable {
+		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), COALESCE(m.started_at, 0),
+			COALESCE(m.input_tokens, 0), COALESCE(m.output_tokens, 0), COALESCE(m.reasoning_tokens, 0),
+			COALESCE(m.cache_read_input_tokens, 0), COALESCE(m.cache_creation_input_tokens, 0), COALESCE(s.directory, '')
+			FROM model_usage m
+			LEFT JOIN session s ON s.id = m.session_id
+			WHERE m.status = 'completed' AND COALESCE(m.started_at, 0) >= ?
+			ORDER BY COALESCE(m.started_at, 0) ASC, m.id ASC`
+	}
+
+	rows, err := db.QueryContext(ctx, q, watermark)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	a.mu.Lock()
+	prevSeen := a.dbSeen[dbPath]
+	a.mu.Unlock()
+
+	var atMaxIDs map[string]struct{}
+	if prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		atMaxIDs = make(map[string]struct{}, len(prevSeen.ids))
+		for k := range prevSeen.ids {
+			atMaxIDs[k] = struct{}{}
+		}
+	} else {
+		atMaxIDs = make(map[string]struct{})
+	}
+
+	var out []protocol.UsageRecordDTO
+	maxStarted := watermark
+
+	for rows.Next() {
+		var id, sessionID, modelID, dir string
+		var startedAt, inTok, outTok, reasonTok, crTok, cwTok int64
+		if err := rows.Scan(&id, &sessionID, &modelID, &startedAt, &inTok, &outTok, &reasonTok, &crTok, &cwTok, &dir); err != nil {
+			continue
+		}
+		if startedAt == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+			if _, seen := prevSeen.ids[id]; seen {
+				continue
+			}
+		}
+		if startedAt > maxStarted {
+			maxStarted = startedAt
+			atMaxIDs = make(map[string]struct{})
+		}
+		if startedAt == maxStarted {
+			atMaxIDs[id] = struct{}{}
+		}
+
+		model := strings.ToLower(strings.TrimSpace(modelID))
+		if model == "" {
+			model = "unknown"
+		}
+		if sessionID == "" {
+			sessionID = id
+		}
+		ts := parseTimestamp(startedAt)
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, inTok, outTok+reasonTok, crTok, cwTok, ts); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if len(atMaxIDs) > 0 {
+			if a.dbSeen == nil {
+				a.dbSeen = make(map[string]sqliteWatermarkSeen)
+			}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxStarted, ids: atMaxIDs}
+		}
+		if hasSig {
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxStarted}
+		}
+		a.mu.Unlock()
+		if state != nil && maxStarted > watermark {
+			state.SetOffset(dbPath, maxStarted)
+		}
+	}
+	return out
+}

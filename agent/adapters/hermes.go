@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,17 +15,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type hermesSessionWatermark struct {
-	input      int64
-	output     int64
-	cacheRead  int64
-	cacheWrite int64
-}
-
 // HermesAdapter is a read-only adapter for Hermes Agent (~/.hermes/cron/usage_audit.jsonl and ~/.hermes/state.db).
 type HermesAdapter struct {
 	mu   sync.Mutex
-	seen map[string]map[string]hermesSessionWatermark
+	seen map[string]map[string]sessionTokenWatermark
 }
 
 func (a *HermesAdapter) Name() string {
@@ -136,18 +128,9 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 }
 
 func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	var sig int64
-	if info, statErr := os.Stat(dbPath); statErr == nil {
-		sig = info.ModTime().UnixNano() ^ info.Size()
-		if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
-			sig ^= walInfo.ModTime().UnixNano() ^ walInfo.Size()
-		}
-		if sig == 0 {
-			sig = info.Size() + 1
-		}
-		if state != nil && state.GetOffset(dbPath) == sig {
-			return nil
-		}
+	sig := sqliteSigHash(dbPath)
+	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
+		return nil
 	}
 
 	dsn := sqliteReadOnlyDSN(dbPath)
@@ -207,13 +190,13 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 	defer sRows.Close()
 
 	a.mu.Lock()
-	prevDBSeen := make(map[string]hermesSessionWatermark, len(a.seen[dbPath]))
+	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
 	for k, v := range a.seen[dbPath] {
 		prevDBSeen[k] = v
 	}
 	a.mu.Unlock()
 
-	nextSeen := make(map[string]hermesSessionWatermark, len(prevDBSeen))
+	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
 	var out []protocol.UsageRecordDTO
 	for sRows.Next() {
 		var id, model string
@@ -238,7 +221,7 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 			cwTok = 0
 		}
 
-		curWM := hermesSessionWatermark{
+		curWM := sessionTokenWatermark{
 			input:      inTok,
 			output:     outTok,
 			cacheRead:  crTok,
@@ -246,25 +229,10 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		}
 		nextSeen[id] = curWM
 
-		var emitIn, emitOut, emitCR, emitCW int64
-		if prev, seenBefore := prevDBSeen[id]; seenBefore {
-			if inTok > prev.input {
-				emitIn = inTok - prev.input
-			}
-			if outTok > prev.output {
-				emitOut = outTok - prev.output
-			}
-			if crTok > prev.cacheRead {
-				emitCR = crTok - prev.cacheRead
-			}
-			if cwTok > prev.cacheWrite {
-				emitCW = cwTok - prev.cacheWrite
-			}
-			if emitIn == 0 && emitOut == 0 && emitCR == 0 && emitCW == 0 {
-				continue
-			}
-		} else {
-			emitIn, emitOut, emitCR, emitCW = inTok, outTok, crTok, cwTok
+		prev, seenBefore := prevDBSeen[id]
+		emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, seenBefore)
+		if !changed {
+			continue
 		}
 
 		totalTok := inTok + outTok + crTok + cwTok
@@ -280,7 +248,7 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 	if sRows.Err() == nil && ctx.Err() == nil {
 		a.mu.Lock()
 		if a.seen == nil {
-			a.seen = make(map[string]map[string]hermesSessionWatermark)
+			a.seen = make(map[string]map[string]sessionTokenWatermark)
 		}
 		a.seen[dbPath] = nextSeen
 		a.mu.Unlock()

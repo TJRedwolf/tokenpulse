@@ -48,20 +48,48 @@ tokenpulse/
 
 ## 支持的 AI 工具与扩展
 
-内置只读日志适配器：
-- `claude-code`（`~/.claude/projects/**/*.jsonl`，含 `cache_read` / `cache_creation`）
-- `codex`（`~/.codex/sessions` 与 `~/.codex/archived_sessions` 下的 `.jsonl` / `.jsonl.zst`）
-- `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
-- `opencode`（`~/.local/share/opencode/opencode.db` SQLite 与历史 JSON 日志）
-- `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
-- `antigravity`（`~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain`）
-- `pi`（`~/.pi/agent/sessions/**/*.jsonl`）
-- `hermes`（`~/.hermes/cron/usage_audit.jsonl` 与 `~/.hermes/state.db`）
-- `cc-switch`（`~/.cc-switch/cc-switch.db`）
+内置 **25 个**纯只读本地适配器（覆盖 **26 款** AI 编程工具，均只读取脱敏后的精确 Token 元数据，绝不读取 Prompt 或回复正文）：
 
-扩展能力：
+### 1. CLI 与终端编程助手
+
+| 工具标识 | 默认日志 / 数据库路径 | 说明 |
+|---|---|---|
+| `claude-code` | `~/.claude/projects/**/*.jsonl` | 含 `cache_read` / `cache_creation` |
+| `codex` | `~/.codex/sessions`、`~/.codex/archived_sessions` | 支持 `.jsonl` 与 `.jsonl.zst` |
+| `gemini-cli` | `~/.gemini/tmp/**/chats/*.json` | 会话 JSON 统计 |
+| `opencode` | `~/.local/share/opencode/opencode.db` | SQLite 与历史 JSON 日志 |
+| `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | 跳过 `.checkpoint.`，含日志成本 |
+| `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI 语义指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
+| `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
+| `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
+| `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | 兼容原生与内嵌 CC / Codex 引擎 |
+| `qoder` | `~/.qoder/logs/sessions/**/segments/*.jsonl` | 增量段日志采集 |
+| `grok` | `~/.grok/sessions/**/updates.jsonl` | 按轮次计算增量 Token |
+| `goose` | `~/.local/share/goose/sessions/sessions.db` | 跨平台 SQLite 只读增量采集 |
+| `zcode` | `~/.zcode/cli/db/db.sqlite` | `model_usage` 已完成请求采集 |
+| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | 含 `reasoning` 与日志成本 |
+| `omp` | `~/.omp/agent/sessions/**/*.jsonl` | oh-my-pi 会话日志 |
+| `craft` | `~/.craft-agent/**/*.jsonl` | 支持 `CRAFT_CONFIG_DIR` |
+| `droid` | `~/.droid/sessions/**/*.jsonl` | Droid 会话日志 |
+| `hermes` | `~/.hermes/cron/usage_audit.jsonl`、`~/.hermes/state.db` | 审计日志与状态库增量采集 |
+
+### 2. IDE、桌面端与编辑器扩展
+
+| 工具标识 | 默认日志 / 数据库路径 | 说明 |
+|---|---|---|
+| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（不读对话正文） |
+| `cline` / `roo-code` | `Code`/`Cursor`/`Windsurf`/`VSCodium` `globalStorage` | 自动识别 `saoudrizwan.claude-dev` 与 `rooveterinaryinc.roo-cline` |
+| `kilocode` | `globalStorage/kilocode.kilo-code`、`~/.local/share/kilo/kilo.db` | 同时支持 IDE 扩展与 CLI SQLite |
+| `zed` | `~/.local/share/zed/threads/threads.db` | 支持 `json` 与 `zstd` 压缩会话数据 |
+| `kiro` | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` | 仅采集精确 Token 记录 |
+| `antigravity` | `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain` | 会话元数据采集 |
+| `codebuddy` / `qoder` | `CodeBuddyExtension/Data`、`Qoder` 桌面端数据库 | 与 CLI 端自动汇总 |
+
+### 3. 本地代理网关与扩展能力
+
+- **`cc-switch`**：`~/.cc-switch/cc-switch.db`（`proxy_request_logs` 只读采集）
 - **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
-- **本地被动接收器**：可选监听 `--listen 127.0.0.1:4318`，接收标准 OTLP JSON（`/v1/metrics`）或轻量 JSON Hook（`/hook`）上报（同样执行脱敏与长度校验）。
+- **本地被动接收器**：可选监听 `--listen 127.0.0.1:4318`，接收标准 OTLP JSON（`/v1/metrics`）或轻量 JSON Hook（`/hook`）（同样执行脱敏与长度校验）。
 
 ---
 

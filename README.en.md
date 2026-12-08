@@ -48,18 +48,46 @@ tokenpulse/
 
 ## Supported AI Tools & Extensions
 
-Built-in read-only log adapters:
-- `claude-code` (`~/.claude/projects/**/*.jsonl`, including `cache_read` / `cache_creation`)
-- `codex` (`.jsonl` and `.jsonl.zst` under `~/.codex/sessions` and `~/.codex/archived_sessions`)
-- `gemini-cli` (`~/.gemini/tmp/**/chats/*.json`)
-- `opencode` (`~/.local/share/opencode/opencode.db` SQLite and legacy JSON logs)
-- `cline` / `roo-code` (VS Code `globalStorage` task history and stats)
-- `antigravity` (`~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain`)
-- `pi` (`~/.pi/agent/sessions/**/*.jsonl`)
-- `hermes` (`~/.hermes/cron/usage_audit.jsonl` and `~/.hermes/state.db`)
-- `cc-switch` (`~/.cc-switch/cc-switch.db`)
+**25 built-in** read-only local adapters covering **26 AI coding tools** (reading only anonymized, exact token metadata — never prompts or assistant responses):
 
-Extensions:
+### 1. CLI & Terminal Coding Agents
+
+| Tool ID | Default Log / Database Path | Notes |
+|---|---|---|
+| `claude-code` | `~/.claude/projects/**/*.jsonl` | Includes `cache_read` / `cache_creation` |
+| `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` | Supports `.jsonl` and `.jsonl.zst` |
+| `gemini-cli` | `~/.gemini/tmp/**/chats/*.json` | Session JSON stats |
+| `opencode` | `~/.local/share/opencode/opencode.db` | SQLite & legacy JSON logs |
+| `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | Skips `.checkpoint.`, includes logged cost |
+| `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI semantics (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
+| `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | Respects `KIMI_CODE_HOME` / `KIMI_HOME` |
+| `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | Supports `rawUsage` and `message.usage` |
+| `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | Native + embedded CC / Codex engines |
+| `qoder` | `~/.qoder/logs/sessions/**/segments/*.jsonl` | Incremental segment JSONL |
+| `grok` | `~/.grok/sessions/**/updates.jsonl` | Per-turn token delta tracking |
+| `goose` | `~/.local/share/goose/sessions/sessions.db` | Cross-platform SQLite read-only delta |
+| `zcode` | `~/.zcode/cli/db/db.sqlite` | Completed `model_usage` records |
+| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | Includes `reasoning` & logged cost |
+| `omp` | `~/.omp/agent/sessions/**/*.jsonl` | oh-my-pi session logs |
+| `craft` | `~/.craft-agent/**/*.jsonl` | Respects `CRAFT_CONFIG_DIR` |
+| `droid` | `~/.droid/sessions/**/*.jsonl` | Droid session logs |
+| `hermes` | `~/.hermes/cron/usage_audit.jsonl`, `~/.hermes/state.db` | Audit JSONL & state DB delta |
+
+### 2. IDEs, Desktop Apps & Editor Extensions
+
+| Tool ID | Default Log / Database Path | Notes |
+|---|---|---|
+| `cursor` | `Cursor/User/globalStorage/state.vscdb` | Reads only `cursorDiskKV` `tokenCount` / `usageData` (never message text) |
+| `cline` / `roo-code` | `Code`/`Cursor`/`Windsurf`/`VSCodium` `globalStorage` | Auto-detects `saoudrizwan.claude-dev` & `rooveterinaryinc.roo-cline` |
+| `kilocode` | `globalStorage/kilocode.kilo-code`, `~/.local/share/kilo/kilo.db` | Supports both IDE extension & CLI SQLite |
+| `zed` | `~/.local/share/zed/threads/threads.db` | Supports `json` and `zstd`-compressed threads |
+| `kiro` | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` | Exact token counters only |
+| `antigravity` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Session metadata |
+| `codebuddy` / `qoder` | `CodeBuddyExtension/Data`, `Qoder` desktop DB | Aggregated with CLI logs |
+
+### 3. Local Proxy Gateways & Extensions
+
+- **`cc-switch`**: `~/.cc-switch/cc-switch.db` (`proxy_request_logs` read-only collection)
 - **Declarative Custom Rules**: Parse custom local logs via YAML/JSON path globs and field mappings.
 - **Passive Local HTTP Receiver**: Optionally listen on `--listen 127.0.0.1:4318` to accept OTLP JSON (`/v1/metrics`) or lightweight JSON hooks (`/hook`), subject to the same anonymization and length validation.
 

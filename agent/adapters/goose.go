@@ -1,0 +1,196 @@
+package adapters
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
+)
+
+// GooseAdapter is a read-only adapter for Goose sessions SQLite database (sessions.db).
+type GooseAdapter struct {
+	mu   sync.Mutex
+	seen map[string]map[string]sessionTokenWatermark
+}
+
+func (a *GooseAdapter) Name() string {
+	return protocol.ToolGoose
+}
+
+func gooseDefaultRoots() []string {
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("GOOSE_PATH_ROOT")); v != "" {
+		roots = append(roots, filepath.Join(v, "data", "sessions"))
+	}
+	roots = append(roots,
+		filepath.Join(xdgDataDir("goose"), "sessions"),
+		"~/Library/Application Support/goose/sessions",
+	)
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots, filepath.Join(appData, "goose", "sessions"))
+	}
+	return roots
+}
+
+func isGooseDBFile(_ string, d fs.DirEntry) bool {
+	return !d.IsDir() && strings.EqualFold(d.Name(), "sessions.db")
+}
+
+func (a *GooseAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, gooseDefaultRoots(), isGooseDBFile)
+}
+
+func (a *GooseAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, gooseDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isGooseDBFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{}, len(files))
+
+	for _, dbPath := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		activeDBs[dbPath] = struct{}{}
+		records = append(records, a.collectGooseDB(ctx, dbPath, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.seen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.seen, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	sig := sqliteSigHash(dbPath)
+	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
+		return nil
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var tableName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&tableName); err != nil {
+		return nil
+	}
+
+	cols := sqliteTableColumns(ctx, db, "sessions")
+	if !cols["id"] || !cols["model_config_json"] {
+		return nil
+	}
+
+	colOrZero := func(name string) string {
+		if cols[name] {
+			return fmt.Sprintf("COALESCE(%s, 0)", name)
+		}
+		return "0"
+	}
+	createdExpr := "''"
+	if cols["created_at"] {
+		createdExpr = "COALESCE(created_at, '')"
+	}
+
+	q := fmt.Sprintf(`SELECT id, model_config_json, %s, %s, %s, %s, %s, %s, %s FROM sessions WHERE model_config_json IS NOT NULL AND TRIM(model_config_json) != ''`,
+		createdExpr,
+		colOrZero("total_tokens"),
+		colOrZero("input_tokens"),
+		colOrZero("output_tokens"),
+		colOrZero("accumulated_total_tokens"),
+		colOrZero("accumulated_input_tokens"),
+		colOrZero("accumulated_output_tokens"),
+	)
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	a.mu.Lock()
+	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
+	for k, v := range a.seen[dbPath] {
+		prevDBSeen[k] = v
+	}
+	a.mu.Unlock()
+
+	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
+	var out []protocol.UsageRecordDTO
+
+	for rows.Next() {
+		var id, modelConfigJSON, createdAt string
+		var totalTok, inTok, outTok, accTotal, accIn, accOut int64
+		if err := rows.Scan(&id, &modelConfigJSON, &createdAt, &totalTok, &inTok, &outTok, &accTotal, &accIn, &accOut); err != nil {
+			continue
+		}
+
+		finalIn := firstPositiveInt64(accIn, inTok)
+		finalOut := firstPositiveInt64(accOut, outTok)
+		finalTotal := firstPositiveInt64(accTotal, totalTok)
+		if finalIn == 0 && finalOut == 0 && finalTotal > 0 {
+			finalIn = finalTotal
+		}
+		if finalIn == 0 && finalOut == 0 {
+			continue
+		}
+
+		var mc struct {
+			ModelName string `json:"model_name"`
+		}
+		model := "unknown"
+		if json.Unmarshal([]byte(modelConfigJSON), &mc) == nil && strings.TrimSpace(mc.ModelName) != "" {
+			model = strings.TrimSpace(mc.ModelName)
+		}
+
+		curWM := sessionTokenWatermark{input: finalIn, output: finalOut}
+		nextSeen[id] = curWM
+
+		prev, hasPrev := prevDBSeen[id]
+		emitIn, emitOut, _, _, changed := curWM.delta(prev, hasPrev)
+		if !changed {
+			continue
+		}
+		ts := parseTimestamp(createdAt)
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		if rec, ok := buildRecord(deviceID, protocol.ToolGoose, model, id, fmt.Sprintf("%s-%d", id, finalIn+finalOut), "", emitIn, emitOut, 0, 0, ts); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.seen == nil {
+			a.seen = make(map[string]map[string]sessionTokenWatermark)
+		}
+		a.seen[dbPath] = nextSeen
+		a.mu.Unlock()
+		if state != nil && sig != 0 {
+			state.SetOffset(dbPath, sig)
+		}
+	}
+	return out
+}

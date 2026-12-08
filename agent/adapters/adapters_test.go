@@ -1471,3 +1471,421 @@ func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
 		t.Fatalf("expected offset %d, got %d", len(arrContent), st.GetOffset(arrPath))
 	}
 }
+
+func TestDefaultAdaptersUniqueAndComplete(t *testing.T) {
+	all := DefaultAdapters()
+	if len(all) != 25 {
+		t.Fatalf("expected 25 default adapters, got %d", len(all))
+	}
+	seen := make(map[string]struct{}, len(all))
+	for _, a := range all {
+		name := a.Name()
+		if name == "" {
+			t.Fatal("adapter returned empty name")
+		}
+		if _, dup := seen[name]; dup {
+			t.Fatalf("duplicate adapter name %q", name)
+		}
+		seen[name] = struct{}{}
+	}
+}
+
+func TestClineAdapterRooClineExtensionID(t *testing.T) {
+	dir := t.TempDir()
+	uiPath := filepath.Join(dir, "rooveterinaryinc.roo-cline", "tasks", "task-42", "ui_messages.json")
+	writeFixture(t, uiPath, `[{"ts":1764580000000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":25,\"cacheReads\":10,\"cacheWrites\":5}"}]`)
+
+	adapter := &ClineAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolRooCode || recs[0].InputTokens != 100 || recs[0].OutputTokens != 25 {
+		t.Fatalf("unexpected record: %+v", recs[0])
+	}
+}
+
+func TestGenericJSONLAdapters(t *testing.T) {
+	cases := []struct {
+		name    string
+		adapter AgentAdapter
+		relPath string
+		line    string
+		wantIn  int64
+		wantOut int64
+		wantCR  int64
+	}{
+		{
+			name:    protocol.ToolKimi,
+			adapter: NewKimiAdapter(),
+			relPath: filepath.Join("sess-1", "wire.jsonl"),
+			line:    `{"id":"k1","model":"kimi-k2","timestamp":"2026-12-01T10:00:00Z","message":{"content":"SECRET_PROMPT_DO_NOT_LEAK","usage":{"prompt_tokens":150,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":50}}}}` + "\n",
+			wantIn:  100,
+			wantOut: 40,
+			wantCR:  50,
+		},
+		{
+			name:    protocol.ToolOMP,
+			adapter: NewOMPAdapter(),
+			relPath: "omp-1.jsonl",
+			line:    `{"id":"o1","model":"gpt-5","timestamp":1764580000,"usage":{"input_tokens":80,"output_tokens":20,"cache_read_input_tokens":10}}` + "\n",
+			wantIn:  70 + 10, // no prompt_tokens_details so input_tokens is net
+			wantOut: 20,
+			wantCR:  10,
+		},
+		{
+			name:    protocol.ToolCraft,
+			adapter: NewCraftAdapter(),
+			relPath: "craft-1.jsonl",
+			line:    `{"id":"c1","model":"claude-sonnet-4","timestamp":"2026-12-01T10:00:00Z","usage":{"input":60,"output":30,"cacheRead":15}}` + "\n",
+			wantIn:  60,
+			wantOut: 30,
+			wantCR:  15,
+		},
+		{
+			name:    protocol.ToolDroid,
+			adapter: NewDroidAdapter(),
+			relPath: "droid-1.jsonl",
+			line:    `{"id":"d1","model":"claude-opus-4","timestamp":"2026-12-01T10:00:00Z","data":{"usage":{"input_tokens":90,"output_tokens":35}}}` + "\n",
+			wantIn:  90,
+			wantOut: 35,
+			wantCR:  0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFixture(t, filepath.Join(dir, tc.relPath), tc.line)
+			st := newMemStore()
+			recs, err := tc.adapter.Collect(context.Background(), []string{dir}, st)
+			if err != nil {
+				t.Fatalf("Collect failed: %v", err)
+			}
+			if len(recs) != 1 {
+				t.Fatalf("expected 1 record, got %d", len(recs))
+			}
+			assertNoSecretLeak(t, recs)
+			r := recs[0]
+			if r.Tool != tc.name || r.InputTokens != tc.wantIn || r.OutputTokens != tc.wantOut || r.CacheReadTokens != tc.wantCR {
+				t.Fatalf("unexpected record: %+v", r)
+			}
+			// Incremental re-run yields 0.
+			recs2, err := tc.adapter.Collect(context.Background(), []string{dir}, st)
+			if err != nil || len(recs2) != 0 {
+				t.Fatalf("expected 0 on rerun, got %d (%v)", len(recs2), err)
+			}
+		})
+	}
+}
+
+func TestOpenClawAdapter(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "agent1", "sessions", "s1.jsonl"),
+		`{"id":"oc1","message":{"role":"assistant","model":"claude-sonnet-4","content":"SECRET_RESPONSE_DO_NOT_LEAK","timestamp":1764580000000,"usage":{"input":110,"output":45,"cacheRead":20,"cacheWrite":5,"cost":{"total":0.012}}}}`+"\n")
+	writeFixture(t, filepath.Join(dir, "agent1", "sessions", "s1.checkpoint.jsonl"),
+		`{"id":"oc-chk","message":{"model":"claude-sonnet-4","usage":{"input":999,"output":999}}}`+"\n")
+
+	adapter := &OpenClawAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record (checkpoint skipped), got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].CostUSD == nil || *recs[0].CostUSD != 0.012 {
+		t.Fatalf("expected CostUSD 0.012, got %v", recs[0].CostUSD)
+	}
+}
+
+func TestCopilotAdapter(t *testing.T) {
+	dir := t.TempDir()
+	// ChatSpan should win over fallback log for the same traceId.
+	content := strings.Join([]string{
+		`{"name":"chat","traceId":"t1","spanId":"sp1","startTimeUnixNano":1764580000000000000,"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"gpt-4.1","gen_ai.response.id":"r1","gen_ai.conversation.id":"conv1","gen_ai.usage.input_tokens":150,"gen_ai.usage.output_tokens":40,"gen_ai.usage.cache_read.input_tokens":50,"gen_ai.usage.reasoning.output_tokens":10}}`,
+		`{"name":"inference","traceId":"t1","spanId":"sp2","startTimeUnixNano":1764580001000000000,"attributes":{"gen_ai.response.model":"gpt-4.1","gen_ai.response.id":"r1","gen_ai.usage.input_tokens":150,"gen_ai.usage.output_tokens":40}}`,
+	}, "\n") + "\n"
+	writeFixture(t, filepath.Join(dir, "otel.jsonl"), content)
+
+	adapter := &CopilotAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 deduplicated record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].InputTokens != 100 || recs[0].OutputTokens != 50 || recs[0].CacheReadTokens != 50 {
+		t.Fatalf("unexpected copilot tokens: %+v", recs[0])
+	}
+}
+
+func TestGrokAdapter(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proj", "sess-grok", "updates.jsonl")
+	lines := strings.Join([]string{
+		`{"method":"session/update","params":{"sessionId":"sg1","update":{"sessionUpdate":"user_message_chunk","_meta":{"modelId":"grok-4","agentTimestampMs":1764580000000}}}}`,
+		`{"method":"session/update","params":{"sessionId":"sg1","_meta":{"totalTokens":120,"agentTimestampMs":1764580001000}}}`,
+		`{"method":"session/update","params":{"sessionId":"sg1","update":{"sessionUpdate":"user_message_chunk"}}}`,
+		`{"method":"session/update","params":{"sessionId":"sg1","_meta":{"totalTokens":200,"agentTimestampMs":1764580002000}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, path, lines)
+
+	adapter := &GrokAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 turn records, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].InputTokens != 120 || recs[1].InputTokens != 80 {
+		t.Fatalf("unexpected grok turn deltas: %+v, %+v", recs[0], recs[1])
+	}
+}
+
+func TestCodeBuddyAdapterCLIAndIDE(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "cli", "s1.jsonl"),
+		`{"id":"cb1","model":"glm-5","timestamp":1764580000,"providerData":{"rawUsage":{"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":70,"completion_tokens":25,"prompt_cache_write_tokens":5}}}`+"\n")
+	writeFixture(t, filepath.Join(dir, "ide", "conv1", "messages", "m1.json"),
+		`{"role":"user","message":"SECRET_PROMPT_DO_NOT_LEAK","createdAt":"2026-12-01T10:00:00Z"}`)
+	writeFixture(t, filepath.Join(dir, "ide", "conv1", "messages", "m2.json"),
+		`{"role":"assistant","message":"SECRET_RESPONSE_DO_NOT_LEAK","createdAt":"2026-12-01T10:00:05Z","extra":"{\"statsSnapshot\":{\"model\":\"deepseek-v3\",\"cachedInputTokens\":40,\"cacheMissTokens\":60,\"lastOutputTokens\":35}}"}`)
+
+	adapter := &CodeBuddyAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records (CLI + IDE), got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+}
+
+func TestCodeFuseAdapter(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "cf.jsonl"), strings.Join([]string{
+		`{"id":"cf1","model":"qwen3-coder","timestamp":1764580000,"usage":{"promptTokens":100,"completionTokens":30,"cachedTokens":20}}`,
+		`{"id":"cf2","timestamp":1764580001,"message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":50,"output_tokens":15,"cache_read_input_tokens":10}}}`,
+		`{"id":"cf3","timestamp":1764580002,"payload":{"model":"gpt-5-codex","last_token_usage":{"input_tokens":90,"cached_input_tokens":30,"output_tokens":25,"reasoning_output_tokens":5}}}`,
+	}, "\n")+"\n")
+
+	adapter := &CodeFuseAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 records, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].InputTokens != 80 || recs[1].InputTokens != 50 || recs[2].InputTokens != 60 || recs[2].OutputTokens != 30 {
+		t.Fatalf("unexpected codefuse records: %+v", recs)
+	}
+}
+
+func TestQoderAdapterJSONLAndSQLite(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "sess1", "segments", "seg1.jsonl"),
+		`{"type":"model.response.completed","ts":"2026-12-01T10:00:00Z","data":{"model":"qwen-max","input_tokens":80,"output_tokens":20,"cache_read_input_tokens":10}}`+"\n")
+
+	dbPath := filepath.Join(dir, "qoder.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE chat_record (request_id TEXT PRIMARY KEY, extra TEXT);
+		CREATE TABLE chat_message (id TEXT PRIMARY KEY, session_id TEXT, request_id TEXT, role TEXT, gmt_create INTEGER, token_info TEXT);
+		INSERT INTO chat_record VALUES ('req1', '{"modelConfig":{"key":"qoder-pro"}}');
+		INSERT INTO chat_message VALUES ('msg1', 'sess-db', 'req1', 'assistant', 1764580000000, '{"prompt_tokens":120,"completion_tokens":30,"cached_tokens":20}');
+	`)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("seed qoder db failed: %v", err)
+	}
+
+	adapter := &QoderAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records (JSONL + DB), got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+}
+
+func TestKiloCodeAdapterJSONAndSQLite(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "tasks", "t1", "ui_messages.json"),
+		`[{"ts":1764580000000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":40,\"tokensOut\":10}"}]`)
+
+	dbPath := filepath.Join(dir, "kilo.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+		INSERT INTO message VALUES ('km1', 'ks1', 1764580000000, '{"role":"assistant","modelID":"gpt-5","cost":0.005,"tokens":{"input":70,"output":20,"cache":{"read":15,"write":5}}}');
+	`)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("seed kilo db failed: %v", err)
+	}
+
+	adapter := &KiloCodeAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+}
+
+func TestCursorAdapterSQLiteDelta(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.vscdb")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	composerVal := `{"createdAt":1764580000000,"modelConfig":{"modelName":"claude-sonnet-4"},"usageData":{"default":{"costInCents":12.5}},"padding":"0000000000000000000000000000000000000000"}`
+	_, err = db.Exec(`
+		CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+		INSERT INTO cursorDiskKV VALUES ('composerData:comp1', ?);
+		INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', '{"type":2,"text":"SECRET_RESPONSE_DO_NOT_LEAK","tokenCount":{"inputTokens":100,"outputTokens":40}}');
+	`, composerVal)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("seed cursor db failed: %v", err)
+	}
+
+	adapter := &CursorAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d (%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].InputTokens != 100 || recs[0].OutputTokens != 40 || recs[0].CostUSD == nil || *recs[0].CostUSD != 0.125 {
+		t.Fatalf("unexpected cursor record: %+v", recs[0])
+	}
+}
+
+func TestZedAdapterZstdAndJSONDelta(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "threads.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd writer failed: %v", err)
+	}
+	zstdPayload := enc.EncodeAll([]byte(`{"imported":false,"model":{"model":"claude-sonnet-4"},"cumulative_token_usage":{"input_tokens":120,"output_tokens":30,"cache_read_input_tokens":20}}`), nil)
+	_ = enc.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at TEXT, created_at TEXT, data_type TEXT, data BLOB);
+		INSERT INTO threads VALUES ('th1', '2026-12-01T10:00:05Z', '2026-12-01T10:00:00Z', 'zstd', ?);
+		INSERT INTO threads VALUES ('th2', '2026-12-01T10:01:05Z', '2026-12-01T10:01:00Z', 'json', '{"imported":false,"model":{"model":"gpt-5"},"request_token_usage":[{"input_tokens":50,"output_tokens":15}]}');
+		INSERT INTO threads VALUES ('th3', '2026-12-01T10:02:05Z', '2026-12-01T10:02:00Z', 'json', '{"imported":true,"model":{"model":"gpt-5"},"cumulative_token_usage":{"input_tokens":999,"output_tokens":999}}');
+	`, zstdPayload)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("seed zed db failed: %v", err)
+	}
+
+	adapter := &ZedAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records (imported skipped), got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+}
+
+func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
+	// Goose
+	gooseDir := t.TempDir()
+	gdb, err := sql.Open("sqlite", filepath.Join(gooseDir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = gdb.Exec(`
+		CREATE TABLE sessions (id TEXT PRIMARY KEY, model_config_json TEXT, created_at TEXT, total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER, accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
+		INSERT INTO sessions VALUES ('gs1', '{"model_name":"claude-sonnet-4"}', '2026-12-01 10:00:00', 100, 80, 20, 150, 110, 40);
+	`)
+	_ = gdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grecs, err := (&GooseAdapter{}).Collect(context.Background(), []string{gooseDir}, newMemStore())
+	if err != nil || len(grecs) != 1 || grecs[0].InputTokens != 110 || grecs[0].OutputTokens != 40 {
+		t.Fatalf("unexpected goose records: %+v (%v)", grecs, err)
+	}
+	assertNoSecretLeak(t, grecs)
+
+	// ZCode
+	zcodeDir := t.TempDir()
+	zdb, err := sql.Open("sqlite", filepath.Join(zcodeDir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = zdb.Exec(`
+		CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
+		CREATE TABLE model_usage (id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, status TEXT, started_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+		INSERT INTO session VALUES ('zs1', '/Users/alice/secret-repo');
+		INSERT INTO model_usage VALUES ('zm1', 'zs1', 'GLM-5', 'completed', 1764580000000, 90, 20, 10, 15, 5);
+	`)
+	_ = zdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zrecs, err := (&ZCodeAdapter{}).Collect(context.Background(), []string{zcodeDir}, newMemStore())
+	if err != nil || len(zrecs) != 1 || zrecs[0].Model != "glm-5" || zrecs[0].OutputTokens != 30 {
+		t.Fatalf("unexpected zcode records: %+v (%v)", zrecs, err)
+	}
+	assertNoSecretLeak(t, zrecs)
+
+	// Kiro
+	kiroDir := t.TempDir()
+	kdb, err := sql.Open("sqlite", filepath.Join(kiroDir, "devdata.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = kdb.Exec(`
+		CREATE TABLE tokens_generated (id INTEGER PRIMARY KEY, model TEXT, provider TEXT, tokens_prompt INTEGER, tokens_generated INTEGER, timestamp INTEGER);
+		INSERT INTO tokens_generated VALUES (1, 'anthropic.claude_sonnet_4-20250514-v1:0', 'bedrock', 120, 35, 1764580000);
+	`)
+	_ = kdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(kiroDir, "tokens_generated.jsonl"),
+		`{"id":"kj1","model":"claude-haiku-4","tokens_prompt":50,"tokens_generated":15,"timestamp":"2026-12-01T10:00:00Z"}`+"\n")
+	krecs, err := (&KiroAdapter{}).Collect(context.Background(), []string{kiroDir}, newMemStore())
+	if err != nil || len(krecs) != 2 {
+		t.Fatalf("unexpected kiro records: %+v (%v)", krecs, err)
+	}
+	assertNoSecretLeak(t, krecs)
+}

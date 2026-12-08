@@ -1,0 +1,279 @@
+package adapters
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/klauspost/compress/zstd"
+	_ "modernc.org/sqlite"
+)
+
+// ZedAdapter is a read-only adapter for Zed AI threads SQLite database (threads.db).
+type ZedAdapter struct {
+	mu   sync.Mutex
+	seen map[string]map[string]sessionTokenWatermark
+}
+
+func (a *ZedAdapter) Name() string {
+	return protocol.ToolZed
+}
+
+func zedDefaultRoots() []string {
+	roots := []string{
+		filepath.Join(xdgDataDir("zed"), "threads"),
+		"~/Library/Application Support/Zed/threads",
+	}
+	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		roots = append(roots, filepath.Join(localAppData, "Zed", "threads"))
+	}
+	return roots
+}
+
+func isZedDBFile(_ string, d fs.DirEntry) bool {
+	return !d.IsDir() && strings.EqualFold(d.Name(), "threads.db")
+}
+
+func (a *ZedAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, zedDefaultRoots(), isZedDBFile)
+}
+
+func (a *ZedAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, zedDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isZedDBFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{}, len(files))
+
+	for _, dbPath := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		activeDBs[dbPath] = struct{}{}
+		records = append(records, a.collectZedDB(ctx, dbPath, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.seen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.seen, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	sig := sqliteSigHash(dbPath)
+	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
+		return nil
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var tableName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='threads'").Scan(&tableName); err != nil {
+		return nil
+	}
+
+	cols := sqliteTableColumns(ctx, db, "threads")
+	if !cols["data"] || !cols["data_type"] {
+		return nil
+	}
+
+	updatedExpr := "''"
+	if cols["updated_at"] {
+		updatedExpr = "COALESCE(updated_at, '')"
+	}
+	createdExpr := "''"
+	if cols["created_at"] {
+		createdExpr = "COALESCE(created_at, '')"
+	}
+
+	q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads`, updatedExpr, createdExpr)
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	dec, decErr := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(32<<20))
+	if decErr == nil {
+		defer dec.Close()
+	}
+
+	a.mu.Lock()
+	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
+	for k, v := range a.seen[dbPath] {
+		prevDBSeen[k] = v
+	}
+	a.mu.Unlock()
+
+	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
+	var out []protocol.UsageRecordDTO
+
+	for rows.Next() {
+		var id, updatedAt, createdAt, dataType string
+		var rawData []byte
+		if err := rows.Scan(&id, &updatedAt, &createdAt, &dataType, &rawData); err != nil {
+			continue
+		}
+		if id == "" || len(rawData) == 0 {
+			continue
+		}
+
+		var jsonBytes []byte
+		switch strings.ToLower(strings.TrimSpace(dataType)) {
+		case "json":
+			if int64(len(rawData)) > maxReadFileBytes {
+				continue
+			}
+			jsonBytes = rawData
+		case "zstd":
+			if dec == nil {
+				continue
+			}
+			if err := dec.Reset(bytes.NewReader(rawData)); err != nil {
+				continue
+			}
+			decompressed, err := io.ReadAll(io.LimitReader(dec, maxReadFileBytes+1))
+			if err != nil || int64(len(decompressed)) > maxReadFileBytes {
+				continue
+			}
+			jsonBytes = decompressed
+		default:
+			continue
+		}
+
+		type zedUsage struct {
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		}
+		var thread struct {
+			Imported bool `json:"imported"`
+			Model    *struct {
+				Model string `json:"model"`
+			} `json:"model"`
+			CumulativeTokenUsage *zedUsage       `json:"cumulative_token_usage"`
+			RequestTokenUsage    json.RawMessage `json:"request_token_usage"`
+		}
+		if json.Unmarshal(jsonBytes, &thread) != nil || thread.Imported {
+			continue
+		}
+
+		var wm sessionTokenWatermark
+		if thread.CumulativeTokenUsage != nil {
+			wm = sessionTokenWatermark{
+				input:      maxInt64Zero(thread.CumulativeTokenUsage.InputTokens),
+				output:     maxInt64Zero(thread.CumulativeTokenUsage.OutputTokens),
+				cacheRead:  maxInt64Zero(thread.CumulativeTokenUsage.CacheReadInputTokens),
+				cacheWrite: maxInt64Zero(thread.CumulativeTokenUsage.CacheCreationInputTokens),
+			}
+		} else if len(thread.RequestTokenUsage) > 0 {
+			var arr []zedUsage
+			if json.Unmarshal(thread.RequestTokenUsage, &arr) == nil {
+				for _, u := range arr {
+					wm.input += maxInt64Zero(u.InputTokens)
+					wm.output += maxInt64Zero(u.OutputTokens)
+					wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
+					wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+				}
+			} else {
+				var objMap map[string]zedUsage
+				if json.Unmarshal(thread.RequestTokenUsage, &objMap) == nil {
+					for _, u := range objMap {
+						wm.input += maxInt64Zero(u.InputTokens)
+						wm.output += maxInt64Zero(u.OutputTokens)
+						wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
+						wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+					}
+				}
+			}
+		}
+
+		nextSeen[id] = wm
+		prev, hasPrev := prevDBSeen[id]
+		emitIn, emitOut, emitCR, emitCW, changed := wm.delta(prev, hasPrev)
+		if !changed {
+			continue
+		}
+
+		model := "unknown"
+		if thread.Model != nil && strings.TrimSpace(thread.Model.Model) != "" {
+			model = strings.TrimSpace(thread.Model.Model)
+		}
+		ts := parseTimestamp(createdAt)
+		if ts.IsZero() {
+			ts = parseTimestamp(updatedAt)
+		}
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		totalTok := wm.input + wm.output + wm.cacheRead + wm.cacheWrite
+		if rec, ok := buildRecord(deviceID, protocol.ToolZed, model, id, fmt.Sprintf("%s-%d", id, totalTok), "", emitIn, emitOut, emitCR, emitCW, ts); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.seen == nil {
+			a.seen = make(map[string]map[string]sessionTokenWatermark)
+		}
+		a.seen[dbPath] = nextSeen
+		a.mu.Unlock()
+		if state != nil && sig != 0 {
+			state.SetOffset(dbPath, sig)
+		}
+	}
+	return out
+}
+
+func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			cols[strings.ToLower(name)] = true
+		}
+	}
+	return cols
+}
+
+func maxInt64Zero(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}

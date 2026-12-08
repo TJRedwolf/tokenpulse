@@ -1,0 +1,250 @@
+package adapters
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
+)
+
+// KiloCodeAdapter is a read-only adapter for Kilo Code VS Code extension tasks and Kilo CLI SQLite DB (kilo.db).
+type KiloCodeAdapter struct {
+	mu       sync.Mutex
+	uiStates map[string]*fileEmittedIndices
+	dbSeen   map[string]sqliteWatermarkSeen
+	dbSigs   map[string]sqliteSigCacheEntry
+}
+
+func (a *KiloCodeAdapter) Name() string {
+	return protocol.ToolKiloCode
+}
+
+func kiloCodeDefaultRoots() []string {
+	roots := ideGlobalStorageRoots("kilocode.kilo-code")
+	if v := strings.TrimSpace(os.Getenv("KILO_DB")); v != "" {
+		roots = append(roots, v)
+	}
+	roots = append(roots, xdgDataDir("kilo"))
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots, filepath.Join(appData, "kilo"))
+	}
+	return roots
+}
+
+func isKiloCodeFile(_ string, d fs.DirEntry) bool {
+	if d.IsDir() {
+		return false
+	}
+	name := strings.ToLower(d.Name())
+	return name == "ui_messages.json" || name == "task_metadata.json" || name == "kilo.db"
+}
+
+func (a *KiloCodeAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, kiloCodeDefaultRoots(), isKiloCodeFile)
+}
+
+func (a *KiloCodeAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, kiloCodeDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isKiloCodeFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var taskFiles []string
+	var dbFiles []string
+	activeDBs := make(map[string]struct{})
+
+	for _, f := range files {
+		if strings.EqualFold(filepath.Base(f), "kilo.db") {
+			dbFiles = append(dbFiles, f)
+			activeDBs[f] = struct{}{}
+		} else {
+			taskFiles = append(taskFiles, f)
+		}
+	}
+
+	var records []protocol.UsageRecordDTO
+	if len(taskFiles) > 0 {
+		records = append(records, collectClineTaskFiles(ctx, taskFiles, deviceID, state, &a.mu, &a.uiStates, protocol.ToolKiloCode)...)
+	}
+	for _, dbPath := range dbFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		records = append(records, a.collectKiloDB(ctx, dbPath, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSeen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSeen, dbPath)
+			}
+		}
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var tableName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='message'").Scan(&tableName); err != nil {
+		return nil
+	}
+
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), data FROM message WHERE COALESCE(time_created, 0) >= ? ORDER BY COALESCE(time_created, 0) ASC, id ASC`,
+		watermark,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	a.mu.Lock()
+	prevSeen := a.dbSeen[dbPath]
+	a.mu.Unlock()
+
+	var atMaxIDs map[string]struct{}
+	if prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		atMaxIDs = make(map[string]struct{}, len(prevSeen.ids))
+		for k := range prevSeen.ids {
+			atMaxIDs[k] = struct{}{}
+		}
+	} else {
+		atMaxIDs = make(map[string]struct{})
+	}
+
+	var out []protocol.UsageRecordDTO
+	maxCreated := watermark
+
+	for rows.Next() {
+		var id, sessionID, rawData string
+		var timeCreated int64
+		if err := rows.Scan(&id, &sessionID, &timeCreated, &rawData); err != nil {
+			continue
+		}
+		if timeCreated == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+			if _, seen := prevSeen.ids[id]; seen {
+				continue
+			}
+		}
+		if timeCreated > maxCreated {
+			maxCreated = timeCreated
+			atMaxIDs = make(map[string]struct{})
+		}
+		if timeCreated == maxCreated {
+			atMaxIDs[id] = struct{}{}
+		}
+
+		var payload struct {
+			Role    string  `json:"role"`
+			ModelID string  `json:"modelID"`
+			Cost    float64 `json:"cost"`
+			Model   *struct {
+				ModelID string `json:"modelID"`
+			} `json:"model"`
+			Tokens *struct {
+				Input     int64 `json:"input"`
+				Output    int64 `json:"output"`
+				Reasoning int64 `json:"reasoning"`
+				Cache     *struct {
+					Read  int64 `json:"read"`
+					Write int64 `json:"write"`
+				} `json:"cache"`
+			} `json:"tokens"`
+		}
+		if json.Unmarshal([]byte(rawData), &payload) != nil || payload.Tokens == nil {
+			continue
+		}
+		if payload.Role != "" && payload.Role != "assistant" {
+			continue
+		}
+
+		model := strings.TrimSpace(payload.ModelID)
+		if model == "" && payload.Model != nil {
+			model = strings.TrimSpace(payload.Model.ModelID)
+		}
+		if model == "" {
+			continue
+		}
+
+		var crTok, cwTok int64
+		if payload.Tokens.Cache != nil {
+			crTok = payload.Tokens.Cache.Read
+			cwTok = payload.Tokens.Cache.Write
+		}
+		outTok := payload.Tokens.Output + payload.Tokens.Reasoning
+
+		ts := parseTimestamp(timeCreated)
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		rec, ok := buildRecord(deviceID, protocol.ToolKiloCode, model, sessionID, id, "", payload.Tokens.Input, outTok, crTok, cwTok, ts)
+		if !ok {
+			continue
+		}
+		if !math.IsNaN(payload.Cost) && !math.IsInf(payload.Cost, 0) && payload.Cost > 0 {
+			c := payload.Cost
+			rec.CostUSD = &c
+		}
+		out = append(out, rec)
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if len(atMaxIDs) > 0 {
+			if a.dbSeen == nil {
+				a.dbSeen = make(map[string]sqliteWatermarkSeen)
+			}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxCreated, ids: atMaxIDs}
+		}
+		if hasSig {
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxCreated}
+		}
+		a.mu.Unlock()
+		if state != nil && maxCreated > watermark {
+			state.SetOffset(dbPath, maxCreated)
+		}
+	}
+	return out
+}

@@ -1,0 +1,343 @@
+package adapters
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+// CodeBuddyAdapter is a read-only adapter for CodeBuddy CLI (~/.codebuddy/projects) and CodeBuddy IDE (CodeBuddyExtension/Data).
+type CodeBuddyAdapter struct {
+	mu      sync.Mutex
+	ideSeen map[string]sessionTokenWatermark
+}
+
+func (a *CodeBuddyAdapter) Name() string {
+	return protocol.ToolCodeBuddy
+}
+
+func codeBuddyDefaultRoots() []string {
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_HOME")); v != "" {
+		roots = append(roots, filepath.Join(v, "projects"))
+	}
+	roots = append(roots,
+		"~/.codebuddy/projects",
+		"~/.config/CodeBuddyExtension/Data",
+		"~/Library/Application Support/CodeBuddyExtension/Data",
+	)
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots, filepath.Join(appData, "CodeBuddyExtension", "Data"))
+	}
+	return roots
+}
+
+func isCodeBuddyFile(path string, d fs.DirEntry) bool {
+	if d.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(d.Name())
+	if strings.HasSuffix(lower, ".jsonl") {
+		return true
+	}
+	if strings.HasSuffix(lower, ".json") && strings.EqualFold(filepath.Base(filepath.Dir(path)), "messages") {
+		return true
+	}
+	return false
+}
+
+func (a *CodeBuddyAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, codeBuddyDefaultRoots(), isCodeBuddyFile)
+}
+
+func (a *CodeBuddyAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, codeBuddyDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isCodeBuddyFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	ideGroups := make(map[string][]string)
+
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		if strings.HasSuffix(strings.ToLower(path), ".jsonl") {
+			records = append(records, collectCodeBuddyJSONL(ctx, path, deviceID, state)...)
+			continue
+		}
+		msgDir := filepath.Dir(path)
+		ideGroups[msgDir] = append(ideGroups[msgDir], path)
+	}
+
+	activeIDEDirs := make(map[string]struct{}, len(ideGroups))
+	for msgDir, msgFiles := range ideGroups {
+		if ctx.Err() != nil {
+			break
+		}
+		activeIDEDirs[msgDir] = struct{}{}
+		if rec, ok := a.collectCodeBuddyIDEConversation(msgDir, msgFiles, deviceID); ok {
+			records = append(records, rec)
+		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dir := range a.ideSeen {
+			if _, ok := activeIDEDirs[dir]; !ok {
+				delete(a.ideSeen, dir)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var out []protocol.UsageRecordDTO
+	fileSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		return bytes.Contains(line, []byte("usage")) || bytes.Contains(line, []byte("rawUsage"))
+	}, func(line []byte, lineOffset int64) error {
+		var entry struct {
+			ID        string `json:"id"`
+			SessionID string `json:"session_id"`
+			CWD       string `json:"cwd"`
+			Model     string `json:"model"`
+			Timestamp any    `json:"timestamp"`
+			Message   *struct {
+				ID        string `json:"id"`
+				Model     string `json:"model"`
+				Timestamp any    `json:"timestamp"`
+				Usage     *struct {
+					InputTokens              int64 `json:"input_tokens"`
+					PromptTokens             int64 `json:"prompt_tokens"`
+					OutputTokens             int64 `json:"output_tokens"`
+					CompletionTokens         int64 `json:"completion_tokens"`
+					CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+					CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+					CacheWriteInputTokens    int64 `json:"cache_write_input_tokens"`
+					ThinkingTokens           int64 `json:"thinking_tokens"`
+					ReasoningTokens          int64 `json:"reasoning_tokens"`
+					PromptTokensDetails      *struct {
+						CachedTokens int64 `json:"cached_tokens"`
+					} `json:"prompt_tokens_details"`
+				} `json:"usage"`
+			} `json:"message"`
+			ProviderData *struct {
+				RawUsage *struct {
+					PromptCacheHitTokens    int64  `json:"prompt_cache_hit_tokens"`
+					PromptCacheMissTokens   *int64 `json:"prompt_cache_miss_tokens"`
+					PromptTokens            int64  `json:"prompt_tokens"`
+					InputTokens             int64  `json:"input_tokens"`
+					CompletionTokens        int64  `json:"completion_tokens"`
+					OutputTokens            int64  `json:"output_tokens"`
+					PromptCacheWriteTokens  int64  `json:"prompt_cache_write_tokens"`
+					CacheCreationInputToken int64  `json:"cache_creation_input_tokens"`
+					CompletionThinkingToken int64  `json:"completion_thinking_tokens"`
+					PromptTokensDetails     *struct {
+						CachedTokens int64 `json:"cached_tokens"`
+					} `json:"prompt_tokens_details"`
+					CompletionTokensDetails *struct {
+						ReasoningTokens int64 `json:"reasoning_tokens"`
+					} `json:"completion_tokens_details"`
+				} `json:"rawUsage"`
+			} `json:"providerData"`
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return nil
+		}
+
+		var inTok, outTok, crTok, cwTok int64
+		if entry.ProviderData != nil && entry.ProviderData.RawUsage != nil {
+			ru := entry.ProviderData.RawUsage
+			crTok = ru.PromptCacheHitTokens
+			if crTok == 0 && ru.PromptTokensDetails != nil {
+				crTok = ru.PromptTokensDetails.CachedTokens
+			}
+			if ru.PromptCacheMissTokens != nil && *ru.PromptCacheMissTokens >= 0 {
+				inTok = *ru.PromptCacheMissTokens
+			} else {
+				prompt := firstPositiveInt64(ru.PromptTokens, ru.InputTokens)
+				if prompt > crTok {
+					inTok = prompt - crTok
+				}
+			}
+			outTok = firstPositiveInt64(ru.CompletionTokens, ru.OutputTokens)
+			think := ru.CompletionThinkingToken
+			if think == 0 && ru.CompletionTokensDetails != nil {
+				think = ru.CompletionTokensDetails.ReasoningTokens
+			}
+			outTok += think
+			cwTok = firstPositiveInt64(ru.PromptCacheWriteTokens, ru.CacheCreationInputToken)
+		} else if entry.Message != nil && entry.Message.Usage != nil {
+			mu := entry.Message.Usage
+			crTok = mu.CacheReadInputTokens
+			if crTok == 0 && mu.PromptTokensDetails != nil {
+				crTok = mu.PromptTokensDetails.CachedTokens
+			}
+			rawIn := firstPositiveInt64(mu.InputTokens, mu.PromptTokens)
+			if rawIn > crTok {
+				inTok = rawIn - crTok
+			}
+			outTok = firstPositiveInt64(mu.OutputTokens, mu.CompletionTokens) + firstPositiveInt64(mu.ThinkingTokens, mu.ReasoningTokens)
+			cwTok = firstPositiveInt64(mu.CacheCreationInputTokens, mu.CacheWriteInputTokens)
+		} else {
+			return nil
+		}
+
+		model := firstNonEmpty(
+			func() string {
+				if entry.Message != nil {
+					return entry.Message.Model
+				}
+				return ""
+			}(),
+			entry.Model,
+		)
+		if model == "" {
+			return nil
+		}
+		sessionID := firstNonEmpty(entry.SessionID, fileSession)
+		msgID := firstNonEmpty(
+			entry.ID,
+			func() string {
+				if entry.Message != nil {
+					return entry.Message.ID
+				}
+				return ""
+			}(),
+			fmt.Sprintf("off-%d", lineOffset),
+		)
+		tsVal := entry.Timestamp
+		if tsVal == nil && entry.Message != nil {
+			tsVal = entry.Message.Timestamp
+		}
+
+		if rec, ok := buildRecord(deviceID, protocol.ToolCodeBuddy, model, sessionID, msgID, entry.CWD, inTok, outTok, crTok, cwTok, parseTimestamp(tsVal)); ok {
+			out = append(out, rec)
+		}
+		return nil
+	})
+	return out
+}
+
+func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files []string, deviceID string) (protocol.UsageRecordDTO, bool) {
+	type parsedExtra struct {
+		Model                string `json:"model"`
+		ModelName            string `json:"modelName"`
+		ModelID              string `json:"modelId"`
+		LastStepInputTokens  int64  `json:"lastStepInputTokens"`
+		LastStepOutputTokens int64  `json:"lastStepOutputTokens"`
+		LastStepCachedInput  int64  `json:"lastStepCachedInputTokens"`
+		StatsSnapshot        *struct {
+			Model             string `json:"model"`
+			CachedInputTokens int64  `json:"cachedInputTokens"`
+			CacheMissTokens   *int64 `json:"cacheMissTokens"`
+			LastOutputTokens  int64  `json:"lastOutputTokens"`
+			CacheWriteTokens  int64  `json:"cacheWriteTokens"`
+			ThinkingTokens    int64  `json:"thinkingTokens"`
+		} `json:"statsSnapshot"`
+	}
+
+	var latestTS time.Time
+	var latestExtra *parsedExtra
+
+	for _, f := range files {
+		data, err := readFileBounded(f, maxReadFileBytes)
+		if err != nil {
+			continue
+		}
+		// Never read the "message" field (contains prompt/completion text).
+		var msg struct {
+			Role      string `json:"role"`
+			Extra     string `json:"extra"`
+			CreatedAt any    `json:"createdAt"`
+		}
+		if json.Unmarshal(data, &msg) != nil || msg.Role != "assistant" || strings.TrimSpace(msg.Extra) == "" {
+			continue
+		}
+		var ex parsedExtra
+		if json.Unmarshal([]byte(msg.Extra), &ex) != nil {
+			continue
+		}
+		if ex.StatsSnapshot == nil && ex.LastStepInputTokens == 0 {
+			continue
+		}
+		ts := parseTimestamp(msg.CreatedAt)
+		if latestExtra == nil || !ts.Before(latestTS) {
+			latestTS = ts
+			exCopy := ex
+			latestExtra = &exCopy
+		}
+	}
+
+	if latestExtra == nil {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	var inTok, outTok, crTok, cwTok int64
+	var snapModel string
+	if latestExtra.StatsSnapshot != nil {
+		s := latestExtra.StatsSnapshot
+		snapModel = s.Model
+		crTok = s.CachedInputTokens
+		if crTok == 0 {
+			crTok = latestExtra.LastStepCachedInput
+		}
+		if s.CacheMissTokens != nil && *s.CacheMissTokens >= 0 {
+			inTok = *s.CacheMissTokens
+		} else if latestExtra.LastStepInputTokens > crTok {
+			inTok = latestExtra.LastStepInputTokens - crTok
+		}
+		outTok = firstPositiveInt64(s.LastOutputTokens, latestExtra.LastStepOutputTokens) + s.ThinkingTokens
+		cwTok = s.CacheWriteTokens
+	} else {
+		crTok = latestExtra.LastStepCachedInput
+		if latestExtra.LastStepInputTokens > crTok {
+			inTok = latestExtra.LastStepInputTokens - crTok
+		}
+		outTok = latestExtra.LastStepOutputTokens
+	}
+
+	curWM := sessionTokenWatermark{
+		input:      inTok,
+		output:     outTok,
+		cacheRead:  crTok,
+		cacheWrite: cwTok,
+	}
+
+	a.mu.Lock()
+	prev, hasPrev := a.ideSeen[msgDir]
+	emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, hasPrev)
+	if changed {
+		if a.ideSeen == nil {
+			a.ideSeen = make(map[string]sessionTokenWatermark)
+		}
+		a.ideSeen[msgDir] = curWM
+	}
+	a.mu.Unlock()
+
+	if !changed {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	model := firstNonEmpty(snapModel, latestExtra.Model, latestExtra.ModelName, latestExtra.ModelID, "codebuddy-ide")
+	sessionID := filepath.Base(filepath.Dir(msgDir))
+	totalTok := inTok + outTok + crTok + cwTok
+	return buildRecord(deviceID, protocol.ToolCodeBuddy, model, sessionID, fmt.Sprintf("%s-%d", sessionID, totalTok), "", emitIn, emitOut, emitCR, emitCW, latestTS)
+}

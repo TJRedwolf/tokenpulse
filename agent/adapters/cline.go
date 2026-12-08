@@ -24,21 +24,13 @@ func (a *ClineAdapter) Name() string {
 }
 
 func clineDefaultRoots() []string {
-	roots := []string{
-		"~/.config/Code/User/globalStorage/saoudrizwan.claude-dev",
-		"~/.config/Code/User/globalStorage/rooveterinaryinc.roo-code",
-		"~/.config/Cursor/User/globalStorage/saoudrizwan.claude-dev",
-		"~/.config/Cursor/User/globalStorage/rooveterinaryinc.roo-code",
-		"~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
-		"~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-code",
-	}
-	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-		roots = append(roots,
-			filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
-			filepath.Join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-code"),
-			filepath.Join(appData, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
-			filepath.Join(appData, "Cursor", "User", "globalStorage", "rooveterinaryinc.roo-code"),
-		)
+	var roots []string
+	for _, extID := range []string{
+		"saoudrizwan.claude-dev",
+		"rooveterinaryinc.roo-cline",
+		"rooveterinaryinc.roo-code",
+	} {
+		roots = append(roots, ideGlobalStorageRoots(extID)...)
 	}
 	return roots
 }
@@ -83,7 +75,10 @@ type clineTaskMetadata struct {
 
 func clineToolFromPath(path string) string {
 	lower := strings.ToLower(path)
-	if strings.Contains(lower, "roo-code") || strings.Contains(lower, "rooveterinaryinc") {
+	if strings.Contains(lower, "kilocode") || strings.Contains(lower, "kilo-code") {
+		return protocol.ToolKiloCode
+	}
+	if strings.Contains(lower, "roo-cline") || strings.Contains(lower, "roo-code") || strings.Contains(lower, "rooveterinaryinc") {
 		return protocol.ToolRooCode
 	}
 	return protocol.ToolCline
@@ -95,6 +90,18 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 	if err != nil {
 		return nil, err
 	}
+	return collectClineTaskFiles(ctx, files, deviceIDFromStore(state), state, &a.mu, &a.uiStates, ""), nil
+}
+
+func collectClineTaskFiles(
+	ctx context.Context,
+	files []string,
+	deviceID string,
+	state OffsetStore,
+	mu *sync.Mutex,
+	uiStates *map[string]*fileEmittedIndices,
+	forcedTool string,
+) []protocol.UsageRecordDTO {
 
 	// Group files by task directory so we prefer ui_messages.json over task_metadata.json
 	// and can borrow default model IDs from task_metadata.json when needed.
@@ -119,7 +126,6 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 	}
 
-	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
 	activeUI := make(map[string]struct{})
 
@@ -129,7 +135,10 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 		tf := byTask[taskDir]
 		taskID := filepath.Base(taskDir)
-		tool := clineToolFromPath(taskDir)
+		tool := forcedTool
+		if tool == "" {
+			tool = clineToolFromPath(taskDir)
+		}
 
 		if tf.uiMessages != "" {
 			activeUI[tf.uiMessages] = struct{}{}
@@ -169,8 +178,11 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 				}
 			}
 
-			a.mu.Lock()
-			prev := a.uiStates[tf.uiMessages]
+			mu.Lock()
+			var prev *fileEmittedIndices
+			if *uiStates != nil {
+				prev = (*uiStates)[tf.uiMessages]
+			}
 			var emitted map[int]struct{}
 			if prev != nil && len(msgs) >= prev.lastLen {
 				emitted = make(map[int]struct{}, len(prev.emitted))
@@ -180,7 +192,7 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 			} else {
 				emitted = make(map[int]struct{})
 			}
-			a.mu.Unlock()
+			mu.Unlock()
 
 			for i, m := range msgs {
 				if _, already := emitted[i]; already {
@@ -219,15 +231,15 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 				}
 			}
 
-			a.mu.Lock()
-			if a.uiStates == nil {
-				a.uiStates = make(map[string]*fileEmittedIndices)
+			mu.Lock()
+			if *uiStates == nil {
+				*uiStates = make(map[string]*fileEmittedIndices)
 			}
-			a.uiStates[tf.uiMessages] = &fileEmittedIndices{
+			(*uiStates)[tf.uiMessages] = &fileEmittedIndices{
 				lastLen: len(msgs),
 				emitted: emitted,
 			}
-			a.mu.Unlock()
+			mu.Unlock()
 			if state != nil {
 				state.SetOffset(tf.uiMessages, int64(len(data)))
 			}
@@ -283,14 +295,14 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 	}
 
 	if ctx.Err() == nil {
-		a.mu.Lock()
-		for path := range a.uiStates {
+		mu.Lock()
+		for path := range *uiStates {
 			if _, ok := activeUI[path]; !ok {
-				delete(a.uiStates, path)
+				delete(*uiStates, path)
 			}
 		}
-		a.mu.Unlock()
+		mu.Unlock()
 	}
 
-	return records, nil
+	return records
 }

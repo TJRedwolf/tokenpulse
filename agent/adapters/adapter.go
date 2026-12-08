@@ -55,6 +55,22 @@ func DefaultAdapters() []AgentAdapter {
 		&PiAdapter{},
 		&HermesAdapter{},
 		&CCSwitchAdapter{},
+		&CursorAdapter{},
+		&KiloCodeAdapter{},
+		&OpenClawAdapter{},
+		&CopilotAdapter{},
+		NewKimiAdapter(),
+		&CodeBuddyAdapter{},
+		&CodeFuseAdapter{},
+		&QoderAdapter{},
+		&GrokAdapter{},
+		&ZedAdapter{},
+		&GooseAdapter{},
+		&ZCodeAdapter{},
+		&KiroAdapter{},
+		NewOMPAdapter(),
+		NewCraftAdapter(),
+		NewDroidAdapter(),
 	}
 }
 
@@ -151,6 +167,74 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	slashed = strings.ReplaceAll(slashed, "?", "%3F")
 	slashed = strings.ReplaceAll(slashed, "#", "%23")
 	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
+}
+
+func sqliteSigHash(dbPath string) int64 {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return 0
+	}
+	sig := info.ModTime().UnixNano() ^ info.Size()
+	if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+		sig ^= walInfo.ModTime().UnixNano() ^ walInfo.Size()
+	}
+	if sig == 0 {
+		sig = info.Size() + 1
+	}
+	return sig
+}
+
+type sessionTokenWatermark struct {
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
+func (w sessionTokenWatermark) delta(prev sessionTokenWatermark, hasPrev bool) (in, out, cr, cw int64, changed bool) {
+	if !hasPrev {
+		return w.input, w.output, w.cacheRead, w.cacheWrite, w.input > 0 || w.output > 0 || w.cacheRead > 0 || w.cacheWrite > 0
+	}
+	if w.input > prev.input {
+		in = w.input - prev.input
+	}
+	if w.output > prev.output {
+		out = w.output - prev.output
+	}
+	if w.cacheRead > prev.cacheRead {
+		cr = w.cacheRead - prev.cacheRead
+	}
+	if w.cacheWrite > prev.cacheWrite {
+		cw = w.cacheWrite - prev.cacheWrite
+	}
+	return in, out, cr, cw, in > 0 || out > 0 || cr > 0 || cw > 0
+}
+
+func xdgDataDir(app string) string {
+	if strings.TrimSpace(os.Getenv("AGENT_HOST_HOME")) == "" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			return filepath.Join(xdg, app)
+		}
+	}
+	return filepath.Join("~/.local/share", app)
+}
+
+func ideAppGlobalStorageFile(appNames []string, relPath ...string) []string {
+	var roots []string
+	for _, app := range appNames {
+		linuxElems := append([]string{"~/.config", app}, relPath...)
+		macElems := append([]string{"~/Library/Application Support", app}, relPath...)
+		roots = append(roots, filepath.Join(linuxElems...), filepath.Join(macElems...))
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			winElems := append([]string{appData, app}, relPath...)
+			roots = append(roots, filepath.Join(winElems...))
+		}
+	}
+	return roots
+}
+
+func ideGlobalStorageRoots(extID string) []string {
+	return ideAppGlobalStorageFile([]string{"Code", "Cursor", "Windsurf", "VSCodium", "CodeBuddy"}, "User", "globalStorage", extID)
 }
 
 func scanHomeDir() string {

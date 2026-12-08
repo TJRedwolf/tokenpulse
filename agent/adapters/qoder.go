@@ -1,0 +1,294 @@
+package adapters
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
+)
+
+// QoderAdapter is a read-only adapter for Qoder sessions JSONL and desktop SQLite database.
+type QoderAdapter struct {
+	mu     sync.Mutex
+	dbSeen map[string]sqliteWatermarkSeen
+	dbSigs map[string]sqliteSigCacheEntry
+}
+
+func (a *QoderAdapter) Name() string {
+	return protocol.ToolQoder
+}
+
+func qoderDefaultRoots() []string {
+	roots := []string{"~/.qoder/logs/sessions"}
+	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		roots = append(roots, filepath.Join(localAppData, ".qoder", "logs", "sessions"))
+	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots, filepath.Join(appData, "Qoder", "logs", "sessions"))
+	}
+	roots = append(roots, ideAppGlobalStorageFile([]string{"Qoder"})...)
+	return roots
+}
+
+func isQoderFile(path string, d fs.DirEntry) bool {
+	if d.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(d.Name())
+	if strings.HasSuffix(lower, ".jsonl") {
+		return strings.EqualFold(filepath.Base(filepath.Dir(path)), "segments")
+	}
+	return strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite")
+}
+
+func (a *QoderAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, qoderDefaultRoots(), isQoderFile)
+}
+
+func (a *QoderAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, qoderDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isQoderFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{})
+
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		lower := strings.ToLower(path)
+		if strings.HasSuffix(lower, ".jsonl") {
+			records = append(records, collectQoderSegmentJSONL(ctx, path, deviceID, state)...)
+			continue
+		}
+		activeDBs[path] = struct{}{}
+		records = append(records, a.collectQoderDB(ctx, path, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSeen {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSeen, dbPath)
+			}
+		}
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func collectQoderSegmentJSONL(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var out []protocol.UsageRecordDTO
+	sessionID := filepath.Base(filepath.Dir(filepath.Dir(path)))
+	if sessionID == "" || sessionID == "." {
+		sessionID = filepathBaseNoExt(path)
+	}
+
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		return bytes.Contains(line, []byte(`"model.response.completed"`))
+	}, func(line []byte, lineOffset int64) error {
+		var entry struct {
+			Type string `json:"type"`
+			TS   any    `json:"ts"`
+			Data *struct {
+				Model                    string `json:"model"`
+				InputTokens              int64  `json:"input_tokens"`
+				OutputTokens             int64  `json:"output_tokens"`
+				CacheReadInputTokens     int64  `json:"cache_read_input_tokens"`
+				CacheReadTokens          int64  `json:"cache_read_tokens"`
+				CacheCreationInputTokens int64  `json:"cache_creation_input_tokens"`
+				CacheWriteInputTokens    int64  `json:"cache_write_input_tokens"`
+				CacheWriteTokens         int64  `json:"cache_write_tokens"`
+				ThinkingTokens           int64  `json:"thinking_tokens"`
+				ReasoningTokens          int64  `json:"reasoning_tokens"`
+				ReasoningOutputTokens    int64  `json:"reasoning_output_tokens"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return nil
+		}
+		if entry.Type != "model.response.completed" || entry.Data == nil {
+			return nil
+		}
+		d := entry.Data
+		model := strings.TrimSpace(d.Model)
+		if model == "" {
+			model = "qoder-auto"
+		}
+		crTok := firstPositiveInt64(d.CacheReadInputTokens, d.CacheReadTokens)
+		cwTok := firstPositiveInt64(d.CacheCreationInputTokens, d.CacheWriteInputTokens, d.CacheWriteTokens)
+		outTok := d.OutputTokens + firstPositiveInt64(d.ThinkingTokens, d.ReasoningTokens, d.ReasoningOutputTokens)
+
+		if rec, ok := buildRecord(deviceID, protocol.ToolQoder, model, sessionID, fmt.Sprintf("off-%d", lineOffset), "", d.InputTokens, outTok, crTok, cwTok, parseTimestamp(entry.TS)); ok {
+			out = append(out, rec)
+		}
+		return nil
+	})
+	return out
+}
+
+func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var msgTable string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_message'").Scan(&msgTable); err != nil {
+		return nil
+	}
+
+	var recTable string
+	hasChatRecord := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_record'").Scan(&recTable) == nil
+
+	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), ''
+		FROM chat_message m
+		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND COALESCE(m.gmt_create, 0) >= ?
+		ORDER BY COALESCE(m.gmt_create, 0) ASC, m.id ASC`
+	if hasChatRecord {
+		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), COALESCE(r.extra, '')
+			FROM chat_message m
+			LEFT JOIN chat_record r ON m.request_id = r.request_id
+			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND COALESCE(m.gmt_create, 0) >= ?
+			ORDER BY COALESCE(m.gmt_create, 0) ASC, m.id ASC`
+	}
+
+	rows, err := db.QueryContext(ctx, q, watermark)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	a.mu.Lock()
+	prevSeen := a.dbSeen[dbPath]
+	a.mu.Unlock()
+
+	var atMaxIDs map[string]struct{}
+	if prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		atMaxIDs = make(map[string]struct{}, len(prevSeen.ids))
+		for k := range prevSeen.ids {
+			atMaxIDs[k] = struct{}{}
+		}
+	} else {
+		atMaxIDs = make(map[string]struct{})
+	}
+
+	var out []protocol.UsageRecordDTO
+	maxCreated := watermark
+
+	for rows.Next() {
+		var id, sessionID, tokenInfoRaw, extraRaw string
+		var gmtCreate int64
+		if err := rows.Scan(&id, &sessionID, &gmtCreate, &tokenInfoRaw, &extraRaw); err != nil {
+			continue
+		}
+		if gmtCreate == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+			if _, seen := prevSeen.ids[id]; seen {
+				continue
+			}
+		}
+		if gmtCreate > maxCreated {
+			maxCreated = gmtCreate
+			atMaxIDs = make(map[string]struct{})
+		}
+		if gmtCreate == maxCreated {
+			atMaxIDs[id] = struct{}{}
+		}
+
+		var ti struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			CachedTokens     int64 `json:"cached_tokens"`
+		}
+		if json.Unmarshal([]byte(tokenInfoRaw), &ti) != nil {
+			continue
+		}
+		crTok := ti.CachedTokens
+		inTok := ti.PromptTokens - crTok
+		if inTok < 0 {
+			inTok = 0
+		}
+		outTok := ti.CompletionTokens
+		if inTok == 0 && outTok == 0 && crTok == 0 {
+			continue
+		}
+
+		model := "qoder-auto"
+		if extraRaw != "" {
+			var ex struct {
+				ModelConfig *struct {
+					Key string `json:"key"`
+				} `json:"modelConfig"`
+			}
+			if json.Unmarshal([]byte(extraRaw), &ex) == nil && ex.ModelConfig != nil && strings.TrimSpace(ex.ModelConfig.Key) != "" {
+				model = strings.TrimSpace(ex.ModelConfig.Key)
+			}
+		}
+		if sessionID == "" {
+			sessionID = id
+		}
+		ts := parseTimestamp(gmtCreate)
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		if rec, ok := buildRecord(deviceID, protocol.ToolQoder, model, sessionID, id, "", inTok, outTok, crTok, 0, ts); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if len(atMaxIDs) > 0 {
+			if a.dbSeen == nil {
+				a.dbSeen = make(map[string]sqliteWatermarkSeen)
+			}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxCreated, ids: atMaxIDs}
+		}
+		if hasSig {
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxCreated}
+		}
+		a.mu.Unlock()
+		if state != nil && maxCreated > watermark {
+			state.SetOffset(dbPath, maxCreated)
+		}
+	}
+	return out
+}
