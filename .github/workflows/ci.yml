@@ -46,8 +46,8 @@ jobs:
 
       - name: Build Hub & Agent binaries
         run: |
-          go build ./hub
-          go build ./agent
+          go build -o bin/tokenpulse-hub ./hub
+          go build -o bin/tokenpulse-agent ./agent
 
   web:
     name: Web Typecheck & Build
