@@ -87,18 +87,16 @@ Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1)。
 
 **方式 B：Docker 只读挂载模式**
 
-通过 `AGENT_SCAN_ROOTS` 将宿主机日志目录以 `:ro` 只读挂载进容器，并挂载 `agent_state:/var/lib/tokenpulse` 持久化断点续传与离线队列（完整 9 工具挂载示例见 [docker-compose.yml](./docker-compose.yml)）：
+通过 `AGENT_HOST_HOME` 将宿主机用户目录以 `:ro` 只读挂载进容器，即可自动发现所有内置 AI 工具日志；并挂载 `agent_state:/var/lib/tokenpulse` 持久化断点续传与离线队列（如需按工具最小权限挂载，也可改用 `AGENT_SCAN_ROOTS`）：
 
 ```yaml
 environment:
   TOKENPULSE_URL: http://tokenpulse-hub:8090
   TOKENPULSE_TOKEN: <DEVICE_TOKEN>
   TOKENPULSE_NAME: my-linux-box
-  AGENT_SCAN_ROOTS: claude-code=/mnt/claude,codex=/mnt/codex,gemini-cli=/mnt/gemini
+  AGENT_HOST_HOME: /host-home
 volumes:
-  - ~/.claude:/mnt/claude:ro
-  - ~/.codex:/mnt/codex:ro
-  - ~/.gemini/tmp:/mnt/gemini:ro
+  - ~:/host-home:ro
   - agent_state:/var/lib/tokenpulse
 ```
 

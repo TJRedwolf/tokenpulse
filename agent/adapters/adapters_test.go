@@ -581,3 +581,35 @@ func TestCCSwitchAdapterAndPrivacy(t *testing.T) {
 		t.Fatalf("expected 0 incremental records, got %d (err=%v)", len(recs2), err)
 	}
 }
+
+func TestAgentHostHomeResolution(t *testing.T) {
+	hostHome := t.TempDir()
+	t.Setenv("AGENT_HOST_HOME", hostHome)
+
+	transcriptPath := filepath.Join(hostHome, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcriptPath), 0o755); err != nil {
+		t.Fatalf("mkdir transcript dir: %v", err)
+	}
+	line := `{"step_index":1,"type":"assistant","model":"gemini-2.5-pro","input_tokens":120,"output_tokens":45,"cache_read_tokens":10,"cache_write_tokens":0,"created_at":"2026-12-08T06:00:00Z"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(line), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	adapter := &AntigravityAdapter{}
+	det := adapter.Detect(nil)
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("unexpected Detect result: %+v", det)
+	}
+
+	state := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, state)
+	if err != nil {
+		t.Fatalf("Collect error: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	if recs[0].Model != "gemini-2.5-pro" || recs[0].InputTokens != 120 || recs[0].OutputTokens != 45 || recs[0].CacheReadTokens != 10 {
+		t.Fatalf("unexpected record: %+v", recs[0])
+	}
+}

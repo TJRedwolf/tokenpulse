@@ -30,17 +30,10 @@ services:
   #     - TOKENPULSE_URL=http://tokenpulse-hub:8090
   #     - TOKENPULSE_TOKEN=replace-with-device-token
   #     - TOKENPULSE_NAME=docker-host
-  #     - AGENT_SCAN_ROOTS=claude-code=/mnt/claude,codex=/mnt/codex,gemini-cli=/mnt/gemini,antigravity=/mnt/antigravity,antigravity=/mnt/antigravity-cli,opencode=/mnt/opencode,pi=/mnt/pi,hermes=/mnt/hermes,cc-switch=/mnt/cc-switch
+  #     - AGENT_HOST_HOME=/host-home
+  #     # Optional: use AGENT_SCAN_ROOTS instead if you prefer per-tool least-privilege mounts.
   #   volumes:
-  #     - ${HOME}/.claude:/mnt/claude:ro
-  #     - ${HOME}/.codex:/mnt/codex:ro
-  #     - ${HOME}/.gemini/tmp:/mnt/gemini:ro
-  #     - ${HOME}/.gemini/antigravity/brain:/mnt/antigravity:ro
-  #     - ${HOME}/.gemini/antigravity-cli/brain:/mnt/antigravity-cli:ro
-  #     - ${HOME}/.local/share/opencode:/mnt/opencode:ro
-  #     - ${HOME}/.pi/agent/sessions:/mnt/pi:ro
-  #     - ${HOME}/.hermes:/mnt/hermes:ro
-  #     - ${HOME}/.cc-switch:/mnt/cc-switch:ro
+  #     - ${HOME}:/host-home:ro
   #     - agent_state:/var/lib/tokenpulse
 
 volumes:

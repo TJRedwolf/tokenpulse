@@ -64,13 +64,24 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
 }
 
+func scanHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("AGENT_HOST_HOME")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
+}
+
 func expandHome(p string) string {
 	if p == "" {
 		return ""
 	}
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
+		home := scanHomeDir()
+		if home == "" {
 			return p
 		}
 		if p == "~" {

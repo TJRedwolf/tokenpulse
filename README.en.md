@@ -87,18 +87,16 @@ For Windows PowerShell, use [scripts/install.ps1](./scripts/install.ps1).
 
 **Option B: Read-Only Docker Mount**
 
-Mount host log directories as `:ro` via `AGENT_SCAN_ROOTS` and persist state in `agent_state:/var/lib/tokenpulse` (see [docker-compose.yml](./docker-compose.yml) for the full 9-tool mapping):
+Mount the host home directory as `:ro` via `AGENT_HOST_HOME` so all built-in AI tool logs are discovered automatically, and persist state in `agent_state:/var/lib/tokenpulse` (`AGENT_SCAN_ROOTS` remains supported if you prefer per-tool least-privilege mounts):
 
 ```yaml
 environment:
   TOKENPULSE_URL: http://tokenpulse-hub:8090
   TOKENPULSE_TOKEN: <DEVICE_TOKEN>
   TOKENPULSE_NAME: my-linux-box
-  AGENT_SCAN_ROOTS: claude-code=/mnt/claude,codex=/mnt/codex,gemini-cli=/mnt/gemini
+  AGENT_HOST_HOME: /host-home
 volumes:
-  - ~/.claude:/mnt/claude:ro
-  - ~/.codex:/mnt/codex:ro
-  - ~/.gemini/tmp:/mnt/gemini:ro
+  - ~:/host-home:ro
   - agent_state:/var/lib/tokenpulse
 ```
 
