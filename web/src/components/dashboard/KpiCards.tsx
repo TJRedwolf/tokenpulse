@@ -1,5 +1,3 @@
-import { Activity, Cpu, DollarSign, Zap } from 'lucide-react';
-import { Card, CardContent } from '@/components/ui/card';
 import { useI18n } from '@/contexts/I18nContext';
 import { formatPercent, formatTokens, formatUSD } from '@/lib/utils';
 import type { DeviceSummary, KPISummary } from '@/types/api';
@@ -15,18 +13,13 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
 
   if (loading) {
     return (
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-4">
         {Array.from({ length: 4 }).map((_, i) => (
-          <Card key={i}>
-            <CardContent className="p-4">
-              <div className="flex items-center justify-between">
-                <div className="h-3.5 w-24 animate-pulse rounded bg-muted" />
-                <div className="h-4 w-4 animate-pulse rounded bg-muted" />
-              </div>
-              <div className="mt-3 h-7 w-28 animate-pulse rounded bg-muted" />
-              <div className="mt-2 h-3 w-36 animate-pulse rounded bg-muted" />
-            </CardContent>
-          </Card>
+          <div key={i} className="bg-card p-3.5 sm:p-4">
+            <div className="h-3.5 w-20 animate-pulse rounded bg-muted" />
+            <div className="mt-2.5 h-7 w-24 animate-pulse rounded bg-muted" />
+            <div className="mt-2 h-3 w-32 animate-pulse rounded bg-muted" />
+          </div>
         ))}
       </div>
     );
@@ -55,51 +48,37 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
       title: t('kpi.totalTokens'),
       value: formatTokens(totalTokens),
       sub: t('kpi.inOut', { in: formatTokens(inputTokens), out: formatTokens(outputTokens) }),
-      icon: Cpu,
-      accent: 'text-blue-500',
     },
     {
       title: t('kpi.apiCost'),
       value: formatUSD(totalCost),
       sub: t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString() }),
-      icon: DollarSign,
-      accent: 'text-emerald-500',
     },
     {
       title: t('kpi.cacheHitRate'),
       value: formatPercent(computedCacheRate),
       sub: t('kpi.estSavings', { amount: formatUSD(cacheSavings) }),
-      icon: Zap,
-      accent: 'text-amber-500',
     },
     {
       title: t('kpi.onlineDevicesBurn'),
       value: `${onlineCount} / ${totalDeviceCount}`,
       sub: t('kpi.burnRate', { rate: formatTokens(Math.round(burnRate)) }),
-      icon: Activity,
-      accent: 'text-violet-500',
     },
   ];
 
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-      {cards.map((c) => {
-        const Icon = c.icon;
-        return (
-          <Card key={c.title}>
-            <CardContent className="p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">{c.title}</span>
-                <Icon className={`h-4 w-4 ${c.accent}`} />
-              </div>
-              <div className="mt-2 text-2xl font-bold tracking-tight tabular-nums">
-                {c.value}
-              </div>
-              <div className="mt-1 text-xs text-muted-foreground tabular-nums">{c.sub}</div>
-            </CardContent>
-          </Card>
-        );
-      })}
+    <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-4">
+      {cards.map((c) => (
+        <div key={c.title} className="bg-card p-3.5 sm:p-4">
+          <div className="truncate text-xs font-medium text-muted-foreground">{c.title}</div>
+          <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+            {c.value}
+          </div>
+          <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+            {c.sub}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

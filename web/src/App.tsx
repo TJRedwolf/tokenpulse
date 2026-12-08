@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, DollarSign, Languages, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Activity, DollarSign, Languages, LogOut, Menu, Moon, RefreshCw, Sun } from 'lucide-react';
 import { LoginView } from '@/components/auth/LoginView';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
@@ -10,7 +10,6 @@ import { AddDeviceModal } from '@/components/devices/AddDeviceModal';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { EditDeviceModal } from '@/components/devices/EditDeviceModal';
 import { PricingModal } from '@/components/pricing/PricingModal';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -80,6 +79,26 @@ function Dashboard() {
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const menuRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
 
   const anyModalOpen =
     addOpen || pricingOpen || Boolean(editingDevice) || Boolean(deletingDevice);
@@ -167,44 +186,47 @@ function Dashboard() {
   }
 
   const role = user?.role || 'member';
+  const userIdentity = user?.name || user?.email || user?.username;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-border bg-card/85 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/15 text-primary">
-              <Activity className="h-4 w-4" />
-            </div>
-            <span className="text-sm font-bold tracking-tight">TokenPulse</span>
-            <Badge variant={role === 'admin' ? 'default' : 'secondary'} className="ml-1">
+      <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
+        <div className="mx-auto flex h-12 max-w-7xl items-center justify-between px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <Activity className="h-4 w-4 shrink-0 text-foreground" />
+            <span className="truncate text-sm font-semibold tracking-tight">TokenPulse</span>
+            <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-muted-foreground">
               {role === 'admin' ? t('role.admin') : t('role.member')}
-            </Badge>
+            </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="hidden text-xs text-muted-foreground sm:inline">
-              {user?.name || user?.email || user?.username}
-            </span>
+          {/* Desktop Actions */}
+          <div className="hidden md:flex items-center gap-1">
+            {userIdentity && (
+              <span className="max-w-[180px] truncate px-2 font-mono text-xs text-muted-foreground">
+                {userIdentity}
+              </span>
+            )}
 
-            <Button variant="outline" size="sm" onClick={() => setPricingOpen(true)}>
+            <Button variant="ghost" size="sm" onClick={() => setPricingOpen(true)}>
               <DollarSign className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t('app.pricing')}</span>
+              <span>{t('app.pricing')}</span>
             </Button>
 
             <Button
-              variant="outline"
+              variant="ghost"
               size="icon"
               onClick={loadAnalytics}
               disabled={loading}
               title={t('common.refresh')}
+              aria-label={t('common.refresh')}
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </Button>
 
             <Button
-              variant="outline"
+              variant="ghost"
               size="sm"
               onClick={toggleLocale}
               title={t('common.toggleLanguage')}
@@ -214,19 +236,127 @@ function Dashboard() {
               <span>{locale === 'zh' ? '中' : 'EN'}</span>
             </Button>
 
-            <Button variant="outline" size="icon" onClick={toggleTheme} title={t('common.toggleTheme')}>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={toggleTheme}
+              title={t('common.toggleTheme')}
+              aria-label={t('common.toggleTheme')}
+            >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
 
-            <Button variant="ghost" size="icon" onClick={logout} title={t('app.signOut')}>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={logout}
+              title={t('app.signOut')}
+              aria-label={t('app.signOut')}
+            >
               <LogOut className="h-4 w-4" />
             </Button>
+          </div>
+
+          {/* Mobile Actions */}
+          <div ref={menuRef} className="relative flex md:hidden items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={loadAnalytics}
+              disabled={loading}
+              title={t('common.refresh')}
+              aria-label={t('common.refresh')}
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              title={t('common.menu')}
+              aria-label={t('common.menu')}
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+            >
+              <Menu className="h-4 w-4" />
+            </Button>
+
+            {menuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-card p-1.5 text-card-foreground shadow-lg"
+              >
+                {userIdentity && (
+                  <div className="mb-1 border-b border-border px-2.5 py-1.5 font-mono text-xs text-muted-foreground truncate">
+                    {userIdentity}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setPricingOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                >
+                  <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span>{t('app.pricing')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={toggleLocale}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Languages className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>{t('common.toggleLanguage')}</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {locale === 'zh' ? '中' : 'EN'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={toggleTheme}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                >
+                  {theme === 'dark' ? (
+                    <Sun className="h-3.5 w-3.5 text-muted-foreground" />
+                  ) : (
+                    <Moon className="h-3.5 w-3.5 text-muted-foreground" />
+                  )}
+                  <span>{t('common.toggleTheme')}</span>
+                </button>
+
+                <div className="my-1 border-t border-border" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    logout();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{t('app.signOut')}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl space-y-4 px-4 pb-8 pt-3 sm:px-6">
         <ErrorBoundary onReset={loadAnalytics}>
           <FilterBar query={query} filters={data?.filters} onChange={setQuery} />
 

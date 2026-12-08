@@ -32,7 +32,7 @@ export function Dialog({ open, onOpenChange, children }: DialogProps) {
       aria-modal="true"
     >
       <div
-        className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/70 backdrop-blur-xs"
         onClick={() => onOpenChange(false)}
       />
       <div className="relative z-10 w-full">{children}</div>

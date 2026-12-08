@@ -61,7 +61,7 @@ export function DeviceGrid({
             {devices.map((d) => (
               <div
                 key={d.device_id}
-                className="group flex flex-col justify-between rounded-lg border border-border bg-background/50 p-4 transition-colors hover:border-primary/40"
+                className="group flex flex-col justify-between rounded-lg border border-border bg-background/40 p-4 transition-colors hover:bg-muted/30"
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
@@ -70,7 +70,7 @@ export function DeviceGrid({
                         className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                           d.online
                             ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
-                            : 'bg-slate-400 dark:bg-slate-600'
+                            : 'bg-zinc-400 dark:bg-zinc-600'
                         }`}
                         title={d.online ? t('device.online') : t('device.offline')}
                       />
@@ -79,7 +79,7 @@ export function DeviceGrid({
                         <button
                           type="button"
                           onClick={() => onSelectDevice(d.device_id)}
-                          className="truncate text-left text-sm font-semibold hover:text-primary hover:underline cursor-pointer"
+                          className="truncate text-left text-sm font-semibold hover:underline cursor-pointer"
                         >
                           {d.device_name || d.device_id}
                         </button>
@@ -130,7 +130,7 @@ export function DeviceGrid({
                   {d.active_tools && d.active_tools.length > 0 && (
                     <div className="mt-2.5 flex flex-wrap gap-1">
                       {d.active_tools.map((tool) => (
-                        <Badge key={tool} variant="success">
+                        <Badge key={tool} variant="outline" className="text-foreground/85">
                           {tool}
                         </Badge>
                       ))}
@@ -143,19 +143,19 @@ export function DeviceGrid({
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <div>
                       <span className="text-muted-foreground block">{t('device.today')}</span>
-                      <span className="font-semibold tabular-nums">
+                      <span className="font-mono font-semibold tabular-nums">
                         {formatTokens(d.today_tokens ?? 0)}
                       </span>{' '}
-                      <span className="text-muted-foreground tabular-nums">
+                      <span className="font-mono text-muted-foreground tabular-nums">
                         ({formatUSD(d.today_cost_usd ?? 0)})
                       </span>
                     </div>
                     <div className="text-right">
                       <span className="text-muted-foreground block">{t('device.rangeTotal')}</span>
-                      <span className="font-semibold tabular-nums">
+                      <span className="font-mono font-semibold tabular-nums">
                         {formatTokens(d.total_tokens)}
                       </span>{' '}
-                      <span className="text-muted-foreground tabular-nums">
+                      <span className="font-mono text-muted-foreground tabular-nums">
                         ({formatUSD(d.cost_usd)})
                       </span>
                     </div>
@@ -167,7 +167,9 @@ export function DeviceGrid({
                         .filter(Boolean)
                         .join(' · ') || t('device.awaitingHeartbeat')}
                     </span>
-                    <span className="shrink-0 ml-2">{formatRelativeTime(d.last_seen_at, locale)}</span>
+                    <span className="shrink-0 ml-2 font-mono tabular-nums">
+                      {formatRelativeTime(d.last_seen_at, locale)}
+                    </span>
                   </div>
                 </div>
               </div>

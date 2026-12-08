@@ -14,6 +14,14 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const { theme } = useTheme();
   const { locale, t } = useI18n();
   const isDark = theme === 'dark';
+  const scrollRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [data]);
 
   const option = React.useMemo<EChartsOption>(() => {
     const end = new Date();
@@ -50,23 +58,27 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     const t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
     const t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
 
-    const emptyCell = isDark ? '#161b24' : '#f1f5f9';
-    const borderColor = isDark ? '#090b0f' : '#ffffff';
-    const textColor = isDark ? '#94a3b8' : '#64748b';
-    const gridLine = isDark ? '#1e2430' : '#e2e8f0';
+    const emptyCell = isDark ? '#18181b' : '#f4f4f5';
+    const scaleColors = isDark
+      ? ['#064e3b', '#065f46', '#059669', '#10b981']
+      : ['#d1fae5', '#6ee7b7', '#10b981', '#047857'];
+    const borderColor = isDark ? '#09090b' : '#ffffff';
+    const textColor = isDark ? '#a1a1aa' : '#71717a';
+    const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
+    const tooltipBg = isDark ? '#111113' : '#ffffff';
 
     return {
       tooltip: {
-        backgroundColor: isDark ? '#11141b' : '#ffffff',
-        borderColor: gridLine,
-        textStyle: { color: isDark ? '#f1f5f9' : '#0f172a', fontSize: 12 },
+        backgroundColor: tooltipBg,
+        borderColor: tooltipBorder,
+        textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
         formatter: (p: unknown) => {
           const [date, val] = (p as { value: [string, number] }).value;
           const entry = dayMap.get(date);
           return [
             `<b>${escapeHtml(date)}</b>`,
-            `${t('common.tokens')}: ${formatTokens(val)}`,
-            entry ? `${t('common.cost')}: ${formatUSD(entry.cost_usd)}` : '',
+            `${escapeHtml(t('common.tokens'))}: ${escapeHtml(formatTokens(val))}`,
+            entry ? `${escapeHtml(t('common.cost'))}: ${escapeHtml(formatUSD(entry.cost_usd))}` : '',
           ]
             .filter(Boolean)
             .join('<br/>');
@@ -83,10 +95,10 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         textStyle: { color: textColor, fontSize: 10 },
         pieces: [
           { value: 0, color: emptyCell, label: '0' },
-          { gt: 0, lte: t1, color: '#064e3b' },
-          { gt: t1, lte: t2, color: '#047857' },
-          { gt: t2, lte: t3, color: '#10b981' },
-          { gt: t3, color: '#34d399' },
+          { gt: 0, lte: t1, color: scaleColors[0] },
+          { gt: t1, lte: t2, color: scaleColors[1] },
+          { gt: t2, lte: t3, color: scaleColors[2] },
+          { gt: t3, color: scaleColors[3] },
         ],
       },
       calendar: {
@@ -97,6 +109,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         cellSize: ['auto', 13],
         range,
         itemStyle: {
+          borderRadius: 2,
           borderWidth: 2,
           borderColor,
           color: emptyCell,
@@ -116,6 +129,11 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           type: 'heatmap',
           coordinateSystem: 'calendar',
           data: seriesData,
+          itemStyle: {
+            borderRadius: 2,
+            borderWidth: 2,
+            borderColor,
+          },
         },
       ],
     };
@@ -128,7 +146,11 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         <CardDescription>{t('chart.heatmapDesc')}</CardDescription>
       </CardHeader>
       <CardContent>
-        <EChartBox option={option} height={175} />
+        <div ref={scrollRef} className="overflow-x-auto no-scrollbar">
+          <div className="min-w-[700px]">
+            <EChartBox option={option} height={175} />
+          </div>
+        </div>
       </CardContent>
     </Card>
   );

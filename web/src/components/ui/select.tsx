@@ -11,12 +11,13 @@ export interface SelectProps extends Omit<React.SelectHTMLAttributes<HTMLSelectE
   options: SelectOption[];
   onValueChange?: (value: string) => void;
   onChange?: React.ChangeEventHandler<HTMLSelectElement>;
+  wrapperClassName?: string;
 }
 
 export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
-  ({ className, options, onValueChange, onChange, ...props }, ref) => {
+  ({ className, wrapperClassName, options, onValueChange, onChange, ...props }, ref) => {
     return (
-      <div className="relative inline-flex items-center">
+      <div className={cn('relative inline-flex items-center', wrapperClassName)}>
         <select
           ref={ref}
           onChange={(e) => {
@@ -24,7 +25,7 @@ export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
             onValueChange?.(e.target.value);
           }}
           className={cn(
-            'h-8 appearance-none rounded-md border border-border bg-card pl-2.5 pr-7 text-xs font-medium text-foreground shadow-xs transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
+            'h-8 w-full appearance-none rounded-md border border-border bg-transparent pl-2.5 pr-7 text-xs font-medium text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
             className
           )}
           {...props}

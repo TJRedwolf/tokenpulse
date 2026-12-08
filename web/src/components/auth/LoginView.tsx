@@ -31,28 +31,34 @@ export function LoginView() {
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
-      <div className="absolute right-4 top-4 flex items-center gap-2">
+      <div className="absolute right-4 top-4 flex items-center gap-1">
         <Button
-          variant="outline"
+          variant="ghost"
           size="sm"
           onClick={toggleLocale}
           title={t('common.toggleLanguage')}
-          className="gap-1 px-2 text-xs"
+          className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
         >
           <Languages className="h-3.5 w-3.5" />
           <span>{locale === 'zh' ? '中' : 'EN'}</span>
         </Button>
-        <Button variant="outline" size="icon" onClick={toggleTheme} title={t('common.toggleTheme')}>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={toggleTheme}
+          title={t('common.toggleTheme')}
+          className="text-muted-foreground hover:text-foreground"
+        >
           {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </Button>
       </div>
 
-      <Card className="w-full max-w-sm">
-        <CardHeader className="space-y-2 text-center">
-          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-primary/15 text-primary">
-            <Activity className="h-5 w-5" />
+      <Card className="w-full max-w-sm border-border bg-card shadow-none">
+        <CardHeader className="space-y-1.5 text-center">
+          <div className="flex items-center justify-center gap-2">
+            <Activity className="h-5 w-5 text-foreground" />
+            <CardTitle className="text-lg tracking-tight">TokenPulse</CardTitle>
           </div>
-          <CardTitle className="text-lg">TokenPulse</CardTitle>
           <CardDescription>{t('login.subtitle')}</CardDescription>
         </CardHeader>
 

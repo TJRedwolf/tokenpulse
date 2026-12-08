@@ -3,13 +3,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { formatTokens, formatUSD } from '@/lib/utils';
+import { cn, formatTokens, formatUSD } from '@/lib/utils';
 import type { TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
   data: TimeseriesPoint[];
   range?: TimeRange;
 }
+
+type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -114,23 +116,124 @@ export function TrendChart({ data, range }: TrendChartProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
   const isDark = theme === 'dark';
+  const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(() => new Set());
+
+  const toggleSeries = React.useCallback((key: SeriesKey) => {
+    setHiddenSeries((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }, []);
+
+  const palette = React.useMemo(
+    () => ({
+      input: isDark ? '#52525b' : '#3f3f46',
+      output: isDark ? '#a1a1aa' : '#71717a',
+      cacheRead: isDark ? '#10b981' : '#059669',
+      cacheWrite: isDark ? '#047857' : '#065f46',
+      cost: isDark ? '#f59e0b' : '#d97706',
+    }),
+    [isDark]
+  );
+
+  const legendItems = React.useMemo(
+    () => [
+      { key: 'input' as const, label: t('chart.series.input'), color: palette.input, isLine: false },
+      { key: 'output' as const, label: t('chart.series.output'), color: palette.output, isLine: false },
+      {
+        key: 'cacheRead' as const,
+        label: t('chart.series.cacheRead'),
+        color: palette.cacheRead,
+        isLine: false,
+      },
+      {
+        key: 'cacheWrite' as const,
+        label: t('chart.series.cacheWrite'),
+        color: palette.cacheWrite,
+        isLine: false,
+      },
+      { key: 'cost' as const, label: t('chart.series.cost'), color: palette.cost, isLine: true },
+    ],
+    [palette, t]
+  );
 
   const seriesData = React.useMemo(() => fillMissingBuckets(data, range), [data, range]);
 
   const option = React.useMemo<EChartsOption>(() => {
-    const textColor = isDark ? '#94a3b8' : '#64748b';
-    const gridLine = isDark ? '#1e2430' : '#e2e8f0';
-    const tooltipBg = isDark ? '#11141b' : '#ffffff';
+    const textColor = isDark ? '#a1a1aa' : '#71717a';
+    const splitLineColor = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
+    const axisLineColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)';
+    const tooltipBg = isDark ? '#111113' : '#ffffff';
+    const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
 
     const displays = seriesData.map((p) => formatBucketDisplay(p.timestamp));
     const labels = displays.map((d) => d.axisLabel);
+
+    const rowStyle =
+      'display:flex;justify-content:space-between;gap:16px;font-family:var(--font-mono),monospace;font-variant-numeric:tabular-nums';
+
+    const allSeries: NonNullable<EChartsOption['series']> = [];
+    if (!hiddenSeries.has('input')) {
+      allSeries.push({
+        name: t('chart.series.input'),
+        type: 'bar',
+        stack: 'tokens',
+        data: seriesData.map((d) => d.input_tokens),
+        itemStyle: { color: palette.input },
+      });
+    }
+    if (!hiddenSeries.has('output')) {
+      allSeries.push({
+        name: t('chart.series.output'),
+        type: 'bar',
+        stack: 'tokens',
+        data: seriesData.map((d) => d.output_tokens),
+        itemStyle: { color: palette.output },
+      });
+    }
+    if (!hiddenSeries.has('cacheRead')) {
+      allSeries.push({
+        name: t('chart.series.cacheRead'),
+        type: 'bar',
+        stack: 'tokens',
+        data: seriesData.map((d) => d.cache_read_tokens),
+        itemStyle: { color: palette.cacheRead },
+      });
+    }
+    if (!hiddenSeries.has('cacheWrite')) {
+      allSeries.push({
+        name: t('chart.series.cacheWrite'),
+        type: 'bar',
+        stack: 'tokens',
+        data: seriesData.map((d) => d.cache_write_tokens),
+        itemStyle: { color: palette.cacheWrite },
+      });
+    }
+    if (!hiddenSeries.has('cost')) {
+      allSeries.push({
+        name: t('chart.series.cost'),
+        type: 'line',
+        yAxisIndex: 1,
+        smooth: false,
+        symbol: 'circle',
+        symbolSize: 4,
+        data: seriesData.map((d) => Number(d.cost_usd.toFixed(4))),
+        lineStyle: { color: palette.cost, width: 1.75 },
+        itemStyle: { color: palette.cost },
+      });
+    }
 
     return {
       tooltip: {
         trigger: 'axis',
         backgroundColor: tooltipBg,
-        borderColor: gridLine,
-        textStyle: { color: isDark ? '#f1f5f9' : '#0f172a', fontSize: 12 },
+        borderColor: tooltipBorder,
+        textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
         axisPointer: { type: 'shadow' },
         formatter: (params: unknown) => {
           const items = Array.isArray(params) ? params : [];
@@ -140,27 +243,21 @@ export function TrendChart({ data, range }: TrendChartProps) {
           const display = displays[idx];
           if (!pt || !display) return '';
           return [
-            `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(display.tooltipLabel)}</div>`,
-            `<div>${t('chart.series.input')}: <b>${formatTokens(pt.input_tokens)}</b></div>`,
-            `<div>${t('chart.series.output')}: <b>${formatTokens(pt.output_tokens)}</b></div>`,
-            `<div>${t('chart.series.cacheRead')}: <b>${formatTokens(pt.cache_read_tokens)}</b></div>`,
-            `<div>${t('chart.series.cacheWrite')}: <b>${formatTokens(pt.cache_write_tokens)}</b></div>`,
-            `<div style="margin-top:4px;border-top:1px solid ${gridLine};padding-top:4px">${t('common.cost')}: <b>${formatUSD(pt.cost_usd)}</b></div>`,
+            `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
+            `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.input'))}</span><b>${escapeHtml(formatTokens(pt.input_tokens))}</b></div>`,
+            `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.output'))}</span><b>${escapeHtml(formatTokens(pt.output_tokens))}</b></div>`,
+            `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.cacheRead'))}</span><b>${escapeHtml(formatTokens(pt.cache_read_tokens))}</b></div>`,
+            `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.cacheWrite'))}</span><b>${escapeHtml(formatTokens(pt.cache_write_tokens))}</b></div>`,
+            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${escapeHtml(formatUSD(pt.cost_usd))}</b></div>`,
           ].join('');
         },
       },
-      legend: {
-        top: 0,
-        right: 0,
-        textStyle: { color: textColor, fontSize: 11 },
-        itemWidth: 10,
-        itemHeight: 10,
-      },
-      grid: { left: 48, right: 54, top: 34, bottom: 26 },
+      legend: { show: false },
+      grid: { left: 48, right: 54, top: 26, bottom: 24 },
       xAxis: {
         type: 'category',
         data: labels,
-        axisLine: { lineStyle: { color: gridLine } },
+        axisLine: { lineStyle: { color: axisLineColor } },
         axisLabel: { color: textColor, fontSize: 11 },
       },
       yAxis: [
@@ -168,7 +265,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
           type: 'value',
           name: t('chart.axisTokens'),
           nameTextStyle: { color: textColor, fontSize: 11 },
-          splitLine: { lineStyle: { color: gridLine } },
+          splitLine: { lineStyle: { color: splitLineColor, type: 'dashed' } },
           axisLabel: {
             color: textColor,
             fontSize: 11,
@@ -187,65 +284,55 @@ export function TrendChart({ data, range }: TrendChartProps) {
           },
         },
       ],
-      series: [
-        {
-          name: t('chart.series.input'),
-          type: 'bar',
-          stack: 'tokens',
-          data: seriesData.map((d) => d.input_tokens),
-          itemStyle: { color: '#3b82f6' },
-        },
-        {
-          name: t('chart.series.output'),
-          type: 'bar',
-          stack: 'tokens',
-          data: seriesData.map((d) => d.output_tokens),
-          itemStyle: { color: '#8b5cf6' },
-        },
-        {
-          name: t('chart.series.cacheRead'),
-          type: 'bar',
-          stack: 'tokens',
-          data: seriesData.map((d) => d.cache_read_tokens),
-          itemStyle: { color: '#10b981' },
-        },
-        {
-          name: t('chart.series.cacheWrite'),
-          type: 'bar',
-          stack: 'tokens',
-          data: seriesData.map((d) => d.cache_write_tokens),
-          itemStyle: { color: '#f59e0b' },
-        },
-        {
-          name: t('chart.series.cost'),
-          type: 'line',
-          yAxisIndex: 1,
-          smooth: true,
-          symbol: 'circle',
-          symbolSize: 5,
-          data: seriesData.map((d) => Number(d.cost_usd.toFixed(4))),
-          lineStyle: { color: '#f43f5e', width: 2 },
-          itemStyle: { color: '#f43f5e' },
-        },
-      ],
+      series: allSeries,
     };
-  }, [seriesData, isDark, t]);
+  }, [seriesData, isDark, palette, hiddenSeries, t]);
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0">
+      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <CardTitle>{t('chart.trendTitle')}</CardTitle>
           <CardDescription>{t('chart.trendDesc')}</CardDescription>
         </div>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {legendItems.map((item) => {
+            const isHidden = hiddenSeries.has(item.key);
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-pressed={!isHidden}
+                onClick={() => toggleSeries(item.key)}
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground transition-opacity hover:text-foreground',
+                  isHidden && 'opacity-40 line-through'
+                )}
+              >
+                {item.isLine ? (
+                  <span
+                    className="inline-block h-0.5 w-3 shrink-0 rounded-full"
+                    style={{ backgroundColor: item.color }}
+                  />
+                ) : (
+                  <span
+                    className="inline-block h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: item.color }}
+                  />
+                )}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </CardHeader>
       <CardContent>
         {data.length === 0 ? (
-          <div className="flex h-[280px] items-center justify-center text-xs text-muted-foreground">
+          <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>
         ) : (
-          <EChartBox option={option} height={280} />
+          <EChartBox option={option} height={250} />
         )}
       </CardContent>
     </Card>

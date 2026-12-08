@@ -10,42 +10,49 @@
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-fg);
   --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-fg);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-fg);
+  --color-brand: var(--brand);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-fg);
+  --font-mono: 'JetBrains Mono', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root {
-  --bg: #f8fafc;
-  --fg: #0f172a;
-  --card: #ffffff;
-  --card-fg: #0f172a;
-  --muted: #f1f5f9;
-  --muted-fg: #64748b;
-  --border: #e2e8f0;
-  --primary: #0f172a;
-  --primary-fg: #f8fafc;
-  --accent: #f1f5f9;
-  --accent-fg: #0f172a;
-  --destructive: #ef4444;
+  --bg: #ffffff;
+  --fg: #09090b;
+  --card: #fafafa;
+  --card-fg: #09090b;
+  --muted: #f4f4f5;
+  --muted-fg: #71717a;
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --primary: #09090b;
+  --primary-fg: #fafafa;
+  --accent: #f4f4f5;
+  --accent-fg: #09090b;
+  --brand: #059669;
+  --destructive: #dc2626;
   --destructive-fg: #ffffff;
 }
 
 .dark {
-  --bg: #090b0f;
-  --fg: #f1f5f9;
-  --card: #11141b;
-  --card-fg: #f1f5f9;
-  --muted: #1a1f29;
-  --muted-fg: #94a3b8;
-  --border: #1e2430;
-  --primary: #3b82f6;
-  --primary-fg: #ffffff;
-  --accent: #1a1f29;
-  --accent-fg: #f1f5f9;
+  --bg: #09090b;
+  --fg: #fafafa;
+  --card: #111113;
+  --card-fg: #fafafa;
+  --muted: #18181b;
+  --muted-fg: #a1a1aa;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --primary: #fafafa;
+  --primary-fg: #09090b;
+  --accent: #18181b;
+  --accent-fg: #fafafa;
+  --brand: #10b981;
   --destructive: #ef4444;
   --destructive-fg: #ffffff;
 }
@@ -63,4 +70,13 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }

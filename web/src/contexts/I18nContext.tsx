@@ -15,6 +15,8 @@ const zh = {
   'common.copy': '复制',
   'common.copied': '已复制',
   'common.done': '完成',
+  'common.total': '总计',
+  'common.menu': '菜单',
   'common.toggleTheme': '切换明暗主题',
   'common.toggleLanguage': '切换语言 (中/EN)',
   'common.tokens': 'Token 数',
@@ -64,6 +66,8 @@ const zh = {
   'filter.modelAria': '按模型筛选',
   'filter.allModels': '全部模型',
   'filter.reset': '重置',
+  'filter.apply': '完成',
+  'filter.drawerTitle': '筛选条件',
 
   // KPI Cards
   'kpi.totalTokens': '总 Token 消耗',
@@ -183,6 +187,8 @@ const en: Record<TranslationKey, string> = {
   'common.copy': 'Copy',
   'common.copied': 'Copied',
   'common.done': 'Done',
+  'common.total': 'Total',
+  'common.menu': 'Menu',
   'common.toggleTheme': 'Toggle theme',
   'common.toggleLanguage': 'Switch language (中/EN)',
   'common.tokens': 'Tokens',
@@ -228,6 +234,8 @@ const en: Record<TranslationKey, string> = {
   'filter.modelAria': 'Filter by Model',
   'filter.allModels': 'All Models',
   'filter.reset': 'Reset',
+  'filter.apply': 'Done',
+  'filter.drawerTitle': 'Filters',
 
   'kpi.totalTokens': 'Total Tokens',
   'kpi.inOut': 'In {in} · Out {out}',

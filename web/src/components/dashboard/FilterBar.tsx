@@ -1,4 +1,5 @@
-import { Filter, RotateCcw } from 'lucide-react';
+import * as React from 'react';
+import { Filter, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
@@ -21,6 +22,8 @@ const TIME_RANGES: Array<{ value: TimeRange; labelKey: TranslationKey }> = [
 
 export function FilterBar({ query, filters, onChange }: FilterBarProps) {
   const { t } = useI18n();
+  const [drawerOpen, setDrawerOpen] = React.useState(false);
+
   const devices = filters?.devices ?? [];
   const tools = filters?.tools ?? [];
   const models = filters?.models ?? [];
@@ -46,108 +49,219 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
     }
   }
 
-  const hasActiveSubFilters = Boolean(
-    query.group || query.owner || query.device || query.tool || query.model
+  const activeSubFilterCount = [
+    query.group,
+    query.owner,
+    query.device,
+    query.tool,
+    query.model,
+  ].filter(Boolean).length;
+  const hasActiveSubFilters = activeSubFilterCount > 0;
+
+  React.useEffect(() => {
+    if (!drawerOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [drawerOpen]);
+
+  const groupOptions = [
+    { value: '', label: t('filter.allGroups') },
+    ...groups.map((g) => ({ value: g, label: g })),
+  ];
+  const memberOptions = [
+    { value: '', label: t('filter.allMembers') },
+    ...Array.from(ownerMap.entries()).map(([id, label]) => ({
+      value: id,
+      label,
+    })),
+  ];
+  const deviceOptions = [
+    { value: '', label: t('filter.allDevices') },
+    ...devices.map((d) => ({
+      value: d.device_id,
+      label: d.device_name || d.device_id,
+    })),
+  ];
+  const toolOptions = [
+    { value: '', label: t('filter.allTools') },
+    ...tools.map((tool) => ({ value: tool, label: tool })),
+  ];
+  const modelOptions = [
+    { value: '', label: t('filter.allModels') },
+    ...models.map((m) => ({ value: m, label: m })),
+  ];
+
+  const renderRangePills = (scrollable?: boolean) => (
+    <div
+      className={`flex items-center gap-1 rounded-md border border-border bg-muted p-0.5 ${
+        scrollable ? 'min-w-0 flex-1 overflow-x-auto no-scrollbar' : ''
+      }`}
+    >
+      {TIME_RANGES.map((r) => {
+        const active = query.range === r.value;
+        return (
+          <button
+            key={r.value}
+            type="button"
+            onClick={() => onChange({ ...query, range: r.value })}
+            className={`shrink-0 whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              active
+                ? 'bg-card text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {t(r.labelKey)}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const renderSelects = (fullWidth?: boolean) => (
+    <>
+      <Select
+        aria-label={t('filter.groupAria')}
+        value={query.group ?? ''}
+        onValueChange={(val) => onChange({ ...query, group: val || undefined })}
+        options={groupOptions}
+        wrapperClassName={fullWidth ? 'w-full' : undefined}
+      />
+
+      <Select
+        aria-label={t('filter.memberAria')}
+        value={query.owner ?? ''}
+        onValueChange={(val) => onChange({ ...query, owner: val || undefined })}
+        options={memberOptions}
+        wrapperClassName={fullWidth ? 'w-full' : undefined}
+      />
+
+      <Select
+        aria-label={t('filter.deviceAria')}
+        value={query.device ?? ''}
+        onValueChange={(val) => onChange({ ...query, device: val || undefined })}
+        options={deviceOptions}
+        wrapperClassName={fullWidth ? 'w-full' : undefined}
+      />
+
+      <Select
+        aria-label={t('filter.toolAria')}
+        value={query.tool ?? ''}
+        onValueChange={(val) => onChange({ ...query, tool: val || undefined })}
+        options={toolOptions}
+        wrapperClassName={fullWidth ? 'w-full' : undefined}
+      />
+
+      <Select
+        aria-label={t('filter.modelAria')}
+        value={query.model ?? ''}
+        onValueChange={(val) => onChange({ ...query, model: val || undefined })}
+        options={modelOptions}
+        wrapperClassName={fullWidth ? 'w-full' : undefined}
+      />
+    </>
   );
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3 shadow-xs">
-      {/* Time Range Pills */}
-      <div className="flex items-center gap-1 rounded-md border border-border bg-muted p-0.5">
-        {TIME_RANGES.map((r) => {
-          const active = query.range === r.value;
-          return (
-            <button
-              key={r.value}
-              type="button"
-              onClick={() => onChange({ ...query, range: r.value })}
-              className={`rounded-sm px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                active
-                  ? 'bg-card text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
+    <div className="border-b border-border pb-3">
+      {/* Desktop Toolbar */}
+      <div className="hidden lg:flex items-center justify-between gap-3">
+        {renderRangePills(false)}
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {renderSelects(false)}
+
+          {hasActiveSubFilters && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onChange({ range: query.range })}
+              className="h-8 px-2 text-xs text-muted-foreground"
             >
-              {t(r.labelKey)}
-            </button>
-          );
-        })}
+              <RotateCcw className="h-3.5 w-3.5" />
+              {t('filter.reset')}
+            </Button>
+          )}
+        </div>
       </div>
 
-      {/* Multi-Dimensional Selects */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground mr-1">
+      {/* Mobile Toolbar */}
+      <div className="flex lg:hidden items-center gap-2">
+        {renderRangePills(true)}
+
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setDrawerOpen(true)}
+          className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+        >
           <Filter className="h-3.5 w-3.5" />
-          {t('filter.label')}
-        </span>
-
-        <Select
-          aria-label={t('filter.groupAria')}
-          value={query.group ?? ''}
-          onValueChange={(val) => onChange({ ...query, group: val || undefined })}
-          options={[
-            { value: '', label: t('filter.allGroups') },
-            ...groups.map((g) => ({ value: g, label: g })),
-          ]}
-        />
-
-        <Select
-          aria-label={t('filter.memberAria')}
-          value={query.owner ?? ''}
-          onValueChange={(val) => onChange({ ...query, owner: val || undefined })}
-          options={[
-            { value: '', label: t('filter.allMembers') },
-            ...Array.from(ownerMap.entries()).map(([id, label]) => ({
-              value: id,
-              label,
-            })),
-          ]}
-        />
-
-        <Select
-          aria-label={t('filter.deviceAria')}
-          value={query.device ?? ''}
-          onValueChange={(val) => onChange({ ...query, device: val || undefined })}
-          options={[
-            { value: '', label: t('filter.allDevices') },
-            ...devices.map((d) => ({
-              value: d.device_id,
-              label: d.device_name || d.device_id,
-            })),
-          ]}
-        />
-
-        <Select
-          aria-label={t('filter.toolAria')}
-          value={query.tool ?? ''}
-          onValueChange={(val) => onChange({ ...query, tool: val || undefined })}
-          options={[
-            { value: '', label: t('filter.allTools') },
-            ...tools.map((tool) => ({ value: tool, label: tool })),
-          ]}
-        />
-
-        <Select
-          aria-label={t('filter.modelAria')}
-          value={query.model ?? ''}
-          onValueChange={(val) => onChange({ ...query, model: val || undefined })}
-          options={[
-            { value: '', label: t('filter.allModels') },
-            ...models.map((m) => ({ value: m, label: m })),
-          ]}
-        />
-
-        {hasActiveSubFilters && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => onChange({ range: query.range })}
-            className="h-8 px-2 text-xs text-muted-foreground"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            {t('filter.reset')}
-          </Button>
-        )}
+          <span>{t('filter.label')}</span>
+          {activeSubFilterCount > 0 && (
+            <span className="rounded bg-muted px-1.5 py-0.2 font-mono text-[10px] text-foreground tabular-nums">
+              {activeSubFilterCount}
+            </span>
+          )}
+        </Button>
       </div>
+
+      {/* Mobile Bottom Sheet Drawer */}
+      {drawerOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('filter.drawerTitle')}
+        >
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+            onClick={() => setDrawerOpen(false)}
+          />
+          <div className="fixed inset-x-0 bottom-0 z-10 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-4 pb-6 text-card-foreground shadow-xl">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-sm font-semibold">{t('filter.drawerTitle')}</h2>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close"
+                className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">{renderSelects(true)}</div>
+
+            <div className="mt-5 flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onChange({ range: query.range })}
+                disabled={!hasActiveSubFilters}
+                className="flex-1"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {t('filter.reset')}
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => setDrawerOpen(false)}
+                className="flex-1"
+              >
+                {t('filter.apply')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

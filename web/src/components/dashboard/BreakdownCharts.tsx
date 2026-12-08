@@ -15,15 +15,15 @@ interface BreakdownChartsProps {
 
 type BreakdownMetric = 'tokens' | 'cost';
 
-const PALETTE = [
-  '#3b82f6',
+const TOOL_PALETTE = [
   '#10b981',
-  '#8b5cf6',
-  '#f59e0b',
-  '#f43f5e',
-  '#06b6d4',
-  '#ec4899',
-  '#6366f1',
+  '#a1a1aa',
+  '#71717a',
+  '#52525b',
+  '#3f3f46',
+  '#d4d4d8',
+  '#059669',
+  '#27272a',
 ];
 
 function MetricToggle({
@@ -74,9 +74,18 @@ export function BreakdownCharts({
   onSelectModel,
 }: BreakdownChartsProps) {
   const { theme } = useTheme();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const isDark = theme === 'dark';
   const [metric, setMetric] = React.useState<BreakdownMetric>('tokens');
+
+  const totalToolValue = React.useMemo(
+    () =>
+      byTool.reduce(
+        (sum, item) => sum + (metric === 'tokens' ? item.total_tokens : item.cost_usd),
+        0
+      ),
+    [byTool, metric]
+  );
 
   const topModels = React.useMemo(
     () =>
@@ -84,22 +93,39 @@ export function BreakdownCharts({
         .sort((a, b) =>
           metric === 'tokens' ? b.total_tokens - a.total_tokens : b.cost_usd - a.cost_usd
         )
-        .slice(0, 8)
-        .reverse(),
+        .slice(0, 8),
     [byModel, metric]
   );
 
+  const totalModelValue = React.useMemo(
+    () =>
+      byModel.reduce(
+        (sum, item) => sum + (metric === 'tokens' ? item.total_tokens : item.cost_usd),
+        0
+      ),
+    [byModel, metric]
+  );
+
+  const maxModelValue = React.useMemo(
+    () =>
+      topModels.reduce((max, item) => {
+        const val = metric === 'tokens' ? item.total_tokens : item.cost_usd;
+        return val > max ? val : max;
+      }, 0),
+    [topModels, metric]
+  );
+
   const toolOption = React.useMemo<EChartsOption>(() => {
-    const textColor = isDark ? '#94a3b8' : '#64748b';
-    const borderColor = isDark ? '#11141b' : '#ffffff';
-    const gridLine = isDark ? '#1e2430' : '#e2e8f0';
+    const borderColor = isDark ? '#111113' : '#fafafa';
+    const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
+    const tooltipBg = isDark ? '#111113' : '#ffffff';
 
     return {
       tooltip: {
         trigger: 'item',
-        backgroundColor: isDark ? '#11141b' : '#ffffff',
-        borderColor: gridLine,
-        textStyle: { color: isDark ? '#f1f5f9' : '#0f172a', fontSize: 12 },
+        backgroundColor: tooltipBg,
+        borderColor: tooltipBorder,
+        textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
         formatter: (p: unknown) => {
           const item = p as { name: string; value: number; percent: number; dataIndex: number };
           const row = byTool[item.dataIndex];
@@ -107,26 +133,21 @@ export function BreakdownCharts({
           const costText = row ? formatUSD(row.cost_usd) : formatUSD(item.value);
           return [
             `<b>${escapeHtml(item.name)}</b>`,
-            `${t('common.tokens')}: ${tokensText}${metric === 'tokens' ? ` (${item.percent}%)` : ''}`,
-            `${t('common.cost')}: ${costText}${metric === 'cost' ? ` (${item.percent}%)` : ''}`,
+            `${escapeHtml(t('common.tokens'))}: ${escapeHtml(tokensText)}${metric === 'tokens' ? ` (${item.percent}%)` : ''}`,
+            `${escapeHtml(t('common.cost'))}: ${escapeHtml(costText)}${metric === 'cost' ? ` (${item.percent}%)` : ''}`,
           ].join('<br/>');
         },
       },
-      legend: {
-        bottom: 0,
-        textStyle: { color: textColor, fontSize: 11 },
-        itemWidth: 10,
-        itemHeight: 10,
-      },
-      color: PALETTE,
+      legend: { show: false },
+      color: TOOL_PALETTE,
       series: [
         {
           name: 'Tool',
           type: 'pie',
-          radius: ['48%', '74%'],
-          center: ['50%', '44%'],
+          radius: ['70%', '84%'],
+          center: ['50%', '50%'],
           avoidLabelOverlap: true,
-          itemStyle: { borderRadius: 4, borderColor, borderWidth: 2 },
+          itemStyle: { borderRadius: 2, borderColor, borderWidth: 2 },
           label: { show: false },
           data: byTool.map((item) => ({
             name: item.label || item.key,
@@ -136,64 +157,6 @@ export function BreakdownCharts({
       ],
     };
   }, [byTool, isDark, metric, t]);
-
-  const modelOption = React.useMemo<EChartsOption>(() => {
-    const textColor = isDark ? '#94a3b8' : '#64748b';
-    const gridLine = isDark ? '#1e2430' : '#e2e8f0';
-
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: isDark ? '#11141b' : '#ffffff',
-        borderColor: gridLine,
-        textStyle: { color: isDark ? '#f1f5f9' : '#0f172a', fontSize: 12 },
-        formatter: (params: unknown) => {
-          const arr = Array.isArray(params) ? params : [];
-          if (!arr.length) return '';
-          const idx = (arr[0] as { dataIndex: number }).dataIndex;
-          const row = topModels[idx];
-          if (!row) return '';
-          return [
-            `<b>${escapeHtml(row.label || row.key)}</b>`,
-            `${t('common.tokens')}: ${formatTokens(row.total_tokens)}`,
-            `${t('common.cost')}: ${formatUSD(row.cost_usd)}`,
-          ].join('<br/>');
-        },
-      },
-      grid: { left: 130, right: 24, top: 10, bottom: 24 },
-      xAxis: {
-        type: 'value',
-        splitLine: { lineStyle: { color: gridLine } },
-        axisLabel: {
-          color: textColor,
-          fontSize: 11,
-          formatter: (v: number) => (metric === 'tokens' ? formatTokens(v) : formatUSD(v)),
-        },
-      },
-      yAxis: {
-        type: 'category',
-        data: topModels.map((m) => m.label || m.key),
-        axisLine: { lineStyle: { color: gridLine } },
-        axisLabel: {
-          color: textColor,
-          fontSize: 11,
-          width: 118,
-          overflow: 'truncate',
-        },
-      },
-      series: [
-        {
-          type: 'bar',
-          data: topModels.map((m, idx) => ({
-            value: metric === 'tokens' ? m.total_tokens : m.cost_usd,
-            itemStyle: { color: PALETTE[idx % PALETTE.length], borderRadius: [0, 4, 4, 0] },
-          })),
-          barMaxWidth: 18,
-        },
-      ],
-    };
-  }, [topModels, isDark, metric, t]);
 
   const handleToolClick = React.useCallback(
     (params: unknown) => {
@@ -206,20 +169,12 @@ export function BreakdownCharts({
     [byTool, onSelectTool]
   );
 
-  const handleModelClick = React.useCallback(
-    (params: unknown) => {
-      if (!onSelectModel) return;
-      const idx = (params as { dataIndex?: number })?.dataIndex;
-      if (typeof idx !== 'number') return;
-      const row = topModels[idx];
-      if (row) onSelectModel(row.key);
-    },
-    [topModels, onSelectModel]
-  );
+  const formattedToolTotal =
+    metric === 'tokens' ? formatTokens(totalToolValue) : formatUSD(totalToolValue);
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <Card>
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+      <Card className="lg:col-span-5">
         <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
           <div>
             <CardTitle>{t('chart.toolTitle')}</CardTitle>
@@ -234,20 +189,67 @@ export function BreakdownCharts({
         </CardHeader>
         <CardContent>
           {byTool.length === 0 ? (
-            <div className="flex h-[260px] items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-[240px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.toolEmpty')}
             </div>
           ) : (
-            <EChartBox
-              option={toolOption}
-              height={260}
-              onClick={onSelectTool ? handleToolClick : undefined}
-            />
+            <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-center">
+              <div className="relative h-[190px] w-[190px] shrink-0 sm:h-[210px] sm:w-[210px]">
+                <EChartBox
+                  option={toolOption}
+                  height="100%"
+                  onClick={onSelectTool ? handleToolClick : undefined}
+                />
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center">
+                  <span className="font-mono text-base font-semibold tabular-nums tracking-tight text-foreground sm:text-lg">
+                    {formattedToolTotal}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {locale === 'zh' ? '总计' : 'Total'}
+                  </span>
+                </div>
+              </div>
+              <div className="w-full min-w-0 flex-1 space-y-1">
+                {byTool.map((item, idx) => {
+                  const val = metric === 'tokens' ? item.total_tokens : item.cost_usd;
+                  const pct = totalToolValue > 0 ? (val / totalToolValue) * 100 : 0;
+                  const color = TOOL_PALETTE[idx % TOOL_PALETTE.length];
+                  const formattedVal = metric === 'tokens' ? formatTokens(val) : formatUSD(val);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => onSelectTool?.(item.key)}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors',
+                        onSelectTool ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default'
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="truncate font-medium text-foreground">
+                          {item.label || item.key}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
+                        <span className="text-foreground">{formattedVal}</span>
+                        <span className="w-11 text-right text-muted-foreground">
+                          {pct.toFixed(1)}%
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>
 
-      <Card>
+      <Card className="lg:col-span-7">
         <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
           <div>
             <CardTitle>{t('chart.modelTitle')}</CardTitle>
@@ -262,15 +264,47 @@ export function BreakdownCharts({
         </CardHeader>
         <CardContent>
           {byModel.length === 0 ? (
-            <div className="flex h-[260px] items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-[240px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.modelEmpty')}
             </div>
           ) : (
-            <EChartBox
-              option={modelOption}
-              height={260}
-              onClick={onSelectModel ? handleModelClick : undefined}
-            />
+            <div className="space-y-2.5">
+              {topModels.map((item) => {
+                const val = metric === 'tokens' ? item.total_tokens : item.cost_usd;
+                const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                const barWidth = maxModelValue > 0 ? (val / maxModelValue) * 100 : 0;
+                const formattedVal = metric === 'tokens' ? formatTokens(val) : formatUSD(val);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => onSelectModel?.(item.key)}
+                    className={cn(
+                      'group block w-full rounded-md px-2 py-1 text-left transition-colors',
+                      onSelectModel ? 'cursor-pointer hover:bg-muted/50' : 'cursor-default'
+                    )}
+                  >
+                    <div className="mb-1 flex items-baseline justify-between gap-3">
+                      <span className="font-mono text-xs text-foreground break-all sm:break-normal">
+                        {item.label || item.key}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                        <span className="font-medium text-foreground">{formattedVal}</span>
+                        <span className="w-11 text-right text-muted-foreground">
+                          {pct.toFixed(1)}%
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full rounded-full bg-emerald-500/75 transition-all dark:bg-emerald-500/65"
+                        style={{ width: `${Math.max(barWidth, val > 0 ? 1.5 : 0)}%` }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </CardContent>
       </Card>
