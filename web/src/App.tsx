@@ -213,7 +213,7 @@ function Dashboard() {
     try {
       await deleteDevice(deletingDevice.device_id);
       setDeletingDevice(null);
-      setUninstallTab('docker');
+      setUninstallTab(deletingDevice.deploy_mode === 'binary' ? 'binary' : 'docker');
       setCopiedKey(null);
       setDeletedDeviceName(removedName);
       loadAnalytics();
@@ -673,18 +673,29 @@ function Dashboard() {
               </TabsTrigger>
             </TabsList>
 
-            <TabsContent value="docker">
-              {(() => {
-                const cmd = 'cd ~/tokenpulse-agent && docker compose down -v && cd ~ && rm -rf ~/tokenpulse-agent';
-                return (
+            <TabsContent value="docker" className="space-y-3">
+              {[
+                {
+                  key: 'docker-unix',
+                  label: t('addDevice.linuxMac'),
+                  cmd: 'cd ~/tokenpulse-agent && docker compose down -v && cd ~ && rm -rf ~/tokenpulse-agent',
+                },
+                {
+                  key: 'docker-win',
+                  label: t('addDevice.windows'),
+                  cmd: 'if (Test-Path "$HOME\\tokenpulse-agent") { Push-Location "$HOME\\tokenpulse-agent"; docker compose down -v; Pop-Location; Remove-Item -Recurse -Force "$HOME\\tokenpulse-agent" -ErrorAction SilentlyContinue } else { docker rm -f tokenpulse-agent }',
+                },
+              ].map((item) => (
+                <div key={item.key}>
+                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">{item.label}</p>
                   <div className="relative rounded-lg border border-border bg-muted/60 p-3">
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => copyUninstallCmd('docker', cmd)}
+                      onClick={() => copyUninstallCmd(item.key, item.cmd)}
                       className="absolute right-2 top-2 h-7 px-2 text-[11px]"
                     >
-                      {copiedKey === 'docker' ? (
+                      {copiedKey === item.key ? (
                         <>
                           <Check className="h-3 w-3 text-emerald-500" />
                           {t('common.copied')}
@@ -697,11 +708,11 @@ function Dashboard() {
                       )}
                     </Button>
                     <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
-                      {cmd}
+                      {item.cmd}
                     </pre>
                   </div>
-                );
-              })()}
+                </div>
+              ))}
             </TabsContent>
 
             <TabsContent value="binary" className="space-y-3">
@@ -709,12 +720,12 @@ function Dashboard() {
                 {
                   key: 'unix',
                   label: t('addDevice.linuxMac'),
-                  cmd: 'systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; launchctl unload ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
+                  cmd: 'systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; launchctl unload ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
                 },
                 {
                   key: 'win',
                   label: t('addDevice.windows'),
-                  cmd: 'Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse" -ErrorAction SilentlyContinue',
+                  cmd: 'Stop-ScheduledTask -TaskName "TokenPulseAgent" -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\Programs\\tokenpulse", "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse", "$env:USERPROFILE\\.local\\state\\tokenpulse" -ErrorAction SilentlyContinue',
                 },
               ].map((item) => (
                 <div key={item.key}>
