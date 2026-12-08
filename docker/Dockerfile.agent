@@ -14,10 +14,12 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -
 RUN mkdir -p /out/state
 
 # Stage 2: Minimal runtime image (< 15MB)
-FROM gcr.io/distroless/static-debian12:nonroot
+# Uses :latest (root) instead of :nonroot (65532) because host-mounted AI logs
+# (e.g. /root, ~/.claude, ~/.hermes) are often 0700/0600 on the host; mounts are :ro.
+FROM gcr.io/distroless/static-debian12:latest
 
 COPY --from=go-builder /out/tokenpulse-agent /tokenpulse-agent
-COPY --from=go-builder --chown=65532:65532 /out/state /var/lib/tokenpulse
+COPY --from=go-builder /out/state /var/lib/tokenpulse
 
 ENV HOME=/var/lib/tokenpulse
 ENV TOKENPULSE_DEPLOY_MODE=docker
