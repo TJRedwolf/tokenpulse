@@ -138,6 +138,26 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 	var carolDev protocol.CreateDeviceResponse
 	_ = json.Unmarshal(carolCreate.Body.Bytes(), &carolDev)
 
+	// Un-heartbeated device should have nil/omitted last_seen and last_seen_at.
+	carolDevsBefore := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", carolTok, nil)
+	var carolListBefore []protocol.DeviceDTO
+	_ = json.Unmarshal(carolDevsBefore.Body.Bytes(), &carolListBefore)
+	if len(carolListBefore) != 1 || carolListBefore[0].LastSeen != nil {
+		t.Fatalf("expected nil LastSeen for un-heartbeated device, got %+v", carolListBefore)
+	}
+	if bytes.Contains(carolDevsBefore.Body.Bytes(), []byte("last_seen")) {
+		t.Fatalf("expected last_seen to be omitted in JSON, got %s", carolDevsBefore.Body.String())
+	}
+	carolAnBefore := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", carolTok, nil)
+	var carolAn protocol.AnalyticsResponse
+	_ = json.Unmarshal(carolAnBefore.Body.Bytes(), &carolAn)
+	if len(carolAn.ByDevice) != 1 || carolAn.ByDevice[0].LastSeenAt != nil {
+		t.Fatalf("expected nil LastSeenAt for un-heartbeated device, got %+v", carolAn.ByDevice)
+	}
+	if bytes.Contains(carolAnBefore.Body.Bytes(), []byte("last_seen_at")) {
+		t.Fatalf("expected last_seen_at to be omitted in JSON, got %s", carolAnBefore.Body.String())
+	}
+
 	// 2. Bearer auth check on heartbeat.
 	unauthHB := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", "invalid-token", protocol.HeartbeatRequest{})
 	if unauthHB.Code != http.StatusUnauthorized {
@@ -290,9 +310,23 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 	if len(adminList) != 2 {
 		t.Fatalf("admin expected 2 devices, got %d", len(adminList))
 	}
+	for _, d := range adminList {
+		if d.ID == aliceDev.DeviceID && d.LastSeen == nil {
+			t.Fatalf("expected non-nil LastSeen for heartbeated device alice")
+		}
+	}
 	_ = bobUser
 
-	// 6. Pricing GET/PUT endpoints.
+	// 6. Pricing GET/PUT endpoints (admin-only PUT, authenticated GET).
+	nonAdminPutPrice := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", aliceTok, protocol.UpdateModelPriceRequest{
+		Model:              "custom-test-model",
+		InputCostPerToken:  0.00001,
+		OutputCostPerToken: 0.00002,
+	})
+	if nonAdminPutPrice.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin PUT pricing, got %d body=%s", nonAdminPutPrice.Code, nonAdminPutPrice.Body.String())
+	}
+
 	putPrice := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", adminTok, protocol.UpdateModelPriceRequest{
 		Model:              "custom-test-model",
 		InputCostPerToken:  0.00001,

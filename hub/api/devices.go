@@ -148,6 +148,9 @@ func handleListPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) err
 
 func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to update pricing.", nil)
+		}
 		var req protocol.UpdateModelPriceRequest
 		if err := e.BindBody(&req); err != nil {
 			return e.BadRequestError("Invalid pricing payload.", err)
@@ -183,6 +186,11 @@ func findVisibleDevices(e *core.RequestEvent) ([]*core.Record, error) {
 
 func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 	lastSeen := rec.GetDateTime("last_seen").Time()
+	var lastSeenPtr *time.Time
+	if !lastSeen.IsZero() {
+		t := lastSeen.UTC()
+		lastSeenPtr = &t
+	}
 	return protocol.DeviceDTO{
 		ID:           rec.Id,
 		Name:         rec.GetString("name"),
@@ -193,7 +201,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		Arch:         rec.GetString("arch"),
 		AgentVersion: rec.GetString("agent_version"),
 		ActiveTools:  decodeStringSlice(rec.Get("active_tools")),
-		LastSeen:     lastSeen,
+		LastSeen:     lastSeenPtr,
 		Online:       !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
 	}
 }

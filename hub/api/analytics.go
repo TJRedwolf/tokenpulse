@@ -257,6 +257,10 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 				}
 			}
 			lastSeen := d.GetDateTime("last_seen").Time().UTC()
+			var lastSeenPtr *time.Time
+			if !lastSeen.IsZero() {
+				lastSeenPtr = &lastSeen
+			}
 			online := !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
 			da := devAggMap[d.Id]
 
@@ -266,7 +270,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 				OS:           d.GetString("os"),
 				Arch:         d.GetString("arch"),
 				AgentVersion: d.GetString("agent_version"),
-				LastSeenAt:   lastSeen,
+				LastSeenAt:   lastSeenPtr,
 				Online:       online,
 				TotalTokens:  da.totalTokens,
 				CostUSD:      da.costUSD,

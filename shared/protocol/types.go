@@ -123,7 +123,7 @@ type DeviceSummary struct {
 	OS           string    `json:"os,omitempty"`
 	Arch         string    `json:"arch,omitempty"`
 	AgentVersion string    `json:"agent_version,omitempty"`
-	LastSeenAt   time.Time `json:"last_seen_at"`
+	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
 	Online       bool      `json:"online"`
 	TotalTokens  int64     `json:"total_tokens"`
 	CostUSD      float64   `json:"cost_usd"`
@@ -172,7 +172,7 @@ type DeviceDTO struct {
 	Arch         string    `json:"arch,omitempty"`
 	AgentVersion string    `json:"agent_version,omitempty"`
 	ActiveTools  []string  `json:"active_tools,omitempty"`
-	LastSeen     time.Time `json:"last_seen,omitempty"`
+	LastSeen     *time.Time `json:"last_seen,omitempty"`
 	Online       bool      `json:"online"`
 }
 
