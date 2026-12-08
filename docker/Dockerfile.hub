@@ -1,5 +1,5 @@
-# Stage 1: Build React/Vite frontend
-FROM node:22-alpine AS web-builder
+# Stage 1: Build React/Vite frontend on native build platform
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json* ./
@@ -8,8 +8,8 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build static Go binary with embedded web/dist
-FROM golang:alpine AS go-builder
+# Stage 2: Cross-compile static Go binaries on native build platform (zero QEMU)
+FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum* ./
@@ -18,7 +18,7 @@ RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./hub/dist
 
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags embed_web -o /out/tokenpulse-hub ./hub
+# Build multi-platform agent archives once (shared across target platforms)
 RUN mkdir -p /out/pb_data /out/downloads && \
     for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
       os="${target%/*}"; arch="${target#*/}"; \
@@ -27,6 +27,10 @@ RUN mkdir -p /out/pb_data /out/downloads && \
       rm -f /tmp/tokenpulse-agent; \
     done && \
     (cd /out/downloads && sha256sum *.tar.gz > checksums.txt)
+
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -tags embed_web -o /out/tokenpulse-hub ./hub
 
 # Stage 3: Minimal runtime image
 FROM gcr.io/distroless/static-debian12:nonroot
