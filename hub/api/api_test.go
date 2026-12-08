@@ -340,3 +340,165 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 		t.Fatalf("GET pricing status=%d", getPrices.Code)
 	}
 }
+
+func TestAnalyticsSQLAggregationAccuracy(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "admin@example.com", "admin", "CoreTeam", true)
+	aliceUser, aliceTok := env.createUser(t, "alice@example.com", "member", "AlphaTeam", false)
+	carolUser, carolTok := env.createUser(t, "carol@example.com", "member", "BetaTeam", false)
+
+	// Create devices: Alice has group_name="workstation", Carol has group_name="server".
+	createDev := func(tok, name, group string) protocol.CreateDeviceResponse {
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{
+			Name:      name,
+			GroupName: group,
+		})
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("create device %s status=%d", name, resp.Code)
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(resp.Body.Bytes(), &out)
+		return out
+	}
+
+	aliceDev := createDev(aliceTok, "Alice-Laptop", "Workstation")
+	carolDev := createDev(carolTok, "Carol-Server", "Server")
+
+	// Insert usage_records directly so we can test:
+	// 1. Today's records (in 24h & 30d & heatmap)
+	// 2. 60-day-old record (excluded from 30d, included in 365d heatmap & range=all)
+	// 3. 400-day-old record (excluded from 365d heatmap & 30d, included in range=all)
+	// 4. Zero cost_usd record (triggers pricingSvc fallback in by_model & KPI)
+	col, err := env.app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatalf("find usage_records: %v", err)
+	}
+	now := time.Now().UTC()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	todayHour := now.Add(-10 * time.Minute)
+	if todayHour.Before(todayStart) {
+		todayHour = todayStart.Add(1 * time.Minute)
+	}
+	d2At := todayHour.Add(-2 * time.Hour)
+	if d2At.Before(todayStart) {
+		d2At = todayStart
+	}
+
+	insertRec := func(dedup, devID, ownerID, tool, model string, in, out, cr, cw int64, cost float64, at time.Time) {
+		r := core.NewRecord(col)
+		r.Set("dedup_key", dedup)
+		r.Set("device", devID)
+		r.Set("owner", ownerID)
+		r.Set("tool", tool)
+		r.Set("model", model)
+		r.Set("input_tokens", in)
+		r.Set("output_tokens", out)
+		r.Set("cache_read_tokens", cr)
+		r.Set("cache_write_tokens", cw)
+		r.Set("cost_usd", cost)
+		r.Set("recorded_at", at)
+		if err := env.app.Save(r); err != nil {
+			t.Fatalf("save usage_record %s: %v", dedup, err)
+		}
+	}
+
+	// Alice today: claude-code / claude-sonnet-4-20250514 with cost=0 (fallback)
+	insertRec("d1", aliceDev.DeviceID, aliceUser.Id, protocol.ToolClaudeCode, "claude-sonnet-4-20250514", 1000, 500, 2000, 0, 0, todayHour)
+	// Alice today: codex / gpt-4o with explicit cost=0.25
+	insertRec("d2", aliceDev.DeviceID, aliceUser.Id, protocol.ToolCodex, "gpt-4o", 500, 200, 0, 0, 0.25, d2At)
+	// Alice 60 days ago: claude-code / claude-sonnet-4-20250514
+	insertRec("d3", aliceDev.DeviceID, aliceUser.Id, protocol.ToolClaudeCode, "claude-sonnet-4-20250514", 300, 100, 0, 0, 0.05, now.AddDate(0, 0, -60))
+	// Alice 400 days ago: codex / gpt-4o
+	insertRec("d4", aliceDev.DeviceID, aliceUser.Id, protocol.ToolCodex, "gpt-4o", 400, 100, 0, 0, 0.10, now.AddDate(0, 0, -400))
+	// Carol today: gemini-cli / gemini-2.5-pro
+	insertRec("d5", carolDev.DeviceID, carolUser.Id, protocol.ToolGeminiCLI, "gemini-2.5-pro", 600, 400, 0, 0, 0.12, todayHour)
+
+	// 1) Admin 30d analytics: includes d1, d2, d5 (total = 3500 + 700 + 1000 = 5200 tokens).
+	// Heatmap includes d1, d2, d5, and d3 (60d ago), but NOT d4 (400d ago).
+	resp30 := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d", adminTok, nil)
+	if resp30.Code != http.StatusOK {
+		t.Fatalf("analytics 30d status=%d body=%s", resp30.Code, resp30.Body.String())
+	}
+	var an30 protocol.AnalyticsResponse
+	if err := json.Unmarshal(resp30.Body.Bytes(), &an30); err != nil {
+		t.Fatalf("decode an30: %v", err)
+	}
+	if an30.KPI.RecordCount != 3 || an30.KPI.TotalTokens != 5200 {
+		t.Fatalf("30d KPI mismatch: got %+v", an30.KPI)
+	}
+	expectedSonnetCost := env.pricingSvc.CalculateCost("claude-sonnet-4-20250514", 1000, 500, 2000, 0)
+	if expectedSonnetCost <= 0 {
+		t.Fatalf("expected positive fallback cost for claude-sonnet-4-20250514")
+	}
+	if an30.KPI.TotalCostUSD < expectedSonnetCost+0.36 {
+		t.Fatalf("expected KPI TotalCostUSD >= fallback+0.37, got %v", an30.KPI.TotalCostUSD)
+	}
+	if len(an30.ByTool) != 3 || len(an30.ByModel) != 3 || len(an30.ByDevice) != 2 {
+		t.Fatalf("expected 3 tools, 3 models, 2 devices; got tools=%d models=%d devices=%d",
+			len(an30.ByTool), len(an30.ByModel), len(an30.ByDevice))
+	}
+	if an30.ByDevice[0].DeviceID != aliceDev.DeviceID || an30.ByDevice[0].TotalTokens != 4200 || an30.ByDevice[0].TodayTokens != 4200 {
+		t.Fatalf("alice device summary mismatch: %+v", an30.ByDevice[0])
+	}
+	// Daily timeseries format YYYY-MM-DD
+	if len(an30.Timeseries) == 0 || len(an30.Timeseries[0].Timestamp) != 10 {
+		t.Fatalf("expected daily timeseries YYYY-MM-DD, got %+v", an30.Timeseries)
+	}
+	// Heatmap should have 60-day-old bucket and NOT 400-day-old bucket.
+	day60 := now.AddDate(0, 0, -60).Format("2006-01-02")
+	day400 := now.AddDate(0, 0, -400).Format("2006-01-02")
+	var found60, found400 bool
+	for _, h := range an30.Heatmap {
+		if h.Date == day60 {
+			found60 = true
+		}
+		if h.Date == day400 {
+			found400 = true
+		}
+	}
+	if !found60 || found400 {
+		t.Fatalf("heatmap window mismatch: found60=%v found400=%v", found60, found400)
+	}
+
+	// 2) Hourly timeseries (range=24h) format YYYY-MM-DDTHH:00Z
+	resp24 := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", adminTok, nil)
+	var an24 protocol.AnalyticsResponse
+	_ = json.Unmarshal(resp24.Body.Bytes(), &an24)
+	if len(an24.Timeseries) == 0 || len(an24.Timeseries[0].Timestamp) != len("2006-01-02T15:00Z") || an24.Timeseries[0].Timestamp[10] != 'T' {
+		t.Fatalf("expected hourly timeseries YYYY-MM-DDTHH:00Z, got %+v", an24.Timeseries)
+	}
+
+	// 3) range=all includes all 5 records (4200 + 400 + 500 + 1000 = 6100 tokens) and positive burn rate.
+	respAll := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=all", adminTok, nil)
+	var anAll protocol.AnalyticsResponse
+	_ = json.Unmarshal(respAll.Body.Bytes(), &anAll)
+	if anAll.KPI.RecordCount != 5 || anAll.KPI.TotalTokens != 6100 || anAll.KPI.BurnRateTokensPerHour <= 0 {
+		t.Fatalf("range=all KPI mismatch: %+v", anAll.KPI)
+	}
+
+	// 4) groupFilter (case-insensitive):
+	// - "alphateam" matches Alice's user team_group (d1, d2 in 30d -> 4200 tokens)
+	respGrpUser := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&group=alphateam", adminTok, nil)
+	var anGrpUser protocol.AnalyticsResponse
+	_ = json.Unmarshal(respGrpUser.Body.Bytes(), &anGrpUser)
+	if anGrpUser.KPI.RecordCount != 2 || anGrpUser.KPI.TotalTokens != 4200 || len(anGrpUser.ByDevice) != 1 {
+		t.Fatalf("group=alphateam mismatch: KPI=%+v devices=%d", anGrpUser.KPI, len(anGrpUser.ByDevice))
+	}
+
+	// - "server" matches Carol's device group_name (d5 -> 1000 tokens)
+	respGrpDev := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&group=server", adminTok, nil)
+	var anGrpDev protocol.AnalyticsResponse
+	_ = json.Unmarshal(respGrpDev.Body.Bytes(), &anGrpDev)
+	if anGrpDev.KPI.RecordCount != 1 || anGrpDev.KPI.TotalTokens != 1000 || len(anGrpDev.ByDevice) != 1 {
+		t.Fatalf("group=server mismatch: KPI=%+v devices=%d", anGrpDev.KPI, len(anGrpDev.ByDevice))
+	}
+
+	// - Non-matching group returns empty analytics
+	respGrpNone := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&group=nonexistent", adminTok, nil)
+	var anGrpNone protocol.AnalyticsResponse
+	_ = json.Unmarshal(respGrpNone.Body.Bytes(), &anGrpNone)
+	if anGrpNone.KPI.RecordCount != 0 || len(anGrpNone.ByDevice) != 0 || len(anGrpNone.Heatmap) != 0 {
+		t.Fatalf("expected empty analytics for nonexistent group, got %+v", anGrpNone)
+	}
+}

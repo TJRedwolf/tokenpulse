@@ -1,6 +1,8 @@
 package api
 
 import (
+	"database/sql"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -56,45 +58,25 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		if err != nil {
 			return e.InternalServerError("Failed to load devices.", err)
 		}
-		deviceByID := make(map[string]*core.Record, len(devices))
-		for _, d := range devices {
-			deviceByID[d.Id] = d
+
+		if !isAll && len(visibleOwners) == 0 {
+			return e.JSON(http.StatusOK, emptyAnalyticsResponse())
 		}
 
-		// Load usage records within visibility scope and widest needed window
-		// (at least 365 days for heatmap, or fromTime if earlier / "all").
-		heatmapStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -364)
-		queryStart := heatmapStart
-		if fromTime.IsZero() {
-			queryStart = time.Time{} // "all" range
-		} else if fromTime.Before(queryStart) {
-			queryStart = fromTime
-		}
+		// Build visibility WHERE clause (shared by FilterOptions and dimension queries).
+		visWhere, visParams := buildVisibilityWhere(isAll, visibleOwners)
 
-		var exprs []dbx.Expression
-		if !isAll {
-			if len(visibleOwners) == 0 {
-				return e.JSON(http.StatusOK, emptyAnalyticsResponse())
-			}
-			exprs = append(exprs, dbx.In("owner", toAnySlice(visibleOwners)...))
-		}
-		if !queryStart.IsZero() {
-			exprs = append(exprs, dbx.NewExp("recorded_at >= {:start}", dbx.Params{"start": queryStart.Format("2006-01-02 15:04:05")}))
-		}
-
-		records, err := e.App.FindAllRecords("usage_records", exprs...)
+		// Precompute FilterOptions across all visible data via SQL DISTINCT.
+		tools, err := queryDistinctField(e.App, "tool", visWhere, visParams)
 		if err != nil {
-			return e.InternalServerError("Failed to query usage records.", err)
+			return e.InternalServerError("Failed to query distinct tools.", err)
+		}
+		models, err := queryDistinctField(e.App, "model", visWhere, visParams)
+		if err != nil {
+			return e.InternalServerError("Failed to query distinct models.", err)
 		}
 
-		useHourly := !fromTime.IsZero() && toTime.Sub(fromTime) <= 48*time.Hour
-		todayDate := now.Format("2006-01-02")
-
-		// Precompute FilterOptions across all visible data.
-		toolSet := make(map[string]struct{})
-		modelSet := make(map[string]struct{})
 		groupSet := make(map[string]struct{})
-
 		for _, d := range devices {
 			if g := strings.TrimSpace(d.GetString("group_name")); g != "" {
 				groupSet[g] = struct{}{}
@@ -106,133 +88,90 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			}
 		}
 
-		// Aggregation accumulators.
-		var kpi protocol.KPISummary
-		tsMap := make(map[string]*protocol.TimeseriesPoint)
-		toolMap := make(map[string]*protocol.BreakdownItem)
-		modelMap := make(map[string]*protocol.BreakdownItem)
-		heatmapMap := make(map[string]*protocol.HeatmapDay)
-
-		type devAgg struct {
-			totalTokens int64
-			costUSD     float64
-			todayTokens int64
-			todayCost   float64
+		// Resolve groupFilter against loaded devices and users (case-insensitive).
+		var groupDeviceIDs, groupOwnerIDs []string
+		if groupFilter != "" {
+			for _, d := range devices {
+				if strings.EqualFold(strings.TrimSpace(d.GetString("group_name")), groupFilter) {
+					groupDeviceIDs = append(groupDeviceIDs, d.Id)
+				}
+			}
+			for _, u := range users {
+				if strings.EqualFold(strings.TrimSpace(u.GetString("team_group")), groupFilter) {
+					groupOwnerIDs = append(groupOwnerIDs, u.Id)
+				}
+			}
+			if len(groupDeviceIDs) == 0 && len(groupOwnerIDs) == 0 {
+				return e.JSON(http.StatusOK, emptyAnalyticsResponse())
+			}
 		}
-		devAggMap := make(map[string]*devAgg, len(devices))
-		for _, d := range devices {
-			devAggMap[d.Id] = &devAgg{}
+
+		// Build dimension WHERE clause (visibility + owner/device/tool/model/group filters).
+		dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilter, groupDeviceIDs, groupOwnerIDs)
+
+		// 1. 365-day heatmap SQL aggregation.
+		heatmapStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -364)
+		heatmap, err := queryHeatmap(e.App, dimWhere, dimParams, heatmapStart, now)
+		if err != nil {
+			return e.InternalServerError("Failed to query heatmap.", err)
+		}
+
+		// 2. Today's per-device stats SQL aggregation.
+		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		todayByDev, err := queryDeviceAgg(e.App, dimWhere, dimParams, todayStart, time.Time{})
+		if err != nil {
+			return e.InternalServerError("Failed to query today device stats.", err)
+		}
+
+		// Build range WHERE clause (dimension filters + fromTime/toTime).
+		rangeWhere, rangeParams := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
+
+		// 3. Range stats: by_model, by_tool, by_device, timeseries, and MIN(recorded_at).
+		byModel, err := queryBreakdown(e.App, "model", rangeWhere, rangeParams)
+		if err != nil {
+			return e.InternalServerError("Failed to query model breakdown.", err)
+		}
+
+		var kpi protocol.KPISummary
+		for i := range byModel {
+			m := &byModel[i]
+			if m.CostUSD <= 0 && pricingSvc != nil {
+				m.CostUSD = pricingSvc.CalculateCost(m.Key, m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheWriteTokens)
+			}
+			if pricingSvc != nil && m.CacheReadTokens > 0 {
+				kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(m.Key, m.CacheReadTokens)
+			}
+			kpi.InputTokens += m.InputTokens
+			kpi.OutputTokens += m.OutputTokens
+			kpi.CacheReadTokens += m.CacheReadTokens
+			kpi.CacheWriteTokens += m.CacheWriteTokens
+			kpi.TotalTokens += m.TotalTokens
+			kpi.TotalCostUSD += m.CostUSD
+			kpi.RecordCount += m.RecordCount
+		}
+
+		byTool, err := queryBreakdown(e.App, "tool", rangeWhere, rangeParams)
+		if err != nil {
+			return e.InternalServerError("Failed to query tool breakdown.", err)
+		}
+
+		rangeByDev, err := queryDeviceAgg(e.App, dimWhere, dimParams, fromTime, toTime)
+		if err != nil {
+			return e.InternalServerError("Failed to query range device stats.", err)
+		}
+
+		useHourly := !fromTime.IsZero() && toTime.Sub(fromTime) <= 48*time.Hour
+		timeseries, err := queryTimeseries(e.App, rangeWhere, rangeParams, useHourly)
+		if err != nil {
+			return e.InternalServerError("Failed to query timeseries.", err)
 		}
 
 		var earliestInRange time.Time
-
-		for _, rec := range records {
-			recTool := rec.GetString("tool")
-			recModel := rec.GetString("model")
-			recDeviceID := rec.GetString("device")
-			recOwnerID := rec.GetString("owner")
-			if recTool != "" {
-				toolSet[recTool] = struct{}{}
+		if fromTime.IsZero() {
+			earliestInRange, err = queryEarliestRecordedAt(e.App, rangeWhere, rangeParams)
+			if err != nil {
+				return e.InternalServerError("Failed to query earliest record time.", err)
 			}
-			if recModel != "" {
-				modelSet[recModel] = struct{}{}
-			}
-
-			// Dimension filters (apply to both range analytics and heatmap).
-			if ownerFilter != "" && recOwnerID != ownerFilter {
-				continue
-			}
-			if deviceFilter != "" && recDeviceID != deviceFilter {
-				continue
-			}
-			if toolFilter != "" && recTool != toolFilter {
-				continue
-			}
-			if modelFilter != "" && recModel != modelFilter {
-				continue
-			}
-			if groupFilter != "" && !matchesGroup(deviceByID[recDeviceID], userByID[recOwnerID], groupFilter) {
-				continue
-			}
-
-			recAt := rec.GetDateTime("recorded_at").Time().UTC()
-			inTokens := int64(rec.GetInt("input_tokens"))
-			outTokens := int64(rec.GetInt("output_tokens"))
-			cacheRead := int64(rec.GetInt("cache_read_tokens"))
-			cacheWrite := int64(rec.GetInt("cache_write_tokens"))
-			totalTokens := inTokens + outTokens + cacheRead + cacheWrite
-			costUSD := rec.GetFloat("cost_usd")
-			if costUSD <= 0 && pricingSvc != nil {
-				costUSD = pricingSvc.CalculateCost(recModel, inTokens, outTokens, cacheRead, cacheWrite)
-			}
-
-			// Today's per-device stats (independent of range filter, but respects dimension filters).
-			recDay := recAt.Format("2006-01-02")
-			if recDay == todayDate {
-				if da, ok := devAggMap[recDeviceID]; ok {
-					da.todayTokens += totalTokens
-					da.todayCost += costUSD
-				}
-			}
-
-			// 365-day heatmap bucket.
-			if !recAt.Before(heatmapStart) && !recAt.After(now) {
-				hd, ok := heatmapMap[recDay]
-				if !ok {
-					hd = &protocol.HeatmapDay{Date: recDay}
-					heatmapMap[recDay] = hd
-				}
-				hd.TotalTokens += totalTokens
-				hd.CostUSD += costUSD
-				hd.RecordCount++
-			}
-
-			// Time range filter for KPI, Timeseries, ByTool, ByModel, ByDevice range totals.
-			if !fromTime.IsZero() && recAt.Before(fromTime) {
-				continue
-			}
-			if !toTime.IsZero() && recAt.After(toTime) {
-				continue
-			}
-
-			if earliestInRange.IsZero() || recAt.Before(earliestInRange) {
-				earliestInRange = recAt
-			}
-
-			kpi.InputTokens += inTokens
-			kpi.OutputTokens += outTokens
-			kpi.CacheReadTokens += cacheRead
-			kpi.CacheWriteTokens += cacheWrite
-			kpi.TotalTokens += totalTokens
-			kpi.TotalCostUSD += costUSD
-			kpi.RecordCount++
-			if pricingSvc != nil && cacheRead > 0 {
-				kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(recModel, cacheRead)
-			}
-
-			if da, ok := devAggMap[recDeviceID]; ok {
-				da.totalTokens += totalTokens
-				da.costUSD += costUSD
-			}
-
-			bucketKey := recAt.Format("2006-01-02")
-			if useHourly {
-				bucketKey = recAt.Format("2006-01-02T15:00Z")
-			}
-			ts, ok := tsMap[bucketKey]
-			if !ok {
-				ts = &protocol.TimeseriesPoint{Timestamp: bucketKey}
-				tsMap[bucketKey] = ts
-			}
-			ts.InputTokens += inTokens
-			ts.OutputTokens += outTokens
-			ts.CacheReadTokens += cacheRead
-			ts.CacheWriteTokens += cacheWrite
-			ts.TotalTokens += totalTokens
-			ts.CostUSD += costUSD
-
-			addBreakdown(toolMap, recTool, inTokens, outTokens, cacheRead, cacheWrite, totalTokens, costUSD)
-			addBreakdown(modelMap, recModel, inTokens, outTokens, cacheRead, cacheWrite, totalTokens, costUSD)
 		}
 
 		// Cache hit rate & burn rate.
@@ -262,7 +201,8 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 				lastSeenPtr = &lastSeen
 			}
 			online := !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
-			da := devAggMap[d.Id]
+			rangeAgg := rangeByDev[d.Id]
+			todayAgg := todayByDev[d.Id]
 
 			summary := protocol.DeviceSummary{
 				DeviceID:     d.Id,
@@ -272,10 +212,10 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 				AgentVersion: d.GetString("agent_version"),
 				LastSeenAt:   lastSeenPtr,
 				Online:       online,
-				TotalTokens:  da.totalTokens,
-				CostUSD:      da.costUSD,
-				TodayTokens:  da.todayTokens,
-				TodayCostUSD: da.todayCost,
+				TotalTokens:  rangeAgg.TotalTokens,
+				CostUSD:      rangeAgg.CostUSD,
+				TodayTokens:  todayAgg.TotalTokens,
+				TodayCostUSD: todayAgg.CostUSD,
 				GroupName:    d.GetString("group_name"),
 				Tags:         decodeStringSlice(d.Get("tags")),
 				Owner:        d.GetString("owner"),
@@ -309,22 +249,6 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
 		})
 
-		timeseries := make([]protocol.TimeseriesPoint, 0, len(tsMap))
-		for _, pt := range tsMap {
-			timeseries = append(timeseries, *pt)
-		}
-		sort.Slice(timeseries, func(i, j int) bool {
-			return timeseries[i].Timestamp < timeseries[j].Timestamp
-		})
-
-		heatmap := make([]protocol.HeatmapDay, 0, len(heatmapMap))
-		for _, hd := range heatmapMap {
-			heatmap = append(heatmap, *hd)
-		}
-		sort.Slice(heatmap, func(i, j int) bool {
-			return heatmap[i].Date < heatmap[j].Date
-		})
-
 		ownerOptions := make([]protocol.OwnerFilterOption, 0, len(users))
 		for _, u := range users {
 			ownerOptions = append(ownerOptions, protocol.OwnerFilterOption{
@@ -341,13 +265,13 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		return e.JSON(http.StatusOK, protocol.AnalyticsResponse{
 			KPI:        kpi,
 			Timeseries: timeseries,
-			ByTool:     sortedBreakdown(toolMap),
-			ByModel:    sortedBreakdown(modelMap),
+			ByTool:     byTool,
+			ByModel:    byModel,
 			ByDevice:   byDevice,
 			Heatmap:    heatmap,
 			Filters: protocol.FilterOptions{
-				Tools:   sortedKeys(toolSet),
-				Models:  sortedKeys(modelSet),
+				Tools:   tools,
+				Models:  models,
 				Devices: allFilterDevices,
 				Groups:  sortedKeys(groupSet),
 				Owners:  ownerOptions,
@@ -456,36 +380,272 @@ func computeWindowHours(fromTime, toTime, earliestInRange, now time.Time) float6
 	return hours
 }
 
-func addBreakdown(m map[string]*protocol.BreakdownItem, key string, in, out, cacheRead, cacheWrite, total int64, cost float64) {
-	if key == "" {
-		key = "unknown"
-	}
-	item, ok := m[key]
-	if !ok {
-		item = &protocol.BreakdownItem{Key: key, Label: key}
-		m[key] = item
-	}
-	item.InputTokens += in
-	item.OutputTokens += out
-	item.CacheReadTokens += cacheRead
-	item.CacheWriteTokens += cacheWrite
-	item.TotalTokens += total
-	item.CostUSD += cost
-	item.RecordCount++
+type deviceAggRow struct {
+	DeviceID    string  `db:"device_id"`
+	TotalTokens int64   `db:"total_tokens"`
+	CostUSD     float64 `db:"cost_usd"`
 }
 
-func sortedBreakdown(m map[string]*protocol.BreakdownItem) []protocol.BreakdownItem {
-	out := make([]protocol.BreakdownItem, 0, len(m))
-	for _, item := range m {
-		out = append(out, *item)
+func cloneParams(src dbx.Params) dbx.Params {
+	dst := make(dbx.Params, len(src))
+	for k, v := range src {
+		dst[k] = v
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].TotalTokens != out[j].TotalTokens {
-			return out[i].TotalTokens > out[j].TotalTokens
+	return dst
+}
+
+func buildInClause(col string, ids []string, prefix string, params dbx.Params) string {
+	placeholders := make([]string, len(ids))
+	for i, id := range ids {
+		key := fmt.Sprintf("%s_%d", prefix, i)
+		placeholders[i] = "{:" + key + "}"
+		params[key] = id
+	}
+	return fmt.Sprintf("%s IN (%s)", col, strings.Join(placeholders, ", "))
+}
+
+func buildVisibilityWhere(isAll bool, visibleOwners []string) (string, dbx.Params) {
+	params := dbx.Params{}
+	if isAll {
+		return "1=1", params
+	}
+	return buildInClause("owner", visibleOwners, "vis_owner", params), params
+}
+
+func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, deviceFilter, toolFilter, modelFilter string, groupDeviceIDs, groupOwnerIDs []string) (string, dbx.Params) {
+	params := cloneParams(visParams)
+	clauses := []string{visWhere}
+	if ownerFilter != "" {
+		clauses = append(clauses, "owner = {:owner_filter}")
+		params["owner_filter"] = ownerFilter
+	}
+	if deviceFilter != "" {
+		clauses = append(clauses, "device = {:device_filter}")
+		params["device_filter"] = deviceFilter
+	}
+	if toolFilter != "" {
+		clauses = append(clauses, "tool = {:tool_filter}")
+		params["tool_filter"] = toolFilter
+	}
+	if modelFilter != "" {
+		clauses = append(clauses, "model = {:model_filter}")
+		params["model_filter"] = modelFilter
+	}
+	if len(groupDeviceIDs) > 0 && len(groupOwnerIDs) > 0 {
+		devIn := buildInClause("device", groupDeviceIDs, "grp_dev", params)
+		ownIn := buildInClause("owner", groupOwnerIDs, "grp_own", params)
+		clauses = append(clauses, fmt.Sprintf("(%s OR %s)", devIn, ownIn))
+	} else if len(groupDeviceIDs) > 0 {
+		clauses = append(clauses, buildInClause("device", groupDeviceIDs, "grp_dev", params))
+	} else if len(groupOwnerIDs) > 0 {
+		clauses = append(clauses, buildInClause("owner", groupOwnerIDs, "grp_own", params))
+	}
+	return strings.Join(clauses, " AND "), params
+}
+
+func buildRangeWhere(dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (string, dbx.Params) {
+	params := cloneParams(dimParams)
+	clauses := []string{dimWhere}
+	if !fromTime.IsZero() {
+		clauses = append(clauses, "recorded_at >= {:from_time}")
+		params["from_time"] = fromTime.UTC().Format("2006-01-02 15:04:05")
+	}
+	if !toTime.IsZero() {
+		clauses = append(clauses, "recorded_at <= {:to_time}")
+		params["to_time"] = toTime.UTC().Format("2006-01-02 15:04:05.999Z")
+	}
+	return strings.Join(clauses, " AND "), params
+}
+
+func queryDistinctField(app core.App, field, where string, params dbx.Params) ([]string, error) {
+	type row struct {
+		Val string `db:"val"`
+	}
+	var rows []row
+	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM usage_records WHERE %s AND %s != '' ORDER BY %s ASC", field, where, field, field)
+	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.Val != "" {
+			out = append(out, r.Val)
 		}
-		return out[i].Key < out[j].Key
-	})
-	return out
+	}
+	return out, nil
+}
+
+func queryHeatmap(app core.App, dimWhere string, dimParams dbx.Params, start, end time.Time) ([]protocol.HeatmapDay, error) {
+	where, params := buildRangeWhere(dimWhere, dimParams, start, end)
+	type row struct {
+		Date        string  `db:"date"`
+		TotalTokens int64   `db:"total_tokens"`
+		CostUSD     float64 `db:"cost_usd"`
+		RecordCount int64   `db:"record_count"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		substr(recorded_at, 1, 10) AS date,
+		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd,
+		COUNT(*) AS record_count
+	FROM usage_records
+	WHERE %s
+	GROUP BY substr(recorded_at, 1, 10)
+	ORDER BY date ASC`, where)
+	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.HeatmapDay, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, protocol.HeatmapDay{
+			Date:        r.Date,
+			TotalTokens: r.TotalTokens,
+			CostUSD:     r.CostUSD,
+			RecordCount: r.RecordCount,
+		})
+	}
+	return out, nil
+}
+
+func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (map[string]deviceAggRow, error) {
+	where, params := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
+	var rows []deviceAggRow
+	q := fmt.Sprintf(`SELECT
+		device AS device_id,
+		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd
+	FROM usage_records
+	WHERE %s
+	GROUP BY device`, where)
+	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make(map[string]deviceAggRow, len(rows))
+	for _, r := range rows {
+		out[r.DeviceID] = r
+	}
+	return out, nil
+}
+
+func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
+	type row struct {
+		Key              string  `db:"key"`
+		InputTokens      int64   `db:"input_tokens"`
+		OutputTokens     int64   `db:"output_tokens"`
+		CacheReadTokens  int64   `db:"cache_read_tokens"`
+		CacheWriteTokens int64   `db:"cache_write_tokens"`
+		TotalTokens      int64   `db:"total_tokens"`
+		CostUSD          float64 `db:"cost_usd"`
+		RecordCount      int64   `db:"record_count"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		CASE WHEN %s = '' THEN 'unknown' ELSE %s END AS key,
+		COALESCE(SUM(input_tokens), 0) AS input_tokens,
+		COALESCE(SUM(output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd,
+		COUNT(*) AS record_count
+	FROM usage_records
+	WHERE %s
+	GROUP BY key
+	ORDER BY total_tokens DESC, key ASC`, field, field, rangeWhere)
+	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.BreakdownItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, protocol.BreakdownItem{
+			Key:              r.Key,
+			Label:            r.Key,
+			InputTokens:      r.InputTokens,
+			OutputTokens:     r.OutputTokens,
+			CacheReadTokens:  r.CacheReadTokens,
+			CacheWriteTokens: r.CacheWriteTokens,
+			TotalTokens:      r.TotalTokens,
+			CostUSD:          r.CostUSD,
+			RecordCount:      r.RecordCount,
+		})
+	}
+	return out, nil
+}
+
+func queryTimeseries(app core.App, rangeWhere string, rangeParams dbx.Params, useHourly bool) ([]protocol.TimeseriesPoint, error) {
+	bucketExpr := "substr(recorded_at, 1, 10)"
+	if useHourly {
+		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
+	}
+	type row struct {
+		Timestamp        string  `db:"timestamp"`
+		InputTokens      int64   `db:"input_tokens"`
+		OutputTokens     int64   `db:"output_tokens"`
+		CacheReadTokens  int64   `db:"cache_read_tokens"`
+		CacheWriteTokens int64   `db:"cache_write_tokens"`
+		TotalTokens      int64   `db:"total_tokens"`
+		CostUSD          float64 `db:"cost_usd"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		%s AS timestamp,
+		COALESCE(SUM(input_tokens), 0) AS input_tokens,
+		COALESCE(SUM(output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd
+	FROM usage_records
+	WHERE %s
+	GROUP BY timestamp
+	ORDER BY timestamp ASC`, bucketExpr, rangeWhere)
+	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.TimeseriesPoint, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, protocol.TimeseriesPoint{
+			Timestamp:        r.Timestamp,
+			InputTokens:      r.InputTokens,
+			OutputTokens:     r.OutputTokens,
+			CacheReadTokens:  r.CacheReadTokens,
+			CacheWriteTokens: r.CacheWriteTokens,
+			TotalTokens:      r.TotalTokens,
+			CostUSD:          r.CostUSD,
+		})
+	}
+	return out, nil
+}
+
+func queryEarliestRecordedAt(app core.App, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
+	var row struct {
+		MinAt sql.NullString `db:"min_at"`
+	}
+	q := fmt.Sprintf("SELECT MIN(recorded_at) AS min_at FROM usage_records WHERE %s", rangeWhere)
+	if err := app.DB().NewQuery(q).Bind(rangeParams).One(&row); err != nil {
+		return time.Time{}, err
+	}
+	if !row.MinAt.Valid || row.MinAt.String == "" {
+		return time.Time{}, nil
+	}
+	return parseSQLiteTime(row.MinAt.String)
+}
+
+func parseSQLiteTime(raw string) (time.Time, error) {
+	formats := []string{
+		"2006-01-02 15:04:05.000Z",
+		"2006-01-02 15:04:05Z",
+		"2006-01-02 15:04:05",
+		time.RFC3339Nano,
+		time.RFC3339,
+	}
+	for _, layout := range formats {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized recorded_at timestamp: %q", raw)
 }
 
 func sortedKeys(m map[string]struct{}) []string {
