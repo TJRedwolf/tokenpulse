@@ -732,12 +732,12 @@ export function Dashboard() {
                 {
                   key: 'docker-unix',
                   label: t('addDevice.linuxMac'),
-                  cmd: 'cd ~/tokenpulse-agent && docker compose down -v && cd ~ && rm -rf ~/tokenpulse-agent',
+                  cmd: 'C=tokenpulse-agent; DIR="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\' 2>/dev/null)"; FILES="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\' 2>/dev/null)"; SVC="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.service"}}\' 2>/dev/null)"; if [ -n "$DIR" ] && [ -d "$DIR" ] && [ -n "$SVC" ]; then (cd "$DIR" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose rm -sfv "$SVC"); else docker rm -f "$C"; fi; [ -d ~/tokenpulse-agent ] && rm -rf ~/tokenpulse-agent',
                 },
                 {
                   key: 'docker-win',
                   label: t('addDevice.windows'),
-                  cmd: 'if (Test-Path "$HOME\\tokenpulse-agent") { Push-Location "$HOME\\tokenpulse-agent"; docker compose down -v; Pop-Location; Remove-Item -Recurse -Force "$HOME\\tokenpulse-agent" -ErrorAction SilentlyContinue } else { docker rm -f tokenpulse-agent }',
+                  cmd: '$c = \'tokenpulse-agent\'; $dir = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\' 2>$null; $files = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\' 2>$null; $svc = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.service"}}\' 2>$null; if ($dir -and (Test-Path $dir) -and $svc) { Push-Location $dir; $env:COMPOSE_PATH_SEPARATOR = \',\'; if ($files) { $env:COMPOSE_FILE = $files }; docker compose rm -sfv $svc; Pop-Location } else { docker rm -f $c }; if (Test-Path "$HOME\\tokenpulse-agent") { Remove-Item -Recurse -Force "$HOME\\tokenpulse-agent" -ErrorAction SilentlyContinue }',
                 },
               ].map((item) => (
                 <div key={item.key}>

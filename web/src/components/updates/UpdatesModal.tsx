@@ -44,9 +44,12 @@ interface UpdatesModalProps {
   onRefreshAnalytics?: () => void;
 }
 
-const HUB_DOCKER_CMD = 'docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub';
-const AGENT_DOCKER_CMD =
-  'docker compose pull tokenpulse-agent && docker compose up -d tokenpulse-agent';
+const HUB_DOCKER_CMD =
+  'C=tokenpulse-hub; DIR="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\')"; FILES="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\')"; SVC="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.service"}}\')"; cd "$DIR" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose pull "$SVC" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose up -d "$SVC"';
+const AGENT_DOCKER_CMD_UNIX =
+  'C=tokenpulse-agent; DIR="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\')"; FILES="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\')"; SVC="$(docker inspect "$C" --format \'{{index .Config.Labels "com.docker.compose.service"}}\')"; cd "$DIR" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose pull "$SVC" && COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$FILES" docker compose up -d "$SVC"';
+const AGENT_DOCKER_CMD_WIN =
+  '$c = \'tokenpulse-agent\'; $dir = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\'; $files = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\'; $svc = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.service"}}\'; if ($dir -and $svc) { Push-Location $dir; $env:COMPOSE_PATH_SEPARATOR = \',\'; if ($files) { $env:COMPOSE_FILE = $files }; docker compose pull $svc; docker compose up -d $svc; Pop-Location }';
 
 function isSafeHttpUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://');
@@ -857,35 +860,54 @@ export function UpdatesModal({
                           )}
 
                           {isDocker && outdated && (
-                            <div className="mt-2.5 space-y-1">
+                            <div className="mt-2.5 space-y-2">
                               <p className="text-[11px] text-muted-foreground">
                                 {t('updates.dockerNoSelfUpdate')}
                               </p>
-                              <div className="relative rounded border border-border bg-muted/60 p-2">
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() =>
-                                    copyCommand(`agent-${d.device_id}`, AGENT_DOCKER_CMD)
-                                  }
-                                  className="absolute right-1.5 top-1.5 h-6 px-2 text-[10px]"
-                                >
-                                  {copiedKey === `agent-${d.device_id}` ? (
-                                    <>
-                                      <Check className="h-3 w-3 text-emerald-500" />
-                                      {t('common.copied')}
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="h-3 w-3" />
-                                      {t('common.copy')}
-                                    </>
-                                  )}
-                                </Button>
-                                <pre className="overflow-x-auto pr-14 font-mono text-[11px] text-foreground">
-                                  {AGENT_DOCKER_CMD}
-                                </pre>
-                              </div>
+                              {[
+                                {
+                                  suffix: 'unix',
+                                  label: t('addDevice.linuxMac'),
+                                  cmd: AGENT_DOCKER_CMD_UNIX,
+                                },
+                                {
+                                  suffix: 'win',
+                                  label: t('addDevice.windows'),
+                                  cmd: AGENT_DOCKER_CMD_WIN,
+                                },
+                              ].map((item) => {
+                                const key = `agent-${d.device_id}-${item.suffix}`;
+                                return (
+                                  <div key={item.suffix} className="space-y-1">
+                                    <p className="text-[11px] font-medium text-muted-foreground">
+                                      {item.label}
+                                    </p>
+                                    <div className="relative rounded border border-border bg-muted/60 p-2">
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => copyCommand(key, item.cmd)}
+                                        className="absolute right-1.5 top-1.5 h-6 px-2 text-[10px]"
+                                      >
+                                        {copiedKey === key ? (
+                                          <>
+                                            <Check className="h-3 w-3 text-emerald-500" />
+                                            {t('common.copied')}
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy className="h-3 w-3" />
+                                            {t('common.copy')}
+                                          </>
+                                        )}
+                                      </Button>
+                                      <pre className="overflow-x-auto pr-14 font-mono text-[11px] text-foreground">
+                                        {item.cmd}
+                                      </pre>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
