@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -51,9 +52,27 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 	}
 
 	seen := make(map[string]struct{})
+	pathSeen := make(map[string]struct{})
+	addPath := func(dir string) {
+		dir = filepath.Clean(dir)
+		if dir == "" || dir == "." {
+			return
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			if _, ok := pathSeen[dir]; !ok {
+				pathSeen[dir] = struct{}{}
+				res.Paths = append(res.Paths, dir)
+			}
+		}
+	}
+
 	for _, rule := range a.Rules {
+		for _, p := range expandRulePatterns(rule.Glob, roots) {
+			addPath(globBaseDir(p))
+		}
 		files := matchRuleGlob(rule.Glob, roots)
 		for _, f := range files {
+			addPath(filepath.Dir(f))
 			if _, ok := seen[f]; ok {
 				continue
 			}
@@ -66,6 +85,7 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 			}
 		}
 	}
+	sort.Strings(res.Paths)
 	return res
 }
 
@@ -106,6 +126,9 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				}
 				data, err := os.ReadFile(path)
 				if err != nil {
+					continue
+				}
+				if !json.Valid(data) {
 					continue
 				}
 				recs := extractCustomJSON(deviceID, toolName, path, rule.Fields, data)
@@ -231,19 +254,66 @@ func lookupInt64(obj map[string]any, dotPath string) int64 {
 	return 0
 }
 
-func matchRuleGlob(pattern string, roots []string) []string {
+func expandRulePatterns(pattern string, roots []string) []string {
 	pattern = expandHome(strings.TrimSpace(pattern))
 	if pattern == "" {
 		return nil
 	}
-
-	var patterns []string
 	if filepath.IsAbs(pattern) || len(roots) == 0 {
-		patterns = []string{pattern}
-	} else {
-		for _, r := range roots {
-			patterns = append(patterns, filepath.Join(expandHome(r), pattern))
+		return []string{pattern}
+	}
+	patterns := make([]string, 0, len(roots))
+	for _, r := range roots {
+		patterns = append(patterns, filepath.Join(expandHome(r), pattern))
+	}
+	return patterns
+}
+
+func globBaseDir(pattern string) string {
+	if prefix, _, ok := strings.Cut(pattern, "**"); ok {
+		baseDir := filepath.Clean(prefix)
+		if baseDir == "" {
+			return "."
 		}
+		return baseDir
+	}
+	dir := filepath.Dir(pattern)
+	for strings.ContainsAny(dir, "*?[") {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return filepath.Clean(dir)
+}
+
+func matchGlobSegments(relParts, patParts []string) bool {
+	if len(patParts) == 0 {
+		return len(relParts) == 0
+	}
+	if patParts[0] == "**" {
+		for i := 0; i <= len(relParts); i++ {
+			if matchGlobSegments(relParts[i:], patParts[1:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(relParts) == 0 {
+		return false
+	}
+	ok, err := filepath.Match(patParts[0], relParts[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchGlobSegments(relParts[1:], patParts[1:])
+}
+
+func matchRuleGlob(pattern string, roots []string) []string {
+	patterns := expandRulePatterns(pattern, roots)
+	if len(patterns) == 0 {
+		return nil
 	}
 
 	seen := make(map[string]struct{})
@@ -272,13 +342,21 @@ func matchRuleGlob(pattern string, roots []string) []string {
 			baseDir = "."
 		}
 		filePattern := strings.TrimLeft(suffix, string(filepath.Separator)+"/")
+		var patParts []string
+		if filePattern != "" {
+			patParts = append([]string{"**"}, strings.Split(filepath.ToSlash(filePattern), "/")...)
+		}
 		_ = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
-			if filePattern != "" {
-				matched, matchErr := filepath.Match(filepath.Base(filePattern), d.Name())
-				if matchErr != nil || !matched {
+			if len(patParts) > 0 {
+				rel, relErr := filepath.Rel(baseDir, path)
+				if relErr != nil {
+					return nil
+				}
+				relParts := strings.Split(filepath.ToSlash(rel), "/")
+				if !matchGlobSegments(relParts, patParts) {
 					return nil
 				}
 			}

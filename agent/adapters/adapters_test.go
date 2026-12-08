@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -655,5 +657,453 @@ func TestHermesStateDBIncrementalSkip(t *testing.T) {
 	}
 	if len(recs2) != 0 {
 		t.Fatalf("expected 0 records on unchanged second collect, got %d", len(recs2))
+	}
+}
+
+func TestBuildRecordClampUTF8AndFilteredScan(t *testing.T) {
+	// 42 * 3 = 126 bytes, plus one 3-byte rune = 129 bytes (> MaxModelLen=128).
+	longModel := strings.Repeat("中", 43)
+	rec, ok := buildRecord("dev1", "tool-测试-中文-前缀-超过限制-1234567890", longModel, "s1", "m1", "", 10, 5, 0, 0, time.Now().UTC())
+	if !ok {
+		t.Fatal("expected buildRecord to succeed")
+	}
+	if len(rec.Model) > protocol.MaxModelLen || !utf8.ValidString(rec.Model) {
+		t.Fatalf("invalid clamped model: len=%d valid=%v", len(rec.Model), utf8.ValidString(rec.Model))
+	}
+	if len(rec.Tool) > protocol.MaxToolLen || !utf8.ValidString(rec.Tool) {
+		t.Fatalf("invalid clamped tool: len=%d valid=%v", len(rec.Tool), utf8.ValidString(rec.Tool))
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "filtered.jsonl")
+	content := "{\"type\":\"skip\"}\n{\"type\":\"keep\",\"v\":1}\n{\"type\":\"skip2\"}\n"
+	writeFixture(t, p, content)
+
+	st := newMemStore()
+	var kept []string
+	err := scanJSONLIncrementalFiltered(context.Background(), p, st, func(line []byte) bool {
+		return strings.Contains(string(line), `"keep"`)
+	}, func(line []byte, _ int64) error {
+		kept = append(kept, string(line))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scanJSONLIncrementalFiltered failed: %v", err)
+	}
+	if len(kept) != 1 || !strings.Contains(kept[0], `"keep"`) {
+		t.Fatalf("expected 1 kept line, got %v", kept)
+	}
+	if st.GetOffset(p) != int64(len(content)) {
+		t.Fatalf("expected offset %d, got %d", len(content), st.GetOffset(p))
+	}
+}
+
+func TestClaudeCodeDeduplicatesBatchKeepingLast(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "proj", "sess.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"assistant","sessionId":"s1","timestamp":"2026-12-01T10:00:00Z","message":{"id":"msg-1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":100,"output_tokens":5}}}`,
+		`{"type":"assistant","sessionId":"s1","timestamp":"2026-12-01T10:00:01Z","message":{"id":"msg-1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":100,"output_tokens":42}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, logPath, lines)
+
+	adapter := &ClaudeCodeAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 deduplicated record, got %d", len(recs))
+	}
+	if recs[0].OutputTokens != 42 {
+		t.Fatalf("expected last chunk output_tokens=42, got %d", recs[0].OutputTokens)
+	}
+}
+
+func TestCodexPeekMetaBeyondLine5(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rollout-1.jsonl")
+	prefixLines := []string{
+		`{"timestamp":"2026-12-01T11:00:00Z","type":"session_meta","payload":{"id":"codex-sess-99","cwd":"/repo/init"}}`,
+		`{"timestamp":"2026-12-01T11:00:01Z","type":"event","payload":{"note":"pad1"}}`,
+		`{"timestamp":"2026-12-01T11:00:02Z","type":"event","payload":{"note":"pad2"}}`,
+		`{"timestamp":"2026-12-01T11:00:03Z","type":"event","payload":{"note":"pad3"}}`,
+		`{"timestamp":"2026-12-01T11:00:04Z","type":"event","payload":{"note":"pad4"}}`,
+		`{"timestamp":"2026-12-01T11:00:05Z","type":"turn_context","payload":{"cwd":"/repo/updated","model":"gpt-5.2-codex"}}`,
+	}
+	prefix := strings.Join(prefixLines, "\n") + "\n"
+	tail := `{"timestamp":"2026-12-01T11:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"output_tokens":12}}}}` + "\n"
+	writeFixture(t, logPath, prefix+tail)
+
+	st := newMemStore()
+	st.SetOffset(logPath, int64(len(prefix)))
+
+	adapter := &CodexAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	if recs[0].Model != "gpt-5.2-codex" {
+		t.Fatalf("expected model gpt-5.2-codex from turn_context beyond line 5, got %q", recs[0].Model)
+	}
+	if recs[0].SessionHash != protocol.HashOneWay("codex-sess-99") {
+		t.Fatalf("expected session hash for codex-sess-99, got %s", recs[0].SessionHash)
+	}
+	if recs[0].ProjectHash != protocol.HashOneWay("/repo/updated") {
+		t.Fatalf("expected project hash for /repo/updated, got %s", recs[0].ProjectHash)
+	}
+}
+
+func TestAntigravityMatchFileAndCanceledCtx(t *testing.T) {
+	dir := t.TempDir()
+	// Outside .system_generated/logs — must be ignored.
+	writeFixture(t, filepath.Join(dir, "other", "transcript.jsonl"), `{"step_index":1,"model":"m1","input_tokens":10,"output_tokens":5}`+"\n")
+	// Valid path.
+	valid1 := filepath.Join(dir, "a-conv", ".system_generated", "logs", "transcript.jsonl")
+	valid2 := filepath.Join(dir, "b-conv", ".system_generated", "logs", "transcript.jsonl")
+	writeFixture(t, valid1, `{"step_index":1,"model":"m1","input_tokens":10,"output_tokens":5,"created_at":"2026-12-08T02:23:04Z"}`+"\n")
+	writeFixture(t, valid2, `{"step_index":1,"model":"m2","input_tokens":20,"output_tokens":6,"created_at":"2026-12-08T02:23:05Z"}`+"\n")
+
+	adapter := &AntigravityAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || det.FileCount != 2 {
+		t.Fatalf("expected 2 valid transcript.jsonl files, got %+v", det)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	recs, err := adapter.Collect(ctx, []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("expected nil error on canceled context, got %v", err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("expected 0 records on pre-canceled context, got %d", len(recs))
+	}
+}
+
+func TestCustomRulesDetectPathsGlobSuffixAndInvalidJSON(t *testing.T) {
+	dir := t.TempDir()
+	matchFile := filepath.Join(dir, "a", "logs", "usage.jsonl")
+	skipFile := filepath.Join(dir, "a", "other", "usage.jsonl")
+	writeFixture(t, matchFile, `{"model":"m1","in":10,"out":2}`+"\n")
+	writeFixture(t, skipFile, `{"model":"m2","in":99,"out":9}`+"\n")
+
+	jsonFile := filepath.Join(dir, "single.json")
+	writeFixture(t, jsonFile, `{"model":"m3","in":`) // invalid/incomplete JSON
+
+	rules := []config.CustomRule{
+		{
+			Name:   "glob-test",
+			Glob:   filepath.Join(dir, "**", "logs", "*.jsonl"),
+			Format: "jsonl",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "in", OutputTokens: "out"},
+		},
+		{
+			Name:   "json-test",
+			Glob:   jsonFile,
+			Format: "json",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "in", OutputTokens: "out"},
+		},
+	}
+
+	adapter := NewCustomRulesAdapter(rules)
+	det := adapter.Detect(nil)
+	if !det.Detected || det.FileCount != 2 || len(det.Paths) == 0 {
+		t.Fatalf("expected detected=true, file_count=2, non-empty Paths; got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Model != "m1" {
+		t.Fatalf("expected only m1 from logs/*.jsonl, got %+v", recs)
+	}
+	if st.GetOffset(jsonFile) != 0 {
+		t.Fatalf("expected offset 0 for invalid JSON file, got %d", st.GetOffset(jsonFile))
+	}
+
+	// Complete the JSON file and collect again.
+	writeFixture(t, jsonFile, `{"model":"m3","in":30,"out":4}`)
+	recs2, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil {
+		t.Fatalf("second Collect failed: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].Model != "m3" {
+		t.Fatalf("expected m3 after JSON became valid, got %+v", recs2)
+	}
+	if st.GetOffset(jsonFile) == 0 {
+		t.Fatal("expected non-zero offset after valid JSON collect")
+	}
+}
+
+func TestOpenCodeFilterInvalidJSONAndSameMsSQLite(t *testing.T) {
+	dir := t.TempDir()
+	for _, skip := range []string{"auth.json", "package.json", "package-lock.json", "config.json", "opencode.json", "settings.json", "tsconfig.json"} {
+		writeFixture(t, filepath.Join(dir, skip), `{"tokens":{"input":10,"output":5}}`)
+	}
+
+	msgPath := filepath.Join(dir, "storage", "message", "sess-1", "msg-1.json")
+	writeFixture(t, msgPath, `{"id":"msg-oc-bad","tokens":`) // invalid JSON
+
+	dbPath := filepath.Join(dir, "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	payload1 := `{"model":{"id":"gpt-5"},"tokens":{"input":100,"output":20}}`
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_1','ses_1','assistant',1,1792055728394,1792055732619,?)`, payload1); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+
+	adapter := &OpenCodeAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || det.FileCount != 2 {
+		t.Fatalf("expected 2 matched files (opencode.db + msg-1.json), got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 1: %v", err)
+	}
+	if len(recs) != 1 || recs[0].InputTokens != 100 {
+		t.Fatalf("expected 1 sqlite record, got %+v", recs)
+	}
+	if st.GetOffset(msgPath) != 0 {
+		t.Fatalf("expected offset 0 for invalid json, got %d", st.GetOffset(msgPath))
+	}
+
+	// Fix msg-1.json and insert a same-ms row in SQLite.
+	writeFixture(t, msgPath, `{"id":"msg-oc-good","sessionID":"s1","modelID":"claude-3-7-sonnet","tokens":{"input":30,"output":10}}`)
+	payload2 := `{"model":{"id":"gpt-5"},"tokens":{"input":200,"output":40}}`
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_2','ses_1','assistant',2,1792055732619,1792055732619,?)`, payload2); err != nil {
+		t.Fatalf("insert 2: %v", err)
+	}
+	_ = db.Close()
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect 2: %v", err)
+	}
+	if len(recs2) != 2 {
+		t.Fatalf("expected 2 records (same-ms msg_2 + fixed msg-1.json), got %d: %+v", len(recs2), recs2)
+	}
+	if st.GetOffset(msgPath) == 0 {
+		t.Fatal("expected non-zero offset after valid json")
+	}
+
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 0 {
+		t.Fatalf("expected 0 records on unchanged third collect, got %d (err=%v)", len(recs3), err)
+	}
+}
+
+func TestCCSwitchSameSecondSQLite(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cc-switch.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, model TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd TEXT, session_id TEXT, created_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-1','claude-sonnet-4-5',100,20,0,0,'0','s1',1789728100)`); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+
+	adapter := &CCSwitchAdapter{}
+	st := newMemStore()
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 1 {
+		t.Fatalf("expected 1 record, got %d (err=%v)", len(recs1), err)
+	}
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged db, got %d (err=%v)", len(recs2), err)
+	}
+
+	// Insert another row with the exact same created_at second.
+	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-2','claude-sonnet-4-5',250,50,0,0,'0','s1',1789728100)`); err != nil {
+		t.Fatalf("insert 2: %v", err)
+	}
+	_ = db.Close()
+
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 250 {
+		t.Fatalf("expected 1 same-second record (req-2), got %+v (err=%v)", recs3, err)
+	}
+
+	recs4, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs4) != 0 {
+		t.Fatalf("expected 0 records after req-2 collected, got %d (err=%v)", len(recs4), err)
+	}
+}
+
+func TestHermesStateDBWALAndSessionTracking(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
+		t.Fatalf("enable wal: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, input_tokens INTEGER, output_tokens INTEGER, started_at INTEGER)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions VALUES ('s1', 'gpt-4o', 100, 50, 1700000000)`); err != nil {
+		t.Fatalf("insert s1: %v", err)
+	}
+
+	adapter := &HermesAdapter{}
+	st := newMemStore()
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 1 {
+		t.Fatalf("expected 1 record on first collect, got %d (err=%v)", len(recs1), err)
+	}
+
+	// Insert s2 in WAL mode while writer connection remains open (uncheckpointed WAL).
+	if _, err := db.Exec(`INSERT INTO sessions VALUES ('s2', 'gpt-4o', 200, 80, 1700000010)`); err != nil {
+		t.Fatalf("insert s2: %v", err)
+	}
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 1 || recs2[0].InputTokens != 200 {
+		t.Fatalf("expected only new session s2, got %+v (err=%v)", recs2, err)
+	}
+
+	// Update s1 tokens; only s1 should be re-emitted.
+	if _, err := db.Exec(`UPDATE sessions SET output_tokens = 90 WHERE id = 's1'`); err != nil {
+		t.Fatalf("update s1: %v", err)
+	}
+	_ = db.Close()
+
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].OutputTokens != 90 {
+		t.Fatalf("expected updated s1 only, got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestClineWindowsRootsAndIncrementalUI(t *testing.T) {
+	t.Setenv("APPDATA", `C:\Users\alice\AppData\Roaming`)
+	roots := clineDefaultRoots()
+	var hasWinCode, hasWinCursor bool
+	for _, r := range roots {
+		if strings.Contains(r, "AppData") && strings.Contains(r, "Code") {
+			hasWinCode = true
+		}
+		if strings.Contains(r, "AppData") && strings.Contains(r, "Cursor") {
+			hasWinCursor = true
+		}
+	}
+	if !hasWinCode || !hasWinCursor {
+		t.Fatalf("expected Windows APPDATA Code and Cursor roots, got %v", roots)
+	}
+
+	dir := t.TempDir()
+	uiPath := filepath.Join(dir, "saoudrizwan.claude-dev", "tasks", "task-1", "ui_messages.json")
+	writeFixture(t, uiPath, `[{"ts":1733054400000,`) // invalid JSON
+
+	adapter := &ClineAdapter{}
+	st := newMemStore()
+	recs0, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs0) != 0 {
+		t.Fatalf("expected 0 records on invalid json, got %d (err=%v)", len(recs0), err)
+	}
+	if st.GetOffset(uiPath) != 0 {
+		t.Fatalf("expected offset 0 for invalid json, got %d", st.GetOffset(uiPath))
+	}
+
+	writeFixture(t, uiPath, `[
+		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1733054405000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":20}"}
+	]`)
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 100 {
+		t.Fatalf("expected 1 record, got %+v (err=%v)", recs1, err)
+	}
+
+	// Grow ui_messages.json with a second api_req_started; only the new message should be emitted.
+	writeFixture(t, uiPath, `[
+		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1733054405000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":20}"},
+		{"ts":1733054410000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":300,\"tokensOut\":40}"}
+	]`)
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 1 || recs2[0].InputTokens != 300 {
+		t.Fatalf("expected only newly appended message, got %+v (err=%v)", recs2, err)
+	}
+
+	// Reset/truncate ui_messages.json (len(msgs) < prevCount) -> resets index.
+	writeFixture(t, uiPath, `[
+		{"ts":1733054420000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":55,\"tokensOut\":15}"}
+	]`)
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 55 {
+		t.Fatalf("expected 1 record after truncate reset, got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestGeminiCLIInvalidJSONAndIncrementalMessages(t *testing.T) {
+	dir := t.TempDir()
+	chatPath := filepath.Join(dir, "projhash1", "chats", "session-1.json")
+	writeFixture(t, chatPath, `{"sessionId":"s1","messages":[`) // invalid JSON
+
+	adapter := &GeminiCLIAdapter{}
+	st := newMemStore()
+	recs0, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs0) != 0 {
+		t.Fatalf("expected 0 records on invalid json, got %d (err=%v)", len(recs0), err)
+	}
+	if st.GetOffset(chatPath) != 0 {
+		t.Fatalf("expected offset 0 for invalid json, got %d", st.GetOffset(chatPath))
+	}
+
+	writeFixture(t, chatPath, `{
+		"sessionId": "s1",
+		"messages": [
+			{"id":"m1","timestamp":"2026-12-01T12:00:00Z","type":"user"},
+			{"id":"m2","timestamp":"2026-12-01T12:00:03Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":100,"output":25,"cached":10}}
+		]
+	}`)
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 100 {
+		t.Fatalf("expected 1 record, got %+v (err=%v)", recs1, err)
+	}
+
+	// Append a second usage message; only the new message should be emitted.
+	writeFixture(t, chatPath, `{
+		"sessionId": "s1",
+		"messages": [
+			{"id":"m1","timestamp":"2026-12-01T12:00:00Z","type":"user"},
+			{"id":"m2","timestamp":"2026-12-01T12:00:03Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":100,"output":25,"cached":10}},
+			{"id":"m3","timestamp":"2026-12-01T12:01:00Z","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":220,"output":55,"cached":0}}
+		]
+	}`)
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 1 || recs2[0].InputTokens != 220 {
+		t.Fatalf("expected only newly appended message, got %+v (err=%v)", recs2, err)
+	}
+
+	// Reset/truncate chat file -> resets index.
+	writeFixture(t, chatPath, `{
+		"sessionId": "s1",
+		"messages": [
+			{"id":"m4","timestamp":"2026-12-01T12:02:00Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":70,"output":12,"cached":0}}
+		]
+	}`)
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 70 {
+		t.Fatalf("expected 1 record after truncate reset, got %+v (err=%v)", recs3, err)
 	}
 }

@@ -1,13 +1,13 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -46,9 +46,10 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 			break
 		}
 		sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		sessionHash := protocol.HashOneWay(sessionID)
 
-		_ = scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+			return bytes.Contains(line, []byte(`"usage"`))
+		}, func(line []byte, lineOffset int64) error {
 			// Parse only metadata and token usage; never read message content.
 			var entry struct {
 				Type      string `json:"type"`
@@ -78,45 +79,35 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 			if entry.Message.Role != "" && entry.Message.Role != "assistant" {
 				return nil
 			}
-			model := strings.TrimSpace(entry.Message.Model)
-			if model == "" {
-				return nil
-			}
 
 			u := entry.Message.Usage
 			outTokens := u.Output + u.Reasoning
-			if u.Input == 0 && outTokens == 0 && u.CacheRead == 0 && u.CacheWrite == 0 {
-				return nil
-			}
-
-			ts := parseTimestamp(entry.Timestamp)
-			if ts.IsZero() {
-				ts = time.Now().UTC()
-			}
-
 			msgID := entry.ID
 			if msgID == "" {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
 
-			rec := protocol.UsageRecordDTO{
-				DedupKey:         protocol.MakeDedupKey(deviceID, protocol.ToolPi, sessionID, msgID),
-				Tool:             protocol.ToolPi,
-				Model:            model,
-				InputTokens:      u.Input,
-				OutputTokens:     outTokens,
-				CacheReadTokens:  u.CacheRead,
-				CacheWriteTokens: u.CacheWrite,
-				SessionHash:      sessionHash,
-				RecordedAt:       ts,
+			rec, ok := buildRecord(
+				deviceID,
+				protocol.ToolPi,
+				entry.Message.Model,
+				sessionID,
+				msgID,
+				"",
+				u.Input,
+				outTokens,
+				u.CacheRead,
+				u.CacheWrite,
+				parseTimestamp(entry.Timestamp),
+			)
+			if !ok {
+				return nil
 			}
 			if u.Cost != nil && u.Cost.Total > 0 {
 				c := u.Cost.Total
 				rec.CostUSD = &c
 			}
-			if err := protocol.ValidateUsageRecord(rec); err == nil {
-				records = append(records, rec)
-			}
+			records = append(records, rec)
 			return nil
 		})
 	}

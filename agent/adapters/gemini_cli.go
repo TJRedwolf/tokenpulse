@@ -8,12 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 // GeminiCLIAdapter reads anonymized token usage from Gemini CLI local chat session JSON files.
-type GeminiCLIAdapter struct{}
+type GeminiCLIAdapter struct {
+	mu        sync.Mutex
+	msgCounts map[string]int
+}
 
 func (a *GeminiCLIAdapter) Name() string {
 	return protocol.ToolGeminiCLI
@@ -95,7 +99,17 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			projectHint = filepath.Base(filepath.Dir(filepath.Dir(path)))
 		}
 
+		a.mu.Lock()
+		prevCount := a.msgCounts[path]
+		a.mu.Unlock()
+		if len(session.Messages) < prevCount {
+			prevCount = 0
+		}
+
 		for i, msg := range session.Messages {
+			if i < prevCount {
+				continue
+			}
 			var in, out, cached int64
 			switch {
 			case msg.Tokens != nil:
@@ -137,8 +151,15 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			}
 		}
 
+		a.mu.Lock()
+		if a.msgCounts == nil {
+			a.msgCounts = make(map[string]int)
+		}
+		a.msgCounts[path] = len(session.Messages)
+		a.mu.Unlock()
+
 		if state != nil {
-			state.SetOffset(path, info.Size())
+			state.SetOffset(path, int64(len(data)))
 		}
 	}
 

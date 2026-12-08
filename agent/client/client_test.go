@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -67,5 +68,121 @@ func TestClientHeartbeatAndIngestWithRetry(t *testing.T) {
 	}
 	if resp.Accepted != 1 || ingestAttempts.Load() != 2 {
 		t.Fatalf("unexpected ingest outcome: resp=%+v attempts=%d", resp, ingestAttempts.Load())
+	}
+}
+
+func TestHTTPStatusErrorAndRetryAfter(t *testing.T) {
+	if !(&HTTPStatusError{StatusCode: http.StatusTooManyRequests}).Retryable() {
+		t.Fatal("expected 429 to be retryable")
+	}
+	if !(&HTTPStatusError{StatusCode: http.StatusServiceUnavailable}).Retryable() {
+		t.Fatal("expected 503 to be retryable")
+	}
+	if (&HTTPStatusError{StatusCode: http.StatusBadRequest}).Retryable() {
+		t.Fatal("expected 400 to be non-retryable")
+	}
+	if (&HTTPStatusError{StatusCode: http.StatusUnauthorized}).Retryable() {
+		t.Fatal("expected 401 to be non-retryable")
+	}
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("slow down"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.IngestBatchResponse{Accepted: 1})
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "tok")
+	cli.baseDelay = 5 * time.Millisecond
+
+	start := time.Now()
+	resp, err := cli.Ingest(context.Background(), "dev-1", []protocol.UsageRecordDTO{
+		{
+			DedupKey:    protocol.MakeDedupKey("dev-1", "claude-code", "s1", "m1"),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: 10,
+			RecordedAt:  time.Now().UTC(),
+		},
+	})
+	elapsed := time.Since(start)
+	if err != nil || resp.Accepted != 1 {
+		t.Fatalf("expected retry success, err=%v resp=%+v", err, resp)
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("expected Retry-After: 1 to delay at least ~1s, elapsed=%v", elapsed)
+	}
+
+	// Non-retryable 400 returns *HTTPStatusError.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("bad payload"))
+	}))
+	defer badSrv.Close()
+	badCli := New(badSrv.URL, "tok")
+	_, err = badCli.Ingest(context.Background(), "dev-1", []protocol.UsageRecordDTO{
+		{
+			DedupKey:    protocol.MakeDedupKey("dev-1", "claude-code", "s1", "m1"),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: 10,
+			RecordedAt:  time.Now().UTC(),
+		},
+	})
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected *HTTPStatusError 400, got %v", err)
+	}
+}
+
+func TestClientIngestPreValidatesRecords(t *testing.T) {
+	var called atomic.Int32
+	var receivedCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Add(1)
+		var req protocol.IngestBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		receivedCount.Store(int32(len(req.Records)))
+		_ = json.NewEncoder(w).Encode(protocol.IngestBatchResponse{Accepted: len(req.Records)})
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "tok")
+
+	// All invalid -> should not hit server.
+	resp, err := cli.Ingest(context.Background(), "dev-1", []protocol.UsageRecordDTO{
+		{Tool: "claude-code"}, // missing dedup_key, model, recorded_at
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if called.Load() != 0 || resp.Rejected != 1 || len(resp.Errors) != 1 {
+		t.Fatalf("expected local rejection without HTTP call: called=%d resp=%+v", called.Load(), resp)
+	}
+
+	// Mixed valid and invalid -> only valid sent.
+	resp, err = cli.Ingest(context.Background(), "dev-1", []protocol.UsageRecordDTO{
+		{Tool: "claude-code"}, // invalid
+		{
+			DedupKey:    protocol.MakeDedupKey("dev-1", "claude-code", "s1", "m1"),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: 5,
+			RecordedAt:  time.Now().UTC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if called.Load() != 1 || receivedCount.Load() != 1 || resp.Accepted != 1 || resp.Rejected != 1 {
+		t.Fatalf("unexpected mixed outcome: called=%d received=%d resp=%+v", called.Load(), receivedCount.Load(), resp)
 	}
 }

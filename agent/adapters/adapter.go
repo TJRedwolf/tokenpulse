@@ -203,6 +203,13 @@ func deviceIDFromStore(state OffsetStore) string {
 // handleLine for each complete JSON line. Partial trailing lines without a newline are
 // only consumed if they are valid JSON, preventing data loss on concurrent writes.
 func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, handleLine func(line []byte, lineOffset int64) error) error {
+	return scanJSONLIncrementalFiltered(ctx, path, state, nil, handleLine)
+}
+
+// scanJSONLIncrementalFiltered behaves like scanJSONLIncremental but skips invoking
+// handleLine when prefilter is non-nil and returns false for the trimmed line.
+// Offsets still advance past skipped complete lines.
+func scanJSONLIncrementalFiltered(ctx context.Context, path string, state OffsetStore, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -246,7 +253,7 @@ func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, h
 			}
 			lineStart := curOffset
 			curOffset += int64(len(line))
-			if len(trimmed) > 0 {
+			if len(trimmed) > 0 && (prefilter == nil || prefilter(trimmed)) {
 				if err := handleLine(trimmed, lineStart); err != nil {
 					return err
 				}
@@ -266,6 +273,23 @@ func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, h
 	return nil
 }
 
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
 func buildRecord(
 	deviceID, tool, model, sessionID, msgID, projectPath string,
 	inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64,
@@ -276,11 +300,10 @@ func buildRecord(
 	if model == "" || tool == "" {
 		return protocol.UsageRecordDTO{}, false
 	}
-	if len(tool) > protocol.MaxToolLen {
-		tool = tool[:protocol.MaxToolLen]
-	}
-	if len(model) > protocol.MaxModelLen {
-		model = model[:protocol.MaxModelLen]
+	tool = clampUTF8Bytes(tool, protocol.MaxToolLen)
+	model = clampUTF8Bytes(model, protocol.MaxModelLen)
+	if tool == "" || model == "" {
+		return protocol.UsageRecordDTO{}, false
 	}
 
 	if inputTokens < 0 {

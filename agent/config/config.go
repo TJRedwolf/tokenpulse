@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,6 +205,21 @@ func Load(opts LoadOptions) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_NAME")); v != "" {
 		cfg.DeviceName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_INTERVAL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid TOKENPULSE_INTERVAL %q: %w", v, err)
+		}
+		if d > 0 {
+			cfg.Interval = d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_LISTEN")); v != "" {
+		cfg.Receiver.Listen = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_STATE_PATH")); v != "" {
+		cfg.StatePath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("AGENT_SCAN_ROOTS")); v != "" {
 		parsed := ParseScanRoots(v)

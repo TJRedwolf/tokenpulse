@@ -3,9 +3,11 @@ package adapters
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io/fs"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -13,7 +15,10 @@ import (
 )
 
 // CCSwitchAdapter is a read-only adapter for ~/.cc-switch/cc-switch.db (proxy_request_logs).
-type CCSwitchAdapter struct{}
+type CCSwitchAdapter struct {
+	mu     sync.Mutex
+	dbSeen map[string]sqliteWatermarkSeen
+}
 
 func (a *CCSwitchAdapter) Name() string {
 	return protocol.ToolCCSwitch
@@ -45,14 +50,14 @@ func (a *CCSwitchAdapter) Collect(ctx context.Context, roots []string, state Off
 		if ctx.Err() != nil {
 			break
 		}
-		recs := collectCCSwitchDB(ctx, dbPath, deviceID, state)
+		recs := a.collectCCSwitchDB(ctx, dbPath, deviceID, state)
 		records = append(records, recs...)
 	}
 
 	return records, nil
 }
 
-func collectCCSwitchDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+func (a *CCSwitchAdapter) collectCCSwitchDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return nil
@@ -69,12 +74,16 @@ func collectCCSwitchDB(ctx context.Context, dbPath, deviceID string, state Offse
 		watermark = state.GetOffset(dbPath)
 	}
 
-	const q = `SELECT request_id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
+	op := ">"
+	if watermark > 0 {
+		op = ">="
+	}
+	q := fmt.Sprintf(`SELECT request_id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
 		COALESCE(cache_read_tokens, 0), COALESCE(cache_creation_tokens, 0),
 		COALESCE(total_cost_usd, '0'), COALESCE(session_id, ''), COALESCE(created_at, 0)
 		FROM proxy_request_logs
-		WHERE created_at > ? AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_creation_tokens > 0)
-		ORDER BY created_at ASC`
+		WHERE created_at %s ? AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_creation_tokens > 0)
+		ORDER BY created_at ASC`, op)
 
 	rows, err := db.QueryContext(ctx, q, watermark)
 	if err != nil {
@@ -85,14 +94,37 @@ func collectCCSwitchDB(ctx context.Context, dbPath, deviceID string, state Offse
 	var out []protocol.UsageRecordDTO
 	maxCreatedAt := watermark
 
+	a.mu.Lock()
+	prevSeen := a.dbSeen[dbPath]
+	a.mu.Unlock()
+
+	var atMaxIDs map[string]struct{}
+	if prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		atMaxIDs = make(map[string]struct{}, len(prevSeen.ids))
+		for k := range prevSeen.ids {
+			atMaxIDs[k] = struct{}{}
+		}
+	} else {
+		atMaxIDs = make(map[string]struct{})
+	}
+
 	for rows.Next() {
 		var reqID, model, costStr, sessionID string
 		var inTok, outTok, crTok, cwTok, createdAt int64
 		if err := rows.Scan(&reqID, &model, &inTok, &outTok, &crTok, &cwTok, &costStr, &sessionID, &createdAt); err != nil {
 			continue
 		}
+		if watermark > 0 && createdAt == watermark && prevSeen.ts == watermark {
+			if _, seen := prevSeen.ids[reqID]; seen {
+				continue
+			}
+		}
 		if createdAt > maxCreatedAt {
 			maxCreatedAt = createdAt
+			atMaxIDs = make(map[string]struct{})
+		}
+		if createdAt == maxCreatedAt {
+			atMaxIDs[reqID] = struct{}{}
 		}
 		if strings.TrimSpace(model) == "" {
 			continue
@@ -115,8 +147,18 @@ func collectCCSwitchDB(ctx context.Context, dbPath, deviceID string, state Offse
 		out = append(out, rec)
 	}
 
-	if state != nil && maxCreatedAt > watermark {
-		state.SetOffset(dbPath, maxCreatedAt)
+	if rows.Err() == nil && ctx.Err() == nil {
+		if maxCreatedAt > 0 && len(atMaxIDs) > 0 {
+			a.mu.Lock()
+			if a.dbSeen == nil {
+				a.dbSeen = make(map[string]sqliteWatermarkSeen)
+			}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxCreatedAt, ids: atMaxIDs}
+			a.mu.Unlock()
+		}
+		if state != nil && maxCreatedAt > watermark {
+			state.SetOffset(dbPath, maxCreatedAt)
+		}
 	}
 	return out
 }

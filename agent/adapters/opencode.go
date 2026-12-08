@@ -9,14 +9,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	_ "modernc.org/sqlite"
 )
 
+type sqliteWatermarkSeen struct {
+	ts  int64
+	ids map[string]struct{}
+}
+
 // OpenCodeAdapter reads anonymized token usage from OpenCode local SQLite DB (opencode.db) and legacy JSON/JSONL logs.
-type OpenCodeAdapter struct{}
+type OpenCodeAdapter struct {
+	mu     sync.Mutex
+	dbSeen map[string]sqliteWatermarkSeen
+}
 
 func (a *OpenCodeAdapter) Name() string {
 	return protocol.ToolOpenCode
@@ -34,7 +43,14 @@ func isOpenCodeFile(_ string, d fs.DirEntry) bool {
 		return false
 	}
 	lower := strings.ToLower(d.Name())
-	return lower == "opencode.db" || strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonl")
+	if lower == "opencode.db" {
+		return true
+	}
+	switch lower {
+	case "auth.json", "package.json", "package-lock.json", "config.json", "opencode.json", "settings.json", "tsconfig.json":
+		return false
+	}
+	return strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonl")
 }
 
 func (a *OpenCodeAdapter) Detect(roots []string) DetectResult {
@@ -116,7 +132,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		}
 		lower := strings.ToLower(path)
 		if filepath.Base(lower) == "opencode.db" {
-			dbRecs := collectOpenCodeSQLite(ctx, path, deviceID, state)
+			dbRecs := a.collectOpenCodeSQLite(ctx, path, deviceID, state)
 			records = append(records, dbRecs...)
 			continue
 		}
@@ -149,15 +165,15 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		if rec, ok := parseOpenCodeEntry(deviceID, path, msgFallback, "", 0, data); ok {
 			records = append(records, rec)
 		}
-		if state != nil {
-			state.SetOffset(path, info.Size())
+		if state != nil && json.Valid(data) {
+			state.SetOffset(path, int64(len(data)))
 		}
 	}
 
 	return records, nil
 }
 
-func collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return nil
@@ -181,7 +197,11 @@ func collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state O
 		watermark = state.GetOffset(dbPath)
 	}
 
-	query := fmt.Sprintf("SELECT id, session_id, time_created, time_updated, data FROM %s WHERE time_updated > ? ORDER BY time_updated ASC", tableName)
+	op := ">"
+	if watermark > 0 {
+		op = ">="
+	}
+	query := fmt.Sprintf("SELECT id, session_id, time_created, time_updated, data FROM %s WHERE time_updated %s ? ORDER BY time_updated ASC", tableName, op)
 	rows, err := db.QueryContext(ctx, query, watermark)
 	if err != nil {
 		return nil
@@ -191,22 +211,55 @@ func collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state O
 	var out []protocol.UsageRecordDTO
 	maxUpdated := watermark
 
+	a.mu.Lock()
+	prevSeen := a.dbSeen[dbPath]
+	a.mu.Unlock()
+
+	var atMaxIDs map[string]struct{}
+	if prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		atMaxIDs = make(map[string]struct{}, len(prevSeen.ids))
+		for k := range prevSeen.ids {
+			atMaxIDs[k] = struct{}{}
+		}
+	} else {
+		atMaxIDs = make(map[string]struct{})
+	}
+
 	for rows.Next() {
 		var msgID, sessionID, dataStr string
 		var timeCreated, timeUpdated int64
 		if err := rows.Scan(&msgID, &sessionID, &timeCreated, &timeUpdated, &dataStr); err != nil {
 			continue
 		}
+		if watermark > 0 && timeUpdated == watermark && prevSeen.ts == watermark {
+			if _, seen := prevSeen.ids[msgID]; seen {
+				continue
+			}
+		}
 		if timeUpdated > maxUpdated {
 			maxUpdated = timeUpdated
+			atMaxIDs = make(map[string]struct{})
+		}
+		if timeUpdated == maxUpdated {
+			atMaxIDs[msgID] = struct{}{}
 		}
 		if rec, ok := parseOpenCodeEntry(deviceID, dbPath, msgID, sessionID, timeCreated, []byte(dataStr)); ok {
 			out = append(out, rec)
 		}
 	}
 
-	if state != nil && maxUpdated > watermark {
-		state.SetOffset(dbPath, maxUpdated)
+	if rows.Err() == nil && ctx.Err() == nil {
+		if maxUpdated > 0 && len(atMaxIDs) > 0 {
+			a.mu.Lock()
+			if a.dbSeen == nil {
+				a.dbSeen = make(map[string]sqliteWatermarkSeen)
+			}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxUpdated, ids: atMaxIDs}
+			a.mu.Unlock()
+		}
+		if state != nil && maxUpdated > watermark {
+			state.SetOffset(dbPath, maxUpdated)
+		}
 	}
 	return out
 }

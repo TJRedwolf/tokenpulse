@@ -188,13 +188,19 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			continue
 		}
 
-		if info, statErr := os.Stat(path); statErr == nil && state != nil && state.GetOffset(path) == info.Size() {
+		info, statErr := os.Stat(path)
+		var startOffset int64
+		if state != nil {
+			startOffset = state.GetOffset(path)
+		}
+		if statErr == nil && startOffset == info.Size() {
 			continue
 		}
 
-		// If resuming from a non-zero offset, peek the first line for session_meta.
-		if state != nil && state.GetOffset(path) > 0 {
-			if sid, scwd, smodel := peekCodexSessionMeta(path); sid != "" || scwd != "" || smodel != "" {
+		// If resuming from a non-zero offset, scan up to startOffset to recover
+		// initial session_meta and the latest turn_context model/cwd.
+		if statErr == nil && startOffset > 0 && startOffset < info.Size() {
+			if sid, scwd, smodel := peekCodexSessionMeta(path, startOffset); sid != "" || scwd != "" || smodel != "" {
 				if sid != "" {
 					sessionID = sid
 				}
@@ -207,7 +213,13 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			}
 		}
 
-		if err := scanJSONLIncremental(ctx, path, state, handleLine); err != nil {
+		codexPrefilter := func(line []byte) bool {
+			return bytes.Contains(line, []byte(`"usage"`)) ||
+				bytes.Contains(line, []byte(`"last_token_usage"`)) ||
+				bytes.Contains(line, []byte(`"session_meta"`)) ||
+				bytes.Contains(line, []byte(`"turn_context"`))
+		}
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, codexPrefilter, handleLine); err != nil {
 			continue
 		}
 	}
@@ -264,33 +276,46 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLi
 	return nil
 }
 
-func peekCodexSessionMeta(path string) (sessionID, cwd, model string) {
+func peekCodexSessionMeta(path string, maxOffset int64) (sessionID, cwd, model string) {
+	if maxOffset <= 0 {
+		return "", "", ""
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", "", ""
 	}
 	defer f.Close()
 
-	r := bufio.NewReaderSize(f, 8192)
-	for i := 0; i < 5; i++ {
-		line, err := r.ReadBytes('\n')
+	r := bufio.NewReaderSize(io.LimitReader(f, maxOffset), 64*1024)
+	for {
+		line, readErr := r.ReadBytes('\n')
 		if len(line) > 0 {
-			var entry codexLogEntry
-			if json.Unmarshal(line, &entry) == nil && entry.Payload != nil {
-				if entry.Type == "session_meta" || entry.Type == "turn_context" {
-					if entry.Payload.ID != "" && sessionID == "" {
-						sessionID = entry.Payload.ID
-					}
-					if entry.Payload.CWD != "" && cwd == "" {
-						cwd = entry.Payload.CWD
-					}
-					if entry.Payload.Model != "" && model == "" {
-						model = entry.Payload.Model
+			if bytes.Contains(line, []byte(`"session_meta"`)) || bytes.Contains(line, []byte(`"turn_context"`)) {
+				var entry codexLogEntry
+				if json.Unmarshal(line, &entry) == nil && entry.Payload != nil {
+					switch entry.Type {
+					case "session_meta":
+						if entry.Payload.ID != "" && sessionID == "" {
+							sessionID = entry.Payload.ID
+						}
+						if entry.Payload.CWD != "" {
+							cwd = entry.Payload.CWD
+						}
+						if entry.Payload.Model != "" {
+							model = entry.Payload.Model
+						}
+					case "turn_context":
+						if entry.Payload.CWD != "" {
+							cwd = entry.Payload.CWD
+						}
+						if entry.Payload.Model != "" {
+							model = entry.Payload.Model
+						}
 					}
 				}
 			}
 		}
-		if err != nil {
+		if readErr != nil {
 			break
 		}
 	}

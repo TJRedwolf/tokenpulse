@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +20,22 @@ const (
 	defaultBatchSize  = 500
 	defaultMaxRetries = 3
 )
+
+// HTTPStatusError represents a non-2xx HTTP response from the TokenPulse Hub.
+type HTTPStatusError struct {
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("hub %s returned status %d: %s", e.Path, e.StatusCode, e.Body)
+}
+
+// Retryable reports whether the HTTP status code warrants a retry (429 or 5xx).
+func (e *HTTPStatusError) Retryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+}
 
 // Client communicates with the TokenPulse Hub API over HTTPS/HTTP.
 type Client struct {
@@ -62,20 +80,33 @@ func (c *Client) Ingest(ctx context.Context, deviceID string, records []protocol
 		return &protocol.IngestBatchResponse{}, nil
 	}
 
+	agg := &protocol.IngestBatchResponse{}
+	valid := make([]protocol.UsageRecordDTO, 0, len(records))
+	for i, rec := range records {
+		if err := protocol.ValidateUsageRecord(rec); err != nil {
+			agg.Rejected++
+			agg.Errors = append(agg.Errors, fmt.Sprintf("record %d: %v", i, err))
+			continue
+		}
+		valid = append(valid, rec)
+	}
+	if len(valid) == 0 {
+		return agg, nil
+	}
+
 	batchSize := c.batchSize
 	if batchSize <= 0 {
 		batchSize = defaultBatchSize
 	}
 
-	agg := &protocol.IngestBatchResponse{}
-	for start := 0; start < len(records); start += batchSize {
+	for start := 0; start < len(valid); start += batchSize {
 		end := start + batchSize
-		if end > len(records) {
-			end = len(records)
+		if end > len(valid) {
+			end = len(valid)
 		}
 		req := protocol.IngestBatchRequest{
 			DeviceID: deviceID,
-			Records:  records[start:end],
+			Records:  valid[start:end],
 		}
 		var resp protocol.IngestBatchResponse
 		if err := c.postJSONWithRetry(ctx, "/api/tokenpulse/ingest", req, &resp); err != nil {
@@ -105,7 +136,7 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		retryable, err := c.doPost(ctx, path, body, out)
+		retryable, retryAfter, err := c.doPost(ctx, path, body, out)
 		if err == nil {
 			return nil
 		}
@@ -114,7 +145,15 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 			break
 		}
 
-		timer := time.NewTimer(delay)
+		wait := delay
+		if half := delay / 2; half > 0 {
+			wait += time.Duration(rand.Int64N(int64(half) + 1))
+		}
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -126,10 +165,10 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 	return lastErr
 }
 
-func (c *Client) doPost(ctx context.Context, path string, body []byte, out any) (bool, error) {
+func (c *Client) doPost(ctx context.Context, path string, body []byte, out any) (bool, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.token != "" {
@@ -138,24 +177,45 @@ func (c *Client) doPost(ctx context.Context, path string, body []byte, out any) 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return true, err
+		return true, 0, err
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return true, err
+		return true, 0, err
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if out != nil && len(respBody) > 0 {
 			if err := json.Unmarshal(respBody, out); err != nil {
-				return false, err
+				return false, 0, err
 			}
 		}
-		return false, nil
+		return false, 0, nil
 	}
 
-	retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-	return retryable, fmt.Errorf("hub %s returned status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	var retryAfter time.Duration
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+	}
+
+	httpErr := &HTTPStatusError{
+		Path:       path,
+		StatusCode: resp.StatusCode,
+		Body:       strings.TrimSpace(string(respBody)),
+	}
+	return httpErr.Retryable(), retryAfter, httpErr
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }

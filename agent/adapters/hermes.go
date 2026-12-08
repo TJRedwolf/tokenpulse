@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -16,7 +17,10 @@ import (
 )
 
 // HermesAdapter is a read-only adapter for Hermes Agent (~/.hermes/cron/usage_audit.jsonl and ~/.hermes/state.db).
-type HermesAdapter struct{}
+type HermesAdapter struct {
+	mu   sync.Mutex
+	seen map[string]int64
+}
 
 func (a *HermesAdapter) Name() string {
 	return protocol.ToolHermes
@@ -104,7 +108,7 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 				return nil
 			})
 		case "state.db":
-			dbRecs := collectHermesStateDB(ctx, path, deviceID, state)
+			dbRecs := a.collectHermesStateDB(ctx, path, deviceID, state)
 			records = append(records, dbRecs...)
 		}
 	}
@@ -112,10 +116,13 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 	return records, nil
 }
 
-func collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var sig int64
 	if info, statErr := os.Stat(dbPath); statErr == nil {
 		sig = info.ModTime().UnixNano() ^ info.Size()
+		if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+			sig ^= walInfo.ModTime().UnixNano() ^ walInfo.Size()
+		}
 		if sig == 0 {
 			sig = info.Size() + 1
 		}
@@ -191,15 +198,29 @@ func collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state Of
 		if strings.TrimSpace(model) == "" {
 			continue
 		}
+		totalTok := inTok + outTok + crTok + cwTok
+		key := dbPath + "|" + id
+		a.mu.Lock()
+		prevTok, seenBefore := a.seen[key]
+		a.mu.Unlock()
+		if seenBefore && prevTok == totalTok {
+			continue
+		}
 		ts := parseTimestamp(tsRaw)
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
 		if rec, ok := buildRecord(deviceID, protocol.ToolHermes, model, id, id, "", inTok, outTok, crTok, cwTok, ts); ok {
 			out = append(out, rec)
+			a.mu.Lock()
+			if a.seen == nil {
+				a.seen = make(map[string]int64)
+			}
+			a.seen[key] = totalTok
+			a.mu.Unlock()
 		}
 	}
-	if state != nil && sig != 0 {
+	if state != nil && sig != 0 && sRows.Err() == nil && ctx.Err() == nil {
 		state.SetOffset(dbPath, sig)
 	}
 	return out

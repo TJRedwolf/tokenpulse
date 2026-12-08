@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -65,7 +66,12 @@ func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state O
 		fallbackSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		fallbackProject := filepath.Base(filepath.Dir(path))
 
-		err := scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+		var fileRecords []protocol.UsageRecordDTO
+		idxByDedup := make(map[string]int)
+
+		err := scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+			return bytes.Contains(line, []byte(`"usage"`))
+		}, func(line []byte, lineOffset int64) error {
 			var entry claudeLogEntry
 			if err := json.Unmarshal(line, &entry); err != nil {
 				return nil // Skip malformed line without aborting file.
@@ -108,10 +114,16 @@ func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state O
 				parseTimestamp(entry.Timestamp),
 			)
 			if ok {
-				records = append(records, rec)
+				if idx, exists := idxByDedup[rec.DedupKey]; exists {
+					fileRecords[idx] = rec
+				} else {
+					idxByDedup[rec.DedupKey] = len(fileRecords)
+					fileRecords = append(fileRecords, rec)
+				}
 			}
 			return nil
 		})
+		records = append(records, fileRecords...)
 		if err != nil {
 			continue
 		}

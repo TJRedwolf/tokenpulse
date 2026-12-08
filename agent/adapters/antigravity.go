@@ -1,13 +1,13 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -27,13 +27,15 @@ func (a *AntigravityAdapter) defaultRoots() []string {
 	}
 }
 
-func (a *AntigravityAdapter) matchFile(path string, _ fs.DirEntry) bool {
+func (a *AntigravityAdapter) matchFile(path string, d fs.DirEntry) bool {
+	if d != nil && d.IsDir() {
+		return false
+	}
 	if filepath.Base(path) != "transcript.jsonl" {
 		return false
 	}
 	clean := filepath.ToSlash(path)
-	return strings.Contains(clean, "/.system_generated/logs/transcript.jsonl") ||
-		strings.HasSuffix(clean, "transcript.jsonl")
+	return strings.HasSuffix(clean, "/.system_generated/logs/transcript.jsonl")
 }
 
 func (a *AntigravityAdapter) Detect(roots []string) DetectResult {
@@ -52,12 +54,17 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 
 	for _, file := range files {
 		if ctx.Err() != nil {
-			return records, ctx.Err()
+			break
 		}
 		convID := antigravityConversationID(file)
-		sessionHash := protocol.HashOneWay(convID)
 
-		_ = scanJSONLIncremental(ctx, file, state, func(line []byte, lineOffset int64) error {
+		antigravityPrefilter := func(line []byte) bool {
+			return bytes.Contains(line, []byte(`"input_tokens"`)) ||
+				bytes.Contains(line, []byte(`"output_tokens"`)) ||
+				bytes.Contains(line, []byte(`"cache_read_tokens"`)) ||
+				bytes.Contains(line, []byte(`"cache_write_tokens"`))
+		}
+		_ = scanJSONLIncrementalFiltered(ctx, file, state, antigravityPrefilter, func(line []byte, lineOffset int64) error {
 			// Parse strictly the metadata fields; never touch content/thinking/tool_calls.
 			var entry struct {
 				StepIndex        int    `json:"step_index"`
@@ -72,35 +79,26 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 			if err := json.Unmarshal(line, &entry); err != nil {
 				return nil
 			}
-			if entry.Model == "" {
-				return nil
-			}
-			if entry.InputTokens == 0 && entry.OutputTokens == 0 && entry.CacheReadTokens == 0 && entry.CacheWriteTokens == 0 {
-				return nil
-			}
-
-			ts := parseTimestamp(entry.CreatedAt)
-			if ts.IsZero() {
-				ts = time.Now().UTC()
-			}
 
 			msgID := fmt.Sprintf("offset-%d", lineOffset)
 			if entry.StepIndex > 0 {
 				msgID = fmt.Sprintf("step-%d", entry.StepIndex)
 			}
 
-			rec := protocol.UsageRecordDTO{
-				DedupKey:         protocol.MakeDedupKey(devID, protocol.ToolAntigravity, convID, msgID),
-				Tool:             protocol.ToolAntigravity,
-				Model:            entry.Model,
-				InputTokens:      entry.InputTokens,
-				OutputTokens:     entry.OutputTokens,
-				CacheReadTokens:  entry.CacheReadTokens,
-				CacheWriteTokens: entry.CacheWriteTokens,
-				SessionHash:      sessionHash,
-				RecordedAt:       ts,
-			}
-			if err := protocol.ValidateUsageRecord(rec); err == nil {
+			rec, ok := buildRecord(
+				devID,
+				protocol.ToolAntigravity,
+				entry.Model,
+				convID,
+				msgID,
+				"",
+				entry.InputTokens,
+				entry.OutputTokens,
+				entry.CacheReadTokens,
+				entry.CacheWriteTokens,
+				parseTimestamp(entry.CreatedAt),
+			)
+			if ok {
 				records = append(records, rec)
 			}
 			return nil

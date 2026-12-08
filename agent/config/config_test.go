@@ -84,3 +84,43 @@ func TestLegacyYAMLKeyAliases(t *testing.T) {
 		t.Fatalf("legacy alias mismatch: %+v", cfg)
 	}
 }
+
+func TestEnvIntervalListenStatePathAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := "interval: 10s\nstate_path: /yaml/state.json\nreceiver:\n  listen: 127.0.0.1:1111\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	t.Setenv("TOKENPULSE_INTERVAL", "2m")
+	t.Setenv("TOKENPULSE_LISTEN", "127.0.0.1:4319")
+	t.Setenv("TOKENPULSE_STATE_PATH", "/env/state.json")
+
+	cfg, err := Load(LoadOptions{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Interval != 2*time.Minute || cfg.Receiver.Listen != "127.0.0.1:4319" || cfg.StatePath != "/env/state.json" {
+		t.Fatalf("env override mismatch: %+v", cfg)
+	}
+
+	// CLI flags still override env.
+	cfg, err = Load(LoadOptions{
+		ConfigPath: cfgPath,
+		Interval:   45 * time.Second,
+		Listen:     "127.0.0.1:5555",
+	})
+	if err != nil {
+		t.Fatalf("Load with CLI flags: %v", err)
+	}
+	if cfg.Interval != 45*time.Second || cfg.Receiver.Listen != "127.0.0.1:5555" {
+		t.Fatalf("CLI override mismatch: %+v", cfg)
+	}
+
+	// Invalid TOKENPULSE_INTERVAL returns an error.
+	t.Setenv("TOKENPULSE_INTERVAL", "not-a-duration")
+	if _, err := Load(LoadOptions{ConfigPath: cfgPath}); err == nil {
+		t.Fatal("expected error for invalid TOKENPULSE_INTERVAL")
+	}
+}

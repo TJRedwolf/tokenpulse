@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -154,6 +156,9 @@ func statusCmd(args []string) error {
 	if cfg.DeviceID != "" {
 		st.SetDeviceID(cfg.DeviceID)
 	}
+	if st.Dirty() {
+		_ = st.Save()
+	}
 
 	_, activeTools := detectActiveTools(cfg, buildAdapters(cfg))
 
@@ -204,6 +209,9 @@ func runCmd(args []string) error {
 	if cfg.DeviceID != "" {
 		st.SetDeviceID(cfg.DeviceID)
 	}
+	if pruned := st.PruneMissingOffsets(); pruned > 0 {
+		log.Printf("pruned %d missing file offsets", pruned)
+	}
 	if err := st.Save(); err != nil {
 		return err
 	}
@@ -214,44 +222,158 @@ func runCmd(args []string) error {
 	adapterList := buildAdapters(cfg)
 	cli := client.New(cfg.HubURL, cfg.Token)
 
-	var cycleMu sync.Mutex
-	runCycle := func() {
-		cycleMu.Lock()
-		defer cycleMu.Unlock()
+	// File watcher for near-real-time log tailing.
+	dw, err := newDirWatcher(maxWatchedDirs)
+	if err != nil {
+		log.Printf("fsnotify unavailable, using polling only: %v", err)
+	} else {
+		defer dw.close()
+	}
 
-		var collected []protocol.UsageRecordDTO
-		for _, a := range adapterList {
-			recs, err := a.Collect(ctx, cfg.ScanRoots.RootsFor(a.Name()), st)
-			if err != nil {
-				log.Printf("adapter %s collect error: %v", a.Name(), err)
-				continue
-			}
-			collected = append(collected, recs...)
-		}
-		if len(collected) > 0 {
-			st.Enqueue(collected)
-		}
-
-		if cfg.HubURL != "" {
-			flushQueue(ctx, cli, st)
-		}
-		if st.Dirty() {
-			if err := st.Save(); err != nil {
-				log.Printf("state save error: %v", err)
-			}
+	flushCh := make(chan struct{}, 1)
+	triggerFlush := func() {
+		select {
+		case flushCh <- struct{}{}:
+		default:
 		}
 	}
 
+	hbCh := make(chan struct{}, 1)
+	triggerHeartbeat := func() {
+		select {
+		case hbCh <- struct{}{}:
+		default:
+		}
+	}
+
+	var pendingMu sync.Mutex
+	var pendingFull bool
+	pendingPaths := make(map[string]struct{})
+	scanSignal := make(chan struct{}, 1)
+	scheduleScan := func(full bool, paths []string) {
+		pendingMu.Lock()
+		if full {
+			pendingFull = true
+		} else {
+			for _, p := range paths {
+				if p != "" {
+					pendingPaths[p] = struct{}{}
+				}
+			}
+		}
+		pendingMu.Unlock()
+		select {
+		case scanSignal <- struct{}{}:
+		default:
+		}
+	}
+
+	pruneCh := make(chan struct{}, 1)
+	triggerPrune := func() {
+		select {
+		case pruneCh <- struct{}{}:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+
+	// Collector worker: runs local log adapters without blocking on Hub network I/O.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runCollect := func(full bool, paths []string) {
+			targets := adapterList
+			if !full && dw != nil {
+				targets = dw.matchingAdapters(paths, adapterList)
+			}
+			var collected []protocol.UsageRecordDTO
+			for _, a := range targets {
+				if ctx.Err() != nil {
+					return
+				}
+				recs, err := a.Collect(ctx, cfg.ScanRoots.RootsFor(a.Name()), st)
+				if err != nil {
+					log.Printf("adapter %s collect error: %v", a.Name(), err)
+					continue
+				}
+				collected = append(collected, recs...)
+			}
+			if len(collected) > 0 {
+				st.Enqueue(collected)
+				triggerFlush()
+			}
+			if st.Dirty() {
+				if err := st.Save(); err != nil {
+					log.Printf("state save error: %v", err)
+				}
+			}
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pruneCh:
+				if pruned := st.PruneMissingOffsets(); pruned > 0 {
+					log.Printf("pruned %d missing file offsets", pruned)
+				}
+			case <-scanSignal:
+				pendingMu.Lock()
+				full := pendingFull
+				pendingFull = false
+				var paths []string
+				if len(pendingPaths) > 0 {
+					paths = make([]string, 0, len(pendingPaths))
+					for p := range pendingPaths {
+						paths = append(paths, p)
+					}
+					clear(pendingPaths)
+				}
+				pendingMu.Unlock()
+
+				if full || len(paths) > 0 {
+					runCollect(full, paths)
+				}
+			}
+		}
+	}()
+
+	// Uploader worker: drains flush signals and uploads queued records to Hub.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-flushCh:
+				if cfg.HubURL != "" {
+					flushQueue(ctx, cli, st)
+				}
+				if st.Dirty() {
+					if err := st.Save(); err != nil {
+						log.Printf("state save error: %v", err)
+					}
+				}
+			}
+		}
+	}()
+
+	// Heartbeat & tool-detection refresh worker.
 	var cachedActiveTools []string
 	var lastDetectAt time.Time
-
 	sendHeartbeat := func() {
+		if lastDetectAt.IsZero() || time.Since(lastDetectAt) >= 5*time.Minute {
+			results, active := detectActiveTools(cfg, adapterList)
+			cachedActiveTools = active
+			lastDetectAt = time.Now()
+			if dw != nil {
+				dw.refresh(results)
+			}
+		}
 		if cfg.HubURL == "" {
 			return
-		}
-		if lastDetectAt.IsZero() || time.Since(lastDetectAt) >= 5*time.Minute {
-			_, cachedActiveTools = detectActiveTools(cfg, adapterList)
-			lastDetectAt = time.Now()
 		}
 		hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -268,16 +390,24 @@ func runCmd(args []string) error {
 		}
 	}
 
-	// Optional passive HTTP receiver.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hbCh:
+				sendHeartbeat()
+			}
+		}
+	}()
+
+	// Optional passive HTTP receiver: enqueue and signal non-blocking flush immediately.
 	if cfg.Receiver.Listen != "" {
 		recv := receiver.New(cfg.Receiver.Listen, st.DeviceID(), func(recs []protocol.UsageRecordDTO) {
 			st.Enqueue(recs)
-			if cfg.HubURL != "" {
-				cycleMu.Lock()
-				flushQueue(ctx, cli, st)
-				_ = st.Save()
-				cycleMu.Unlock()
-			}
+			triggerFlush()
 		})
 		go func() {
 			log.Printf("passive receiver listening on %s", cfg.Receiver.Listen)
@@ -287,31 +417,34 @@ func runCmd(args []string) error {
 		}()
 	}
 
-	// File watcher for near-real-time log tailing.
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		log.Printf("fsnotify unavailable, using polling only: %v", err)
-	} else {
-		defer watcher.Close()
-		watchDetectedPaths(watcher, cfg, adapterList)
+	// Perform initial detection/watch setup before entering the event loop.
+	if dw != nil {
+		results, active := detectActiveTools(cfg, adapterList)
+		cachedActiveTools = active
+		lastDetectAt = time.Now()
+		dw.refresh(results)
 	}
 
 	log.Printf("tokenpulse-agent %s started (device=%s interval=%s)", version, cfg.DeviceName, cfg.Interval)
-	sendHeartbeat()
-	runCycle()
+	triggerHeartbeat()
+	scheduleScan(true, nil)
 
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 
+	pruneTicker := time.NewTicker(1 * time.Hour)
+	defer pruneTicker.Stop()
+
 	var debounceTimer *time.Timer
 	var debounceCh <-chan time.Time
+	debouncedPaths := make(map[string]struct{})
 
 	for {
 		var watchEvents <-chan fsnotify.Event
 		var watchErrors <-chan error
-		if watcher != nil {
-			watchEvents = watcher.Events
-			watchErrors = watcher.Errors
+		if dw != nil && dw.watcher != nil {
+			watchEvents = dw.watcher.Events
+			watchErrors = dw.watcher.Errors
 		}
 
 		select {
@@ -319,28 +452,33 @@ func runCmd(args []string) error {
 			if debounceTimer != nil {
 				debounceTimer.Stop()
 			}
-			_ = st.Save()
+			wg.Wait()
+			if err := st.Save(); err != nil {
+				log.Printf("final state save error: %v", err)
+			}
 			log.Printf("tokenpulse-agent shutting down")
 			return nil
 		case <-ticker.C:
-			sendHeartbeat()
-			runCycle()
+			triggerHeartbeat()
+			scheduleScan(true, nil)
+		case <-pruneTicker.C:
+			triggerPrune()
 		case ev, ok := <-watchEvents:
 			if !ok {
-				if watcher != nil {
-					_ = watcher.Close()
-					watcher = nil
+				if dw != nil {
+					_ = dw.close()
 				}
 				continue
 			}
 			if !ev.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename) {
 				continue
 			}
-			if ev.Has(fsnotify.Create) {
-				if info, statErr := os.Stat(ev.Name); statErr == nil && info.IsDir() && watcher != nil {
-					_ = watcher.Add(ev.Name)
+			if ev.Has(fsnotify.Create) && dw != nil {
+				if info, statErr := os.Stat(ev.Name); statErr == nil && info.IsDir() {
+					dw.watchTree(ev.Name)
 				}
 			}
+			debouncedPaths[ev.Name] = struct{}{}
 			if debounceTimer == nil {
 				debounceTimer = time.NewTimer(2 * time.Second)
 				debounceCh = debounceTimer.C
@@ -349,9 +487,8 @@ func runCmd(args []string) error {
 			}
 		case err, ok := <-watchErrors:
 			if !ok {
-				if watcher != nil {
-					_ = watcher.Close()
-					watcher = nil
+				if dw != nil {
+					_ = dw.close()
 				}
 				continue
 			}
@@ -361,7 +498,14 @@ func runCmd(args []string) error {
 		case <-debounceCh:
 			debounceCh = nil
 			debounceTimer = nil
-			runCycle()
+			if len(debouncedPaths) > 0 {
+				paths := make([]string, 0, len(debouncedPaths))
+				for p := range debouncedPaths {
+					paths = append(paths, p)
+				}
+				clear(debouncedPaths)
+				scheduleScan(false, paths)
+			}
 		}
 	}
 }
@@ -369,34 +513,185 @@ func runCmd(args []string) error {
 func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 	const batchLimit = 500
 	for {
-		batch := st.PeekBatch(batchLimit)
+		if ctx.Err() != nil {
+			return
+		}
+		batch, token := st.PeekBatchWithToken(batchLimit)
 		if len(batch) == 0 {
 			return
 		}
-		if _, err := cli.Ingest(ctx, st.DeviceID(), batch); err != nil {
+		resp, err := cli.Ingest(ctx, st.DeviceID(), batch)
+		if err != nil {
+			var statusErr *client.HTTPStatusError
+			if errors.As(err, &statusErr) {
+				switch statusErr.StatusCode {
+				case http.StatusUnauthorized, http.StatusForbidden:
+					log.Printf("ingest unauthorized (%d), keeping queue intact (queued=%d): %v",
+						statusErr.StatusCode, st.QueueLen(), err)
+					return
+				case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+					log.Printf("dropping non-retryable poison-pill batch (%d records, status=%d): %v",
+						len(batch), statusErr.StatusCode, err)
+					st.AckBatchToken(token, len(batch))
+					continue
+				}
+			}
 			log.Printf("ingest batch failed (queued=%d): %v", st.QueueLen(), err)
 			return
 		}
-		st.AckBatch(len(batch))
-		st.RecordSent(len(batch))
+		if resp.Rejected > 0 {
+			sample := strings.Join(resp.Errors, "; ")
+			if len(resp.Errors) > 3 {
+				sample = strings.Join(resp.Errors[:3], "; ") + fmt.Sprintf(" (+%d more)", len(resp.Errors)-3)
+			}
+			log.Printf("ingest batch partially rejected: accepted=%d duplicates=%d rejected=%d errors=[%s]",
+				resp.Accepted, resp.Duplicates, resp.Rejected, sample)
+		}
+		st.AckBatchToken(token, len(batch))
+		if resp.Accepted > 0 {
+			st.RecordSent(resp.Accepted)
+		}
 	}
 }
 
-func watchDetectedPaths(watcher *fsnotify.Watcher, cfg *config.Config, list []adapters.AgentAdapter) {
-	results, _ := detectActiveTools(cfg, list)
-	seen := make(map[string]struct{})
+const maxWatchedDirs = 2048
+
+var skipWatchDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	"__pycache__":  {},
+	".cache":       {},
+}
+
+type dirWatcher struct {
+	mu        sync.Mutex
+	watcher   *fsnotify.Watcher
+	watched   map[string]struct{}
+	toolRoots map[string][]string
+	cap       int
+}
+
+func newDirWatcher(cap int) (*dirWatcher, error) {
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	return &dirWatcher{
+		watcher:   w,
+		watched:   make(map[string]struct{}),
+		toolRoots: make(map[string][]string),
+		cap:       cap,
+	}, nil
+}
+
+func (dw *dirWatcher) close() error {
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return nil
+	}
+	err := dw.watcher.Close()
+	dw.watcher = nil
+	return err
+}
+
+func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
+	dw.mu.Lock()
+	if dw.watcher == nil {
+		dw.mu.Unlock()
+		return
+	}
+	nextRoots := make(map[string][]string, len(results))
+	var rootsToWatch []string
 	for _, res := range results {
-		for _, root := range res.Paths {
-			_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-				if err != nil || !d.IsDir() {
-					return nil
+		if len(res.Paths) == 0 {
+			continue
+		}
+		cleaned := make([]string, 0, len(res.Paths))
+		for _, r := range res.Paths {
+			c := filepath.Clean(r)
+			cleaned = append(cleaned, c)
+			rootsToWatch = append(rootsToWatch, c)
+		}
+		nextRoots[res.Tool] = cleaned
+	}
+	dw.toolRoots = nextRoots
+	dw.mu.Unlock()
+
+	for _, root := range rootsToWatch {
+		dw.watchTree(root)
+	}
+}
+
+func (dw *dirWatcher) watchTree(root string) {
+	cleanRoot := filepath.Clean(root)
+	_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if _, skip := skipWatchDirs[d.Name()]; skip {
+			return filepath.SkipDir
+		}
+
+		dw.mu.Lock()
+		defer dw.mu.Unlock()
+		if dw.watcher == nil {
+			return filepath.SkipAll
+		}
+		if len(dw.watched) >= dw.cap {
+			return filepath.SkipAll
+		}
+		cleanPath := filepath.Clean(path)
+		if _, ok := dw.watched[cleanPath]; !ok {
+			if addErr := dw.watcher.Add(cleanPath); addErr == nil {
+				dw.watched[cleanPath] = struct{}{}
+			}
+		}
+		return nil
+	})
+}
+
+func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapter) []adapters.AgentAdapter {
+	if len(paths) == 0 {
+		return all
+	}
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+
+	var matched []adapters.AgentAdapter
+	for _, a := range all {
+		roots := dw.toolRoots[a.Name()]
+		if len(roots) == 0 {
+			continue
+		}
+		found := false
+		for _, p := range paths {
+			for _, root := range roots {
+				if isPathUnder(p, root) {
+					found = true
+					break
 				}
-				if _, ok := seen[path]; !ok {
-					seen[path] = struct{}{}
-					_ = watcher.Add(path)
-				}
-				return nil
-			})
+			}
+			if found {
+				break
+			}
+		}
+		if found {
+			matched = append(matched, a)
 		}
 	}
+	return matched
+}
+
+func isPathUnder(path, root string) bool {
+	cleanPath := filepath.Clean(path)
+	cleanRoot := filepath.Clean(root)
+	if cleanPath == cleanRoot {
+		return true
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -36,9 +36,13 @@ type persistedState struct {
 // bounded offline record queueing, and daily upload counters.
 type Store struct {
 	mu           sync.Mutex
+	saveMu       sync.Mutex
 	path         string
 	maxQueueSize int
 	state        persistedState
+	headSeq      uint64
+	version      uint64
+	savedVersion uint64
 	dirty        bool
 	nowFn        func() time.Time
 }
@@ -82,6 +86,7 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	}
 	if s.state.DeviceID == "" {
 		s.state.DeviceID = generateDeviceID()
+		s.version++
 		s.dirty = true
 	}
 
@@ -122,6 +127,7 @@ func (s *Store) SetDeviceID(id string) {
 	defer s.mu.Unlock()
 	if id != "" && s.state.DeviceID != id {
 		s.state.DeviceID = id
+		s.version++
 		s.dirty = true
 	}
 }
@@ -150,7 +156,44 @@ func (s *Store) SetOffset(path string, offset int64) {
 		Offset:    offset,
 		UpdatedAt: s.nowFn().UTC(),
 	}
+	s.version++
 	s.dirty = true
+}
+
+// PruneMissingOffsets removes offset entries whose file paths no longer exist on disk.
+// Returns the number of pruned entries.
+func (s *Store) PruneMissingOffsets() int {
+	s.mu.Lock()
+	paths := make([]string, 0, len(s.state.Offsets))
+	for p := range s.state.Offsets {
+		paths = append(paths, p)
+	}
+	s.mu.Unlock()
+
+	var missing []string
+	for _, p := range paths {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) == 0 {
+		return 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pruned := 0
+	for _, p := range missing {
+		if _, ok := s.state.Offsets[p]; ok {
+			delete(s.state.Offsets, p)
+			pruned++
+		}
+	}
+	if pruned > 0 {
+		s.version++
+		s.dirty = true
+	}
+	return pruned
 }
 
 // Enqueue appends records to the offline pending queue, dropping the oldest entries
@@ -169,17 +212,27 @@ func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
 		trimmed := make([]protocol.UsageRecordDTO, s.maxQueueSize)
 		copy(trimmed, s.state.Queue[excess:])
 		s.state.Queue = trimmed
+		s.headSeq += uint64(excess)
 	}
+	s.version++
 	s.dirty = true
 }
 
 // PeekBatch returns up to limit queued records without removing them.
 func (s *Store) PeekBatch(limit int) []protocol.UsageRecordDTO {
+	batch, _ := s.PeekBatchWithToken(limit)
+	return batch
+}
+
+// PeekBatchWithToken returns up to limit queued records along with the current queue head
+// sequence token, allowing AckBatchToken to avoid deleting unsent records if concurrent
+// Enqueue overflow truncation occurred while an upload was in-flight.
+func (s *Store) PeekBatchWithToken(limit int) ([]protocol.UsageRecordDTO, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if len(s.state.Queue) == 0 || limit <= 0 {
-		return nil
+		return nil, s.headSeq
 	}
 	n := limit
 	if n > len(s.state.Queue) {
@@ -187,7 +240,7 @@ func (s *Store) PeekBatch(limit int) []protocol.UsageRecordDTO {
 	}
 	out := make([]protocol.UsageRecordDTO, n)
 	copy(out, s.state.Queue[:n])
-	return out
+	return out, s.headSeq
 }
 
 // AckBatch removes up to n records from the front of the offline queue.
@@ -197,18 +250,45 @@ func (s *Store) AckBatch(n int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ackLocked(n)
+}
 
+// AckBatchToken removes up to count records that were peeked at head sequence token,
+// compensating for any front-truncation that occurred since the peek.
+func (s *Store) AckBatchToken(token uint64, count int) {
+	if count <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.headSeq < token {
+		return
+	}
+	dropped := s.headSeq - token
+	if dropped >= uint64(count) {
+		return
+	}
+	s.ackLocked(count - int(dropped))
+}
+
+func (s *Store) ackLocked(n int) {
+	if n <= 0 || len(s.state.Queue) == 0 {
+		return
+	}
 	if n >= len(s.state.Queue) {
-		if len(s.state.Queue) > 0 {
-			s.state.Queue = nil
-			s.dirty = true
-		}
+		s.headSeq += uint64(len(s.state.Queue))
+		s.state.Queue = nil
+		s.version++
+		s.dirty = true
 		return
 	}
 	remaining := len(s.state.Queue) - n
 	next := make([]protocol.UsageRecordDTO, remaining)
 	copy(next, s.state.Queue[n:])
 	s.state.Queue = next
+	s.headSeq += uint64(n)
+	s.version++
 	s.dirty = true
 }
 
@@ -237,6 +317,7 @@ func (s *Store) RecordSent(count int) {
 			delete(s.state.DailySent, day)
 		}
 	}
+	s.version++
 	s.dirty = true
 }
 
@@ -250,8 +331,12 @@ func (s *Store) TodaySent() int64 {
 
 // Save atomically persists the current state to disk with 0600 permissions.
 func (s *Store) Save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
-	data, err := json.MarshalIndent(s.state, "", "  ")
+	snapVersion := s.version
+	data, err := json.Marshal(s.state)
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -290,7 +375,8 @@ func (s *Store) Save() error {
 		return err
 	}
 	s.mu.Lock()
-	s.dirty = false
+	s.savedVersion = snapVersion
+	s.dirty = s.version != s.savedVersion
 	s.mu.Unlock()
 	return nil
 }

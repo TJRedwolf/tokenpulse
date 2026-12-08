@@ -8,19 +8,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 // ClineAdapter reads anonymized token usage from Cline and Roo Code VS Code extension storage.
-type ClineAdapter struct{}
+type ClineAdapter struct {
+	mu       sync.Mutex
+	uiCounts map[string]int
+}
 
 func (a *ClineAdapter) Name() string {
 	return protocol.ToolCline
 }
 
 func clineDefaultRoots() []string {
-	return []string{
+	roots := []string{
 		"~/.config/Code/User/globalStorage/saoudrizwan.claude-dev",
 		"~/.config/Code/User/globalStorage/rooveterinaryinc.roo-code",
 		"~/.config/Cursor/User/globalStorage/saoudrizwan.claude-dev",
@@ -28,6 +32,15 @@ func clineDefaultRoots() []string {
 		"~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
 		"~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-code",
 	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots,
+			filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
+			filepath.Join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-code"),
+			filepath.Join(appData, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
+			filepath.Join(appData, "Cursor", "User", "globalStorage", "rooveterinaryinc.roo-code"),
+		)
+	}
+	return roots
 }
 
 func isClineTaskFile(_ string, d fs.DirEntry) bool {
@@ -117,22 +130,28 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		taskID := filepath.Base(taskDir)
 		tool := clineToolFromPath(taskDir)
 
-		if state != nil {
-			uiUnchanged := tf.uiMessages == ""
-			if !uiUnchanged {
-				if info, err := os.Stat(tf.uiMessages); err == nil && state.GetOffset(tf.uiMessages) == info.Size() {
-					uiUnchanged = true
-				}
+		var uiInfo os.FileInfo
+		var uiStatErr error
+		uiUnchanged := tf.uiMessages == ""
+		if !uiUnchanged {
+			uiInfo, uiStatErr = os.Stat(tf.uiMessages)
+			if state != nil && uiStatErr == nil && state.GetOffset(tf.uiMessages) == uiInfo.Size() {
+				uiUnchanged = true
 			}
-			metaUnchanged := tf.taskMetadata == ""
-			if !metaUnchanged {
-				if info, err := os.Stat(tf.taskMetadata); err == nil && state.GetOffset(tf.taskMetadata) == info.Size() {
-					metaUnchanged = true
-				}
+		}
+
+		var metaInfo os.FileInfo
+		var metaStatErr error
+		metaUnchanged := tf.taskMetadata == ""
+		if !metaUnchanged {
+			metaInfo, metaStatErr = os.Stat(tf.taskMetadata)
+			if state != nil && metaStatErr == nil && state.GetOffset(tf.taskMetadata) == metaInfo.Size() {
+				metaUnchanged = true
 			}
-			if uiUnchanged && metaUnchanged {
-				continue
-			}
+		}
+
+		if state != nil && uiUnchanged && metaUnchanged {
+			continue
 		}
 
 		var meta *clineTaskMetadata
@@ -157,13 +176,24 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 
 		emittedFromUI := false
-		if tf.uiMessages != "" {
-			info, err := os.Stat(tf.uiMessages)
-			if err == nil && (state == nil || state.GetOffset(tf.uiMessages) != info.Size()) {
+		if tf.uiMessages != "" && uiStatErr == nil {
+			if !uiUnchanged || state == nil {
 				if data, err := os.ReadFile(tf.uiMessages); err == nil {
 					var msgs []clineUIMessage
 					if json.Unmarshal(data, &msgs) == nil {
+						a.mu.Lock()
+						prevCount := a.uiCounts[tf.uiMessages]
+						a.mu.Unlock()
+						if len(msgs) < prevCount {
+							prevCount = 0
+						}
 						for i, m := range msgs {
+							if i < prevCount {
+								if m.Say == "api_req_started" && m.Text != "" {
+									emittedFromUI = true
+								}
+								continue
+							}
 							if m.Say != "api_req_started" || m.Text == "" {
 								continue
 							}
@@ -196,20 +226,25 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 								emittedFromUI = true
 							}
 						}
-					}
-					if state != nil {
-						state.SetOffset(tf.uiMessages, info.Size())
+						a.mu.Lock()
+						if a.uiCounts == nil {
+							a.uiCounts = make(map[string]int)
+						}
+						a.uiCounts[tf.uiMessages] = len(msgs)
+						a.mu.Unlock()
+						if state != nil {
+							state.SetOffset(tf.uiMessages, int64(len(data)))
+						}
 					}
 				}
-			} else if err == nil && state != nil && state.GetOffset(tf.uiMessages) == info.Size() {
+			} else {
 				// Already processed ui_messages.json for this task.
 				emittedFromUI = true
 			}
 		}
 
-		if !emittedFromUI && tf.taskMetadata != "" && meta != nil {
-			info, err := os.Stat(tf.taskMetadata)
-			if err == nil && (state == nil || state.GetOffset(tf.taskMetadata) != info.Size()) {
+		if !emittedFromUI && tf.taskMetadata != "" && meta != nil && metaStatErr == nil {
+			if !metaUnchanged || state == nil {
 				for i, mu := range meta.ModelUsage {
 					model := mu.ModelID
 					if model == "" {
@@ -229,14 +264,14 @@ func (a *ClineAdapter) Collect(ctx context.Context, roots []string, state Offset
 						mu.TotalTokensOut,
 						mu.TotalCacheReads,
 						mu.TotalCacheWrites,
-						info.ModTime(),
+						metaInfo.ModTime(),
 					)
 					if ok {
 						records = append(records, rec)
 					}
 				}
 				if state != nil {
-					state.SetOffset(tf.taskMetadata, info.Size())
+					state.SetOffset(tf.taskMetadata, metaInfo.Size())
 				}
 			}
 		}

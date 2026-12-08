@@ -114,3 +114,99 @@ func TestStoreDirtyTracking(t *testing.T) {
 		t.Fatalf("expected identical SetOffset to keep store clean")
 	}
 }
+
+func TestStorePeekAckTokenWithOverflow(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenWithMaxQueue(filepath.Join(dir, "state.json"), 3)
+	if err != nil {
+		t.Fatalf("OpenWithMaxQueue: %v", err)
+	}
+	makeRec := func(i int) protocol.UsageRecordDTO {
+		return protocol.UsageRecordDTO{
+			DedupKey:    protocol.MakeDedupKey("d1", "claude-code", "s1", string(rune('a'+i))),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: int64(i),
+			RecordedAt:  time.Now().UTC(),
+		}
+	}
+
+	// Enqueue 3 records: [0, 1, 2], headSeq=0.
+	st.Enqueue([]protocol.UsageRecordDTO{makeRec(0), makeRec(1), makeRec(2)})
+	batch, tok := st.PeekBatchWithToken(2)
+	if len(batch) != 2 || batch[0].InputTokens != 0 || batch[1].InputTokens != 1 {
+		t.Fatalf("unexpected peek: %+v", batch)
+	}
+
+	// Concurrent overflow drops 1 record (0) -> queue becomes [1, 2, 3], headSeq=1.
+	st.Enqueue([]protocol.UsageRecordDTO{makeRec(3)})
+	// Acking token with count=2 should only drop 1 remaining (record 1), keeping [2, 3].
+	st.AckBatchToken(tok, len(batch))
+	rem := st.PeekBatch(10)
+	if len(rem) != 2 || rem[0].InputTokens != 2 || rem[1].InputTokens != 3 {
+		t.Fatalf("expected [2, 3] after partial overlap ack, got %+v", rem)
+	}
+
+	// Peek [2, 3] at new token, then overflow drops both -> queue becomes [4, 5, 6].
+	batch2, tok2 := st.PeekBatchWithToken(2)
+	st.Enqueue([]protocol.UsageRecordDTO{makeRec(4), makeRec(5), makeRec(6)})
+	st.AckBatchToken(tok2, len(batch2))
+	rem2 := st.PeekBatch(10)
+	if len(rem2) != 3 || rem2[0].InputTokens != 4 || rem2[2].InputTokens != 6 {
+		t.Fatalf("expected [4, 5, 6] untouched after full overflow ack, got %+v", rem2)
+	}
+}
+
+func TestStorePruneMissingOffsetsAndConcurrentSave(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "exists.jsonl")
+	if err := os.WriteFile(existing, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	missing := filepath.Join(dir, "missing.jsonl")
+
+	st, err := Open(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	st.SetOffset(existing, 10)
+	st.SetOffset(missing, 20)
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	pruned := st.PruneMissingOffsets()
+	if pruned != 1 {
+		t.Fatalf("expected 1 pruned offset, got %d", pruned)
+	}
+	if st.GetOffset(existing) != 10 || st.GetOffset(missing) != 0 {
+		t.Fatalf("unexpected offsets after prune: existing=%d missing=%d", st.GetOffset(existing), st.GetOffset(missing))
+	}
+	if !st.Dirty() {
+		t.Fatalf("expected store dirty after pruning")
+	}
+
+	// Exercise concurrent Enqueue + Save under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			st.Enqueue([]protocol.UsageRecordDTO{{
+				DedupKey:    protocol.MakeDedupKey("d1", "codex", "s", string(rune('a'+i%26))),
+				Tool:        "codex",
+				Model:       "gpt-5",
+				InputTokens: int64(i),
+				RecordedAt:  time.Now().UTC(),
+			}})
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		if err := st.Save(); err != nil {
+			t.Fatalf("concurrent Save: %v", err)
+		}
+	}
+	<-done
+	if err := st.Save(); err != nil {
+		t.Fatalf("final Save: %v", err)
+	}
+}

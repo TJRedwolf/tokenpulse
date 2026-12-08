@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,13 +10,29 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
-const maxBodyBytes = 4 << 20 // 4 MiB
+const (
+	maxBodyBytes         = 4 << 20 // 4 MiB
+	maxCumulativeEntries = 10000
+	otlpTempUnspecified  = 0
+	otlpTempDelta        = 1
+	otlpTempCumulative   = 2
+)
+
+type cumulativeKey struct {
+	tool      string
+	model     string
+	sessionID string
+	project   string
+	tokenType string
+}
 
 // Receiver is an optional local passive HTTP server for OTLP metrics and webhook hooks.
 type Receiver struct {
@@ -23,6 +40,9 @@ type Receiver struct {
 	deviceID   string
 	onRecords  func([]protocol.UsageRecordDTO)
 	seq        atomic.Uint64
+
+	cumMu    sync.Mutex
+	cumState map[cumulativeKey]int64
 }
 
 // New creates a new passive HTTP Receiver.
@@ -34,6 +54,7 @@ func New(listenAddr, deviceID string, onRecords func([]protocol.UsageRecordDTO))
 		listenAddr: listenAddr,
 		deviceID:   deviceID,
 		onRecords:  onRecords,
+		cumState:   make(map[cumulativeKey]int64),
 	}
 }
 
@@ -51,6 +72,9 @@ func (r *Receiver) Start(ctx context.Context) error {
 		Addr:              r.listenAddr,
 		Handler:           r.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -89,9 +113,13 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxBodyBytes))
+	body, tooLarge, err := readLimitedBody(req.Body, maxBodyBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	if tooLarge {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 	var p hookPayload
@@ -113,6 +141,10 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "token counts must be non-negative")
 		return
 	}
+	if p.InputTokens == 0 && p.OutputTokens == 0 && p.CacheReadTokens == 0 && p.CacheWriteTokens == 0 {
+		writeJSONError(w, http.StatusBadRequest, "at least one token count must be positive")
+		return
+	}
 
 	msgID := strings.TrimSpace(p.MessageID)
 	if msgID == "" {
@@ -128,8 +160,8 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 
 	rec := protocol.UsageRecordDTO{
 		DedupKey:         protocol.MakeDedupKey(r.deviceID, tool, p.SessionID, msgID),
-		Tool:             clampLen(tool, protocol.MaxToolLen),
-		Model:            clampLen(model, protocol.MaxModelLen),
+		Tool:             clampUTF8Bytes(tool, protocol.MaxToolLen),
+		Model:            clampUTF8Bytes(model, protocol.MaxModelLen),
 		InputTokens:      p.InputTokens,
 		OutputTokens:     p.OutputTokens,
 		CacheReadTokens:  p.CacheReadTokens,
@@ -137,6 +169,10 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		ProjectHash:      protocol.HashOneWay(p.ProjectPath),
 		SessionHash:      protocol.HashOneWay(p.SessionID),
 		RecordedAt:       ts,
+	}
+	if err := protocol.ValidateUsageRecord(rec); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	if r.onRecords != nil {
@@ -161,7 +197,8 @@ type otlpExportRequest struct {
 }
 
 type otlpMetricData struct {
-	DataPoints []otlpDataPoint `json:"dataPoints"`
+	DataPoints             []otlpDataPoint `json:"dataPoints"`
+	AggregationTemporality int             `json:"aggregationTemporality"`
 }
 
 type otlpDataPoint struct {
@@ -184,13 +221,19 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxBodyBytes))
+	body, tooLarge, err := readLimitedBody(req.Body, maxBodyBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read body")
 		return
 	}
+	if tooLarge {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
 	var payload otlpExportRequest
-	if err := json.Unmarshal(body, &payload); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid otlp json")
 		return
 	}
@@ -217,53 +260,80 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 				if !strings.Contains(strings.ToLower(m.Name), "token") {
 					continue
 				}
-				var dps []otlpDataPoint
+				type metricSeries struct {
+					dps         []otlpDataPoint
+					temporality int
+				}
+				var seriesList []metricSeries
 				if m.Sum != nil {
-					dps = append(dps, m.Sum.DataPoints...)
+					seriesList = append(seriesList, metricSeries{
+						dps:         m.Sum.DataPoints,
+						temporality: m.Sum.AggregationTemporality,
+					})
 				}
 				if m.Gauge != nil {
-					dps = append(dps, m.Gauge.DataPoints...)
+					seriesList = append(seriesList, metricSeries{
+						dps:         m.Gauge.DataPoints,
+						temporality: otlpTempDelta,
+					})
 				}
 
-				for _, dp := range dps {
-					val := extractDataPointInt64(dp)
-					if val <= 0 {
-						continue
-					}
-					attrs := attrsToMap(dp.Attributes)
-					model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
-					if model == "" {
-						continue
-					}
-					tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resTool)
-					sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
-					projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
-					tsNano := parseNano(dp.TimeUnixNano)
+				for _, series := range seriesList {
+					for _, dp := range series.dps {
+						val := extractDataPointInt64(dp)
+						if val <= 0 {
+							continue
+						}
+						attrs := attrsToMap(dp.Attributes)
+						model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
+						if model == "" {
+							continue
+						}
+						tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resTool)
+						sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
+						projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
+						tsNano := parseNano(dp.TimeUnixNano)
 
-					key := aggKey{
-						tool:      tool,
-						model:     model,
-						sessionID: sessionID,
-						project:   projectPath,
-						tsNano:    tsNano,
-					}
-					agg, ok := grouped[key]
-					if !ok {
-						agg = &aggVal{}
-						grouped[key] = agg
-						order = append(order, key)
-					}
+						tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
+						bucket := normalizeTokenBucket(tokenType)
 
-					tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
-					switch tokenType {
-					case "output", "completion", "candidates":
-						agg.out += val
-					case "cache_read", "cached", "cache_read_input_tokens":
-						agg.cacheRead += val
-					case "cache_creation", "cache_write", "cache_creation_input_tokens":
-						agg.cacheWrite += val
-					default:
-						agg.in += val
+						if series.temporality == otlpTempCumulative {
+							val = r.applyCumulativeDelta(cumulativeKey{
+								tool:      tool,
+								model:     model,
+								sessionID: sessionID,
+								project:   projectPath,
+								tokenType: bucket,
+							}, val)
+							if val <= 0 {
+								continue
+							}
+						}
+
+						key := aggKey{
+							tool:      tool,
+							model:     model,
+							sessionID: sessionID,
+							project:   projectPath,
+							tsNano:    tsNano,
+						}
+						agg, ok := grouped[key]
+						if !ok {
+							agg = &aggVal{}
+							grouped[key] = agg
+							order = append(order, key)
+						}
+
+						switch bucket {
+						case "output":
+							agg.out += val
+						case "cache_read":
+							agg.cacheRead += val
+						case "cache_write":
+							agg.cacheWrite += val
+						default:
+							agg.in += val
+						}
 					}
 				}
 			}
@@ -274,14 +344,17 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	for i, k := range order {
 		agg := grouped[k]
 		ts := time.Now().UTC()
+		var msgID string
 		if k.tsNano > 0 {
 			ts = time.Unix(0, k.tsNano).UTC()
+			msgID = fmt.Sprintf("otlp-%d-%d", k.tsNano, i)
+		} else {
+			msgID = fmt.Sprintf("otlp-0-%d-%d", i, r.seq.Add(1))
 		}
-		msgID := fmt.Sprintf("otlp-%d-%d-%d", k.tsNano, i, r.seq.Add(1))
-		records = append(records, protocol.UsageRecordDTO{
+		rec := protocol.UsageRecordDTO{
 			DedupKey:         protocol.MakeDedupKey(r.deviceID, k.tool, k.sessionID, msgID),
-			Tool:             clampLen(k.tool, protocol.MaxToolLen),
-			Model:            clampLen(k.model, protocol.MaxModelLen),
+			Tool:             clampUTF8Bytes(k.tool, protocol.MaxToolLen),
+			Model:            clampUTF8Bytes(k.model, protocol.MaxModelLen),
 			InputTokens:      agg.in,
 			OutputTokens:     agg.out,
 			CacheReadTokens:  agg.cacheRead,
@@ -289,13 +362,69 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			ProjectHash:      protocol.HashOneWay(k.project),
 			SessionHash:      protocol.HashOneWay(k.sessionID),
 			RecordedAt:       ts,
-		})
+		}
+		if err := protocol.ValidateUsageRecord(rec); err != nil {
+			continue
+		}
+		records = append(records, rec)
 	}
 
 	if len(records) > 0 && r.onRecords != nil {
 		r.onRecords(records)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(records)})
+}
+
+func (r *Receiver) applyCumulativeDelta(key cumulativeKey, val int64) int64 {
+	r.cumMu.Lock()
+	defer r.cumMu.Unlock()
+
+	if r.cumState == nil {
+		r.cumState = make(map[cumulativeKey]int64)
+	}
+	prev, exists := r.cumState[key]
+	if !exists {
+		if len(r.cumState) >= maxCumulativeEntries {
+			for k := range r.cumState {
+				delete(r.cumState, k)
+				break
+			}
+		}
+		r.cumState[key] = val
+		return val
+	}
+	if val < prev {
+		// Counter reset detected; treat new value as the delta from 0.
+		r.cumState[key] = val
+		return val
+	}
+	delta := val - prev
+	r.cumState[key] = val
+	return delta
+}
+
+func normalizeTokenBucket(tokenType string) string {
+	switch tokenType {
+	case "output", "completion", "candidates":
+		return "output"
+	case "cache_read", "cached", "cache_read_input_tokens":
+		return "cache_read"
+	case "cache_creation", "cache_write", "cache_creation_input_tokens":
+		return "cache_write"
+	default:
+		return "input"
+	}
+}
+
+func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, true, nil
+	}
+	return body, false, nil
 }
 
 func attrsToMap(attrs []otlpAttribute) map[string]string {
@@ -312,6 +441,13 @@ func attrsToMap(attrs []otlpAttribute) map[string]string {
 
 func extractDataPointInt64(dp otlpDataPoint) int64 {
 	switch v := dp.AsInt.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil {
+			return int64(f)
+		}
 	case float64:
 		return int64(v)
 	case int64:
@@ -329,6 +465,10 @@ func extractDataPointInt64(dp otlpDataPoint) int64 {
 
 func parseNano(v any) int64 {
 	switch n := v.(type) {
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil {
+			return parsed
+		}
 	case float64:
 		return int64(n)
 	case int64:
@@ -350,11 +490,22 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func clampLen(s string, max int) string {
-	if len(s) > max {
-		return s[:max]
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	return s
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if n+size > maxBytes {
+			break
+		}
+		n += size
+	}
+	return s[:n]
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
