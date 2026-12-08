@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -175,11 +175,8 @@ export function BreakdownCharts({
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <Card className="lg:col-span-5">
-        <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
-          <div>
-            <CardTitle>{t('chart.toolTitle')}</CardTitle>
-            <CardDescription>{t('chart.toolDesc')}</CardDescription>
-          </div>
+        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+          <CardTitle>{t('chart.toolTitle')}</CardTitle>
           <MetricToggle
             metric={metric}
             onChange={setMetric}
@@ -250,11 +247,8 @@ export function BreakdownCharts({
       </Card>
 
       <Card className="lg:col-span-7">
-        <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
-          <div>
-            <CardTitle>{t('chart.modelTitle')}</CardTitle>
-            <CardDescription>{t('chart.modelDesc')}</CardDescription>
-          </div>
+        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+          <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <MetricToggle
             metric={metric}
             onChange={setMetric}

@@ -37,6 +37,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		if err != nil {
 			return e.UnauthorizedError("Authentication required.", err)
 		}
+		isGuest := auth.IsGuest(e)
 
 		// Load visible users for owner metadata & group matching.
 		var users []*core.Record
@@ -191,7 +192,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			ownerName := ""
 			if ownerRec != nil {
 				ownerName = ownerRec.GetString("name")
-				if ownerName == "" {
+				if ownerName == "" && !isGuest {
 					ownerName = ownerRec.GetString("email")
 				}
 			}
@@ -251,15 +252,31 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 
 		ownerOptions := make([]protocol.OwnerFilterOption, 0, len(users))
 		for _, u := range users {
+			email := u.GetString("email")
+			name := u.GetString("name")
+			if isGuest {
+				email = ""
+				if name == "" {
+					if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
+						name = uname
+					}
+				}
+			}
 			ownerOptions = append(ownerOptions, protocol.OwnerFilterOption{
 				ID:        u.Id,
-				Name:      u.GetString("name"),
-				Email:     u.GetString("email"),
+				Name:      name,
+				Email:     email,
 				TeamGroup: u.GetString("team_group"),
 			})
 		}
 		sort.Slice(ownerOptions, func(i, j int) bool {
-			return ownerOptions[i].Email < ownerOptions[j].Email
+			if ownerOptions[i].Email != ownerOptions[j].Email {
+				return ownerOptions[i].Email < ownerOptions[j].Email
+			}
+			if ownerOptions[i].Name != ownerOptions[j].Name {
+				return ownerOptions[i].Name < ownerOptions[j].Name
+			}
+			return ownerOptions[i].ID < ownerOptions[j].ID
 		})
 
 		return e.JSON(http.StatusOK, protocol.AnalyticsResponse{

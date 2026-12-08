@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { ApiError, loginWithPassword, refreshAuth } from '@/lib/api';
+import { ApiError, fetchPublicConfig, loginWithPassword, refreshAuth } from '@/lib/api';
 import type { UserRecord } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -9,6 +9,9 @@ interface AuthContextValue {
   token: string | null;
   user: UserRecord | null;
   isAuthenticated: boolean;
+  publicReadOnly: boolean;
+  configLoaded: boolean;
+  isGuest: boolean;
   login: (identity: string, password: string) => Promise<void>;
   logout: () => void;
 }
@@ -26,6 +29,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
   });
+  const [publicReadOnly, setPublicReadOnly] = React.useState(false);
+  const [configLoaded, setConfigLoaded] = React.useState(false);
 
   const login = React.useCallback(async (identity: string, password: string) => {
     const res = await loginWithPassword(identity, password);
@@ -40,6 +45,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem(USER_KEY);
     setToken(null);
     setUser(null);
+  }, []);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetchPublicConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setPublicReadOnly(Boolean(cfg.public_readonly));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPublicReadOnly(false);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setConfigLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   React.useEffect(() => {
@@ -64,12 +90,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [logout]);
 
+  const isAuthenticated = Boolean(token);
+  const isGuest = !isAuthenticated && publicReadOnly;
+
   return (
     <AuthContext.Provider
       value={{
         token,
         user,
-        isAuthenticated: Boolean(token),
+        isAuthenticated,
+        publicReadOnly,
+        configLoaded,
+        isGuest,
         login,
         logout,
       }}

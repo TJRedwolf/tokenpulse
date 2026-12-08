@@ -13,6 +13,7 @@ interface DeviceGridProps {
   onDeleteDevice: (device: DeviceSummary) => void;
   currentUserId?: string;
   isAdmin?: boolean;
+  canAdd?: boolean;
   onSelectDevice?: (deviceId: string) => void;
 }
 
@@ -23,6 +24,7 @@ export function DeviceGrid({
   onDeleteDevice,
   currentUserId,
   isAdmin,
+  canAdd = true,
   onSelectDevice,
 }: DeviceGridProps) {
   const { locale, t } = useI18n();
@@ -38,10 +40,12 @@ export function DeviceGrid({
             {t('device.summary', { online: onlineCount, total: devices.length })}
           </p>
         </div>
-        <Button size="sm" onClick={onAddDevice}>
-          <Plus className="h-3.5 w-3.5" />
-          {t('device.addDevice')}
-        </Button>
+        {canAdd && (
+          <Button size="sm" onClick={onAddDevice}>
+            <Plus className="h-3.5 w-3.5" />
+            {t('device.addDevice')}
+          </Button>
+        )}
       </CardHeader>
       <CardContent>
         {devices.length === 0 ? (
@@ -51,10 +55,12 @@ export function DeviceGrid({
             <p className="text-xs text-muted-foreground mt-1 mb-3">
               {t('device.emptyDesc')}
             </p>
-            <Button size="sm" onClick={onAddDevice}>
-              <Plus className="h-3.5 w-3.5" />
-              {t('device.addFirst')}
-            </Button>
+            {canAdd && (
+              <Button size="sm" onClick={onAddDevice}>
+                <Plus className="h-3.5 w-3.5" />
+                {t('device.addFirst')}
+              </Button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -291,10 +291,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
   return (
     <Card>
       <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <CardTitle>{t('chart.trendTitle')}</CardTitle>
-          <CardDescription>{t('chart.trendDesc')}</CardDescription>
-        </div>
+        <CardTitle>{t('chart.trendTitle')}</CardTitle>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           {legendItems.map((item) => {
             const isHidden = hiddenSeries.has(item.key);

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -500,5 +501,101 @@ func TestAnalyticsSQLAggregationAccuracy(t *testing.T) {
 	_ = json.Unmarshal(respGrpNone.Body.Bytes(), &anGrpNone)
 	if anGrpNone.KPI.RecordCount != 0 || len(anGrpNone.ByDevice) != 0 || len(anGrpNone.Heatmap) != 0 {
 		t.Fatalf("expected empty analytics for nonexistent group, got %+v", anGrpNone)
+	}
+}
+
+func TestPublicReadOnlyMode(t *testing.T) {
+	env := newTestEnv(t)
+
+	aliceUser, aliceTok := env.createUser(t, "secret@example.com", "member", "alpha", false)
+	aliceUser.Set("name", "Alice")
+	if err := env.app.Save(aliceUser); err != nil {
+		t.Fatalf("update user name: %v", err)
+	}
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
+		Name: "Alice Laptop",
+	})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode device: %v", err)
+	}
+
+	now := time.Now().UTC()
+	ingestResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records: []protocol.UsageRecordDTO{
+			{
+				DedupKey:     "pub_ro_1",
+				Tool:         "codex",
+				Model:        "gpt-5",
+				InputTokens:  1200,
+				OutputTokens: 300,
+				RecordedAt:   now.Add(-10 * time.Minute),
+			},
+		},
+	})
+	if ingestResp.Code != http.StatusOK {
+		t.Fatalf("ingest status=%d body=%s", ingestResp.Code, ingestResp.Body.String())
+	}
+
+	// 1. Default (disabled): public-config is false, unauthenticated analytics/pricing are 401.
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "")
+	cfgResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
+	if cfgResp.Code != http.StatusOK {
+		t.Fatalf("public-config status=%d", cfgResp.Code)
+	}
+	var cfg map[string]bool
+	_ = json.Unmarshal(cfgResp.Body.Bytes(), &cfg)
+	if cfg["public_readonly"] {
+		t.Fatalf("expected public_readonly=false by default")
+	}
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest analytics when disabled, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/pricing", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest pricing when disabled, got %d", r.Code)
+	}
+
+	// 2. Enabled: guest can read analytics (with emails stripped) & pricing, but cannot touch devices or PUT pricing.
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	cfgResp2 := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
+	_ = json.Unmarshal(cfgResp2.Body.Bytes(), &cfg)
+	if !cfg["public_readonly"] {
+		t.Fatalf("expected public_readonly=true when enabled")
+	}
+
+	anResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", "", nil)
+	if anResp.Code != http.StatusOK {
+		t.Fatalf("expected 200 for guest analytics when enabled, got %d body=%s", anResp.Code, anResp.Body.String())
+	}
+	if strings.Contains(anResp.Body.String(), "secret@example.com") {
+		t.Fatalf("guest analytics leaked user email: %s", anResp.Body.String())
+	}
+	var an protocol.AnalyticsResponse
+	if err := json.Unmarshal(anResp.Body.Bytes(), &an); err != nil {
+		t.Fatalf("decode guest analytics: %v", err)
+	}
+	if an.KPI.RecordCount != 1 || an.KPI.TotalTokens != 1500 {
+		t.Fatalf("unexpected guest analytics KPI: %+v", an.KPI)
+	}
+	if len(an.Filters.Owners) != 1 || an.Filters.Owners[0].Email != "" || an.Filters.Owners[0].Name != "Alice" {
+		t.Fatalf("unexpected guest owner options: %+v", an.Filters.Owners)
+	}
+
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/pricing", "", nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for guest pricing when enabled, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest devices list, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", "", protocol.CreateDeviceRequest{Name: "x"}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest device create, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", "", protocol.UpdateModelPriceRequest{Model: "gpt-5"}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest pricing update, got %d", r.Code)
 	}
 }

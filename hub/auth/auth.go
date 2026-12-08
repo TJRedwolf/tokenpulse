@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -71,6 +72,31 @@ func DeviceFromEvent(e *core.RequestEvent) *core.Record {
 	return rec
 }
 
+// IsPublicReadOnly returns true when TOKENPULSE_PUBLIC_READONLY is enabled ("true", "1", or "yes").
+func IsPublicReadOnly() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("TOKENPULSE_PUBLIC_READONLY")))
+	return v == "true" || v == "1" || v == "yes"
+}
+
+// IsGuest returns true when the request is unauthenticated (no user record or superuser auth).
+func IsGuest(e *core.RequestEvent) bool {
+	return e.Auth == nil && !e.HasSuperuserAuth()
+}
+
+// RequireAuthOrPublicReadOnly allows authenticated requests, or unauthenticated requests when
+// TOKENPULSE_PUBLIC_READONLY is enabled. Otherwise it responds with 401 Unauthorized.
+func RequireAuthOrPublicReadOnly() *hook.Handler[*core.RequestEvent] {
+	return &hook.Handler[*core.RequestEvent]{
+		Id: "tokenpulse_require_auth_or_public_readonly",
+		Func: func(e *core.RequestEvent) error {
+			if e.Auth != nil || e.HasSuperuserAuth() || IsPublicReadOnly() {
+				return e.Next()
+			}
+			return e.UnauthorizedError("The request requires valid record authorization token.", nil)
+		},
+	}
+}
+
 // IsAdmin returns true when the request is authenticated as a PocketBase superuser or a user with role == "admin".
 func IsAdmin(e *core.RequestEvent) bool {
 	if e.HasSuperuserAuth() {
@@ -83,12 +109,16 @@ func IsAdmin(e *core.RequestEvent) bool {
 }
 
 // VisibleOwnerIDs returns the set of user IDs whose devices and usage records the caller may view.
-// If isAll is true, the caller is an admin and no owner restriction applies.
+// If isAll is true, the caller is an admin (or a read-only guest when public read-only is enabled)
+// and no owner restriction applies.
 func VisibleOwnerIDs(app core.App, e *core.RequestEvent) (ownerIDs []string, isAll bool, err error) {
 	if IsAdmin(e) {
 		return nil, true, nil
 	}
 	if e.Auth == nil {
+		if IsPublicReadOnly() {
+			return nil, true, nil
+		}
 		return nil, false, fmt.Errorf("unauthenticated request")
 	}
 

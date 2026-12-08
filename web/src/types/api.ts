@@ -15,6 +15,10 @@ export interface AuthResponse {
   record: UserRecord;
 }
 
+export interface PublicConfigResponse {
+  public_readonly: boolean;
+}
+
 export interface KPISummary {
   total_tokens: number;
   input_tokens: number;

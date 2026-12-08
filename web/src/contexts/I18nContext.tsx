@@ -27,10 +27,12 @@ const zh = {
   // Roles
   'role.admin': '管理员',
   'role.member': '成员',
+  'role.guest': '游客',
 
   // Header & App
   'app.title': 'TokenPulse — AI 用量监控平台',
   'app.pricing': '模型定价',
+  'app.adminLogin': '管理员登录',
   'app.signOut': '退出登录',
   'app.loadFailed': '加载统计数据失败',
   'app.deleteFailed': '删除设备失败',
@@ -40,6 +42,8 @@ const zh = {
 
   // Login
   'login.subtitle': '登录以查看 AI 编程工具 Token 用量监控',
+  'login.modalTitle': '管理员登录',
+  'login.modalDesc': '登录后可管理设备、修改模型定价或切换成员视角。',
   'login.identity': '邮箱或用户名',
   'login.identityPlaceholder': 'admin@example.com',
   'login.password': '密码',
@@ -81,7 +85,6 @@ const zh = {
 
   // TrendChart
   'chart.trendTitle': 'Token 与费用趋势',
-  'chart.trendDesc': '各类型 Token 消耗分布与 API 等效费用变化趋势',
   'chart.trendEmpty': '当前筛选条件下暂无时序数据。',
   'chart.axisTokens': 'Tokens',
   'chart.axisUSD': '费用 (USD)',
@@ -93,15 +96,12 @@ const zh = {
 
   // BreakdownCharts
   'chart.toolTitle': 'AI 工具占比',
-  'chart.toolDesc': '各 AI 编程工具的 Token 消耗分布',
   'chart.toolEmpty': '暂无工具使用记录。',
   'chart.modelTitle': '热门模型排行',
-  'chart.modelDesc': 'Token 消耗最高的模型列表',
   'chart.modelEmpty': '暂无模型使用记录。',
 
   // ActivityHeatmap
   'chart.heatmapTitle': '365 天活跃热力图',
-  'chart.heatmapDesc': '过去一年每日 AI 编程 Token 消耗强度',
 
   // DeviceGrid
   'device.title': '已接入设备',
@@ -198,9 +198,11 @@ const en: Record<TranslationKey, string> = {
 
   'role.admin': 'admin',
   'role.member': 'member',
+  'role.guest': 'guest',
 
   'app.title': 'TokenPulse — AI Token Telemetry',
   'app.pricing': 'Pricing',
+  'app.adminLogin': 'Admin Login',
   'app.signOut': 'Sign out',
   'app.loadFailed': 'Failed to load analytics',
   'app.deleteFailed': 'Failed to delete device',
@@ -209,6 +211,8 @@ const en: Record<TranslationKey, string> = {
   'app.deleteDeviceConfirmSuffix': '? Its agent token will be revoked immediately.',
 
   'login.subtitle': 'Sign in to view AI coding token telemetry',
+  'login.modalTitle': 'Admin Sign In',
+  'login.modalDesc': 'Sign in to manage devices, override model pricing, or switch account view.',
   'login.identity': 'Email or Username',
   'login.identityPlaceholder': 'admin@example.com',
   'login.password': 'Password',
@@ -247,7 +251,6 @@ const en: Record<TranslationKey, string> = {
   'kpi.burnRate': '{rate} tok/hr',
 
   'chart.trendTitle': 'Token & Cost Trend',
-  'chart.trendDesc': 'Token volume breakdown and API equivalent cost over time',
   'chart.trendEmpty': 'No timeseries data for the selected filters.',
   'chart.axisTokens': 'Tokens',
   'chart.axisUSD': 'USD',
@@ -258,14 +261,11 @@ const en: Record<TranslationKey, string> = {
   'chart.series.cost': 'Cost (USD)',
 
   'chart.toolTitle': 'AI Tool Distribution',
-  'chart.toolDesc': 'Share of token usage across coding agents',
   'chart.toolEmpty': 'No tool usage recorded yet.',
   'chart.modelTitle': 'Top Models',
-  'chart.modelDesc': 'Highest token-consuming LLM models',
   'chart.modelEmpty': 'No model usage recorded yet.',
 
   'chart.heatmapTitle': '365-Day Activity Heatmap',
-  'chart.heatmapDesc': 'Daily AI coding token intensity over the past year',
 
   'device.title': 'Connected Devices',
   'device.summary': '{online} online · {total} total',

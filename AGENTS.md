@@ -111,7 +111,7 @@ docs(readme): align English documentation with Chinese README
    - 所有上报与入库记录必须经过 `protocol.ValidateUsageRecord` 校验：`MaxDedupKeyLen=64`、`MaxToolLen=32`、`MaxModelLen=128`、`MaxHashLen=64`，Token 数非负，`CostUSD` 非负有限，`RecordedAt` 非零。
 3. **鉴权与安全边界**
    - **Agent 鉴权**：使用 `tp_dev_` 前缀 Bearer Token，服务端仅保存 SHA-256 `token_hash`（`devices.token_hash` 字段在 PocketBase 中隐藏）。
-   - **Web 鉴权与可见性**：所有看板与管理接口挂载 `apis.RequireAuth()`；数据查询必须通过 `auth.VisibleOwnerIDs` 控制可见范围（个人视图，或同 `team_group` 且开启 `share_team_view` 的团队视图）。
+   - **Web 鉴权与可见性**：所有看板与管理接口默认挂载 `apis.RequireAuth()`；当 Hub 显式设置 `TOKENPULSE_PUBLIC_READONLY=true` 时，允许未登录游客只读访问 `GET /api/tokenpulse/analytics`（强制脱敏，不返回成员真实邮箱）与 `GET /api/tokenpulse/pricing`，但所有设备管理接口与 `PUT /api/tokenpulse/pricing` 仍严格要求 `apis.RequireAuth()`。已登录用户数据查询通过 `auth.VisibleOwnerIDs` 控制可见范围（个人视图，或同 `team_group` 且开启 `share_team_view` 的团队视图）。
    - **管理员权限**：修改模型定价（`PUT /api/tokenpulse/pricing`）及跨用户设备管理必须校验 `auth.IsAdmin` 或设备所有权。
    - **防 XSS 与命令注入**：前端 ECharts Tooltip 等 HTML 渲染必须转义；「添加设备」弹窗生成的 Shell / Docker 命令参数须正确转义。
    - **本地文件权限**：Agent 配置文件保存时必须使用 `0600` 权限（见 `agent/config/config.go` 的 `Save`）。

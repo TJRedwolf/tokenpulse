@@ -6,6 +6,7 @@ import type {
   CreateDeviceResponse,
   DeviceRecord,
   ModelPrice,
+  PublicConfigResponse,
   UpdateDeviceRequest,
   UpdatePriceRequest,
 } from '@/types/api';
@@ -49,6 +50,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+export async function fetchPublicConfig(): Promise<PublicConfigResponse> {
+  return request<PublicConfigResponse>('/api/tokenpulse/public-config');
 }
 
 export async function loginWithPassword(

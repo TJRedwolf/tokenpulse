@@ -12,6 +12,7 @@ services:
       - pb_data:/pb_data
     environment:
       - TZ=UTC
+      # - TOKENPULSE_PUBLIC_READONLY=false
 
   # Optional: run tokenpulse-agent in Docker to monitor AI CLI logs on this host.
   # Uncomment below and fill in TOKENPULSE_TOKEN from the Hub UI ("Add Device").

@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { Activity, DollarSign, Languages, LogOut, Menu, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Activity, DollarSign, Languages, LogIn, LogOut, Menu, Moon, RefreshCw, Sun } from 'lucide-react';
+import { LoginModal } from '@/components/auth/LoginModal';
 import { LoginView } from '@/components/auth/LoginView';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
@@ -65,7 +66,7 @@ function syncQueryToUrl(q: AnalyticsQuery) {
 }
 
 function Dashboard() {
-  const { user, logout } = useAuth();
+  const { user, logout, isAuthenticated, isGuest } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale, t } = useI18n();
 
@@ -76,6 +77,7 @@ function Dashboard() {
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
+  const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
@@ -101,7 +103,7 @@ function Dashboard() {
   }, [menuOpen]);
 
   const anyModalOpen =
-    addOpen || pricingOpen || Boolean(editingDevice) || Boolean(deletingDevice);
+    addOpen || pricingOpen || loginModalOpen || Boolean(editingDevice) || Boolean(deletingDevice);
 
   const abortRef = React.useRef<AbortController | null>(null);
 
@@ -135,7 +137,11 @@ function Dashboard() {
         return;
       }
       if (err instanceof ApiError && err.status === 401) {
-        logout();
+        if (isAuthenticated) {
+          logout();
+        } else {
+          setError(err.message);
+        }
         return;
       }
       setError(err instanceof Error ? err.message : t('app.loadFailed'));
@@ -144,7 +150,7 @@ function Dashboard() {
         setLoading(false);
       }
     }
-  }, [query, logout, t]);
+  }, [query, isAuthenticated, logout, t]);
 
   React.useEffect(() => {
     loadAnalytics();
@@ -185,8 +191,11 @@ function Dashboard() {
     }
   }
 
-  const role = user?.role || 'member';
-  const userIdentity = user?.name || user?.email || user?.username;
+  const role = isGuest ? 'guest' : user?.role || 'member';
+  const isAdmin = isAuthenticated && role === 'admin';
+  const roleLabel =
+    role === 'admin' ? t('role.admin') : role === 'guest' ? t('role.guest') : t('role.member');
+  const userIdentity = isAuthenticated ? user?.name || user?.email || user?.username : undefined;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -197,7 +206,7 @@ function Dashboard() {
             <Activity className="h-4 w-4 shrink-0 text-foreground" />
             <span className="truncate text-sm font-semibold tracking-tight">TokenPulse</span>
             <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-muted-foreground">
-              {role === 'admin' ? t('role.admin') : t('role.member')}
+              {roleLabel}
             </span>
           </div>
 
@@ -246,15 +255,27 @@ function Dashboard() {
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
 
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={logout}
-              title={t('app.signOut')}
-              aria-label={t('app.signOut')}
-            >
-              <LogOut className="h-4 w-4" />
-            </Button>
+            {isGuest ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setLoginModalOpen(true)}
+                className="ml-1"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>{t('app.adminLogin')}</span>
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={logout}
+                title={t('app.signOut')}
+                aria-label={t('app.signOut')}
+              >
+                <LogOut className="h-4 w-4" />
+              </Button>
+            )}
           </div>
 
           {/* Mobile Actions */}
@@ -337,18 +358,33 @@ function Dashboard() {
 
                 <div className="my-1 border-t border-border" />
 
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    logout();
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  <span>{t('app.signOut')}</span>
-                </button>
+                {isGuest ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setLoginModalOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    <LogIn className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>{t('app.adminLogin')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      logout();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>{t('app.signOut')}</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -414,16 +450,23 @@ function Dashboard() {
               <DeviceGrid
                 devices={data?.by_device ?? []}
                 currentUserId={user?.id}
-                isAdmin={role === 'admin'}
+                isAdmin={isAdmin}
+                canAdd={isAuthenticated}
                 onSelectDevice={(deviceId) =>
                   setQuery((prev) => ({
                     ...prev,
                     device: prev.device === deviceId ? undefined : deviceId,
                   }))
                 }
-                onAddDevice={() => setAddOpen(true)}
-                onEditDevice={(d) => setEditingDevice(d)}
-                onDeleteDevice={(d) => setDeletingDevice(d)}
+                onAddDevice={() => {
+                  if (isAuthenticated) setAddOpen(true);
+                }}
+                onEditDevice={(d) => {
+                  if (isAuthenticated) setEditingDevice(d);
+                }}
+                onDeleteDevice={(d) => {
+                  if (isAuthenticated) setDeletingDevice(d);
+                }}
               />
             </>
           )}
@@ -450,7 +493,15 @@ function Dashboard() {
         open={pricingOpen}
         onOpenChange={setPricingOpen}
         onUpdated={loadAnalytics}
-        canEdit={role === 'admin'}
+        canEdit={isAdmin}
+      />
+
+      <LoginModal
+        open={loginModalOpen}
+        onOpenChange={setLoginModalOpen}
+        onSuccess={() => {
+          void loadAnalytics();
+        }}
       />
 
       <Dialog
@@ -485,8 +536,15 @@ function Dashboard() {
 }
 
 function AppRouter() {
-  const { isAuthenticated } = useAuth();
-  return isAuthenticated ? <Dashboard /> : <LoginView />;
+  const { isAuthenticated, publicReadOnly, configLoaded } = useAuth();
+  if (!isAuthenticated && !configLoaded) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <Activity className="h-5 w-5 animate-pulse text-muted-foreground" />
+      </div>
+    );
+  }
+  return isAuthenticated || publicReadOnly ? <Dashboard /> : <LoginView />;
 }
 
 export function App() {
