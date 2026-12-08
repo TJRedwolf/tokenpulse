@@ -25,6 +25,7 @@ func handleHeartbeat(e *core.RequestEvent) error {
 
 	now := time.Now().UTC()
 	device.Set("last_seen", now)
+	device.Set("offline", req.Offline)
 	if strings.TrimSpace(req.OS) != "" {
 		device.Set("os", strings.TrimSpace(req.OS))
 	}
@@ -130,6 +131,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		// Touch device last_seen on successful ingest if it has no recent heartbeat.
 		if resp.Accepted > 0 {
 			device.Set("last_seen", time.Now().UTC())
+			device.Set("offline", false)
 			_ = e.App.Save(device)
 		}
 

@@ -14,7 +14,7 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
-const onlineThreshold = 5 * time.Minute
+const onlineThreshold = 90 * time.Second
 
 func handleListDevices(e *core.RequestEvent) error {
 	devices, err := findVisibleDevices(e)
@@ -211,7 +211,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		AgentVersion: rec.GetString("agent_version"),
 		ActiveTools:  decodeStringSlice(rec.Get("active_tools")),
 		LastSeen:     lastSeenPtr,
-		Online:       !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
+		Online:       !rec.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
 	}
 }
 

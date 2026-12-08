@@ -453,6 +453,20 @@ func runCmd(args []string) error {
 				debounceTimer.Stop()
 			}
 			wg.Wait()
+			if cfg.HubURL != "" {
+				offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = cli.Heartbeat(offCtx, protocol.HeartbeatRequest{
+					DeviceID:     st.DeviceID(),
+					DeviceName:   cfg.DeviceName,
+					OS:           runtime.GOOS,
+					Arch:         runtime.GOARCH,
+					AgentVersion: version,
+					ActiveTools:  cachedActiveTools,
+					Offline:      true,
+					Timestamp:    time.Now().UTC(),
+				})
+				cancel()
+			}
 			if err := st.Save(); err != nil {
 				log.Printf("final state save error: %v", err)
 			}

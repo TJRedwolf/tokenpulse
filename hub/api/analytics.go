@@ -201,7 +201,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			if !lastSeen.IsZero() {
 				lastSeenPtr = &lastSeen
 			}
-			online := !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
+			online := !d.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
 			rangeAgg := rangeByDev[d.Id]
 			todayAgg := todayByDev[d.Id]
 

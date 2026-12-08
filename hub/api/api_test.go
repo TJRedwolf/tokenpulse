@@ -669,3 +669,73 @@ func TestDeleteDeviceWithUsageRecords(t *testing.T) {
 		t.Fatalf("expected 401 for revoked device token, got %d", hbAfter.Code)
 	}
 }
+
+func TestHeartbeatGracefulOfflineAndRecovery(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice@example.com", "member", "alpha", false)
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
+		Name: "Linux Workstation",
+	})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d", createResp.Code)
+	}
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(createResp.Body.Bytes(), &dev)
+
+	// Normal heartbeat marks device online.
+	hbOnline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:  dev.DeviceID,
+		Timestamp: time.Now().UTC(),
+	})
+	if hbOnline.Code != http.StatusOK {
+		t.Fatalf("online heartbeat status=%d body=%s", hbOnline.Code, hbOnline.Body.String())
+	}
+
+	devsOnline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+	var listOnline []protocol.DeviceDTO
+	_ = json.Unmarshal(devsOnline.Body.Bytes(), &listOnline)
+	if len(listOnline) != 1 || !listOnline[0].Online {
+		t.Fatalf("expected device online after heartbeat, got %+v", listOnline)
+	}
+
+	// Graceful offline heartbeat marks device offline immediately while preserving LastSeen.
+	hbOffline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:  dev.DeviceID,
+		Offline:   true,
+		Timestamp: time.Now().UTC(),
+	})
+	if hbOffline.Code != http.StatusOK {
+		t.Fatalf("offline heartbeat status=%d body=%s", hbOffline.Code, hbOffline.Body.String())
+	}
+
+	devsOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+	var listOffline []protocol.DeviceDTO
+	_ = json.Unmarshal(devsOffline.Body.Bytes(), &listOffline)
+	if len(listOffline) != 1 || listOffline[0].Online || listOffline[0].LastSeen == nil {
+		t.Fatalf("expected device offline with non-nil LastSeen, got %+v", listOffline)
+	}
+
+	anOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", aliceTok, nil)
+	var an protocol.AnalyticsResponse
+	_ = json.Unmarshal(anOffline.Body.Bytes(), &an)
+	if len(an.ByDevice) != 1 || an.ByDevice[0].Online || an.KPI.ActiveDevices != 0 {
+		t.Fatalf("expected analytics device offline and active_devices=0, got %+v kpi=%+v", an.ByDevice, an.KPI)
+	}
+
+	// Subsequent normal heartbeat brings device back online immediately.
+	hbRecover := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:  dev.DeviceID,
+		Timestamp: time.Now().UTC(),
+	})
+	if hbRecover.Code != http.StatusOK {
+		t.Fatalf("recover heartbeat status=%d", hbRecover.Code)
+	}
+
+	devsRecovered := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+	var listRecovered []protocol.DeviceDTO
+	_ = json.Unmarshal(devsRecovered.Body.Bytes(), &listRecovered)
+	if len(listRecovered) != 1 || !listRecovered[0].Online {
+		t.Fatalf("expected device online after recovery heartbeat, got %+v", listRecovered)
+	}
+}

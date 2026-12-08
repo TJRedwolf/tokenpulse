@@ -119,6 +119,7 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.TextField{Name: "agent_version"})
 	addFieldIfMissing(&core.JSONField{Name: "active_tools"})
 	addFieldIfMissing(&core.DateField{Name: "last_seen"})
+	addFieldIfMissing(&core.BoolField{Name: "offline"})
 
 	if isNew {
 		col.AddIndex("idx_devices_token_hash", true, "token_hash", "token_hash != ''")
