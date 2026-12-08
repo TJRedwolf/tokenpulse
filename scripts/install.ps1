@@ -134,11 +134,20 @@ function Install-TokenPulseAgent {
             throw "Binary ${BinaryName}.exe not found in archive."
         }
 
+        $TaskName = "TokenPulseAgent"
+        try {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        } catch {
+            # Ignore if the task does not exist yet.
+        }
+        Stop-Process -Name $BinaryName -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+
         $TargetExe = Join-Path $InstallDir "${BinaryName}.exe"
         Copy-Item -Path $SourceExe -Destination $TargetExe -Force
         Write-Host "Installed binary to $TargetExe"
 
-        # Write config.yaml
+        # Write config.yaml (UTF-8 without BOM)
         $ConfigDir = Join-Path $HOME ".config\tokenpulse"
         New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
         $ConfigFile = Join-Path $ConfigDir "config.yaml"
@@ -148,12 +157,22 @@ url: "$HubUrl"
 token: "$Token"
 name: "$Name"
 "@
-        Set-Content -Path $ConfigFile -Value $ConfigContent -Encoding UTF8
+        [System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "Wrote configuration to $ConfigFile"
 
+        # Generate a hidden VBScript launcher so the agent runs with zero console window.
+        $LauncherVbs = Join-Path $InstallDir "run-hidden.vbs"
+        $VbsExe = $TargetExe.Replace('"', '""')
+        $VbsCfg = $ConfigFile.Replace('"', '""')
+        $VbsContent = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run """$VbsExe"" run --config ""$VbsCfg""", 0, True
+"@
+        Set-Content -Path $LauncherVbs -Value $VbsContent -Encoding Unicode
+
         # Register Scheduled Task to run silently at logon without a 72h execution limit.
-        $TaskName = "TokenPulseAgent"
-        $Action = New-ScheduledTaskAction -Execute $TargetExe -Argument "run --config `"$ConfigFile`""
+        $WScriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+        $Action = New-ScheduledTaskAction -Execute $WScriptExe -Argument "//B //Nologo `"$LauncherVbs`""
         $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
 
