@@ -164,6 +164,15 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
 
+			uncachedInput := usage.InputTokens
+			if cacheRead > 0 {
+				if uncachedInput >= cacheRead {
+					uncachedInput -= cacheRead
+				} else {
+					uncachedInput = 0
+				}
+			}
+
 			rec, ok := buildRecord(
 				deviceID,
 				protocol.ToolCodex,
@@ -171,7 +180,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				sessionID,
 				msgID,
 				cwd,
-				usage.InputTokens,
+				uncachedInput,
 				usage.OutputTokens,
 				cacheRead,
 				0,

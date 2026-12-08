@@ -176,7 +176,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		}
 
 		// Cache hit rate & burn rate.
-		if denom := kpi.InputTokens + kpi.CacheReadTokens; denom > 0 {
+		if denom := kpi.InputTokens + kpi.CacheReadTokens + kpi.CacheWriteTokens; denom > 0 {
 			kpi.CacheHitRate = float64(kpi.CacheReadTokens) / float64(denom)
 		}
 		windowHours := computeWindowHours(fromTime, toTime, earliestInRange, now)

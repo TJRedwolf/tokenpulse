@@ -124,6 +124,14 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 				continue
 			}
 
+			if cached > 0 {
+				if in >= cached {
+					in -= cached
+				} else {
+					in = 0
+				}
+			}
+
 			model := msg.Model
 			if model == "" {
 				model = "gemini"

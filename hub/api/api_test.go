@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -206,7 +207,7 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 				InputTokens:      1000,
 				OutputTokens:     500,
 				CacheReadTokens:  2000,
-				CacheWriteTokens: 0,
+				CacheWriteTokens: 1000,
 				RecordedAt:       now.Add(-1 * time.Hour),
 				// CostUSD nil -> Hub computes cost
 			},
@@ -271,17 +272,17 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 	if err := json.Unmarshal(anResp.Body.Bytes(), &an); err != nil {
 		t.Fatalf("decode analytics: %v", err)
 	}
-	if an.KPI.RecordCount != 1 || an.KPI.TotalTokens != 3500 {
-		t.Fatalf("expected 1 claude-code record with 3500 tokens, got %+v", an.KPI)
+	if an.KPI.RecordCount != 1 || an.KPI.TotalTokens != 4500 {
+		t.Fatalf("expected 1 claude-code record with 4500 tokens, got %+v", an.KPI)
 	}
-	if an.KPI.CacheHitRate <= 0 || an.KPI.CacheSavingsUSD <= 0 {
-		t.Fatalf("expected positive cache_hit_rate and cache_savings_usd, got %+v", an.KPI)
+	if math.Abs(an.KPI.CacheHitRate-0.5) > 1e-9 || an.KPI.CacheSavingsUSD <= 0 {
+		t.Fatalf("expected cache_hit_rate=0.5 (2000/(1000+2000+1000)) and positive cache_savings_usd, got %+v", an.KPI)
 	}
 	if an.KPI.ActiveDevices != 1 {
 		t.Fatalf("expected 1 active device for alice, got %d", an.KPI.ActiveDevices)
 	}
-	if len(an.ByDevice) != 1 || an.ByDevice[0].TodayTokens != 3500 {
-		t.Fatalf("expected alice device today_tokens=3500, got %+v", an.ByDevice)
+	if len(an.ByDevice) != 1 || an.ByDevice[0].TodayTokens != 4500 {
+		t.Fatalf("expected alice device today_tokens=4500, got %+v", an.ByDevice)
 	}
 
 	// 5. Member vs Admin isolation:

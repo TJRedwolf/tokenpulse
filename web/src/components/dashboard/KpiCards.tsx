@@ -29,13 +29,15 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
   const inputTokens = kpi?.input_tokens ?? 0;
   const outputTokens = kpi?.output_tokens ?? 0;
   const cacheRead = kpi?.cache_read_tokens ?? 0;
+  const cacheWrite = kpi?.cache_write_tokens ?? 0;
   const totalCost = kpi?.total_cost_usd ?? 0;
 
+  const cacheDenom = inputTokens + cacheRead + cacheWrite;
   const computedCacheRate =
     kpi?.cache_hit_rate !== undefined
       ? kpi.cache_hit_rate
-      : inputTokens + cacheRead > 0
-      ? cacheRead / (inputTokens + cacheRead)
+      : cacheDenom > 0
+      ? cacheRead / cacheDenom
       : 0;
 
   const cacheSavings = kpi?.cache_savings_usd ?? 0;

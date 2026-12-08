@@ -148,7 +148,7 @@ func TestCodexAdapter(t *testing.T) {
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolCodex || recs[0].Model != "o3" ||
-		recs[0].InputTokens != 200 || recs[0].CacheReadTokens != 80 || recs[0].OutputTokens != 60 {
+		recs[0].InputTokens != 120 || recs[0].CacheReadTokens != 80 || recs[0].OutputTokens != 60 {
 		t.Fatalf("unexpected codex record: %+v", recs[0])
 	}
 }
@@ -177,10 +177,10 @@ func TestGeminiCLIAdapter(t *testing.T) {
 		t.Fatalf("expected 2 gemini records, got %d", len(recs))
 	}
 	assertNoSecretLeak(t, recs)
-	if recs[0].Model != "gemini-2.5-pro" || recs[0].InputTokens != 500 || recs[0].CacheReadTokens != 100 {
+	if recs[0].Model != "gemini-2.5-pro" || recs[0].InputTokens != 400 || recs[0].CacheReadTokens != 100 {
 		t.Fatalf("unexpected first gemini record: %+v", recs[0])
 	}
-	if recs[1].Model != "gemini-2.5-flash" || recs[1].InputTokens != 50 || recs[1].OutputTokens != 25 {
+	if recs[1].Model != "gemini-2.5-flash" || recs[1].InputTokens != 40 || recs[1].CacheReadTokens != 10 || recs[1].OutputTokens != 25 {
 		t.Fatalf("unexpected second gemini record: %+v", recs[1])
 	}
 }
@@ -513,7 +513,7 @@ func TestCodexZstdAdapter(t *testing.T) {
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolCodex || recs[0].Model != "gpt-5.2-codex" ||
-		recs[0].InputTokens != 5000 || recs[0].CacheReadTokens != 3200 || recs[0].OutputTokens != 450 {
+		recs[0].InputTokens != 1800 || recs[0].CacheReadTokens != 3200 || recs[0].OutputTokens != 450 {
 		t.Fatalf("unexpected codex zstd record: %+v", recs[0])
 	}
 
@@ -1077,7 +1077,7 @@ func TestGeminiCLIInvalidJSONAndIncrementalMessages(t *testing.T) {
 		]
 	}`)
 	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 100 {
+	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 90 || recs1[0].CacheReadTokens != 10 {
 		t.Fatalf("expected 1 record, got %+v (err=%v)", recs1, err)
 	}
 
