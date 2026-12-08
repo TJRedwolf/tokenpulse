@@ -205,7 +205,7 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
           <Filter className="h-3.5 w-3.5" />
           <span>{t('filter.label')}</span>
           {activeSubFilterCount > 0 && (
-            <span className="rounded bg-muted px-1.5 py-0.2 font-mono text-[10px] text-foreground tabular-nums">
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
               {activeSubFilterCount}
             </span>
           )}

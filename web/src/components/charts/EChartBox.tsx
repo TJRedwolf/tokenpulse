@@ -23,7 +23,6 @@ import type {
   CalendarComponentOption,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { useTheme } from '@/contexts/ThemeContext';
 import { cn } from '@/lib/utils';
 
 echarts.use([
@@ -73,7 +72,11 @@ interface EChartBoxProps {
 export function EChartBox({ option, className, height = 280, onClick }: EChartBoxProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const chartRef = React.useRef<echarts.ECharts | null>(null);
-  const { theme } = useTheme();
+  const onClickRef = React.useRef(onClick);
+
+  React.useEffect(() => {
+    onClickRef.current = onClick;
+  }, [onClick]);
 
   React.useEffect(() => {
     const el = containerRef.current;
@@ -82,13 +85,27 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
 
+    const handleClick = (params: unknown) => {
+      onClickRef.current?.(params);
+    };
+    chart.on('click', handleClick);
+
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      chart.resize();
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        chart.resize();
+      });
     });
     ro.observe(el);
 
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       ro.disconnect();
+      chart.off('click', handleClick);
       chart.dispose();
       chartRef.current = null;
     };
@@ -98,19 +115,7 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
     const chart = chartRef.current;
     if (!chart) return;
     chart.setOption(option, { notMerge: true });
-  }, [option, theme]);
-
-  React.useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart || !onClick) return;
-    const handler = (params: unknown) => {
-      onClick(params);
-    };
-    chart.on('click', handler);
-    return () => {
-      chart.off('click', handler);
-    };
-  }, [onClick]);
+  }, [option]);
 
   return (
     <div

@@ -15,6 +15,7 @@ type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+const MAX_BUCKETS = 500;
 
 function emptyPoint(timestamp: string): TimeseriesPoint {
   return {
@@ -60,8 +61,11 @@ function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): Timeser
     );
     const startMs = Math.min(currentHourMs - 23 * HOUR_MS, ...parsedMs);
     const endMs = Math.max(currentHourMs, ...parsedMs);
+    if ((endMs - startMs) / HOUR_MS >= MAX_BUCKETS) {
+      return data;
+    }
     const filled: TimeseriesPoint[] = [];
-    for (let ms = startMs; ms <= endMs; ms += HOUR_MS) {
+    for (let ms = startMs; ms <= endMs && filled.length < MAX_BUCKETS; ms += HOUR_MS) {
       const key = `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
       filled.push(pointMap.get(key) ?? emptyPoint(key));
     }
@@ -83,8 +87,11 @@ function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): Timeser
     const currentDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const startMs = Math.min(currentDayMs - (days - 1) * DAY_MS, ...parsedMs);
     const endMs = Math.max(currentDayMs, ...parsedMs);
+    if ((endMs - startMs) / DAY_MS >= MAX_BUCKETS) {
+      return data;
+    }
     const filled: TimeseriesPoint[] = [];
-    for (let ms = startMs; ms <= endMs; ms += DAY_MS) {
+    for (let ms = startMs; ms <= endMs && filled.length < MAX_BUCKETS; ms += DAY_MS) {
       const key = new Date(ms).toISOString().slice(0, 10);
       filled.push(pointMap.get(key) ?? emptyPoint(key));
     }

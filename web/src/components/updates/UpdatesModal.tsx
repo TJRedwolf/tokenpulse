@@ -378,10 +378,12 @@ export function UpdatesModal({
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
   const pollTimerRef = React.useRef<number | null>(null);
+  const pollSessionRef = React.useRef(0);
 
   const stopPolling = React.useCallback(() => {
+    pollSessionRef.current += 1;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
@@ -430,34 +432,46 @@ export function UpdatesModal({
 
   function startReconnectPolling(previousVersion?: string) {
     stopPolling();
+    const sessionId = pollSessionRef.current;
     setReconnecting(true);
     let attempts = 0;
+    let sawDisconnect = false;
     const maxAttempts = 30;
 
-    pollTimerRef.current = window.setInterval(async () => {
-      attempts += 1;
-      try {
-        const cfg = await fetchPublicConfig();
-        // If hub restarted (or after a brief restart window), accept response
-        if (
-          attempts >= 2 ||
-          (cfg.hub_version && previousVersion && cfg.hub_version !== previousVersion)
-        ) {
+    const scheduleNext = () => {
+      pollTimerRef.current = window.setTimeout(async () => {
+        if (pollSessionRef.current !== sessionId) return;
+        attempts += 1;
+        try {
+          const cfg = await fetchPublicConfig();
+          if (pollSessionRef.current !== sessionId) return;
+          const versionChanged = Boolean(
+            cfg.hub_version && previousVersion && cfg.hub_version !== previousVersion
+          );
+          if (sawDisconnect || versionChanged) {
+            stopPolling();
+            setReconnecting(false);
+            setActionMsg(t('updates.reconnected'));
+            await loadUpdates();
+            onRefreshAnalytics?.();
+            return;
+          }
+        } catch {
+          // Expected while hub is restarting
+          sawDisconnect = true;
+        }
+        if (pollSessionRef.current !== sessionId) return;
+        if (attempts >= maxAttempts) {
           stopPolling();
           setReconnecting(false);
-          setActionMsg(t('updates.reconnected'));
-          await loadUpdates();
-          onRefreshAnalytics?.();
+          setError(t('updates.reconnectTimeout'));
+          return;
         }
-      } catch {
-        // Expected while hub is restarting
-      }
-      if (attempts >= maxAttempts) {
-        stopPolling();
-        setReconnecting(false);
-        setError(t('updates.reconnectTimeout'));
-      }
-    }, 2000);
+        scheduleNext();
+      }, 2000);
+    };
+
+    scheduleNext();
   }
 
   async function handleConfirmHubUpdate() {

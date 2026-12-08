@@ -26,6 +26,7 @@ export function Tabs({ value, onValueChange, className, children }: TabsProps) {
 export function TabsList({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
+      role="tablist"
       className={cn(
         'inline-flex h-9 items-center rounded-lg border border-border bg-muted p-1 text-muted-foreground',
         className
@@ -46,6 +47,8 @@ export function TabsTrigger({
   return (
     <button
       type="button"
+      role="tab"
+      aria-selected={active}
       onClick={() => ctx?.onValueChange(value)}
       className={cn(
         'inline-flex items-center justify-center rounded-md px-3 py-1 text-xs font-medium transition-all cursor-pointer',
@@ -70,7 +73,7 @@ export function TabsContent({
   const ctx = React.useContext(TabsContext);
   if (ctx?.value !== value) return null;
   return (
-    <div className={cn('mt-3', className)} {...props}>
+    <div role="tabpanel" className={cn('mt-3', className)} {...props}>
       {children}
     </div>
   );

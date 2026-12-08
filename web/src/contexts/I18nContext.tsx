@@ -182,6 +182,7 @@ const zh = {
   'pricing.overrideRate': '覆盖单价',
   'pricing.loadFailed': '加载定价失败',
   'pricing.saveFailed': '保存覆盖单价失败',
+  'pricing.invalidPrice': '请输入有效的非负数字单价',
 
   // UpdatesModal
   'updates.title': '更新中心',
@@ -397,6 +398,7 @@ const en: Record<TranslationKey, string> = {
   'pricing.overrideRate': 'Override rate',
   'pricing.loadFailed': 'Failed to load pricing',
   'pricing.saveFailed': 'Failed to save override',
+  'pricing.invalidPrice': 'Please enter valid non-negative numbers for all price fields',
 
   'updates.title': 'Update Center',
   'updates.desc': 'Check Hub and agent versions, review release notes, and trigger remote self-updates.',
@@ -482,7 +484,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       let text = DICTS[locale][key] ?? DICTS.en[key] ?? key;
       if (vars) {
         for (const [k, v] of Object.entries(vars)) {
-          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+          text = text.split(`{${k}}`).join(String(v));
         }
       }
       return text;

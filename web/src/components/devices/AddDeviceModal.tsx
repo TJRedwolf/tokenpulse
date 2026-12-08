@@ -25,26 +25,22 @@ function escapeYamlDoubleQuoted(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
+    .replace(/\$/g, () => '$$')
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n');
 }
 
-function escapeBashDoubleQuoted(value: string): string {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\$/g, '\\$')
-    .replace(/`/g, '\\`')
-    .replace(/[\r\n]+/g, ' ');
+function quoteBashSingle(value: string): string {
+  const sanitized = value.replace(/[\r\n\0]+/g, ' ');
+  return `'${sanitized.replace(/'/g, `'\\''`)}'`;
 }
 
-function escapePowerShellDoubleQuoted(value: string): string {
-  return value
-    .replace(/`/g, '``')
-    .replace(/"/g, '`"')
-    .replace(/\$/g, '`$')
-    .replace(/\r/g, '`r')
-    .replace(/\n/g, '`n');
+function quotePowerShellSingle(value: string): string {
+  const sanitized = value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '');
+  const escaped = sanitized.replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => ch + ch);
+  return `'${escaped}'`;
 }
 
 function CopyBlock({ code }: { code: string }) {
@@ -135,9 +131,9 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
 
   const deviceName = created?.name || name || 'my-workstation';
   const deviceToken = created?.device_token || '<DEVICE_TOKEN>';
+  const yamlHubUrl = escapeYamlDoubleQuoted(hubUrl);
+  const yamlDeviceToken = escapeYamlDoubleQuoted(deviceToken);
   const yamlDeviceName = escapeYamlDoubleQuoted(deviceName);
-  const bashDeviceName = escapeBashDoubleQuoted(deviceName);
-  const psDeviceName = escapePowerShellDoubleQuoted(deviceName);
 
   const dockerComposeSnippet = `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
 services:
@@ -146,8 +142,8 @@ services:
     container_name: tokenpulse-agent
     restart: unless-stopped
     environment:
-      TOKENPULSE_URL: "${hubUrl}"
-      TOKENPULSE_TOKEN: "${deviceToken}"
+      TOKENPULSE_URL: "${yamlHubUrl}"
+      TOKENPULSE_TOKEN: "${yamlDeviceToken}"
       TOKENPULSE_NAME: "${yamlDeviceName}"
       AGENT_HOST_HOME: "/host-home"
     volumes:
@@ -159,13 +155,13 @@ volumes:
 EOF
 docker compose pull && docker compose up -d`;
 
-  const bashInstallSnippet = `curl -fsSL ${hubUrl}/install.sh | bash -s -- \\
-  --url "${hubUrl}" \\
-  --token "${deviceToken}" \\
-  --name "${bashDeviceName}"`;
+  const bashInstallSnippet = `curl -fsSL ${quoteBashSingle(`${hubUrl}/install.sh`)} | bash -s -- \\
+  --url ${quoteBashSingle(hubUrl)} \\
+  --token ${quoteBashSingle(deviceToken)} \\
+  --name ${quoteBashSingle(deviceName)}`;
 
-  const psInstallSnippet = `irm ${hubUrl}/install.ps1 | iex;
-Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${psDeviceName}"`;
+  const psInstallSnippet = `irm ${quotePowerShellSingle(`${hubUrl}/install.ps1`)} | iex;
+Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowerShellSingle(deviceToken)} -Name ${quotePowerShellSingle(deviceName)}`;
 
   return (
     <Dialog

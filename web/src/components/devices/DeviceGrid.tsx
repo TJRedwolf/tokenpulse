@@ -106,6 +106,7 @@ export function DeviceGrid({
                           className="h-7 w-7"
                           onClick={() => onEditDevice(d)}
                           title={t('device.edit')}
+                          aria-label={t('device.edit')}
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
@@ -115,6 +116,7 @@ export function DeviceGrid({
                           className="h-7 w-7 text-muted-foreground hover:text-destructive"
                           onClick={() => onDeleteDevice(d)}
                           title={t('device.delete')}
+                          aria-label={t('device.delete')}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -130,6 +132,7 @@ export function DeviceGrid({
                     d.update_status === 'pending' ||
                     d.update_status === 'downloading' ||
                     d.update_status === 'applying' ||
+                    d.update_status === 'restarting' ||
                     d.update_status === 'failed') && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {d.deploy_mode === 'docker' && (
@@ -149,6 +152,9 @@ export function DeviceGrid({
                       )}
                       {d.update_status === 'applying' && (
                         <Badge variant="warning">{t('device.updateStatus.applying')}</Badge>
+                      )}
+                      {d.update_status === 'restarting' && (
+                        <Badge variant="warning">{t('device.updateStatus.restarting')}</Badge>
                       )}
                       {d.update_status === 'pending' && (
                         <Badge variant="warning">{t('device.updateStatus.pending')}</Badge>

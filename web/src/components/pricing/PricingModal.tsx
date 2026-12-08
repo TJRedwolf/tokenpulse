@@ -80,15 +80,34 @@ export function PricingModal({
   }
 
   async function saveEdit(model: string) {
+    const parseNonNegative = (raw: string): number => {
+      const trimmed = raw.trim();
+      if (!trimmed) return NaN;
+      return Number(trimmed);
+    };
+    const parsedIn = parseNonNegative(inPerM);
+    const parsedOut = parseNonNegative(outPerM);
+    const parsedCacheRead = parseNonNegative(cacheReadPerM);
+    const parsedCacheWrite = parseNonNegative(cacheWritePerM);
+
+    if (
+      ![parsedIn, parsedOut, parsedCacheRead, parsedCacheWrite].every(
+        (v) => Number.isFinite(v) && v >= 0
+      )
+    ) {
+      setError(t('pricing.invalidPrice'));
+      return;
+    }
+
     setSaving(true);
     setError(null);
     try {
       const updated = await updatePricing({
         model,
-        input_cost_per_token: (parseFloat(inPerM) || 0) / 1_000_000,
-        output_cost_per_token: (parseFloat(outPerM) || 0) / 1_000_000,
-        cache_read_cost_per_token: (parseFloat(cacheReadPerM) || 0) / 1_000_000,
-        cache_write_cost_per_token: (parseFloat(cacheWritePerM) || 0) / 1_000_000,
+        input_cost_per_token: parsedIn / 1_000_000,
+        output_cost_per_token: parsedOut / 1_000_000,
+        cache_read_cost_per_token: parsedCacheRead / 1_000_000,
+        cache_write_cost_per_token: parsedCacheWrite / 1_000_000,
         is_override: true,
       });
       setPrices((prev) => prev.map((item) => (item.model === model ? updated : item)));
@@ -238,6 +257,7 @@ export function PricingModal({
                                 disabled={saving}
                                 onClick={() => saveEdit(p.model)}
                                 title={t('common.save')}
+                                aria-label={t('common.save')}
                               >
                                 <Check className="h-3.5 w-3.5" />
                               </Button>
@@ -247,6 +267,7 @@ export function PricingModal({
                                 className="h-7 w-7"
                                 onClick={() => setEditingModel(null)}
                                 title={t('common.cancel')}
+                                aria-label={t('common.cancel')}
                               >
                                 <X className="h-3.5 w-3.5" />
                               </Button>
@@ -258,6 +279,7 @@ export function PricingModal({
                               className="h-7 w-7"
                               onClick={() => startEdit(p)}
                               title={t('pricing.overrideRate')}
+                              aria-label={t('pricing.overrideRate')}
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </Button>

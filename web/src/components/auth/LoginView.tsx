@@ -47,6 +47,7 @@ export function LoginView() {
           size="icon"
           onClick={toggleTheme}
           title={t('common.toggleTheme')}
+          aria-label={t('common.toggleTheme')}
           className="text-muted-foreground hover:text-foreground"
         >
           {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}

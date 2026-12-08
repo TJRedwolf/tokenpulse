@@ -62,7 +62,7 @@ export interface DeviceSummary {
   os?: string;
   arch?: string;
   agent_version?: string;
-  last_seen_at: string;
+  last_seen_at?: string;
   online: boolean;
   total_tokens: number;
   cost_usd: number;
