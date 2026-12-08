@@ -185,13 +185,9 @@ name: "$YamlName"
         }
         Write-Host "Wrote configuration to $ConfigFile (owner-only ACL)"
 
-        # Register Scheduled Task using PowerShell hidden launcher (avoids deprecated VBScript).
-        $PsExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-        $PsEscapedExe = $TargetExe.Replace("'", "''")
-        $PsEscapedCfg = $ConfigFile.Replace("'", "''")
-        $PsCommand = "& '$PsEscapedExe' run --config '$PsEscapedCfg'"
-        $EncodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($PsCommand))
-        $Action = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $EncodedCommand"
+        # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript).
+        $ConhostExe = Join-Path $env:SystemRoot "System32\conhost.exe"
+        $Action = New-ScheduledTaskAction -Execute $ConhostExe -Argument "--headless `"$TargetExe`" run --config `"$ConfigFile`""
         $TriggerUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
         $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $TriggerUser
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
