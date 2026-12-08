@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/TJRedwolf/tokenpulse/hub/api"
@@ -43,11 +45,37 @@ func setupApp(app core.App) error {
 		api.Register(se.Router, pricingSvc)
 
 		se.Router.GET("/install.sh", func(e *core.RequestEvent) error {
-			data, err := os.ReadFile("scripts/install.sh")
+			data, err := readFirstExisting("/scripts/install.sh", "scripts/install.sh")
 			if err != nil {
 				return e.NotFoundError("install.sh not found.", nil)
 			}
 			return e.Blob(http.StatusOK, "text/x-shellscript; charset=utf-8", data)
+		})
+
+		se.Router.GET("/install.ps1", func(e *core.RequestEvent) error {
+			data, err := readFirstExisting("/scripts/install.ps1", "scripts/install.ps1")
+			if err != nil {
+				return e.NotFoundError("install.ps1 not found.", nil)
+			}
+			return e.Blob(http.StatusOK, "text/plain; charset=utf-8", data)
+		})
+
+		se.Router.GET("/downloads/{file}", func(e *core.RequestEvent) error {
+			name := e.Request.PathValue("file")
+			if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+				return e.NotFoundError("file not found.", nil)
+			}
+			data, err := readFirstExisting(filepath.Join("/downloads", name), filepath.Join("downloads", name))
+			if err != nil {
+				return e.NotFoundError("file not found.", nil)
+			}
+			contentType := "application/octet-stream"
+			if name == "checksums.txt" {
+				contentType = "text/plain; charset=utf-8"
+			} else if strings.HasSuffix(name, ".tar.gz") {
+				contentType = "application/gzip"
+			}
+			return e.Blob(http.StatusOK, contentType, data)
 		})
 
 		if fsys := webFS(); fsys != nil {
@@ -58,4 +86,16 @@ func setupApp(app core.App) error {
 	})
 
 	return nil
+}
+
+func readFirstExisting(paths ...string) ([]byte, error) {
+	var lastErr error
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }

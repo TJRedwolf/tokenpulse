@@ -88,6 +88,7 @@ detect_arch() {
   esac
 }
 
+HUB_URL="${HUB_URL%/}"
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 ARCHIVE="${BINARY_NAME}_${OS}_${ARCH}.tar.gz"
@@ -105,10 +106,16 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading ${BINARY_NAME} (${OS}/${ARCH}, version: ${VERSION})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+DOWNLOAD_BASE=""
+if [[ "$VERSION" == "latest" ]] && curl -fsSL "${HUB_URL}/downloads/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}" 2>/dev/null; then
+  DOWNLOAD_BASE="${HUB_URL}/downloads"
+else
+  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+  DOWNLOAD_BASE="${BASE_URL}"
+fi
 
 # Verify checksum if checksums.txt is available
-if curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
+if curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
   EXPECTED_HASH="$(grep -E "[[:space:]]${ARCHIVE}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' || true)"
   if [[ -n "$EXPECTED_HASH" ]]; then
     if command -v sha256sum >/dev/null 2>&1; then

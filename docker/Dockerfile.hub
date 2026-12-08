@@ -19,13 +19,23 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./hub/dist
 
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags embed_web -o /out/tokenpulse-hub ./hub
-RUN mkdir -p /out/pb_data
+RUN mkdir -p /out/pb_data /out/downloads && \
+    for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
+      os="${target%/*}"; arch="${target#*/}"; \
+      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o /tmp/tokenpulse-agent ./agent && \
+      tar -czf "/out/downloads/tokenpulse-agent_${os}_${arch}.tar.gz" -C /tmp tokenpulse-agent && \
+      rm -f /tmp/tokenpulse-agent; \
+    done && \
+    (cd /out/downloads && sha256sum *.tar.gz > checksums.txt)
 
-# Stage 3: Minimal runtime image (< 30MB)
+# Stage 3: Minimal runtime image
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=go-builder /out/tokenpulse-hub /tokenpulse-hub
 COPY --from=go-builder --chown=65532:65532 /out/pb_data /pb_data
+COPY --from=go-builder /src/scripts/install.sh /scripts/install.sh
+COPY --from=go-builder /src/scripts/install.ps1 /scripts/install.ps1
+COPY --from=go-builder /out/downloads /downloads
 
 EXPOSE 8090
 VOLUME ["/pb_data"]
