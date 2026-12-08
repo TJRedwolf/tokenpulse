@@ -63,8 +63,38 @@ checksum:
 
 changelog:
   sort: asc
+  use: github
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
+      - "^docs(\\([^)]+\\))?:"
+      - "^test(\\([^)]+\\))?:"
+      - "^chore(\\([^)]+\\))?:"
+      - "^style(\\([^)]+\\))?:"
+      - "^ci(\\([^)]+\\))?:"
+      - "^build(\\([^)]+\\))?:"
+      - "^Merge pull request"
+      - "^Merge branch"
+  groups:
+    - title: "✨ 新功能 / Features"
+      regexp: '^.*?feat(\([^)]+\))?!?:.+$'
+      order: 0
+    - title: "🐛 问题修复 / Bug Fixes"
+      regexp: '^.*?fix(\([^)]+\))?!?:.+$'
+      order: 1
+    - title: "⚡ 性能优化 / Performance"
+      regexp: '^.*?perf(\([^)]+\))?!?:.+$'
+      order: 2
+    - title: "♻️ 重构 / Refactors"
+      regexp: '^.*?refactor(\([^)]+\))?!?:.+$'
+      order: 3
+    - title: "📦 其他变更 / Other Changes"
+      order: 999
+
+release:
+  footer: |
+    ---
+    ### Docker 镜像
+    - Hub: `ghcr.io/tjredwolf/tokenpulse-hub:v{{ .Version }}`
+    - Agent: `ghcr.io/tjredwolf/tokenpulse-agent:v{{ .Version }}`
+
+    > 完整更新记录：{{ .PreviousTag }}...{{ .Tag }}
