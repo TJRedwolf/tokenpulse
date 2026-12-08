@@ -21,7 +21,10 @@ func (a *AntigravityAdapter) Name() string {
 }
 
 func (a *AntigravityAdapter) defaultRoots() []string {
-	return []string{"~/.gemini/antigravity/brain"}
+	return []string{
+		"~/.gemini/antigravity/brain",
+		"~/.gemini/antigravity-cli/brain",
+	}
 }
 
 func (a *AntigravityAdapter) matchFile(path string, _ fs.DirEntry) bool {

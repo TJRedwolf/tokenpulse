@@ -42,7 +42,7 @@ tokenpulse/
 - `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
 - `opencode`（`~/.local/share/opencode/opencode.db` SQLite 与历史 JSON 日志）
 - `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
-- `antigravity`（`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`）
+- `antigravity`（`~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain`）
 - `pi`（`~/.pi/agent/sessions/**/*.jsonl`）
 - `hermes`（`~/.hermes/cron/usage_audit.jsonl` 与 `~/.hermes/state.db`）
 

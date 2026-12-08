@@ -120,12 +120,13 @@ services:
       TOKENPULSE_URL: "${hubUrl}"
       TOKENPULSE_TOKEN: "${deviceToken}"
       TOKENPULSE_NAME: "${deviceName}"
-      AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,opencode=/scan/opencode,pi=/scan/pi,hermes=/scan/hermes"
+      AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,antigravity=/scan/antigravity-cli,opencode=/scan/opencode,pi=/scan/pi,hermes=/scan/hermes"
     volumes:
       - ~/.claude:/scan/claude:ro
       - ~/.codex:/scan/codex:ro
       - ~/.gemini/tmp:/scan/gemini:ro
       - ~/.gemini/antigravity/brain:/scan/antigravity:ro
+      - ~/.gemini/antigravity-cli/brain:/scan/antigravity-cli:ro
       - ~/.local/share/opencode:/scan/opencode:ro
       - ~/.pi/agent/sessions:/scan/pi:ro
       - ~/.hermes:/scan/hermes:ro
@@ -134,7 +135,7 @@ services:
 volumes:
   agent_state:
 EOF
-docker compose up -d`;
+docker compose pull && docker compose up -d`;
 
   const bashInstallSnippet = `curl -fsSL ${hubUrl}/install.sh | bash -s -- \\
   --url "${hubUrl}" \\
