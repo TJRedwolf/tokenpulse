@@ -50,9 +50,10 @@ type prefixEntry struct {
 
 // Service manages model pricing synchronization, persistence, and cost calculations.
 type Service struct {
-	app        core.App
-	httpClient *http.Client
-	sourceURL  string
+	app          core.App
+	httpClient   *http.Client
+	sourceURL    string
+	maxBodyBytes int64
 
 	mu            sync.RWMutex
 	rates         map[string]ModelRate
@@ -64,10 +65,11 @@ type Service struct {
 // NewService constructs a pricing Service pre-populated with built-in fallback rates.
 func NewService(app core.App) *Service {
 	s := &Service{
-		app:        app,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
-		sourceURL:  DefaultLiteLLMURL,
-		rates:      make(map[string]ModelRate),
+		app:          app,
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		sourceURL:    DefaultLiteLLMURL,
+		maxBodyBytes: maxLiteLLMBodyBytes,
+		rates:        make(map[string]ModelRate),
 	}
 	for _, r := range FallbackRates() {
 		s.rates[r.Model] = r
@@ -79,6 +81,13 @@ func NewService(app core.App) *Service {
 // SetSourceURL overrides the LiteLLM JSON URL (useful for testing).
 func (s *Service) SetSourceURL(url string) {
 	s.sourceURL = url
+}
+
+// SetMaxBodyBytes overrides the LiteLLM response size cap when positive (useful for testing).
+func (s *Service) SetMaxBodyBytes(limit int64) {
+	if limit > 0 {
+		s.maxBodyBytes = limit
+	}
 }
 
 // FallbackRates returns sensible built-in per-token USD rates for Claude, GPT, and Gemini models.
@@ -173,16 +182,20 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("litellm returned status %d", resp.StatusCode)
 	}
 
-	lr := &io.LimitedReader{R: resp.Body, N: maxLiteLLMBodyBytes + 1}
+	limit := s.maxBodyBytes
+	if limit <= 0 {
+		limit = maxLiteLLMBodyBytes
+	}
+	lr := &io.LimitedReader{R: resp.Body, N: limit + 1}
 	var raw map[string]litellmEntry
 	if err := json.NewDecoder(lr).Decode(&raw); err != nil {
 		if lr.N == 0 {
-			return 0, fmt.Errorf("litellm response exceeds %d bytes limit", maxLiteLLMBodyBytes)
+			return 0, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
 		}
 		return 0, fmt.Errorf("decode litellm json: %w", err)
 	}
 	if lr.N == 0 {
-		return 0, fmt.Errorf("litellm response exceeds %d bytes limit", maxLiteLLMBodyBytes)
+		return 0, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
 	}
 
 	now := time.Now().UTC()

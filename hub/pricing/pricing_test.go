@@ -507,12 +507,14 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 		t.Fatalf("valid-tx-model should not be present in memory after failed transaction")
 	}
 
-	// Oversized response (> 32 MiB) must be rejected by body limit.
+	// Oversized response (> maxBodyBytes) must be rejected by body limit.
+	svc.SetMaxBodyBytes(128 << 10) // 128 KiB for fast, deterministic test execution
+
 	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		chunk := []byte(strings.Repeat(" ", 64*1024))
+		chunk := []byte(strings.Repeat(" ", 16*1024))
 		_, _ = w.Write([]byte("{"))
-		for written := 1; written <= (32<<20)+1024; written += len(chunk) {
+		for written := 1; written <= (128<<10)+1024; written += len(chunk) {
 			if _, err := w.Write(chunk); err != nil {
 				return
 			}
@@ -523,7 +525,7 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 
 	svc.SetSourceURL(bigSrv.URL)
 	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil {
-		t.Fatalf("expected SyncFromLiteLLM to reject response exceeding 32 MiB limit")
+		t.Fatalf("expected SyncFromLiteLLM to reject response exceeding body limit")
 	} else if !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected body limit error, got: %v", err)
 	}
