@@ -2,6 +2,7 @@ import * as React from 'react';
 import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox } from '@/components/charts/EChartBox';
+import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
@@ -24,6 +25,7 @@ const PALETTE = [
 
 export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
   const { theme } = useTheme();
+  const { t } = useI18n();
   const isDark = theme === 'dark';
 
   const toolOption = React.useMemo<echarts.EChartsOption>(() => {
@@ -42,8 +44,8 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
           const row = byTool[item.dataIndex];
           return [
             `<b>${item.name}</b>`,
-            `Tokens: ${formatTokens(item.value)} (${item.percent}%)`,
-            row ? `Cost: ${formatUSD(row.cost_usd)}` : '',
+            `${t('common.tokens')}: ${formatTokens(item.value)} (${item.percent}%)`,
+            row ? `${t('common.cost')}: ${formatUSD(row.cost_usd)}` : '',
           ]
             .filter(Boolean)
             .join('<br/>');
@@ -72,7 +74,7 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
         },
       ],
     };
-  }, [byTool, isDark]);
+  }, [byTool, isDark, t]);
 
   const modelOption = React.useMemo<echarts.EChartsOption>(() => {
     const textColor = isDark ? '#94a3b8' : '#64748b';
@@ -97,8 +99,8 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
           if (!row) return '';
           return [
             `<b>${row.label || row.key}</b>`,
-            `Tokens: ${formatTokens(row.total_tokens)}`,
-            `Cost: ${formatUSD(row.cost_usd)}`,
+            `${t('common.tokens')}: ${formatTokens(row.total_tokens)}`,
+            `${t('common.cost')}: ${formatUSD(row.cost_usd)}`,
           ].join('<br/>');
         },
       },
@@ -134,19 +136,19 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
         },
       ],
     };
-  }, [byModel, isDark]);
+  }, [byModel, isDark, t]);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>AI Tool Distribution</CardTitle>
-          <CardDescription>Share of token usage across coding agents</CardDescription>
+          <CardTitle>{t('chart.toolTitle')}</CardTitle>
+          <CardDescription>{t('chart.toolDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
           {byTool.length === 0 ? (
             <div className="flex h-[260px] items-center justify-center text-xs text-muted-foreground">
-              No tool usage recorded yet.
+              {t('chart.toolEmpty')}
             </div>
           ) : (
             <EChartBox option={toolOption} height={260} />
@@ -156,13 +158,13 @@ export function BreakdownCharts({ byTool, byModel }: BreakdownChartsProps) {
 
       <Card>
         <CardHeader>
-          <CardTitle>Top Models</CardTitle>
-          <CardDescription>Highest token-consuming LLM models</CardDescription>
+          <CardTitle>{t('chart.modelTitle')}</CardTitle>
+          <CardDescription>{t('chart.modelDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
           {byModel.length === 0 ? (
             <div className="flex h-[260px] items-center justify-center text-xs text-muted-foreground">
-              No model usage recorded yet.
+              {t('chart.modelEmpty')}
             </div>
           ) : (
             <EChartBox option={modelOption} height={260} />

@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useI18n } from '@/contexts/I18nContext';
 import { createDevice } from '@/lib/api';
 import type { CreateDeviceResponse } from '@/types/api';
 
@@ -21,6 +22,7 @@ interface AddDeviceModalProps {
 }
 
 function CopyBlock({ code }: { code: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = React.useState(false);
 
   async function handleCopy() {
@@ -44,12 +46,12 @@ function CopyBlock({ code }: { code: string }) {
         {copied ? (
           <>
             <Check className="h-3 w-3 text-emerald-500" />
-            Copied
+            {t('common.copied')}
           </>
         ) : (
           <>
             <Copy className="h-3 w-3" />
-            Copy
+            {t('common.copy')}
           </>
         )}
       </Button>
@@ -61,6 +63,7 @@ function CopyBlock({ code }: { code: string }) {
 }
 
 export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModalProps) {
+  const { t } = useI18n();
   const [name, setName] = React.useState('');
   const [groupName, setGroupName] = React.useState('');
   const [tagsInput, setTagsInput] = React.useState('');
@@ -98,7 +101,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
       setCreated(res);
       onCreated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create device');
+      setError(err instanceof Error ? err.message : t('addDevice.createFailed'));
     } finally {
       setSubmitting(false);
     }
@@ -141,41 +144,39 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
     >
       <DialogContent className="max-w-2xl" onClose={resetAndClose}>
         <DialogHeader>
-          <DialogTitle>{created ? 'Device Registered' : 'Add New Device'}</DialogTitle>
+          <DialogTitle>{created ? t('addDevice.createdTitle') : t('addDevice.title')}</DialogTitle>
           <DialogDescription>
-            {created
-              ? 'Save this one-time device token now — it will not be shown again.'
-              : 'Create a device credential to connect a workstation, laptop, or server agent.'}
+            {created ? t('addDevice.createdDesc') : t('addDevice.desc')}
           </DialogDescription>
         </DialogHeader>
 
         {!created ? (
           <form onSubmit={handleCreate} className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">Device Name</label>
+              <label className="mb-1 block text-xs font-medium">{t('addDevice.name')}</label>
               <Input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. MacBook Pro M3, Dev Server"
+                placeholder={t('addDevice.namePlaceholder')}
                 required
               />
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-medium">Group (optional)</label>
+                <label className="mb-1 block text-xs font-medium">{t('addDevice.group')}</label>
                 <Input
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
-                  placeholder="e.g. engineering"
+                  placeholder={t('addDevice.groupPlaceholder')}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium">Tags (optional)</label>
+                <label className="mb-1 block text-xs font-medium">{t('addDevice.tags')}</label>
                 <Input
                   value={tagsInput}
                   onChange={(e) => setTagsInput(e.target.value)}
-                  placeholder="e.g. macos, primary"
+                  placeholder={t('addDevice.tagsPlaceholder')}
                 />
               </div>
             </div>
@@ -184,10 +185,10 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
 
             <DialogFooter>
               <Button variant="outline" onClick={resetAndClose}>
-                Cancel
+                {t('common.cancel')}
               </Button>
               <Button type="submit" disabled={submitting || !name.trim()}>
-                {submitting ? 'Generating...' : 'Generate Device Token'}
+                {submitting ? t('addDevice.generating') : t('addDevice.generate')}
               </Button>
             </DialogFooter>
           </form>
@@ -195,7 +196,7 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
           <div className="space-y-4">
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
               <div className="font-semibold text-amber-600 dark:text-amber-400">
-                One-time Device Token ({created.device_id})
+                {t('addDevice.oneTimeToken', { id: created.device_id })}
               </div>
               <div className="mt-1 font-mono break-all select-all text-foreground">
                 {created.device_token}
@@ -206,18 +207,17 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
               <TabsList>
                 <TabsTrigger value="docker" className="gap-1.5">
                   <Container className="h-3.5 w-3.5" />
-                  Docker Compose
+                  {t('addDevice.tabDocker')}
                 </TabsTrigger>
                 <TabsTrigger value="binary" className="gap-1.5">
                   <Terminal className="h-3.5 w-3.5" />
-                  One-Line Binary Install
+                  {t('addDevice.tabBinary')}
                 </TabsTrigger>
               </TabsList>
 
               <TabsContent value="docker" className="space-y-2">
                 <p className="text-xs text-muted-foreground">
-                  Save as <code className="font-mono">docker-compose.yml</code> and run{' '}
-                  <code className="font-mono">docker compose up -d</code>:
+                  {t('addDevice.dockerHint')}
                 </p>
                 <CopyBlock code={dockerComposeSnippet} />
               </TabsContent>
@@ -225,13 +225,13 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
               <TabsContent value="binary" className="space-y-3">
                 <div>
                   <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-                    Linux / macOS (systemd / launchd):
+                    {t('addDevice.linuxMac')}
                   </p>
                   <CopyBlock code={bashInstallSnippet} />
                 </div>
                 <div>
                   <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-                    Windows (PowerShell):
+                    {t('addDevice.windows')}
                   </p>
                   <CopyBlock code={psInstallSnippet} />
                 </div>
@@ -239,7 +239,7 @@ Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${device
             </Tabs>
 
             <DialogFooter>
-              <Button onClick={resetAndClose}>Done</Button>
+              <Button onClick={resetAndClose}>{t('common.done')}</Button>
             </DialogFooter>
           </div>
         )}

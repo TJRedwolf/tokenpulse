@@ -1,5 +1,6 @@
 import { Activity, Cpu, DollarSign, Zap } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
+import { useI18n } from '@/contexts/I18nContext';
 import { formatPercent, formatTokens, formatUSD } from '@/lib/utils';
 import type { DeviceSummary, KPISummary } from '@/types/api';
 
@@ -9,6 +10,7 @@ interface KpiCardsProps {
 }
 
 export function KpiCards({ kpi, devices = [] }: KpiCardsProps) {
+  const { t } = useI18n();
   const totalTokens = kpi?.total_tokens ?? 0;
   const inputTokens = kpi?.input_tokens ?? 0;
   const outputTokens = kpi?.output_tokens ?? 0;
@@ -29,30 +31,30 @@ export function KpiCards({ kpi, devices = [] }: KpiCardsProps) {
 
   const cards = [
     {
-      title: 'Total Tokens',
+      title: t('kpi.totalTokens'),
       value: formatTokens(totalTokens),
-      sub: `In ${formatTokens(inputTokens)} · Out ${formatTokens(outputTokens)}`,
+      sub: t('kpi.inOut', { in: formatTokens(inputTokens), out: formatTokens(outputTokens) }),
       icon: Cpu,
       accent: 'text-blue-500',
     },
     {
-      title: 'API Equivalent Cost',
+      title: t('kpi.apiCost'),
       value: formatUSD(totalCost),
-      sub: `${(kpi?.record_count ?? 0).toLocaleString()} usage records`,
+      sub: t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString() }),
       icon: DollarSign,
       accent: 'text-emerald-500',
     },
     {
-      title: 'Cache Hit Rate',
+      title: t('kpi.cacheHitRate'),
       value: formatPercent(computedCacheRate),
-      sub: `Est. savings ${formatUSD(cacheSavings)}`,
+      sub: t('kpi.estSavings', { amount: formatUSD(cacheSavings) }),
       icon: Zap,
       accent: 'text-amber-500',
     },
     {
-      title: 'Online Devices / Burn',
+      title: t('kpi.onlineDevicesBurn'),
       value: `${onlineCount} / ${totalDeviceCount}`,
-      sub: `${formatTokens(Math.round(burnRate))} tok/hr`,
+      sub: t('kpi.burnRate', { rate: formatTokens(Math.round(burnRate)) }),
       icon: Activity,
       accent: 'text-violet-500',
     },

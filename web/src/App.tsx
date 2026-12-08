@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, DollarSign, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Activity, DollarSign, Languages, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
 import { LoginView } from '@/components/auth/LoginView';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
+import { I18nProvider, useI18n } from '@/contexts/I18nContext';
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { ApiError, deleteDevice, fetchAnalytics } from '@/lib/api';
 import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary } from '@/types/api';
@@ -28,6 +29,7 @@ import type { AnalyticsQuery, AnalyticsResponse, DeviceSummary } from '@/types/a
 function Dashboard() {
   const { user, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
+  const { locale, toggleLocale, t } = useI18n();
 
   const [query, setQuery] = React.useState<AnalyticsQuery>({ range: '30d' });
   const [data, setData] = React.useState<AnalyticsResponse | null>(null);
@@ -51,7 +53,7 @@ function Dashboard() {
         logout();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to load analytics');
+      setError(err instanceof Error ? err.message : t('app.loadFailed'));
     } finally {
       setLoading(false);
     }
@@ -74,7 +76,7 @@ function Dashboard() {
       setDeletingDevice(null);
       loadAnalytics();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete device');
+      setError(err instanceof Error ? err.message : t('app.deleteFailed'));
     } finally {
       setDeleting(false);
     }
@@ -93,7 +95,7 @@ function Dashboard() {
             </div>
             <span className="text-sm font-bold tracking-tight">TokenPulse</span>
             <Badge variant={role === 'admin' ? 'default' : 'secondary'} className="ml-1">
-              {role}
+              {role === 'admin' ? t('role.admin') : t('role.member')}
             </Badge>
           </div>
 
@@ -104,7 +106,7 @@ function Dashboard() {
 
             <Button variant="outline" size="sm" onClick={() => setPricingOpen(true)}>
               <DollarSign className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Pricing</span>
+              <span className="hidden sm:inline">{t('app.pricing')}</span>
             </Button>
 
             <Button
@@ -112,16 +114,27 @@ function Dashboard() {
               size="icon"
               onClick={loadAnalytics}
               disabled={loading}
-              title="Refresh"
+              title={t('common.refresh')}
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </Button>
 
-            <Button variant="outline" size="icon" onClick={toggleTheme} title="Toggle theme">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={toggleLocale}
+              title={t('common.toggleLanguage')}
+              className="gap-1 px-2 text-xs"
+            >
+              <Languages className="h-3.5 w-3.5" />
+              <span>{locale === 'zh' ? '中' : 'EN'}</span>
+            </Button>
+
+            <Button variant="outline" size="icon" onClick={toggleTheme} title={t('common.toggleTheme')}>
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
 
-            <Button variant="ghost" size="icon" onClick={logout} title="Sign out">
+            <Button variant="ghost" size="icon" onClick={logout} title={t('app.signOut')}>
               <LogOut className="h-4 w-4" />
             </Button>
           </div>
@@ -184,21 +197,21 @@ function Dashboard() {
       >
         <DialogContent onClose={() => setDeletingDevice(null)}>
           <DialogHeader>
-            <DialogTitle>Delete Device</DialogTitle>
+            <DialogTitle>{t('app.deleteDeviceTitle')}</DialogTitle>
             <DialogDescription>
-              Are you sure you want to remove{' '}
+              {t('app.deleteDeviceConfirmPrefix')}
               <span className="font-semibold text-foreground">
                 {deletingDevice?.device_name || deletingDevice?.device_id}
               </span>
-              ? Its agent token will be revoked immediately.
+              {t('app.deleteDeviceConfirmSuffix')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeletingDevice(null)}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button variant="destructive" onClick={confirmDelete} disabled={deleting}>
-              {deleting ? 'Deleting...' : 'Delete'}
+              {deleting ? t('common.deleting') : t('common.delete')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -214,11 +227,13 @@ function AppRouter() {
 
 export function App() {
   return (
-    <ThemeProvider>
-      <AuthProvider>
-        <AppRouter />
-      </AuthProvider>
-    </ThemeProvider>
+    <I18nProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppRouter />
+        </AuthProvider>
+      </ThemeProvider>
+    </I18nProvider>
   );
 }
 

@@ -2,6 +2,7 @@ import * as React from 'react';
 import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox } from '@/components/charts/EChartBox';
+import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
 import type { TimeseriesPoint } from '@/types/api';
@@ -12,6 +13,7 @@ interface TrendChartProps {
 
 export function TrendChart({ data }: TrendChartProps) {
   const { theme } = useTheme();
+  const { t } = useI18n();
   const isDark = theme === 'dark';
 
   const option = React.useMemo<echarts.EChartsOption>(() => {
@@ -41,11 +43,11 @@ export function TrendChart({ data }: TrendChartProps) {
           if (!pt) return '';
           return [
             `<div style="font-weight:600;margin-bottom:4px">${pt.timestamp}</div>`,
-            `<div>Input: <b>${formatTokens(pt.input_tokens)}</b></div>`,
-            `<div>Output: <b>${formatTokens(pt.output_tokens)}</b></div>`,
-            `<div>Cache Read: <b>${formatTokens(pt.cache_read_tokens)}</b></div>`,
-            `<div>Cache Write: <b>${formatTokens(pt.cache_write_tokens)}</b></div>`,
-            `<div style="margin-top:4px;border-top:1px solid ${gridLine};padding-top:4px">Cost: <b>${formatUSD(pt.cost_usd)}</b></div>`,
+            `<div>${t('chart.series.input')}: <b>${formatTokens(pt.input_tokens)}</b></div>`,
+            `<div>${t('chart.series.output')}: <b>${formatTokens(pt.output_tokens)}</b></div>`,
+            `<div>${t('chart.series.cacheRead')}: <b>${formatTokens(pt.cache_read_tokens)}</b></div>`,
+            `<div>${t('chart.series.cacheWrite')}: <b>${formatTokens(pt.cache_write_tokens)}</b></div>`,
+            `<div style="margin-top:4px;border-top:1px solid ${gridLine};padding-top:4px">${t('common.cost')}: <b>${formatUSD(pt.cost_usd)}</b></div>`,
           ].join('');
         },
       },
@@ -66,7 +68,7 @@ export function TrendChart({ data }: TrendChartProps) {
       yAxis: [
         {
           type: 'value',
-          name: 'Tokens',
+          name: t('chart.axisTokens'),
           nameTextStyle: { color: textColor, fontSize: 11 },
           splitLine: { lineStyle: { color: gridLine } },
           axisLabel: {
@@ -77,7 +79,7 @@ export function TrendChart({ data }: TrendChartProps) {
         },
         {
           type: 'value',
-          name: 'USD',
+          name: t('chart.axisUSD'),
           nameTextStyle: { color: textColor, fontSize: 11 },
           splitLine: { show: false },
           axisLabel: {
@@ -89,35 +91,35 @@ export function TrendChart({ data }: TrendChartProps) {
       ],
       series: [
         {
-          name: 'Input',
+          name: t('chart.series.input'),
           type: 'bar',
           stack: 'tokens',
           data: data.map((d) => d.input_tokens),
           itemStyle: { color: '#3b82f6' },
         },
         {
-          name: 'Output',
+          name: t('chart.series.output'),
           type: 'bar',
           stack: 'tokens',
           data: data.map((d) => d.output_tokens),
           itemStyle: { color: '#8b5cf6' },
         },
         {
-          name: 'Cache Read',
+          name: t('chart.series.cacheRead'),
           type: 'bar',
           stack: 'tokens',
           data: data.map((d) => d.cache_read_tokens),
           itemStyle: { color: '#10b981' },
         },
         {
-          name: 'Cache Write',
+          name: t('chart.series.cacheWrite'),
           type: 'bar',
           stack: 'tokens',
           data: data.map((d) => d.cache_write_tokens),
           itemStyle: { color: '#f59e0b' },
         },
         {
-          name: 'Cost (USD)',
+          name: t('chart.series.cost'),
           type: 'line',
           yAxisIndex: 1,
           smooth: true,
@@ -129,20 +131,20 @@ export function TrendChart({ data }: TrendChartProps) {
         },
       ],
     };
-  }, [data, isDark]);
+  }, [data, isDark, t]);
 
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between space-y-0">
         <div>
-          <CardTitle>Token & Cost Trend</CardTitle>
-          <CardDescription>Token volume breakdown and API equivalent cost over time</CardDescription>
+          <CardTitle>{t('chart.trendTitle')}</CardTitle>
+          <CardDescription>{t('chart.trendDesc')}</CardDescription>
         </div>
       </CardHeader>
       <CardContent>
         {data.length === 0 ? (
           <div className="flex h-[280px] items-center justify-center text-xs text-muted-foreground">
-            No timeseries data for the selected filters.
+            {t('chart.trendEmpty')}
           </div>
         ) : (
           <EChartBox option={option} height={280} />

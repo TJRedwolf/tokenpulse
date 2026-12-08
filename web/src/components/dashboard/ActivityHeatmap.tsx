@@ -2,6 +2,7 @@ import * as React from 'react';
 import type * as echarts from 'echarts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox } from '@/components/charts/EChartBox';
+import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
@@ -12,6 +13,7 @@ interface ActivityHeatmapProps {
 
 export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const { theme } = useTheme();
+  const { locale, t } = useI18n();
   const isDark = theme === 'dark';
 
   const option = React.useMemo<echarts.EChartsOption>(() => {
@@ -53,8 +55,8 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           const entry = dayMap.get(date);
           return [
             `<b>${date}</b>`,
-            `Tokens: ${formatTokens(val)}`,
-            entry ? `Cost: ${formatUSD(entry.cost_usd)}` : '',
+            `${t('common.tokens')}: ${formatTokens(val)}`,
+            entry ? `${t('common.cost')}: ${formatUSD(entry.cost_usd)}` : '',
           ]
             .filter(Boolean)
             .join('<br/>');
@@ -90,8 +92,13 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           color: emptyCell,
         },
         yearLabel: { show: false },
-        monthLabel: { color: textColor, fontSize: 10 },
-        dayLabel: { color: textColor, fontSize: 10, firstDay: 1 },
+        monthLabel: { color: textColor, fontSize: 10, nameMap: locale === 'zh' ? 'ZH' : 'EN' },
+        dayLabel: {
+          color: textColor,
+          fontSize: 10,
+          firstDay: 1,
+          nameMap: locale === 'zh' ? 'ZH' : 'EN',
+        },
         splitLine: { show: false },
       },
       series: [
@@ -102,13 +109,13 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         },
       ],
     };
-  }, [data, isDark]);
+  }, [data, isDark, locale, t]);
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>365-Day Activity Heatmap</CardTitle>
-        <CardDescription>Daily AI coding token intensity over the past year</CardDescription>
+        <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
+        <CardDescription>{t('chart.heatmapDesc')}</CardDescription>
       </CardHeader>
       <CardContent>
         <EChartBox option={option} height={175} />

@@ -28,13 +28,23 @@ export function formatPercent(n: number | undefined | null): string {
   return `${pct.toFixed(1)}%`;
 }
 
-export function formatRelativeTime(iso: string | undefined | null): string {
-  if (!iso) return 'Never';
+export function formatRelativeTime(
+  iso: string | undefined | null,
+  locale: 'zh' | 'en' = 'zh'
+): string {
+  if (!iso) return locale === 'zh' ? '从未' : 'Never';
   const ts = new Date(iso).getTime();
-  if (Number.isNaN(ts)) return 'Unknown';
+  if (Number.isNaN(ts)) return locale === 'zh' ? '未知' : 'Unknown';
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+  if (diffSec < 60) return locale === 'zh' ? `${diffSec}秒前` : `${diffSec}s ago`;
+  if (diffSec < 3600) {
+    const m = Math.floor(diffSec / 60);
+    return locale === 'zh' ? `${m}分钟前` : `${m}m ago`;
+  }
+  if (diffSec < 86400) {
+    const h = Math.floor(diffSec / 3600);
+    return locale === 'zh' ? `${h}小时前` : `${h}h ago`;
+  }
+  const d = Math.floor(diffSec / 86400);
+  return locale === 'zh' ? `${d}天前` : `${d}d ago`;
 }

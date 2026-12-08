@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { useI18n } from '@/contexts/I18nContext';
 import { fetchPricing, updatePricing } from '@/lib/api';
 import type { ModelPrice } from '@/types/api';
 
@@ -24,6 +25,7 @@ function perMillion(perToken: number): string {
 }
 
 export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProps) {
+  const { t } = useI18n();
   const [prices, setPrices] = React.useState<ModelPrice[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState('');
@@ -43,11 +45,11 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
       const list = await fetchPricing();
       setPrices(list);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load pricing');
+      setError(err instanceof Error ? err.message : t('pricing.loadFailed'));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   React.useEffect(() => {
     if (open) {
@@ -79,7 +81,7 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
       setEditingModel(null);
       onUpdated?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save override');
+      setError(err instanceof Error ? err.message : t('pricing.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -95,11 +97,8 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-4xl" onClose={() => onOpenChange(false)}>
         <DialogHeader>
-          <DialogTitle>Model Pricing & Overrides</DialogTitle>
-          <DialogDescription>
-            Rates synced from LiteLLM (shown in USD per 1M tokens). Manual overrides are preserved
-            across syncs.
-          </DialogDescription>
+          <DialogTitle>{t('pricing.title')}</DialogTitle>
+          <DialogDescription>{t('pricing.desc')}</DialogDescription>
         </DialogHeader>
 
         <div className="mb-3 flex items-center gap-2">
@@ -108,12 +107,12 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search model (e.g. claude-3-7-sonnet, gpt-4o, gemini-2.5)..."
+              placeholder={t('pricing.searchPlaceholder')}
               className="pl-8"
             />
           </div>
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-            Refresh
+            {t('common.refresh')}
           </Button>
         </div>
 
@@ -123,26 +122,26 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-muted text-muted-foreground">
               <tr>
-                <th className="px-3 py-2 font-medium">Model</th>
-                <th className="px-3 py-2 font-medium">Input ($/1M)</th>
-                <th className="px-3 py-2 font-medium">Output ($/1M)</th>
-                <th className="px-3 py-2 font-medium">Cache Read ($/1M)</th>
-                <th className="px-3 py-2 font-medium">Cache Write ($/1M)</th>
-                <th className="px-3 py-2 font-medium">Source</th>
-                <th className="px-3 py-2 text-right font-medium">Action</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colModel')}</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colInput')}</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colOutput')}</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colCacheRead')}</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colCacheWrite')}</th>
+                <th className="px-3 py-2 font-medium">{t('pricing.colSource')}</th>
+                <th className="px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
               {loading && prices.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
-                    Loading pricing catalog...
+                    {t('pricing.loading')}
                   </td>
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
-                    No matching models found.
+                    {t('pricing.empty')}
                   </td>
                 </tr>
               ) : (
@@ -197,7 +196,7 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                       </td>
                       <td className="px-3 py-2">
                         {p.is_override ? (
-                          <Badge variant="warning">override</Badge>
+                          <Badge variant="warning">{t('pricing.override')}</Badge>
                         ) : (
                           <Badge variant="secondary">{p.source || 'litellm'}</Badge>
                         )}
@@ -211,7 +210,7 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                               className="h-7 w-7 text-emerald-500"
                               disabled={saving}
                               onClick={() => saveEdit(p.model)}
-                              title="Save"
+                              title={t('common.save')}
                             >
                               <Check className="h-3.5 w-3.5" />
                             </Button>
@@ -220,7 +219,7 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                               variant="ghost"
                               className="h-7 w-7"
                               onClick={() => setEditingModel(null)}
-                              title="Cancel"
+                              title={t('common.cancel')}
                             >
                               <X className="h-3.5 w-3.5" />
                             </Button>
@@ -231,7 +230,7 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                             variant="ghost"
                             className="h-7 w-7"
                             onClick={() => startEdit(p)}
-                            title="Override rate"
+                            title={t('pricing.overrideRate')}
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>

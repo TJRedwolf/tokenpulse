@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { useI18n } from '@/contexts/I18nContext';
 import { updateDevice } from '@/lib/api';
 import type { DeviceSummary } from '@/types/api';
 
@@ -20,6 +21,7 @@ interface EditDeviceModalProps {
 }
 
 export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDeviceModalProps) {
+  const { t } = useI18n();
   const [name, setName] = React.useState('');
   const [groupName, setGroupName] = React.useState('');
   const [tagsInput, setTagsInput] = React.useState('');
@@ -53,7 +55,7 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update device');
+      setError(err instanceof Error ? err.message : t('editDevice.updateFailed'));
     } finally {
       setSaving(false);
     }
@@ -63,38 +65,36 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent onClose={() => onOpenChange(false)}>
         <DialogHeader>
-          <DialogTitle>Edit Device</DialogTitle>
-          <DialogDescription>
-            Rename or re-categorize this device without affecting its historical usage records.
-          </DialogDescription>
+          <DialogTitle>{t('editDevice.title')}</DialogTitle>
+          <DialogDescription>{t('editDevice.desc')}</DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div>
-            <label className="mb-1 block text-xs font-medium">Device Name</label>
+            <label className="mb-1 block text-xs font-medium">{t('editDevice.name')}</label>
             <Input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. MacBook Pro M3"
+              placeholder={t('editDevice.namePlaceholder')}
               required
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">Group</label>
+            <label className="mb-1 block text-xs font-medium">{t('editDevice.group')}</label>
             <Input
               value={groupName}
               onChange={(e) => setGroupName(e.target.value)}
-              placeholder="e.g. engineering, personal"
+              placeholder={t('editDevice.groupPlaceholder')}
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">Tags (comma-separated)</label>
+            <label className="mb-1 block text-xs font-medium">{t('editDevice.tags')}</label>
             <Input
               value={tagsInput}
               onChange={(e) => setTagsInput(e.target.value)}
-              placeholder="e.g. macos, laptop, work"
+              placeholder={t('editDevice.tagsPlaceholder')}
             />
           </div>
 
@@ -102,10 +102,10 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
 
           <DialogFooter>
             <Button variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button type="submit" disabled={saving || !name.trim()}>
-              {saving ? 'Saving...' : 'Save Changes'}
+              {saving ? t('common.saving') : t('editDevice.save')}
             </Button>
           </DialogFooter>
         </form>

@@ -1,14 +1,16 @@
 import * as React from 'react';
-import { Activity, Moon, Sun } from 'lucide-react';
+import { Activity, Languages, Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { useAuth } from '@/contexts/AuthContext';
+import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 
 export function LoginView() {
   const { login } = useAuth();
   const { theme, toggleTheme } = useTheme();
+  const { locale, toggleLocale, t } = useI18n();
   const [identity, setIdentity] = React.useState('');
   const [password, setPassword] = React.useState('');
   const [loading, setLoading] = React.useState(false);
@@ -21,7 +23,7 @@ export function LoginView() {
     try {
       await login(identity.trim(), password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid credentials');
+      setError(err instanceof Error ? err.message : t('login.invalidCredentials'));
     } finally {
       setLoading(false);
     }
@@ -29,8 +31,18 @@ export function LoginView() {
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
-      <div className="absolute right-4 top-4">
-        <Button variant="outline" size="icon" onClick={toggleTheme} title="Toggle theme">
+      <div className="absolute right-4 top-4 flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={toggleLocale}
+          title={t('common.toggleLanguage')}
+          className="gap-1 px-2 text-xs"
+        >
+          <Languages className="h-3.5 w-3.5" />
+          <span>{locale === 'zh' ? '中' : 'EN'}</span>
+        </Button>
+        <Button variant="outline" size="icon" onClick={toggleTheme} title={t('common.toggleTheme')}>
           {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </Button>
       </div>
@@ -41,24 +53,24 @@ export function LoginView() {
             <Activity className="h-5 w-5" />
           </div>
           <CardTitle className="text-lg">TokenPulse</CardTitle>
-          <CardDescription>Sign in to view AI coding token telemetry</CardDescription>
+          <CardDescription>{t('login.subtitle')}</CardDescription>
         </CardHeader>
 
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">Email or Username</label>
+              <label className="mb-1 block text-xs font-medium">{t('login.identity')}</label>
               <Input
                 value={identity}
                 onChange={(e) => setIdentity(e.target.value)}
-                placeholder="admin@example.com"
+                placeholder={t('login.identityPlaceholder')}
                 autoComplete="username"
                 required
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium">Password</label>
+              <label className="mb-1 block text-xs font-medium">{t('login.password')}</label>
               <Input
                 type="password"
                 value={password}
@@ -76,7 +88,7 @@ export function LoginView() {
             )}
 
             <Button type="submit" className="w-full" disabled={loading}>
-              {loading ? 'Signing in...' : 'Sign In'}
+              {loading ? t('login.submitting') : t('login.submit')}
             </Button>
           </form>
         </CardContent>

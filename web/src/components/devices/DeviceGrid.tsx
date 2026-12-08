@@ -2,6 +2,7 @@ import { Laptop, Pencil, Plus, Server, Trash2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useI18n } from '@/contexts/I18nContext';
 import { formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
 import type { DeviceSummary } from '@/types/api';
 
@@ -18,31 +19,34 @@ export function DeviceGrid({
   onEditDevice,
   onDeleteDevice,
 }: DeviceGridProps) {
+  const { locale, t } = useI18n();
+  const onlineCount = devices.filter((d) => d.online).length;
+
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
         <div>
-          <CardTitle className="text-base">Connected Devices</CardTitle>
+          <CardTitle className="text-base">{t('device.title')}</CardTitle>
           <p className="text-xs text-muted-foreground mt-0.5">
-            {devices.filter((d) => d.online).length} online · {devices.length} total
+            {t('device.summary', { online: onlineCount, total: devices.length })}
           </p>
         </div>
         <Button size="sm" onClick={onAddDevice}>
           <Plus className="h-3.5 w-3.5" />
-          Add Device
+          {t('device.addDevice')}
         </Button>
       </CardHeader>
       <CardContent>
         {devices.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-10 text-center">
             <Server className="h-8 w-8 text-muted-foreground/60 mb-2" />
-            <p className="text-sm font-medium">No devices registered</p>
+            <p className="text-sm font-medium">{t('device.emptyTitle')}</p>
             <p className="text-xs text-muted-foreground mt-1 mb-3">
-              Add your workstation or server to start streaming AI token telemetry.
+              {t('device.emptyDesc')}
             </p>
             <Button size="sm" onClick={onAddDevice}>
               <Plus className="h-3.5 w-3.5" />
-              Add First Device
+              {t('device.addFirst')}
             </Button>
           </div>
         ) : (
@@ -61,7 +65,7 @@ export function DeviceGrid({
                             ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
                             : 'bg-slate-400 dark:bg-slate-600'
                         }`}
-                        title={d.online ? 'Online' : 'Offline'}
+                        title={d.online ? t('device.online') : t('device.offline')}
                       />
                       <Laptop className="h-4 w-4 shrink-0 text-muted-foreground" />
                       <span className="truncate text-sm font-semibold">
@@ -75,7 +79,7 @@ export function DeviceGrid({
                         size="icon"
                         className="h-7 w-7"
                         onClick={() => onEditDevice(d)}
-                        title="Edit device"
+                        title={t('device.edit')}
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>
@@ -84,7 +88,7 @@ export function DeviceGrid({
                         size="icon"
                         className="h-7 w-7 text-muted-foreground hover:text-destructive"
                         onClick={() => onDeleteDevice(d)}
-                        title="Delete device"
+                        title={t('device.delete')}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -117,7 +121,7 @@ export function DeviceGrid({
                 <div className="mt-4 border-t border-border pt-3">
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <div>
-                      <span className="text-muted-foreground block">Today</span>
+                      <span className="text-muted-foreground block">{t('device.today')}</span>
                       <span className="font-semibold tabular-nums">
                         {formatTokens(d.today_tokens ?? d.total_tokens)}
                       </span>{' '}
@@ -126,7 +130,7 @@ export function DeviceGrid({
                       </span>
                     </div>
                     <div className="text-right">
-                      <span className="text-muted-foreground block">Range Total</span>
+                      <span className="text-muted-foreground block">{t('device.rangeTotal')}</span>
                       <span className="font-semibold tabular-nums">
                         {formatTokens(d.total_tokens)}
                       </span>{' '}
@@ -140,9 +144,9 @@ export function DeviceGrid({
                     <span className="truncate">
                       {[d.os, d.arch, d.agent_version ? `v${d.agent_version}` : '']
                         .filter(Boolean)
-                        .join(' · ') || 'Awaiting heartbeat'}
+                        .join(' · ') || t('device.awaitingHeartbeat')}
                     </span>
-                    <span className="shrink-0 ml-2">{formatRelativeTime(d.last_seen_at)}</span>
+                    <span className="shrink-0 ml-2">{formatRelativeTime(d.last_seen_at, locale)}</span>
                   </div>
                 </div>
               </div>
