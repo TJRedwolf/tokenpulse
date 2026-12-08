@@ -1,0 +1,70 @@
+version: 2
+
+project_name: tokenpulse
+
+before:
+  hooks:
+    - go mod tidy
+    - sh -c 'cd web && ([ -d node_modules ] || npm ci) && npm run build'
+    - sh -c 'rm -rf hub/dist && cp -r web/dist hub/dist'
+
+builds:
+  - id: tokenpulse-agent
+    main: ./agent
+    binary: tokenpulse-agent
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+  - id: tokenpulse-hub
+    main: ./hub
+    binary: tokenpulse-hub
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -tags=embed_web
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: agent
+    builds:
+      - tokenpulse-agent
+    name_template: "tokenpulse-agent_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        format: zip
+
+  - id: hub
+    builds:
+      - tokenpulse-hub
+    name_template: "tokenpulse-hub_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        format: zip
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

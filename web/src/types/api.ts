@@ -1,0 +1,168 @@
+export type TimeRange = '24h' | '7d' | '30d' | '90d' | '365d' | 'all';
+
+export interface UserRecord {
+  id: string;
+  email: string;
+  username?: string;
+  name?: string;
+  role?: 'admin' | 'member' | string;
+  team_group?: string;
+  share_team_view?: boolean;
+}
+
+export interface AuthResponse {
+  token: string;
+  record: UserRecord;
+}
+
+export interface KPISummary {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_cost_usd: number;
+  record_count: number;
+  active_devices: number;
+  cache_hit_rate?: number;
+  cache_savings_usd?: number;
+  burn_rate_tokens_per_hour?: number;
+}
+
+export interface TimeseriesPoint {
+  timestamp: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface BreakdownItem {
+  key: string;
+  label?: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  record_count: number;
+}
+
+export interface DeviceSummary {
+  device_id: string;
+  device_name: string;
+  os?: string;
+  arch?: string;
+  agent_version?: string;
+  last_seen_at: string;
+  online: boolean;
+  total_tokens: number;
+  cost_usd: number;
+  today_tokens?: number;
+  today_cost_usd?: number;
+  active_tools?: string[];
+  group_name?: string;
+  tags?: string[];
+  owner?: string;
+  owner_name?: string;
+}
+
+export interface HeatmapDay {
+  date: string;
+  total_tokens: number;
+  cost_usd: number;
+  record_count: number;
+}
+
+export interface OwnerOption {
+  id: string;
+  label?: string;
+  name?: string;
+  email?: string;
+  team_group?: string;
+}
+
+export interface FilterOptions {
+  tools: string[];
+  models: string[];
+  devices: DeviceSummary[];
+  groups?: string[];
+  owners?: Array<string | OwnerOption>;
+}
+
+export interface AnalyticsResponse {
+  kpi: KPISummary;
+  timeseries: TimeseriesPoint[];
+  by_tool: BreakdownItem[];
+  by_model: BreakdownItem[];
+  by_device: DeviceSummary[];
+  heatmap: HeatmapDay[];
+  filters: FilterOptions;
+}
+
+export interface AnalyticsQuery {
+  range: TimeRange;
+  group?: string;
+  owner?: string;
+  device?: string;
+  tool?: string;
+  model?: string;
+}
+
+export interface DeviceRecord {
+  id: string;
+  name: string;
+  owner?: string;
+  group_name?: string;
+  tags?: string[];
+  os?: string;
+  arch?: string;
+  agent_version?: string;
+  active_tools?: string[];
+  last_seen?: string;
+  online?: boolean;
+}
+
+export interface CreateDeviceRequest {
+  name: string;
+  group_name?: string;
+  tags?: string[];
+}
+
+export interface CreateDeviceResponse {
+  device_id: string;
+  device_token: string;
+  name: string;
+  group_name?: string;
+  tags?: string[];
+}
+
+export interface UpdateDeviceRequest {
+  name?: string;
+  group_name?: string;
+  tags?: string[];
+}
+
+export interface ModelPrice {
+  id?: string;
+  model: string;
+  input_cost_per_token: number;
+  output_cost_per_token: number;
+  cache_read_cost_per_token: number;
+  cache_write_cost_per_token: number;
+  source: 'litellm' | 'manual' | string;
+  is_override: boolean;
+  updated_at?: string;
+}
+
+export interface UpdatePriceRequest {
+  model: string;
+  input_cost_per_token: number;
+  output_cost_per_token: number;
+  cache_read_cost_per_token: number;
+  cache_write_cost_per_token: number;
+  is_override: boolean;
+}

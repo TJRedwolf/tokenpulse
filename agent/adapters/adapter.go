@@ -1,0 +1,342 @@
+package adapters
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+// DetectResult describes whether an AI coding tool's local logs were found and readable.
+type DetectResult struct {
+	Tool      string   `json:"tool"`
+	Detected  bool     `json:"detected"`
+	Paths     []string `json:"paths,omitempty"`
+	FileCount int      `json:"file_count"`
+	Readable  bool     `json:"readable"`
+	Error     string   `json:"error,omitempty"`
+}
+
+// OffsetStore tracks incremental per-file read offsets and the persistent device ID.
+type OffsetStore interface {
+	GetOffset(path string) int64
+	SetOffset(path string, offset int64)
+	DeviceID() string
+}
+
+// AgentAdapter is a 100% read-only local log collector for a specific AI coding tool.
+type AgentAdapter interface {
+	Name() string
+	Detect(roots []string) DetectResult
+	Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error)
+}
+
+// DefaultAdapters returns all built-in read-only AI tool adapters.
+func DefaultAdapters() []AgentAdapter {
+	return []AgentAdapter{
+		&ClaudeCodeAdapter{},
+		&CodexAdapter{},
+		&GeminiCLIAdapter{},
+		&OpenCodeAdapter{},
+		&ClineAdapter{},
+	}
+}
+
+func expandHome(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return p
+		}
+		if p == "~" {
+			return home
+		}
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func resolveRoots(roots []string, defaults []string) []string {
+	candidates := roots
+	if len(candidates) == 0 {
+		candidates = defaults
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		exp := filepath.Clean(expandHome(strings.TrimSpace(r)))
+		if exp == "" || exp == "." {
+			continue
+		}
+		if _, ok := seen[exp]; !ok {
+			seen[exp] = struct{}{}
+			out = append(out, exp)
+		}
+	}
+	return out
+}
+
+func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry) bool) ([]string, bool, error) {
+	seen := make(map[string]struct{})
+	var files []string
+	readableAny := false
+
+	for _, root := range roots {
+		info, err := os.Stat(root)
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() {
+			if f, err := os.Open(root); err == nil {
+				_ = f.Close()
+				readableAny = true
+				if _, ok := seen[root]; !ok {
+					seen[root] = struct{}{}
+					files = append(files, root)
+				}
+			}
+			continue
+		}
+
+		// Directory exists and is stat-able; check readability by walking.
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !match(path, d) {
+				return nil
+			}
+			if f, err := os.Open(path); err == nil {
+				_ = f.Close()
+				readableAny = true
+			}
+			if _, ok := seen[path]; !ok {
+				seen[path] = struct{}{}
+				files = append(files, path)
+			}
+			return nil
+		})
+	}
+
+	sort.Strings(files)
+	return files, readableAny, nil
+}
+
+func detectWithRoots(tool string, roots []string, defaults []string, match func(path string, d fs.DirEntry) bool) DetectResult {
+	resolved := resolveRoots(roots, defaults)
+	files, readable, err := collectMatchingFiles(resolved, match)
+	res := DetectResult{
+		Tool:      tool,
+		Detected:  len(files) > 0,
+		FileCount: len(files),
+		Readable:  readable,
+	}
+	if err != nil {
+		res.Error = err.Error()
+	}
+	for _, r := range resolved {
+		if _, statErr := os.Stat(r); statErr == nil {
+			res.Paths = append(res.Paths, r)
+			if len(files) == 0 {
+				// Root directory exists even if no log files yet.
+				res.Detected = true
+				res.Readable = true
+			}
+		}
+	}
+	return res
+}
+
+func deviceIDFromStore(state OffsetStore) string {
+	if state != nil {
+		if id := strings.TrimSpace(state.DeviceID()); id != "" {
+			return id
+		}
+	}
+	return "local"
+}
+
+// scanJSONLIncremental reads a JSONL file from the last stored byte offset and invokes
+// handleLine for each complete JSON line. Partial trailing lines without a newline are
+// only consumed if they are valid JSON, preventing data loss on concurrent writes.
+func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, handleLine func(line []byte, lineOffset int64) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	var startOffset int64
+	if state != nil {
+		startOffset = state.GetOffset(path)
+	}
+	if startOffset < 0 || startOffset > info.Size() {
+		startOffset = 0
+	}
+	if startOffset == info.Size() {
+		return nil
+	}
+
+	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return err
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	curOffset := startOffset
+
+	for {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			hasNewline := bytes.HasSuffix(line, []byte("\n"))
+			trimmed := bytes.TrimSpace(line)
+			if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
+				// Incomplete line at EOF; do not advance offset past it.
+				break
+			}
+			lineStart := curOffset
+			curOffset += int64(len(line))
+			if len(trimmed) > 0 {
+				if err := handleLine(trimmed, lineStart); err != nil {
+					return err
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return readErr
+		}
+	}
+
+	if state != nil && curOffset != startOffset {
+		state.SetOffset(path, curOffset)
+	}
+	return nil
+}
+
+func buildRecord(
+	deviceID, tool, model, sessionID, msgID, projectPath string,
+	inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64,
+	ts time.Time,
+) (protocol.UsageRecordDTO, bool) {
+	model = strings.TrimSpace(model)
+	tool = strings.TrimSpace(tool)
+	if model == "" || tool == "" {
+		return protocol.UsageRecordDTO{}, false
+	}
+	if len(tool) > protocol.MaxToolLen {
+		tool = tool[:protocol.MaxToolLen]
+	}
+	if len(model) > protocol.MaxModelLen {
+		model = model[:protocol.MaxModelLen]
+	}
+
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if cacheWriteTokens < 0 {
+		cacheWriteTokens = 0
+	}
+	if inputTokens == 0 && outputTokens == 0 && cacheReadTokens == 0 && cacheWriteTokens == 0 {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+
+	return protocol.UsageRecordDTO{
+		DedupKey:         protocol.MakeDedupKey(deviceID, tool, sessionID, msgID),
+		Tool:             tool,
+		Model:            model,
+		InputTokens:      inputTokens,
+		OutputTokens:     outputTokens,
+		CacheReadTokens:  cacheReadTokens,
+		CacheWriteTokens: cacheWriteTokens,
+		ProjectHash:      protocol.HashOneWay(projectPath),
+		SessionHash:      protocol.HashOneWay(sessionID),
+		RecordedAt:       ts,
+	}, true
+}
+
+func parseTimestamp(v any) time.Time {
+	switch val := v.(type) {
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return time.Time{}
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05",
+		} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t.UTC()
+			}
+		}
+		if num, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return unixToTime(num)
+		}
+	case float64:
+		return unixToTime(int64(val))
+	case int64:
+		return unixToTime(val)
+	case json.Number:
+		if num, err := val.Int64(); err == nil {
+			return unixToTime(num)
+		}
+	}
+	return time.Time{}
+}
+
+func unixToTime(n int64) time.Time {
+	if n <= 0 {
+		return time.Time{}
+	}
+	switch {
+	case n >= 1e18: // nanoseconds
+		return time.Unix(0, n).UTC()
+	case n >= 1e15: // microseconds
+		return time.UnixMicro(n).UTC()
+	case n >= 1e12: // milliseconds
+		return time.UnixMilli(n).UTC()
+	default: // seconds
+		return time.Unix(n, 0).UTC()
+	}
+}

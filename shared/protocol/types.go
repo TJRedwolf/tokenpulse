@@ -22,6 +22,7 @@ type HeartbeatRequest struct {
 	OS           string    `json:"os,omitempty"`
 	Arch         string    `json:"arch,omitempty"`
 	AgentVersion string    `json:"agent_version,omitempty"`
+	ActiveTools  []string  `json:"active_tools,omitempty"`
 	Timestamp    time.Time `json:"timestamp"`
 }
 
@@ -79,9 +80,12 @@ type KPISummary struct {
 	OutputTokens     int64   `json:"output_tokens"`
 	CacheReadTokens  int64   `json:"cache_read_tokens"`
 	CacheWriteTokens int64   `json:"cache_write_tokens"`
-	TotalCostUSD     float64 `json:"total_cost_usd"`
-	RecordCount      int64   `json:"record_count"`
-	ActiveDevices    int     `json:"active_devices"`
+	TotalCostUSD          float64 `json:"total_cost_usd"`
+	RecordCount           int64   `json:"record_count"`
+	ActiveDevices         int     `json:"active_devices"`
+	CacheHitRate          float64 `json:"cache_hit_rate"`
+	CacheSavingsUSD       float64 `json:"cache_savings_usd"`
+	BurnRateTokensPerHour float64 `json:"burn_rate_tokens_per_hour"`
 }
 
 // TimeseriesPoint represents aggregated token usage and cost for a single time bucket.
@@ -119,6 +123,13 @@ type DeviceSummary struct {
 	Online       bool      `json:"online"`
 	TotalTokens  int64     `json:"total_tokens"`
 	CostUSD      float64   `json:"cost_usd"`
+	TodayTokens  int64     `json:"today_tokens"`
+	TodayCostUSD float64   `json:"today_cost_usd"`
+	GroupName    string    `json:"group_name,omitempty"`
+	Tags         []string  `json:"tags,omitempty"`
+	Owner        string    `json:"owner,omitempty"`
+	OwnerName    string    `json:"owner_name,omitempty"`
+	ActiveTools  []string  `json:"active_tools,omitempty"`
 }
 
 // HeatmapDay represents daily activity totals for a calendar heatmap.
@@ -129,9 +140,79 @@ type HeatmapDay struct {
 	RecordCount int64   `json:"record_count"`
 }
 
+// OwnerFilterOption identifies an owner available in analytics filters.
+type OwnerFilterOption struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Email     string `json:"email,omitempty"`
+	TeamGroup string `json:"team_group,omitempty"`
+}
+
 // FilterOptions lists available filter values for the analytics UI.
 type FilterOptions struct {
-	Tools   []string        `json:"tools"`
-	Models  []string        `json:"models"`
-	Devices []DeviceSummary `json:"devices"`
+	Tools   []string            `json:"tools"`
+	Models  []string            `json:"models"`
+	Devices []DeviceSummary     `json:"devices"`
+	Groups  []string            `json:"groups,omitempty"`
+	Owners  []OwnerFilterOption `json:"owners,omitempty"`
+}
+
+// DeviceDTO represents a device returned by the Hub device management API.
+type DeviceDTO struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Owner        string    `json:"owner"`
+	GroupName    string    `json:"group_name,omitempty"`
+	Tags         []string  `json:"tags,omitempty"`
+	OS           string    `json:"os,omitempty"`
+	Arch         string    `json:"arch,omitempty"`
+	AgentVersion string    `json:"agent_version,omitempty"`
+	ActiveTools  []string  `json:"active_tools,omitempty"`
+	LastSeen     time.Time `json:"last_seen,omitempty"`
+	Online       bool      `json:"online"`
+}
+
+// CreateDeviceRequest creates a new device and issues a one-time Bearer token.
+type CreateDeviceRequest struct {
+	Name      string   `json:"name"`
+	GroupName string   `json:"group_name,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+}
+
+// CreateDeviceResponse returns the created device metadata and its one-time plaintext token.
+type CreateDeviceResponse struct {
+	DeviceID    string   `json:"device_id"`
+	DeviceToken string   `json:"device_token"`
+	Name        string   `json:"name"`
+	GroupName   string   `json:"group_name,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+}
+
+// UpdateDeviceRequest updates editable device metadata.
+type UpdateDeviceRequest struct {
+	Name      *string  `json:"name,omitempty"`
+	GroupName *string  `json:"group_name,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+}
+
+// ModelPriceDTO represents a model's per-token pricing configuration.
+type ModelPriceDTO struct {
+	Model                  string    `json:"model"`
+	InputCostPerToken      float64   `json:"input_cost_per_token"`
+	OutputCostPerToken     float64   `json:"output_cost_per_token"`
+	CacheReadCostPerToken  float64   `json:"cache_read_cost_per_token"`
+	CacheWriteCostPerToken float64   `json:"cache_write_cost_per_token"`
+	Source                 string    `json:"source"`
+	IsOverride             bool      `json:"is_override"`
+	UpdatedAt              time.Time `json:"updated_at"`
+}
+
+// UpdateModelPriceRequest creates or overrides pricing for a specific model.
+type UpdateModelPriceRequest struct {
+	Model                  string  `json:"model"`
+	InputCostPerToken      float64 `json:"input_cost_per_token"`
+	OutputCostPerToken     float64 `json:"output_cost_per_token"`
+	CacheReadCostPerToken  float64 `json:"cache_read_cost_per_token"`
+	CacheWriteCostPerToken float64 `json:"cache_write_cost_per_token"`
+	IsOverride             *bool   `json:"is_override,omitempty"`
 }

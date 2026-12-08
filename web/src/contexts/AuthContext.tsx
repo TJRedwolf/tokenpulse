@@ -1,0 +1,64 @@
+import * as React from 'react';
+import { loginWithPassword } from '@/lib/api';
+import type { UserRecord } from '@/types/api';
+
+const TOKEN_KEY = 'tokenpulse_auth_token';
+const USER_KEY = 'tokenpulse_auth_user';
+
+interface AuthContextValue {
+  token: string | null;
+  user: UserRecord | null;
+  isAuthenticated: boolean;
+  login: (identity: string, password: string) => Promise<void>;
+  logout: () => void;
+}
+
+const AuthContext = React.createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [token, setToken] = React.useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
+  const [user, setUser] = React.useState<UserRecord | null>(() => {
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as UserRecord;
+    } catch {
+      return null;
+    }
+  });
+
+  const login = React.useCallback(async (identity: string, password: string) => {
+    const res = await loginWithPassword(identity, password);
+    localStorage.setItem(TOKEN_KEY, res.token);
+    localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+    setToken(res.token);
+    setUser(res.record);
+  }, []);
+
+  const logout = React.useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+    setToken(null);
+    setUser(null);
+  }, []);
+
+  return (
+    <AuthContext.Provider
+      value={{
+        token,
+        user,
+        isAuthenticated: Boolean(token),
+        login,
+        logout,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = React.useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}

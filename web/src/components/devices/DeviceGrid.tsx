@@ -1,0 +1,155 @@
+import { Laptop, Pencil, Plus, Server, Trash2 } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
+import type { DeviceSummary } from '@/types/api';
+
+interface DeviceGridProps {
+  devices: DeviceSummary[];
+  onAddDevice: () => void;
+  onEditDevice: (device: DeviceSummary) => void;
+  onDeleteDevice: (device: DeviceSummary) => void;
+}
+
+export function DeviceGrid({
+  devices,
+  onAddDevice,
+  onEditDevice,
+  onDeleteDevice,
+}: DeviceGridProps) {
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+        <div>
+          <CardTitle className="text-base">Connected Devices</CardTitle>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            {devices.filter((d) => d.online).length} online · {devices.length} total
+          </p>
+        </div>
+        <Button size="sm" onClick={onAddDevice}>
+          <Plus className="h-3.5 w-3.5" />
+          Add Device
+        </Button>
+      </CardHeader>
+      <CardContent>
+        {devices.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-10 text-center">
+            <Server className="h-8 w-8 text-muted-foreground/60 mb-2" />
+            <p className="text-sm font-medium">No devices registered</p>
+            <p className="text-xs text-muted-foreground mt-1 mb-3">
+              Add your workstation or server to start streaming AI token telemetry.
+            </p>
+            <Button size="sm" onClick={onAddDevice}>
+              <Plus className="h-3.5 w-3.5" />
+              Add First Device
+            </Button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {devices.map((d) => (
+              <div
+                key={d.device_id}
+                className="group flex flex-col justify-between rounded-lg border border-border bg-background/50 p-4 transition-colors hover:border-primary/40"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                          d.online
+                            ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
+                            : 'bg-slate-400 dark:bg-slate-600'
+                        }`}
+                        title={d.online ? 'Online' : 'Offline'}
+                      />
+                      <Laptop className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate text-sm font-semibold">
+                        {d.device_name || d.device_id}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        onClick={() => onEditDevice(d)}
+                        title="Edit device"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                        onClick={() => onDeleteDevice(d)}
+                        title="Delete device"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Group & Tags */}
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
+                    {(d.tags ?? []).map((tag) => (
+                      <Badge key={tag} variant="outline">
+                        #{tag}
+                      </Badge>
+                    ))}
+                  </div>
+
+                  {/* Active Tools */}
+                  {d.active_tools && d.active_tools.length > 0 && (
+                    <div className="mt-2.5 flex flex-wrap gap-1">
+                      {d.active_tools.map((tool) => (
+                        <Badge key={tool} variant="success">
+                          {tool}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Metrics & Metadata */}
+                <div className="mt-4 border-t border-border pt-3">
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <span className="text-muted-foreground block">Today</span>
+                      <span className="font-semibold tabular-nums">
+                        {formatTokens(d.today_tokens ?? d.total_tokens)}
+                      </span>{' '}
+                      <span className="text-muted-foreground tabular-nums">
+                        ({formatUSD(d.today_cost_usd ?? d.cost_usd)})
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-muted-foreground block">Range Total</span>
+                      <span className="font-semibold tabular-nums">
+                        {formatTokens(d.total_tokens)}
+                      </span>{' '}
+                      <span className="text-muted-foreground tabular-nums">
+                        ({formatUSD(d.cost_usd)})
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span className="truncate">
+                      {[d.os, d.arch, d.agent_version ? `v${d.agent_version}` : '']
+                        .filter(Boolean)
+                        .join(' · ') || 'Awaiting heartbeat'}
+                    </span>
+                    <span className="shrink-0 ml-2">{formatRelativeTime(d.last_seen_at)}</span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}

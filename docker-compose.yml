@@ -1,0 +1,41 @@
+services:
+  tokenpulse-hub:
+    image: ghcr.io/tjredwolf/tokenpulse-hub:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.hub
+    container_name: tokenpulse-hub
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    volumes:
+      - pb_data:/pb_data
+    environment:
+      - TZ=UTC
+
+  # Optional: run tokenpulse-agent in Docker to monitor AI CLI logs on this host.
+  # Uncomment below and fill in TOKENPULSE_TOKEN from the Hub UI ("Add Device").
+  #
+  # tokenpulse-agent:
+  #   image: ghcr.io/tjredwolf/tokenpulse-agent:latest
+  #   build:
+  #     context: .
+  #     dockerfile: docker/Dockerfile.agent
+  #   container_name: tokenpulse-agent
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - tokenpulse-hub
+  #   environment:
+  #     - TOKENPULSE_URL=http://tokenpulse-hub:8090
+  #     - TOKENPULSE_TOKEN=replace-with-device-token
+  #     - TOKENPULSE_NAME=docker-host
+  #     - AGENT_SCAN_ROOTS=/mnt/claude,/mnt/codex,/mnt/gemini
+  #   volumes:
+  #     - ${HOME}/.claude:/mnt/claude:ro
+  #     - ${HOME}/.codex:/mnt/codex:ro
+  #     - ${HOME}/.gemini:/mnt/gemini:ro
+  #     - agent_state:/home/nonroot/.tokenpulse
+
+volumes:
+  pb_data:
+  # agent_state:

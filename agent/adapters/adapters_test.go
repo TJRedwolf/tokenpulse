@@ -1,0 +1,288 @@
+package adapters
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/TJRedwolf/tokenpulse/agent/config"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+type memOffsetStore struct {
+	deviceID string
+	offsets  map[string]int64
+}
+
+func newMemStore() *memOffsetStore {
+	return &memOffsetStore{
+		deviceID: "test-device-1",
+		offsets:  make(map[string]int64),
+	}
+}
+
+func (m *memOffsetStore) GetOffset(path string) int64     { return m.offsets[path] }
+func (m *memOffsetStore) SetOffset(path string, off int64) { m.offsets[path] = off }
+func (m *memOffsetStore) DeviceID() string                { return m.deviceID }
+
+func assertNoSecretLeak(t *testing.T, recs []protocol.UsageRecordDTO) {
+	t.Helper()
+	raw, err := json.Marshal(recs)
+	if err != nil {
+		t.Fatalf("marshal records failed: %v", err)
+	}
+	s := string(raw)
+	for _, forbidden := range []string{
+		"SECRET_PROMPT_DO_NOT_LEAK",
+		"SECRET_RESPONSE_DO_NOT_LEAK",
+		"sk-live-secret-api-key-99999",
+		"/Users/alice/secret-repo",
+		"secret-raw-session-id",
+	} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("privacy violation: serialized records leaked %q", forbidden)
+		}
+	}
+	for _, r := range recs {
+		if err := protocol.ValidateUsageRecord(r); err != nil {
+			t.Fatalf("invalid UsageRecordDTO %+v: %v", r, err)
+		}
+	}
+}
+
+func writeFixture(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+}
+
+func TestClaudeCodeAdapterAndIncrementalResume(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "proj-a", "session-1.jsonl")
+	line1 := `{"type":"user","sessionId":"secret-raw-session-id","cwd":"/Users/alice/secret-repo","timestamp":"2026-12-01T10:00:00Z","message":{"content":"SECRET_PROMPT_DO_NOT_LEAK","apiKey":"sk-live-secret-api-key-99999"}}` + "\n"
+	line2 := `{"type":"assistant","sessionId":"secret-raw-session-id","cwd":"/Users/alice/secret-repo","timestamp":"2026-12-01T10:00:05Z","uuid":"u1","message":{"id":"msg-1","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"SECRET_RESPONSE_DO_NOT_LEAK"}],"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":300,"cache_creation_input_tokens":50}}}` + "\n"
+	writeFixture(t, logPath, line1+line2)
+
+	adapter := &ClaudeCodeAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("unexpected DetectResult: %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+
+	r := recs[0]
+	if r.Tool != protocol.ToolClaudeCode || r.Model != "claude-sonnet-4-20250514" ||
+		r.InputTokens != 120 || r.OutputTokens != 45 || r.CacheReadTokens != 300 || r.CacheWriteTokens != 50 {
+		t.Fatalf("unexpected record values: %+v", r)
+	}
+	if r.ProjectHash != protocol.HashOneWay("/Users/alice/secret-repo") ||
+		r.SessionHash != protocol.HashOneWay("secret-raw-session-id") {
+		t.Fatalf("unexpected hashes: %+v", r)
+	}
+
+	// Second collect with no new data returns 0 records.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("second Collect failed: %v", err)
+	}
+	if len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged file, got %d", len(recs2))
+	}
+
+	// Append a new line -> incremental resume collects only the new line.
+	line3 := `{"type":"assistant","sessionId":"secret-raw-session-id","cwd":"/Users/alice/secret-repo","timestamp":"2026-12-01T10:01:00Z","uuid":"u2","message":{"id":"msg-2","model":"claude-sonnet-4-20250514","usage":{"input_tokens":10,"output_tokens":20}}}` + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile failed: %v", err)
+	}
+	_, _ = f.WriteString(line3)
+	_ = f.Close()
+
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("third Collect failed: %v", err)
+	}
+	if len(recs3) != 1 || recs3[0].OutputTokens != 20 {
+		t.Fatalf("expected 1 incremental record, got %+v", recs3)
+	}
+}
+
+func TestCodexAdapter(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "2026", "12", "01", "rollout-1.jsonl")
+	content := strings.Join([]string{
+		`{"timestamp":"2026-12-01T11:00:00Z","type":"session_meta","payload":{"id":"secret-raw-session-id","cwd":"/Users/alice/secret-repo","model":"o3"}}`,
+		`{"timestamp":"2026-12-01T11:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":80,"output_tokens":60}},"text":"SECRET_PROMPT_DO_NOT_LEAK"}}`,
+	}, "\n") + "\n"
+	writeFixture(t, logPath, content)
+
+	adapter := &CodexAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 codex record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolCodex || recs[0].Model != "o3" ||
+		recs[0].InputTokens != 200 || recs[0].CacheReadTokens != 80 || recs[0].OutputTokens != 60 {
+		t.Fatalf("unexpected codex record: %+v", recs[0])
+	}
+}
+
+func TestGeminiCLIAdapter(t *testing.T) {
+	dir := t.TempDir()
+	chatPath := filepath.Join(dir, "projhash1", "chats", "session-2026.json")
+	content := `{
+		"sessionId": "secret-raw-session-id",
+		"projectHash": "/Users/alice/secret-repo",
+		"messages": [
+			{"id":"m1","timestamp":"2026-12-01T12:00:00Z","type":"user","content":"SECRET_PROMPT_DO_NOT_LEAK"},
+			{"id":"m2","timestamp":"2026-12-01T12:00:03Z","type":"gemini","model":"gemini-2.5-pro","content":"SECRET_RESPONSE_DO_NOT_LEAK","tokens":{"input":500,"output":120,"cached":100}},
+			{"id":"m3","timestamp":"2026-12-01T12:01:00Z","type":"gemini","model":"gemini-2.5-flash","usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":25,"cachedContentTokenCount":10}}
+		]
+	}`
+	writeFixture(t, chatPath, content)
+
+	adapter := &GeminiCLIAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 gemini records, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Model != "gemini-2.5-pro" || recs[0].InputTokens != 500 || recs[0].CacheReadTokens != 100 {
+		t.Fatalf("unexpected first gemini record: %+v", recs[0])
+	}
+	if recs[1].Model != "gemini-2.5-flash" || recs[1].InputTokens != 50 || recs[1].OutputTokens != 25 {
+		t.Fatalf("unexpected second gemini record: %+v", recs[1])
+	}
+}
+
+func TestOpenCodeAdapter(t *testing.T) {
+	dir := t.TempDir()
+	msgPath := filepath.Join(dir, "storage", "message", "sess-1", "msg-1.json")
+	content := `{
+		"id": "msg-oc-1",
+		"sessionID": "secret-raw-session-id",
+		"modelID": "claude-3-7-sonnet",
+		"path": {"cwd": "/Users/alice/secret-repo"},
+		"time": {"created": 1733054400000, "completed": 1733054405000},
+		"tokens": {"input": 310, "output": 90, "cache": {"read": 40, "write": 15}},
+		"parts": [{"text": "SECRET_PROMPT_DO_NOT_LEAK"}]
+	}`
+	writeFixture(t, msgPath, content)
+
+	adapter := &OpenCodeAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 opencode record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolOpenCode || recs[0].Model != "claude-3-7-sonnet" ||
+		recs[0].InputTokens != 310 || recs[0].OutputTokens != 90 ||
+		recs[0].CacheReadTokens != 40 || recs[0].CacheWriteTokens != 15 {
+		t.Fatalf("unexpected opencode record: %+v", recs[0])
+	}
+}
+
+func TestClineAndRooCodeAdapter(t *testing.T) {
+	dir := t.TempDir()
+	clineUI := filepath.Join(dir, "saoudrizwan.claude-dev", "tasks", "task-1", "ui_messages.json")
+	rooMeta := filepath.Join(dir, "rooveterinaryinc.roo-code", "tasks", "task-2", "task_metadata.json")
+
+	writeFixture(t, clineUI, `[
+		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1733054405000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":400,\"tokensOut\":110,\"cacheReads\":25,\"cacheWrites\":10}"}
+	]`)
+	writeFixture(t, rooMeta, `{
+		"model_usage": [
+			{"model_id":"deepseek-r1","total_tokens_in":800,"total_tokens_out":220,"total_cache_reads":50,"total_cache_writes":0}
+		]
+	}`)
+
+	adapter := &ClineAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 cline/roo records, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+
+	var foundCline, foundRoo bool
+	for _, r := range recs {
+		if r.Tool == protocol.ToolCline && r.Model == "claude-sonnet-4" && r.InputTokens == 400 {
+			foundCline = true
+		}
+		if r.Tool == protocol.ToolRooCode && r.Model == "deepseek-r1" && r.InputTokens == 800 {
+			foundRoo = true
+		}
+	}
+	if !foundCline || !foundRoo {
+		t.Fatalf("missing expected cline or roo-code record: %+v", recs)
+	}
+}
+
+func TestCustomRulesAdapter(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "sub", "custom.jsonl")
+	writeFixture(t, logPath, `{"meta":{"model":"qwen-coder","session":"secret-raw-session-id","cwd":"/Users/alice/secret-repo"},"usage":{"in":77,"out":33},"prompt":"SECRET_PROMPT_DO_NOT_LEAK","ts":"2026-12-01T15:00:00Z"}`+"\n")
+
+	rules := []config.CustomRule{
+		{
+			Name:   "my-custom-ai",
+			Glob:   filepath.Join(dir, "**", "*.jsonl"),
+			Format: "jsonl",
+			Fields: config.CustomRuleFields{
+				Model:        "meta.model",
+				InputTokens:  "usage.in",
+				OutputTokens: "usage.out",
+				SessionID:    "meta.session",
+				ProjectPath:  "meta.cwd",
+				Timestamp:    "ts",
+			},
+		},
+	}
+
+	adapter := NewCustomRulesAdapter(rules)
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 custom record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != "my-custom-ai" || recs[0].Model != "qwen-coder" || recs[0].InputTokens != 77 || recs[0].OutputTokens != 33 {
+		t.Fatalf("unexpected custom record: %+v", recs[0])
+	}
+}

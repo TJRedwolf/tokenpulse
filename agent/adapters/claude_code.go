@@ -1,0 +1,121 @@
+package adapters
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"strings"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+// ClaudeCodeAdapter reads anonymized token usage from Claude Code local JSONL session logs.
+type ClaudeCodeAdapter struct{}
+
+func (a *ClaudeCodeAdapter) Name() string {
+	return protocol.ToolClaudeCode
+}
+
+func claudeDefaultRoots() []string {
+	return []string{"~/.claude/projects"}
+}
+
+func isJSONLFile(_ string, d fs.DirEntry) bool {
+	return !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl")
+}
+
+func (a *ClaudeCodeAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, claudeDefaultRoots(), isJSONLFile)
+}
+
+type claudeLogEntry struct {
+	Type      string `json:"type"`
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd"`
+	Timestamp string `json:"timestamp"`
+	UUID      string `json:"uuid"`
+	Message   *struct {
+		ID    string `json:"id"`
+		Model string `json:"model"`
+		Usage *struct {
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+}
+
+func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, claudeDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isJSONLFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		fallbackSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		fallbackProject := filepath.Base(filepath.Dir(path))
+
+		err := scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+			var entry claudeLogEntry
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return nil // Skip malformed line without aborting file.
+			}
+			if entry.Message == nil || entry.Message.Usage == nil {
+				return nil
+			}
+			if entry.Message.Model == "" || entry.Message.Model == "<synthetic>" {
+				return nil
+			}
+
+			sessionID := entry.SessionID
+			if sessionID == "" {
+				sessionID = fallbackSession
+			}
+			msgID := entry.Message.ID
+			if msgID == "" {
+				msgID = entry.UUID
+			}
+			if msgID == "" {
+				msgID = fmt.Sprintf("off-%d", lineOffset)
+			}
+			projectPath := entry.CWD
+			if projectPath == "" {
+				projectPath = fallbackProject
+			}
+
+			u := entry.Message.Usage
+			rec, ok := buildRecord(
+				deviceID,
+				protocol.ToolClaudeCode,
+				entry.Message.Model,
+				sessionID,
+				msgID,
+				projectPath,
+				u.InputTokens,
+				u.OutputTokens,
+				u.CacheReadInputTokens,
+				u.CacheCreationInputTokens,
+				parseTimestamp(entry.Timestamp),
+			)
+			if ok {
+				records = append(records, rec)
+			}
+			return nil
+		})
+		if err != nil {
+			continue
+		}
+	}
+
+	return records, nil
+}

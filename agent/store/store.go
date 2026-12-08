@@ -1,0 +1,270 @@
+package store
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+const (
+	// DefaultMaxQueueSize bounds the offline pending queue to prevent unbounded disk growth.
+	DefaultMaxQueueSize = 10000
+	maxDailyHistoryDays = 30
+)
+
+// FileOffset tracks the last processed byte or size offset for an individual log file.
+type FileOffset struct {
+	Offset    int64     `json:"offset"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type persistedState struct {
+	DeviceID  string                    `json:"device_id"`
+	Offsets   map[string]FileOffset     `json:"offsets,omitempty"`
+	Queue     []protocol.UsageRecordDTO `json:"queue,omitempty"`
+	DailySent map[string]int64          `json:"daily_sent,omitempty"`
+}
+
+// Store is a thread-safe, atomic local JSON state store for incremental file offsets,
+// bounded offline record queueing, and daily upload counters.
+type Store struct {
+	mu           sync.Mutex
+	path         string
+	maxQueueSize int
+	state        persistedState
+	nowFn        func() time.Time
+}
+
+// Open loads or initializes a Store at the given file path.
+func Open(path string) (*Store, error) {
+	return OpenWithMaxQueue(path, DefaultMaxQueueSize)
+}
+
+// OpenWithMaxQueue loads or initializes a Store with a custom bounded offline queue size.
+func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
+	if maxQueue <= 0 {
+		maxQueue = DefaultMaxQueueSize
+	}
+	s := &Store{
+		path:         path,
+		maxQueueSize: maxQueue,
+		nowFn:        time.Now,
+		state: persistedState{
+			Offsets:   make(map[string]FileOffset),
+			DailySent: make(map[string]int64),
+		},
+	}
+
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if len(data) > 0 {
+			if err := json.Unmarshal(data, &s.state); err != nil {
+				return nil, err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	if s.state.Offsets == nil {
+		s.state.Offsets = make(map[string]FileOffset)
+	}
+	if s.state.DailySent == nil {
+		s.state.DailySent = make(map[string]int64)
+	}
+	if s.state.DeviceID == "" {
+		s.state.DeviceID = generateDeviceID()
+	}
+
+	return s, nil
+}
+
+func generateDeviceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "dev-" + hex.EncodeToString([]byte(time.Now().Format("20060102150405")))
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return hex.EncodeToString(b[:4]) + "-" +
+		hex.EncodeToString(b[4:6]) + "-" +
+		hex.EncodeToString(b[6:8]) + "-" +
+		hex.EncodeToString(b[8:10]) + "-" +
+		hex.EncodeToString(b[10:16])
+}
+
+// DeviceID returns the persistent device identifier.
+func (s *Store) DeviceID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.DeviceID
+}
+
+// SetDeviceID overrides the stored device identifier.
+func (s *Store) SetDeviceID(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id != "" {
+		s.state.DeviceID = id
+	}
+}
+
+// GetOffset returns the stored byte/size offset for path (0 if unseen).
+func (s *Store) GetOffset(path string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fo, ok := s.state.Offsets[path]; ok {
+		return fo.Offset
+	}
+	return 0
+}
+
+// SetOffset updates the stored byte/size offset for path.
+func (s *Store) SetOffset(path string, offset int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if offset < 0 {
+		offset = 0
+	}
+	s.state.Offsets[path] = FileOffset{
+		Offset:    offset,
+		UpdatedAt: s.nowFn().UTC(),
+	}
+}
+
+// Enqueue appends records to the offline pending queue, dropping the oldest entries
+// if the queue exceeds maxQueueSize.
+func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
+	if len(records) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.state.Queue = append(s.state.Queue, records...)
+	if len(s.state.Queue) > s.maxQueueSize {
+		excess := len(s.state.Queue) - s.maxQueueSize
+		// Copy into a new slice so dropped backing array memory can be reclaimed.
+		trimmed := make([]protocol.UsageRecordDTO, s.maxQueueSize)
+		copy(trimmed, s.state.Queue[excess:])
+		s.state.Queue = trimmed
+	}
+}
+
+// PeekBatch returns up to limit queued records without removing them.
+func (s *Store) PeekBatch(limit int) []protocol.UsageRecordDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.state.Queue) == 0 || limit <= 0 {
+		return nil
+	}
+	n := limit
+	if n > len(s.state.Queue) {
+		n = len(s.state.Queue)
+	}
+	out := make([]protocol.UsageRecordDTO, n)
+	copy(out, s.state.Queue[:n])
+	return out
+}
+
+// AckBatch removes up to n records from the front of the offline queue.
+func (s *Store) AckBatch(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if n >= len(s.state.Queue) {
+		s.state.Queue = nil
+		return
+	}
+	remaining := len(s.state.Queue) - n
+	next := make([]protocol.UsageRecordDTO, remaining)
+	copy(next, s.state.Queue[n:])
+	s.state.Queue = next
+}
+
+// QueueLen returns the number of pending records in the offline queue.
+func (s *Store) QueueLen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.state.Queue)
+}
+
+// RecordSent increments today's uploaded record counter and prunes stale daily buckets.
+func (s *Store) RecordSent(count int) {
+	if count <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.nowFn().UTC()
+	today := now.Format("2006-01-02")
+	s.state.DailySent[today] += int64(count)
+
+	cutoff := now.AddDate(0, 0, -maxDailyHistoryDays).Format("2006-01-02")
+	for day := range s.state.DailySent {
+		if day < cutoff {
+			delete(s.state.DailySent, day)
+		}
+	}
+}
+
+// TodaySent returns the number of records uploaded today (UTC).
+func (s *Store) TodaySent() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	today := s.nowFn().UTC().Format("2006-01-02")
+	return s.state.DailySent[today]
+}
+
+// Save atomically persists the current state to disk with 0600 permissions.
+func (s *Store) Save() error {
+	s.mu.Lock()
+	data, err := json.MarshalIndent(s.state, "", "  ")
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "state-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, s.path)
+}

@@ -1,17 +1,123 @@
 # TokenPulse
 
-Privacy-preserving AI coding token usage tracker and analytics dashboard.
+简体中文 | [English](./README.en.md)
 
-## Structure
+**TokenPulse** 是一个轻量级的自建 AI 用量监控平台（类似 Beszel 的 Hub + 探针架构），通过纯只读探针采集多台设备上的 AI 编程工具 Token 消耗，同时支持个人多设备与团队汇总视图。
 
-- `shared/protocol/` — Shared DTOs, tool constants, one-way hashing, deduplication keys, and record validation.
-- `agent/` — Local collection agent (adapters, OTLP/hook receiver, local store, config, hub client).
-- `hub/` — Central aggregation hub and analytics API.
-- `web/` — Analytics dashboard frontend.
-- `docker/`, `scripts/`, `.github/workflows/` — Deployment, tooling, and CI.
+---
 
-## Development
+## 核心设计原则
+
+- **100% 纯只读、零侵入**：探针不做本地流量代理或劫持，不修改任何 AI 工具配置文件。
+- **严格隐私脱敏**：绝不上报 Prompt 正文、AI 回复、源码或 API Key；仅在本地解析后上报脱敏元数据（时间戳、设备 ID、工具名、模型名、各类型 Token 数、项目/会话单向 SHA-256 哈希）。
+- **极简自建体验**：Hub 服务端以单一静态二进制（内嵌前端）或单容器运行；探针支持单二进制（Linux / macOS / Windows）与 Docker 只读挂载双模式部署。
+
+---
+
+## 目录结构
+
+```text
+tokenpulse/
+├── hub/                  # Go + PocketBase 服务端（SQLite WAL + 鉴权 + LiteLLM 定价同步 + go:embed 前端）
+├── agent/                # 纯 Go 探针（零依赖单二进制）
+│   ├── adapters/         # 插件化 AI 工具日志只读适配器 + 自定义 YAML/JSON 规则
+│   ├── receiver/         # 可选本地被动接收器（OTLP /v1/metrics 与轻量 /hook）
+│   ├── store/            # 本地断点续传 Offset 与断网缓存补传队列
+│   ├── config/           # 0600 权限配置文件与 AGENT_SCAN_ROOTS 容器路径映射
+│   └── client/           # Hub 心跳与批量幂等上报客户端
+├── shared/               # Hub 与 Agent 共享的协议 DTO 与脱敏校验逻辑
+├── web/                  # React + Vite + TypeScript + Tailwind CSS + ECharts 看板
+├── docker/               # Dockerfile.hub & Dockerfile.agent（多阶段构建极简镜像）
+├── scripts/              # install.sh & install.ps1（自动识别架构并注册系统服务）
+└── .github/workflows/    # release.yml（打 Tag 自动发 GHCR 多架构镜像 + GoReleaser 二进制）
+```
+
+---
+
+## 支持的 AI 工具与扩展
+
+内置只读日志适配器：
+- `claude-code`（`~/.claude/projects/**/*.jsonl`，含 `cache_read` / `cache_creation`）
+- `codex`（`~/.codex/sessions/**/*.jsonl`）
+- `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
+- `opencode`（`~/.local/share/opencode/` / `~/.opencode/`）
+- `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
+
+扩展能力：
+- **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
+- **本地被动接收器**：可选监听 `--listen 127.0.0.1:4318`，接收标准 OTLP JSON（`/v1/metrics`）或轻量 JSON Hook（`/hook`）上报（同样执行脱敏与长度校验）。
+
+---
+
+## 快速开始
+
+### 1. 启动 Hub 服务端（Docker Compose）
 
 ```bash
-make test-shared
+docker compose up -d tokenpulse-hub
+```
+
+默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
+
+### 2. 部署探针（Agent）
+
+**方式 A：一键脚本安装（Linux / macOS）**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.sh | bash -s -- \
+  --url http://your-hub:8090 \
+  --token <DEVICE_TOKEN> \
+  --name my-macbook
+```
+
+Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1)。
+
+**方式 B：Docker 只读挂载模式**
+
+通过 `AGENT_SCAN_ROOTS` 将宿主机日志目录以 `:ro` 只读挂载进容器：
+
+```yaml
+environment:
+  TOKENPULSE_URL: http://tokenpulse-hub:8090
+  TOKENPULSE_TOKEN: <DEVICE_TOKEN>
+  TOKENPULSE_NAME: my-linux-box
+  AGENT_SCAN_ROOTS: claude-code=/host/claude,codex=/host/codex,gemini-cli=/host/gemini
+volumes:
+  - ~/.claude:/host/claude:ro
+  - ~/.codex:/host/codex:ro
+  - ~/.gemini:/host/gemini:ro
+```
+
+**探针常用子命令**
+
+```bash
+tokenpulse-agent detect   # 检测本机已安装的 AI 工具与日志可读状态
+tokenpulse-agent run      # 启动常驻采集与上报
+tokenpulse-agent status   # 查看连接状态、今日上报数与离线队列
+```
+
+---
+
+## 本地开发与测试
+
+```bash
+# 运行全部 Go 单元测试（shared / hub / agent）
+go test -count=1 ./shared/... ./hub/... ./agent/...
+
+# 前端类型检查与构建
+cd web && npm install && npx tsc --noEmit && npm run build && cd ..
+
+# 编译内嵌前端的 Hub 单二进制
+make build-hub
+./bin/tokenpulse-hub serve --http=0.0.0.0:8090
+```
+
+---
+
+## 版本发布
+
+推送 `v*` 标签即可触发 [.github/workflows/release.yml](./.github/workflows/release.yml)，自动通过 Buildx 构建 `linux/amd64` + `linux/arm64` 多架构镜像推送至 GHCR，并使用 GoReleaser 发布各平台二进制到 GitHub Releases：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
 ```

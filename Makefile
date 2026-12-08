@@ -1,6 +1,7 @@
-.PHONY: test test-shared build-hub build-agent clean
+.PHONY: test test-shared build-web build-hub build-agent clean
 
 GO ?= go
+NPM ?= npm
 
 test:
 	$(GO) test ./...
@@ -8,11 +9,16 @@ test:
 test-shared:
 	$(GO) test -v ./shared/...
 
+build-web:
+	cd web && ([ -d node_modules ] || $(NPM) ci) && $(NPM) run build
+
 build-hub:
-	$(GO) build -o bin/tokenpulse-hub ./hub
+	@if [ ! -d web/dist ]; then $(MAKE) build-web; fi
+	rm -rf hub/dist && cp -r web/dist hub/dist
+	$(GO) build -ldflags="-s -w" -tags embed_web -o bin/tokenpulse-hub ./hub
 
 build-agent:
 	$(GO) build -o bin/tokenpulse-agent ./agent
 
 clean:
-	rm -rf bin/ dist/ coverage.out
+	rm -rf bin/ dist/ hub/dist/ coverage.out

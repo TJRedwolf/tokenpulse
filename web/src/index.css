@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-fg);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-fg);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-fg);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-fg);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-fg);
+}
+
+:root {
+  --bg: #f8fafc;
+  --fg: #0f172a;
+  --card: #ffffff;
+  --card-fg: #0f172a;
+  --muted: #f1f5f9;
+  --muted-fg: #64748b;
+  --border: #e2e8f0;
+  --primary: #0f172a;
+  --primary-fg: #f8fafc;
+  --accent: #f1f5f9;
+  --accent-fg: #0f172a;
+  --destructive: #ef4444;
+  --destructive-fg: #ffffff;
+}
+
+.dark {
+  --bg: #090b0f;
+  --fg: #f1f5f9;
+  --card: #11141b;
+  --card-fg: #f1f5f9;
+  --muted: #1a1f29;
+  --muted-fg: #94a3b8;
+  --border: #1e2430;
+  --primary: #3b82f6;
+  --primary-fg: #ffffff;
+  --accent: #1a1f29;
+  --accent-fg: #f1f5f9;
+  --destructive: #ef4444;
+  --destructive-fg: #ffffff;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  body {
+    background-color: var(--bg);
+    color: var(--fg);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

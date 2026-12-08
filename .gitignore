@@ -14,6 +14,7 @@ coverage.out
 # Node / Vite / Web
 web/node_modules/
 web/dist/
+hub/dist/
 web/.vite/
 npm-debug.log*
 yarn-debug.log*

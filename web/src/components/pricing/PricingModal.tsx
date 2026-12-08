@@ -1,0 +1,250 @@
+import * as React from 'react';
+import { Pencil, Search, Check, X } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { fetchPricing, updatePricing } from '@/lib/api';
+import type { ModelPrice } from '@/types/api';
+
+interface PricingModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onUpdated?: () => void;
+}
+
+function perMillion(perToken: number): string {
+  return (perToken * 1_000_000).toFixed(4).replace(/\.?0+$/, '');
+}
+
+export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProps) {
+  const [prices, setPrices] = React.useState<ModelPrice[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [search, setSearch] = React.useState('');
+  const [error, setError] = React.useState<string | null>(null);
+
+  const [editingModel, setEditingModel] = React.useState<string | null>(null);
+  const [inPerM, setInPerM] = React.useState('');
+  const [outPerM, setOutPerM] = React.useState('');
+  const [cacheReadPerM, setCacheReadPerM] = React.useState('');
+  const [cacheWritePerM, setCacheWritePerM] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await fetchPricing();
+      setPrices(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load pricing');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (open) {
+      load();
+    }
+  }, [open, load]);
+
+  function startEdit(p: ModelPrice) {
+    setEditingModel(p.model);
+    setInPerM(perMillion(p.input_cost_per_token));
+    setOutPerM(perMillion(p.output_cost_per_token));
+    setCacheReadPerM(perMillion(p.cache_read_cost_per_token));
+    setCacheWritePerM(perMillion(p.cache_write_cost_per_token));
+  }
+
+  async function saveEdit(model: string) {
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await updatePricing({
+        model,
+        input_cost_per_token: (parseFloat(inPerM) || 0) / 1_000_000,
+        output_cost_per_token: (parseFloat(outPerM) || 0) / 1_000_000,
+        cache_read_cost_per_token: (parseFloat(cacheReadPerM) || 0) / 1_000_000,
+        cache_write_cost_per_token: (parseFloat(cacheWritePerM) || 0) / 1_000_000,
+        is_override: true,
+      });
+      setPrices((prev) => prev.map((item) => (item.model === model ? updated : item)));
+      setEditingModel(null);
+      onUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save override');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const filtered = React.useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return prices;
+    return prices.filter((p) => p.model.toLowerCase().includes(q));
+  }, [prices, search]);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-4xl" onClose={() => onOpenChange(false)}>
+        <DialogHeader>
+          <DialogTitle>Model Pricing & Overrides</DialogTitle>
+          <DialogDescription>
+            Rates synced from LiteLLM (shown in USD per 1M tokens). Manual overrides are preserved
+            across syncs.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="mb-3 flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search model (e.g. claude-3-7-sonnet, gpt-4o, gemini-2.5)..."
+              className="pl-8"
+            />
+          </div>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
+            Refresh
+          </Button>
+        </div>
+
+        {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
+
+        <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
+          <table className="w-full text-left text-xs">
+            <thead className="sticky top-0 bg-muted text-muted-foreground">
+              <tr>
+                <th className="px-3 py-2 font-medium">Model</th>
+                <th className="px-3 py-2 font-medium">Input ($/1M)</th>
+                <th className="px-3 py-2 font-medium">Output ($/1M)</th>
+                <th className="px-3 py-2 font-medium">Cache Read ($/1M)</th>
+                <th className="px-3 py-2 font-medium">Cache Write ($/1M)</th>
+                <th className="px-3 py-2 font-medium">Source</th>
+                <th className="px-3 py-2 text-right font-medium">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {loading && prices.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
+                    Loading pricing catalog...
+                  </td>
+                </tr>
+              ) : filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
+                    No matching models found.
+                  </td>
+                </tr>
+              ) : (
+                filtered.slice(0, 150).map((p) => {
+                  const isEditing = editingModel === p.model;
+                  return (
+                    <tr key={p.model} className="hover:bg-accent/40">
+                      <td className="px-3 py-2 font-mono font-medium">{p.model}</td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {isEditing ? (
+                          <Input
+                            value={inPerM}
+                            onChange={(e) => setInPerM(e.target.value)}
+                            className="h-7 w-20 text-xs"
+                          />
+                        ) : (
+                          `$${perMillion(p.input_cost_per_token)}`
+                        )}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {isEditing ? (
+                          <Input
+                            value={outPerM}
+                            onChange={(e) => setOutPerM(e.target.value)}
+                            className="h-7 w-20 text-xs"
+                          />
+                        ) : (
+                          `$${perMillion(p.output_cost_per_token)}`
+                        )}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {isEditing ? (
+                          <Input
+                            value={cacheReadPerM}
+                            onChange={(e) => setCacheReadPerM(e.target.value)}
+                            className="h-7 w-20 text-xs"
+                          />
+                        ) : (
+                          `$${perMillion(p.cache_read_cost_per_token)}`
+                        )}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {isEditing ? (
+                          <Input
+                            value={cacheWritePerM}
+                            onChange={(e) => setCacheWritePerM(e.target.value)}
+                            className="h-7 w-20 text-xs"
+                          />
+                        ) : (
+                          `$${perMillion(p.cache_write_cost_per_token)}`
+                        )}
+                      </td>
+                      <td className="px-3 py-2">
+                        {p.is_override ? (
+                          <Badge variant="warning">override</Badge>
+                        ) : (
+                          <Badge variant="secondary">{p.source || 'litellm'}</Badge>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        {isEditing ? (
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-7 w-7 text-emerald-500"
+                              disabled={saving}
+                              onClick={() => saveEdit(p.model)}
+                              title="Save"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-7 w-7"
+                              onClick={() => setEditingModel(null)}
+                              title="Cancel"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7"
+                            onClick={() => startEdit(p)}
+                            title="Override rate"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,0 +1,250 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
+)
+
+const onlineThreshold = 5 * time.Minute
+
+func handleListDevices(e *core.RequestEvent) error {
+	devices, err := findVisibleDevices(e)
+	if err != nil {
+		return e.InternalServerError("Failed to list devices.", err)
+	}
+
+	now := time.Now().UTC()
+	out := make([]protocol.DeviceDTO, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, deviceRecordToDTO(d, now))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return e.JSON(http.StatusOK, out)
+}
+
+func handleCreateDevice(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.UnauthorizedError("Authentication required.", nil)
+	}
+
+	var req protocol.CreateDeviceRequest
+	if err := e.BindBody(&req); err != nil {
+		return e.BadRequestError("Invalid device payload.", err)
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return e.BadRequestError("Device name is required.", nil)
+	}
+
+	col, err := e.App.FindCollectionByNameOrId("devices")
+	if err != nil {
+		return e.InternalServerError("devices collection not found.", err)
+	}
+
+	plaintext, tokenHash, err := auth.GenerateDeviceToken()
+	if err != nil {
+		return e.InternalServerError("Failed to generate device token.", err)
+	}
+
+	rec := core.NewRecord(col)
+	rec.Set("name", name)
+	rec.Set("owner", e.Auth.Id)
+	rec.Set("group_name", strings.TrimSpace(req.GroupName))
+	if req.Tags != nil {
+		rec.Set("tags", req.Tags)
+	} else {
+		rec.Set("tags", []string{})
+	}
+	rec.Set("active_tools", []string{})
+	rec.Set("token_hash", tokenHash)
+
+	if err := e.App.Save(rec); err != nil {
+		return e.InternalServerError("Failed to create device.", err)
+	}
+
+	return e.JSON(http.StatusCreated, protocol.CreateDeviceResponse{
+		DeviceID:    rec.Id,
+		DeviceToken: plaintext,
+		Name:        rec.GetString("name"),
+		GroupName:   rec.GetString("group_name"),
+		Tags:        decodeStringSlice(rec.Get("tags")),
+	})
+}
+
+func handleUpdateDevice(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	device, err := e.App.FindRecordById("devices", id)
+	if err != nil || device == nil {
+		return e.NotFoundError("Device not found.", err)
+	}
+	if !auth.CanModifyDevice(e, device) {
+		return e.ForbiddenError("You do not have permission to update this device.", nil)
+	}
+
+	var req protocol.UpdateDeviceRequest
+	if err := e.BindBody(&req); err != nil {
+		return e.BadRequestError("Invalid device update payload.", err)
+	}
+
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			return e.BadRequestError("Device name must not be empty.", nil)
+		}
+		device.Set("name", trimmed)
+	}
+	if req.GroupName != nil {
+		device.Set("group_name", strings.TrimSpace(*req.GroupName))
+	}
+	if req.Tags != nil {
+		device.Set("tags", req.Tags)
+	}
+
+	if err := e.App.Save(device); err != nil {
+		return e.InternalServerError("Failed to update device.", err)
+	}
+
+	return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC()))
+}
+
+func handleDeleteDevice(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	device, err := e.App.FindRecordById("devices", id)
+	if err != nil || device == nil {
+		return e.NotFoundError("Device not found.", err)
+	}
+	if !auth.CanModifyDevice(e, device) {
+		return e.ForbiddenError("You do not have permission to delete this device.", nil)
+	}
+
+	if err := e.App.Delete(device); err != nil {
+		return e.InternalServerError("Failed to delete device.", err)
+	}
+
+	return e.NoContent(http.StatusNoContent)
+}
+
+func handleListPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		prices, err := pricingSvc.ListPrices()
+		if err != nil {
+			return e.InternalServerError("Failed to list model prices.", err)
+		}
+		return e.JSON(http.StatusOK, prices)
+	}
+}
+
+func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		var req protocol.UpdateModelPriceRequest
+		if err := e.BindBody(&req); err != nil {
+			return e.BadRequestError("Invalid pricing payload.", err)
+		}
+		if strings.TrimSpace(req.Model) == "" {
+			return e.BadRequestError("Model name is required.", nil)
+		}
+		if req.InputCostPerToken < 0 || req.OutputCostPerToken < 0 || req.CacheReadCostPerToken < 0 || req.CacheWriteCostPerToken < 0 {
+			return e.BadRequestError("Token costs must be non-negative.", nil)
+		}
+
+		updated, err := pricingSvc.UpsertManualPrice(req)
+		if err != nil {
+			return e.InternalServerError("Failed to update model price.", err)
+		}
+		return e.JSON(http.StatusOK, updated)
+	}
+}
+
+func findVisibleDevices(e *core.RequestEvent) ([]*core.Record, error) {
+	ownerIDs, isAll, err := auth.VisibleOwnerIDs(e.App, e)
+	if err != nil {
+		return nil, err
+	}
+	if isAll {
+		return e.App.FindAllRecords("devices")
+	}
+	if len(ownerIDs) == 0 {
+		return nil, nil
+	}
+	return e.App.FindAllRecords("devices", dbx.In("owner", toAnySlice(ownerIDs)...))
+}
+
+func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
+	lastSeen := rec.GetDateTime("last_seen").Time()
+	return protocol.DeviceDTO{
+		ID:           rec.Id,
+		Name:         rec.GetString("name"),
+		Owner:        rec.GetString("owner"),
+		GroupName:    rec.GetString("group_name"),
+		Tags:         decodeStringSlice(rec.Get("tags")),
+		OS:           rec.GetString("os"),
+		Arch:         rec.GetString("arch"),
+		AgentVersion: rec.GetString("agent_version"),
+		ActiveTools:  decodeStringSlice(rec.Get("active_tools")),
+		LastSeen:     lastSeen,
+		Online:       !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
+	}
+}
+
+func decodeStringSlice(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		if v == "" || v == "null" {
+			return nil
+		}
+		var out []string
+		if err := json.Unmarshal([]byte(v), &out); err == nil {
+			return out
+		}
+	case []byte:
+		if len(v) == 0 {
+			return nil
+		}
+		var out []string
+		if err := json.Unmarshal(v, &out); err == nil {
+			return out
+		}
+	default:
+		b, err := json.Marshal(v)
+		if err == nil {
+			var out []string
+			if err := json.Unmarshal(b, &out); err == nil {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func toAnySlice(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}

@@ -1,0 +1,148 @@
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+
+	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/hook"
+)
+
+const deviceContextKey = "tokenpulse_device"
+
+// GenerateDeviceToken creates a cryptographically random Bearer token and its SHA-256 hex hash.
+func GenerateDeviceToken() (plaintext string, tokenHash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("generate random token: %w", err)
+	}
+	plaintext = "tp_dev_" + hex.EncodeToString(buf)
+	return plaintext, HashToken(plaintext), nil
+}
+
+// HashToken returns the lowercase SHA-256 hex digest of a plaintext device token.
+func HashToken(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
+}
+
+// RequireDeviceToken validates the Authorization: Bearer <token> header against devices.token_hash.
+func RequireDeviceToken() *hook.Handler[*core.RequestEvent] {
+	return &hook.Handler[*core.RequestEvent]{
+		Id: "tokenpulse_require_device_token",
+		Func: func(e *core.RequestEvent) error {
+			authHeader := strings.TrimSpace(e.Request.Header.Get("Authorization"))
+			if authHeader == "" {
+				return e.UnauthorizedError("Missing Authorization header.", nil)
+			}
+
+			parts := strings.SplitN(authHeader, " ", 2)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+				return e.UnauthorizedError("Authorization header must use Bearer scheme.", nil)
+			}
+
+			token := strings.TrimSpace(parts[1])
+			if token == "" {
+				return e.UnauthorizedError("Empty Bearer token.", nil)
+			}
+
+			hash := HashToken(token)
+			device, err := e.App.FindFirstRecordByData("devices", "token_hash", hash)
+			if err != nil || device == nil {
+				return e.UnauthorizedError("Invalid device token.", nil)
+			}
+
+			e.Set(deviceContextKey, device)
+			return e.Next()
+		},
+	}
+}
+
+// DeviceFromEvent retrieves the authenticated device record attached by RequireDeviceToken.
+func DeviceFromEvent(e *core.RequestEvent) *core.Record {
+	v := e.Get(deviceContextKey)
+	if v == nil {
+		return nil
+	}
+	rec, _ := v.(*core.Record)
+	return rec
+}
+
+// IsAdmin returns true when the request is authenticated as a PocketBase superuser or a user with role == "admin".
+func IsAdmin(e *core.RequestEvent) bool {
+	if e.HasSuperuserAuth() {
+		return true
+	}
+	if e.Auth == nil {
+		return false
+	}
+	return strings.EqualFold(e.Auth.GetString("role"), "admin")
+}
+
+// VisibleOwnerIDs returns the set of user IDs whose devices and usage records the caller may view.
+// If isAll is true, the caller is an admin and no owner restriction applies.
+func VisibleOwnerIDs(app core.App, e *core.RequestEvent) (ownerIDs []string, isAll bool, err error) {
+	if IsAdmin(e) {
+		return nil, true, nil
+	}
+	if e.Auth == nil {
+		return nil, false, fmt.Errorf("unauthenticated request")
+	}
+
+	seen := map[string]struct{}{e.Auth.Id: {}}
+	ownerIDs = []string{e.Auth.Id}
+
+	teamGroup := strings.TrimSpace(e.Auth.GetString("team_group"))
+	if e.Auth.GetBool("share_team_view") && teamGroup != "" {
+		peers, err := app.FindRecordsByFilter(
+			"users",
+			"team_group = {:team_group}",
+			"",
+			0,
+			0,
+			map[string]any{"team_group": teamGroup},
+		)
+		if err != nil {
+			return nil, false, fmt.Errorf("find team_group peers: %w", err)
+		}
+		for _, peer := range peers {
+			if _, ok := seen[peer.Id]; !ok {
+				seen[peer.Id] = struct{}{}
+				ownerIDs = append(ownerIDs, peer.Id)
+			}
+		}
+	}
+
+	return ownerIDs, false, nil
+}
+
+// CanViewOwner reports whether the authenticated user may view resources owned by ownerID.
+func CanViewOwner(app core.App, e *core.RequestEvent, ownerID string) (bool, error) {
+	ids, isAll, err := VisibleOwnerIDs(app, e)
+	if err != nil {
+		return false, err
+	}
+	if isAll {
+		return true, nil
+	}
+	for _, id := range ids {
+		if id == ownerID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CanModifyDevice reports whether the authenticated user may edit or delete the given device.
+func CanModifyDevice(e *core.RequestEvent, device *core.Record) bool {
+	if IsAdmin(e) {
+		return true
+	}
+	if e.Auth == nil || device == nil {
+		return false
+	}
+	return device.GetString("owner") == e.Auth.Id
+}

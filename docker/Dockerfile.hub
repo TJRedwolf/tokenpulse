@@ -1,0 +1,34 @@
+# Stage 1: Build React/Vite frontend
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build static Go binary with embedded web/dist
+FROM golang:alpine AS go-builder
+WORKDIR /src
+
+COPY go.mod go.sum* ./
+RUN go mod download
+
+COPY . .
+COPY --from=web-builder /src/web/dist ./hub/dist
+
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags embed_web -o /out/tokenpulse-hub ./hub
+RUN mkdir -p /out/pb_data
+
+# Stage 3: Minimal runtime image (< 30MB)
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=go-builder /out/tokenpulse-hub /tokenpulse-hub
+COPY --from=go-builder --chown=65532:65532 /out/pb_data /pb_data
+
+EXPOSE 8090
+VOLUME ["/pb_data"]
+
+ENTRYPOINT ["/tokenpulse-hub"]
+CMD ["serve", "--http=0.0.0.0:8090", "--dir=/pb_data"]

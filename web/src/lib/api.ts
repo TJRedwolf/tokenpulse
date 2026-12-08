@@ -1,0 +1,116 @@
+import type {
+  AnalyticsQuery,
+  AnalyticsResponse,
+  AuthResponse,
+  CreateDeviceRequest,
+  CreateDeviceResponse,
+  DeviceRecord,
+  ModelPrice,
+  UpdateDeviceRequest,
+  UpdatePriceRequest,
+} from '@/types/api';
+
+const TOKEN_KEY = 'tokenpulse_auth_token';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function getStoredToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers);
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { message?: string; error?: string };
+      msg = data.message || data.error || msg;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new ApiError(res.status, msg);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export async function loginWithPassword(
+  identity: string,
+  password: string
+): Promise<AuthResponse> {
+  return request<AuthResponse>('/api/collections/users/auth-with-password', {
+    method: 'POST',
+    body: JSON.stringify({ identity, password }),
+  });
+}
+
+export async function fetchAnalytics(query: AnalyticsQuery): Promise<AnalyticsResponse> {
+  const params = new URLSearchParams();
+  params.set('range', query.range);
+  if (query.group) params.set('group', query.group);
+  if (query.owner) params.set('owner', query.owner);
+  if (query.device) params.set('device', query.device);
+  if (query.tool) params.set('tool', query.tool);
+  if (query.model) params.set('model', query.model);
+  return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`);
+}
+
+export async function fetchDevices(): Promise<DeviceRecord[]> {
+  const data = await request<DeviceRecord[] | { devices?: DeviceRecord[]; items?: DeviceRecord[] }>(
+    '/api/tokenpulse/devices'
+  );
+  if (Array.isArray(data)) return data;
+  return data.devices ?? data.items ?? [];
+}
+
+export async function createDevice(payload: CreateDeviceRequest): Promise<CreateDeviceResponse> {
+  return request<CreateDeviceResponse>('/api/tokenpulse/devices', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateDevice(id: string, payload: UpdateDeviceRequest): Promise<DeviceRecord> {
+  return request<DeviceRecord>(`/api/tokenpulse/devices/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteDevice(id: string): Promise<void> {
+  await request<void>(`/api/tokenpulse/devices/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchPricing(): Promise<ModelPrice[]> {
+  const data = await request<ModelPrice[] | { prices?: ModelPrice[]; items?: ModelPrice[] }>(
+    '/api/tokenpulse/pricing'
+  );
+  if (Array.isArray(data)) return data;
+  return data.prices ?? data.items ?? [];
+}
+
+export async function updatePricing(payload: UpdatePriceRequest): Promise<ModelPrice> {
+  return request<ModelPrice>('/api/tokenpulse/pricing', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
