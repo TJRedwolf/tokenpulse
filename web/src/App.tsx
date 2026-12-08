@@ -266,14 +266,31 @@ function Dashboard() {
             </div>
           ) : (
             <>
-              <TrendChart data={data?.timeseries ?? []} />
+              <TrendChart data={data?.timeseries ?? []} range={query.range} />
 
-              <BreakdownCharts byTool={data?.by_tool ?? []} byModel={data?.by_model ?? []} />
+              <BreakdownCharts
+                byTool={data?.by_tool ?? []}
+                byModel={data?.by_model ?? []}
+                onSelectTool={(tool) =>
+                  setQuery((prev) => ({ ...prev, tool: prev.tool === tool ? undefined : tool }))
+                }
+                onSelectModel={(model) =>
+                  setQuery((prev) => ({ ...prev, model: prev.model === model ? undefined : model }))
+                }
+              />
 
               <ActivityHeatmap data={data?.heatmap ?? []} />
 
               <DeviceGrid
                 devices={data?.by_device ?? []}
+                currentUserId={user?.id}
+                isAdmin={role === 'admin'}
+                onSelectDevice={(deviceId) =>
+                  setQuery((prev) => ({
+                    ...prev,
+                    device: prev.device === deviceId ? undefined : deviceId,
+                  }))
+                }
                 onAddDevice={() => setAddOpen(true)}
                 onEditDevice={(d) => setEditingDevice(d)}
                 onDeleteDevice={(d) => setDeletingDevice(d)}
@@ -303,6 +320,7 @@ function Dashboard() {
         open={pricingOpen}
         onOpenChange={setPricingOpen}
         onUpdated={loadAnalytics}
+        canEdit={role === 'admin'}
       />
 
       <Dialog
