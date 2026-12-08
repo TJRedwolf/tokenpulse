@@ -111,7 +111,7 @@ docs(readme): align English documentation with Chinese README
    - 所有上报与入库记录必须经过 `protocol.ValidateUsageRecord` 校验：`MaxDedupKeyLen=64`、`MaxToolLen=32`、`MaxModelLen=128`、`MaxHashLen=64`，Token 数非负，`CostUSD` 非负有限，`RecordedAt` 非零。
 3. **鉴权与安全边界**
    - **Agent 鉴权**：使用 `tp_dev_` 前缀 Bearer Token，服务端仅保存 SHA-256 `token_hash`（`devices.token_hash` 字段在 PocketBase 中隐藏）。
-   - **Web 鉴权与可见性**：所有看板与管理接口默认挂载 `apis.RequireAuth()`；当 Hub 显式设置 `TOKENPULSE_PUBLIC_READONLY=true` 时，允许未登录游客只读访问 `GET /api/tokenpulse/analytics`（强制脱敏，不返回成员真实邮箱）与 `GET /api/tokenpulse/pricing`，但所有设备管理接口与 `PUT /api/tokenpulse/pricing` 仍严格要求 `apis.RequireAuth()`。已登录用户数据查询通过 `auth.VisibleOwnerIDs` 控制可见范围（个人视图，或同 `team_group` 且开启 `share_team_view` 的团队视图）。
+   - **Web 鉴权与可见性**：所有看板与管理接口默认挂载 `apis.RequireAuth()`（`GET /api/tokenpulse/public-config` 除外，始终公开返回脱敏公共配置）；当 Hub 显式设置 `TOKENPULSE_PUBLIC_READONLY=true` 时，允许未登录游客只读访问 `GET /api/tokenpulse/analytics`（强制脱敏，不返回成员真实邮箱）、`GET /api/tokenpulse/pricing` 与 `GET /api/tokenpulse/updates`（清空内部错误细节），但所有设备管理接口与 `PUT /api/tokenpulse/pricing` 及更新触发接口仍严格要求 `apis.RequireAuth()`。已登录用户数据查询通过 `auth.VisibleOwnerIDs` 控制可见范围（个人视图，或同 `team_group` 且双方均开启 `share_team_view` 的团队视图）。
    - **管理员权限**：修改模型定价（`PUT /api/tokenpulse/pricing`）及跨用户设备管理必须校验 `auth.IsAdmin` 或设备所有权。
    - **防 XSS 与命令注入**：前端 ECharts Tooltip 等 HTML 渲染必须转义；「添加设备」弹窗生成的 Shell / Docker 命令参数须正确转义。
    - **本地文件权限**：Agent 配置文件保存时必须使用 `0600` 权限（见 `agent/config/config.go` 的 `Save`）。
@@ -120,8 +120,8 @@ docs(readme): align English documentation with Chinese README
 
 - **技术栈**：Hub（Go 1.27 + PocketBase 0.40 + SQLite WAL + `go:embed` 前端，编译标签 `embed_web`）、Agent（纯 Go + `fsnotify` + `modernc.org/sqlite` + `klauspost/compress` zstd）、Shared（`shared/protocol`）、Web（React 19 + Vite 8 + TypeScript + Tailwind CSS v4 + ECharts 6 按需引入）。
 - **`shared/protocol/`**：`types.go`（DTO）、`privacy.go`（`HashOneWay`、`MakeDedupKey`、`ValidateUsageRecord`）。
-- **`hub/`**：`main.go`（启动入口、`/install.sh`、`/install.ps1`、`/downloads/{file}`、静态前端路由）、`migrations/migrations.go`（WAL 与 `users`/`devices`/`usage_records`/`model_prices` 幂等迁移）、`auth/auth.go`、`api/`（`routes.go`、`agent.go`、`analytics.go` SQL 聚合、`devices.go`）、`pricing/pricing.go`（LiteLLM 同步与自定义覆盖）。
-- **`agent/`**：`main.go`（`run`/`detect`/`status`/`version`）、`adapters/`（`AgentAdapter` 与 `DefaultAdapters()` 中 9 个内置适配器：`claude-code`、`codex`、`gemini-cli`、`opencode`、`cline`、`antigravity`、`pi`、`hermes`、`cc-switch`，及声明式规则 `custom_rules.go`）、`receiver/`（OTLP `/v1/metrics` 与 `/hook`）、`store/`（断点续传 Offset 与离线队列）、`config/`（优先级：CLI flags > 环境变量 `TOKENPULSE_URL`/`TOKENPULSE_TOKEN`/`TOKENPULSE_NAME`/`AGENT_SCAN_ROOTS` > YAML `~/.config/tokenpulse/config.yaml` > 默认值）、`client/`。
+- **`hub/`**：`main.go`（启动入口、`/install.sh`、`/install.ps1`、`/downloads/{file}`、静态前端路由）、`migrations/migrations.go`（WAL、权限钩子与 `users`/`devices`/`usage_records`/`model_prices` 幂等迁移）、`auth/auth.go`、`api/`（`routes.go`、`agent.go`、`analytics.go` SQL 聚合、`devices.go`、`updates.go`）、`pricing/pricing.go`（LiteLLM 同步与自定义覆盖）、`updates/`（版本检查、自更新与 Webhook 触发）。
+- **`agent/`**：`main.go`（`run`/`detect`/`status`/`version`）、`adapters/`（`AgentAdapter` 与 `DefaultAdapters()` 中 9 个内置适配器：`claude-code`、`codex`、`gemini-cli`、`opencode`、`cline`、`antigravity`、`pi`、`hermes`、`cc-switch`，及声明式规则 `custom_rules.go`）、`receiver/`（OTLP `/v1/metrics` 与 `/hook`）、`store/`（断点续传 Offset 与离线队列）、`config/`（优先级：CLI flags > 环境变量 `TOKENPULSE_URL`/`TOKENPULSE_TOKEN`/`TOKENPULSE_NAME`/`AGENT_HOST_HOME`/`AGENT_SCAN_ROOTS`/`TOKENPULSE_INTERVAL`/`TOKENPULSE_LISTEN`/`TOKENPULSE_STATE_PATH`/`TOKENPULSE_DEPLOY_MODE` > YAML `~/.config/tokenpulse/config.yaml` > 默认值）、`updater/`（安全自更新与回滚）、`client/`。
 - **`web/src/`**：`App.tsx`（URL 筛选同步、轮询 `AbortController` 防竞态）、`components/dashboard/`、`components/devices/`、`components/pricing/`、`components/charts/EChartBox.tsx`（ECharts 按需引入）、`contexts/`（`AuthContext`、`I18nContext`、`ThemeContext`）、`lib/api.ts`、`types/api.ts`。
 
 ### 高频改动协作清单

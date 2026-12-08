@@ -19,7 +19,8 @@
 - **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图、工具/模型/设备分布图（支持点击图表下钻筛选）与活跃热力图，支持筛选条件 URL 同步、中英文切换及深浅主题。
 - **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view` 共享团队汇总视图；管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
 - **自动定价与自定义覆盖**：Hub 定时同步 LiteLLM 模型定价清单（含内置兜底费率），并支持管理员在界面中配置自定义单价覆盖。
-- **一键部署引导**：Hub 内置 `/install.sh`、`/install.ps1` 与 `/downloads/{file}`，网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制带 Token 的一键安装命令或 Docker Compose 片段。
+- **版本检查与远程自更新**：支持 Hub 与 Agent 的版本更新检测及单二进制/Webhook 触发升级。
+- **一键部署引导**：Docker 镜像版 Hub 预打包了 `/install.sh`、`/install.ps1` 与 `/downloads/{file}`（单二进制部署需在工作目录放置对应 `scripts/` 与 `downloads/` 目录）；网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制带 Token 的一键安装命令或 Docker Compose 片段。
 
 ---
 
@@ -27,18 +28,20 @@
 
 ```text
 tokenpulse/
-├── hub/                  # Go + PocketBase 服务端（SQLite WAL + 鉴权 + LiteLLM 定价同步 + go:embed 前端）
+├── hub/                  # Go + PocketBase 服务端（SQLite WAL + 鉴权 + 定价同步 + 更新管理 + go:embed 前端）
+│   └── updates/          # Hub/Agent 版本检查、自更新与 Webhook 触发
 ├── agent/                # 纯 Go 探针（零依赖单二进制）
 │   ├── adapters/         # 插件化 AI 工具日志只读适配器 + 自定义 YAML/JSON 规则
 │   ├── receiver/         # 可选本地被动接收器（OTLP /v1/metrics 与轻量 /hook）
 │   ├── store/            # 本地断点续传 Offset 与断网缓存补传队列
-│   ├── config/           # 0600 权限配置文件与 AGENT_SCAN_ROOTS 容器路径映射
+│   ├── config/           # 0600 权限配置文件与 AGENT_HOST_HOME / AGENT_SCAN_ROOTS 容器路径映射
+│   ├── updater/          # 探针安全自更新与失败回滚
 │   └── client/           # Hub 心跳与批量幂等上报客户端
 ├── shared/               # Hub 与 Agent 共享的协议 DTO 与脱敏校验逻辑
 ├── web/                  # React + Vite + TypeScript + Tailwind CSS + ECharts 看板
 ├── docker/               # Dockerfile.hub & Dockerfile.agent（多阶段构建极简镜像）
 ├── scripts/              # install.sh & install.ps1（自动识别架构并注册系统服务）
-└── .github/workflows/    # release.yml（打 Tag 自动发 GHCR 多架构镜像 + GoReleaser 二进制）
+└── .github/workflows/    # ci.yml、pr-lint.yml、security.yml 与 release.yml（多架构镜像 + GoReleaser）
 ```
 
 ---
@@ -72,7 +75,7 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
+默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
 
 ### 2. 部署探针（Agent）
 

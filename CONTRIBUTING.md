@@ -98,7 +98,8 @@ docker build -f docker/Dockerfile.agent -t tokenpulse-agent:dev .
 docker run --rm \
   -e AGENT_HOST_HOME=/host-home \
   -v "$HOME:/host-home:ro" \
-  tokenpulse-agent:dev /tokenpulse-agent detect
+  --entrypoint /tokenpulse-agent \
+  tokenpulse-agent:dev detect
 ```
 
 如需用 Compose 编排本地构建版，可在仓库根目录新建 `docker-compose.override.yml`（已加入 `.gitignore`，不会入库）覆盖 `image` 与 `build:`：

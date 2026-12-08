@@ -19,7 +19,8 @@
 - **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down filtering), activity heatmap, URL-synced filters, English/Chinese localization, and dark/light themes.
 - **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view`; admins can manage all devices and custom pricing overrides, while members manage their own devices with read-only pricing access.
 - **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest (with built-in fallback rates) and supports admin-configured per-model price overrides.
-- **One-Click Device Onboarding**: The Hub serves `/install.sh`, `/install.ps1`, and `/downloads/{file}`, and the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
+- **Version Checks & Remote Self-Update**: Supports Hub and Agent version checks as well as binary self-update and webhook-triggered upgrades.
+- **One-Click Device Onboarding**: The Docker Hub image pre-packages `/install.sh`, `/install.ps1`, and `/downloads/{file}` (standalone binary deployments require `scripts/` and `downloads/` in the working directory); the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
 
 ---
 
@@ -27,18 +28,20 @@
 
 ```text
 tokenpulse/
-├── hub/                  # Go + PocketBase server (SQLite WAL, auth, LiteLLM pricing sync, go:embed UI)
+├── hub/                  # Go + PocketBase server (SQLite WAL, auth, pricing sync, updates, go:embed UI)
+│   └── updates/          # Hub/Agent version check, self-update, and webhook triggers
 ├── agent/                # Pure Go read-only agent (zero-dependency single binary)
 │   ├── adapters/         # Pluggable read-only AI tool log adapters + declarative YAML/JSON rules
 │   ├── receiver/         # Optional passive local receiver (OTLP /v1/metrics and lightweight /hook)
 │   ├── store/            # Persistent resume offsets and offline retry queue
-│   ├── config/           # 0600-permission config & AGENT_SCAN_ROOTS container path mapping
+│   ├── config/           # 0600-permission config & AGENT_HOST_HOME / AGENT_SCAN_ROOTS path mapping
+│   ├── updater/          # Safe agent self-update with rollback on restart failure
 │   └── client/           # Hub heartbeat & idempotent batch ingest client
 ├── shared/               # Shared protocol DTOs and privacy validation
 ├── web/                  # React + Vite + TypeScript + Tailwind CSS + ECharts dashboard
 ├── docker/               # Multi-stage Dockerfiles (Dockerfile.hub & Dockerfile.agent)
 ├── scripts/              # Cross-platform installers (install.sh & install.ps1)
-└── .github/workflows/    # GitHub Actions release workflow (GHCR multi-arch + GoReleaser)
+└── .github/workflows/    # ci.yml, pr-lint.yml, security.yml, and release.yml (GHCR + GoReleaser)
 ```
 
 ---
