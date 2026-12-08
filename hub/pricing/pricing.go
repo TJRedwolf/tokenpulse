@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -237,6 +239,11 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 	if err := s.LoadFromDB(); err != nil {
 		log.Printf("[pricing] load from db failed: %v", err)
 	}
+	if filled, err := s.BackfillZeroCosts(); err != nil {
+		log.Printf("[pricing] initial backfill failed: %v", err)
+	} else if filled > 0 {
+		log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
+	}
 
 	go func() {
 		syncOnce := func() {
@@ -246,6 +253,11 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 				log.Printf("[pricing] litellm sync skipped/offline: %v", err)
 			} else {
 				log.Printf("[pricing] synced %d model prices from LiteLLM", count)
+				if filled, err := s.BackfillZeroCosts(); err != nil {
+					log.Printf("[pricing] post-sync backfill failed: %v", err)
+				} else if filled > 0 {
+					log.Printf("[pricing] post-sync backfilled cost_usd for %d usage records", filled)
+				}
 			}
 		}
 
@@ -264,9 +276,77 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 	}()
 }
 
-// LookupRate finds the best matching rate for a model name.
+var trailingDateRe = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
+
+var effortTierSuffixes = []string{
+	"-xhigh", "-high", "-medium", "-low", "-minimal",
+	"-tiered", "-thinking", "-preview", "-latest", "-exp",
+}
+
+func stripProviderPrefix(s string) string {
+	if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	for _, p := range []string{"global.anthropic.", "global.openai.", "global.google.", "anthropic.", "openai.", "google."} {
+		if strings.HasPrefix(s, p) && len(s) > len(p) {
+			s = s[len(p):]
+		}
+	}
+	return s
+}
+
+func stripVariantSuffixes(s string) string {
+	for {
+		prev := s
+		s = trailingDateRe.ReplaceAllString(s, "")
+		for _, suf := range effortTierSuffixes {
+			s = strings.TrimSuffix(s, suf)
+		}
+		if s == prev {
+			return s
+		}
+	}
+}
+
+func familyFallbackCandidates(norm string) []string {
+	switch {
+	case strings.HasPrefix(norm, "gemini-4-neon"),
+		strings.HasPrefix(norm, "gemini-4-argon"),
+		strings.HasPrefix(norm, "gemini-pro"):
+		return []string{"gemini-3-pro", "gemini-3.1-pro", "gemini-2.5-pro"}
+	case strings.HasPrefix(norm, "gemini-4-hydrogen"),
+		strings.HasPrefix(norm, "gemini-flash"):
+		return []string{"gemini-2.5-flash", "gemini-2.0-flash"}
+	case strings.Contains(norm, "gemini") && strings.Contains(norm, "flash"):
+		return []string{"gemini-2.5-flash", "gemini-2.0-flash"}
+	case strings.Contains(norm, "gemini"):
+		return []string{"gemini-3-pro", "gemini-2.5-pro"}
+	case strings.HasPrefix(norm, "codex"):
+		return []string{"gpt-5.2", "gpt-5", "gpt-4.1", "o3"}
+	case strings.Contains(norm, "gpt-") && strings.Contains(norm, "mini"):
+		return []string{"gpt-4.1-mini", "gpt-4o-mini"}
+	case strings.HasPrefix(norm, "gpt-"):
+		return []string{"gpt-5.4", "gpt-5.2", "gpt-5", "gpt-4.1", "gpt-4o"}
+	case strings.Contains(norm, "claude") && strings.Contains(norm, "opus"):
+		return []string{"claude-opus-4-20250514", "claude-3-opus-20240229"}
+	case strings.Contains(norm, "claude") && strings.Contains(norm, "sonnet"):
+		return []string{"claude-sonnet-4-20250514", "claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022"}
+	case strings.Contains(norm, "claude") && strings.Contains(norm, "haiku"):
+		return []string{"claude-3-5-haiku-20241022"}
+	case strings.Contains(norm, "deepseek") && (strings.Contains(norm, "reasoner") || strings.Contains(norm, "r1")):
+		return []string{"deepseek-reasoner", "deepseek-chat"}
+	case strings.Contains(norm, "deepseek"):
+		return []string{"deepseek-chat"}
+	default:
+		return nil
+	}
+}
+
+// LookupRate finds the best matching rate for a model name using exact match,
+// provider/suffix normalization, longest prefix match, and family-tier fallback.
 func (s *Service) LookupRate(model string) (ModelRate, bool) {
-	norm := strings.ToLower(strings.TrimSpace(model))
+	raw := strings.TrimSpace(model)
+	norm := strings.ToLower(raw)
 	if norm == "" {
 		return ModelRate{}, false
 	}
@@ -274,39 +354,90 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	// 1. Exact match (preserves manual overrides with highest priority).
+	if r, ok := s.rates[raw]; ok {
+		return r, true
+	}
 	if r, ok := s.rates[norm]; ok {
 		return r, true
 	}
-	if r, ok := s.rates[model]; ok {
+
+	// Build normalized lookup helper across s.rates (preferring override & non-prefixed keys).
+	findNormalized := func(target string) (ModelRate, bool) {
+		if r, ok := s.rates[target]; ok {
+			return r, true
+		}
+		var best ModelRate
+		found := false
+		for k, r := range s.rates {
+			lk := strings.ToLower(k)
+			stripped := stripProviderPrefix(lk)
+			if lk == target || stripped == target {
+				if !found || (r.IsOverride && !best.IsOverride) || (lk == target && strings.ToLower(best.Model) != target) {
+					best = r
+					found = true
+				}
+			}
+		}
+		return best, found
+	}
+
+	// 2. Strip provider prefix (e.g. "anthropic/claude-sonnet-4-20250514", "replicate/google/gemini-3-pro").
+	stripped := stripProviderPrefix(norm)
+	if r, ok := findNormalized(stripped); ok {
 		return r, true
 	}
 
-	// Strip provider prefix (e.g. "anthropic/claude-sonnet-4-20250514" -> "claude-sonnet-4-20250514").
-	if idx := strings.LastIndex(norm, "/"); idx >= 0 && idx+1 < len(norm) {
-		trimmed := norm[idx+1:]
-		if r, ok := s.rates[trimmed]; ok {
+	// 3. Strip reasoning effort / tier / preview / date suffixes (e.g. "-xhigh", "-medium", "-tiered").
+	base := stripVariantSuffixes(stripped)
+	if base != "" && base != stripped {
+		if r, ok := findNormalized(base); ok {
 			return r, true
 		}
-		norm = trimmed
 	}
 
-	// Longest prefix match against known rates (handles dated/preview variants).
-	var bestKey string
+	// 4. Longest prefix match against known rates (minimum length 5 to avoid accidental short matches).
+	var bestLen int
 	var bestRate ModelRate
 	for k, r := range s.rates {
-		lk := strings.ToLower(k)
-		if strings.HasPrefix(norm, lk) || strings.HasPrefix(lk, norm) {
-			if len(lk) > len(bestKey) {
-				bestKey = lk
+		lk := stripProviderPrefix(strings.ToLower(k))
+		if len(lk) < 5 {
+			continue
+		}
+		if strings.HasPrefix(stripped, lk) || strings.HasPrefix(lk, stripped) {
+			matchLen := len(lk)
+			if len(stripped) < matchLen {
+				matchLen = len(stripped)
+			}
+			if matchLen > bestLen || (matchLen == bestLen && r.IsOverride && !bestRate.IsOverride) {
+				bestLen = matchLen
 				bestRate = r
 			}
 		}
 	}
-	if bestKey != "" {
+	if bestLen >= 5 {
 		return bestRate, true
 	}
 
+	// 5. Family-tier intelligent fallback for internal/router model names
+	// (e.g. gemini-4-neon-high, gemini-4-hydrogen-medium, codex-auto-review).
+	for _, cand := range familyFallbackCandidates(stripped) {
+		if r, ok := findNormalized(cand); ok {
+			return r, true
+		}
+	}
+
 	return ModelRate{}, false
+}
+
+func effectiveCacheReadRate(rate ModelRate) float64 {
+	if rate.CacheReadCostPerToken > 0 {
+		return rate.CacheReadCostPerToken
+	}
+	if rate.InputCostPerToken > 0 {
+		return rate.InputCostPerToken * 0.25
+	}
+	return 0
 }
 
 // CalculateCost computes the USD cost for the given token counts using the model's rate.
@@ -315,9 +446,10 @@ func (s *Service) CalculateCost(model string, inputTokens, outputTokens, cacheRe
 	if !ok {
 		return 0
 	}
+	cacheReadRate := effectiveCacheReadRate(rate)
 	cost := float64(inputTokens)*rate.InputCostPerToken +
 		float64(outputTokens)*rate.OutputCostPerToken +
-		float64(cacheReadTokens)*rate.CacheReadCostPerToken +
+		float64(cacheReadTokens)*cacheReadRate +
 		float64(cacheWriteTokens)*rate.CacheWriteCostPerToken
 	if cost < 0 {
 		return 0
@@ -334,11 +466,60 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 	if !ok {
 		return 0
 	}
-	diff := rate.InputCostPerToken - rate.CacheReadCostPerToken
+	diff := rate.InputCostPerToken - effectiveCacheReadRate(rate)
 	if diff <= 0 {
 		return 0
 	}
 	return float64(cacheReadTokens) * diff
+}
+
+// BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
+func (s *Service) BackfillZeroCosts() (int, error) {
+	records, err := s.app.FindAllRecords("usage_records", dbx.NewExp("cost_usd <= 0"))
+	if err != nil {
+		return 0, fmt.Errorf("query zero-cost usage_records: %w", err)
+	}
+	updated := 0
+	for _, rec := range records {
+		cost := s.CalculateCost(
+			rec.GetString("model"),
+			int64(rec.GetInt("input_tokens")),
+			int64(rec.GetInt("output_tokens")),
+			int64(rec.GetInt("cache_read_tokens")),
+			int64(rec.GetInt("cache_write_tokens")),
+		)
+		if cost <= 0 {
+			continue
+		}
+		rec.Set("cost_usd", cost)
+		if err := s.app.Save(rec); err == nil {
+			updated++
+		}
+	}
+	return updated, nil
+}
+
+// RecalculateModelCosts recomputes stored usage_records for a specific model (e.g. after manual price override).
+func (s *Service) RecalculateModelCosts(model string) (int, error) {
+	records, err := s.app.FindAllRecords("usage_records", dbx.HashExp{"model": model})
+	if err != nil {
+		return 0, fmt.Errorf("query usage_records for model %s: %w", model, err)
+	}
+	updated := 0
+	for _, rec := range records {
+		cost := s.CalculateCost(
+			model,
+			int64(rec.GetInt("input_tokens")),
+			int64(rec.GetInt("output_tokens")),
+			int64(rec.GetInt("cache_read_tokens")),
+			int64(rec.GetInt("cache_write_tokens")),
+		)
+		rec.Set("cost_usd", cost)
+		if err := s.app.Save(rec); err == nil {
+			updated++
+		}
+	}
+	return updated, nil
 }
 
 // UpsertManualPrice creates or updates a manual model price override.
@@ -381,6 +562,10 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	s.mu.Lock()
 	s.rates[model] = rate
 	s.mu.Unlock()
+
+	if _, err := s.RecalculateModelCosts(model); err != nil {
+		log.Printf("[pricing] recalculate costs for %s failed: %v", model, err)
+	}
 
 	return rateToDTO(rate), nil
 }

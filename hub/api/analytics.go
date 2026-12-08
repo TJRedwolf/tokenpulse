@@ -162,6 +162,9 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			cacheWrite := int64(rec.GetInt("cache_write_tokens"))
 			totalTokens := inTokens + outTokens + cacheRead + cacheWrite
 			costUSD := rec.GetFloat("cost_usd")
+			if costUSD <= 0 && pricingSvc != nil {
+				costUSD = pricingSvc.CalculateCost(recModel, inTokens, outTokens, cacheRead, cacheWrite)
+			}
 
 			// Today's per-device stats (independent of range filter, but respects dimension filters).
 			recDay := recAt.Format("2006-01-02")
