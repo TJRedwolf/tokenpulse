@@ -1,0 +1,87 @@
+package protocol
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+)
+
+const (
+	// Strict field length bounds to prevent smuggling prompts, code, or secrets.
+	MaxDedupKeyLen = 64
+	MaxToolLen     = 32
+	MaxModelLen    = 128
+	MaxHashLen     = 64
+)
+
+// HashOneWay returns a 16-character lowercase SHA-256 hex prefix for non-reversible
+// project or session hashing. An empty input returns an empty string.
+func HashOneWay(s string) string {
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// MakeDedupKey computes a deterministic 64-character lowercase SHA-256 hex key
+// from the given record identity components.
+func MakeDedupKey(deviceID, tool, sessionID, msgID string) string {
+	h := sha256.New()
+	for _, part := range []string{deviceID, tool, sessionID, msgID} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ValidateUsageRecord verifies that a UsageRecordDTO contains required metadata,
+// non-negative token counts, a non-zero timestamp, and adheres to strict length bounds.
+func ValidateUsageRecord(r UsageRecordDTO) error {
+	if strings.TrimSpace(r.DedupKey) == "" {
+		return errors.New("dedup_key must not be empty")
+	}
+	if len(r.DedupKey) > MaxDedupKeyLen {
+		return fmt.Errorf("dedup_key exceeds max length %d", MaxDedupKeyLen)
+	}
+
+	if strings.TrimSpace(r.Tool) == "" {
+		return errors.New("tool must not be empty")
+	}
+	if len(r.Tool) > MaxToolLen {
+		return fmt.Errorf("tool exceeds max length %d", MaxToolLen)
+	}
+
+	if strings.TrimSpace(r.Model) == "" {
+		return errors.New("model must not be empty")
+	}
+	if len(r.Model) > MaxModelLen {
+		return fmt.Errorf("model exceeds max length %d", MaxModelLen)
+	}
+
+	if len(r.ProjectHash) > MaxHashLen {
+		return fmt.Errorf("project_hash exceeds max length %d", MaxHashLen)
+	}
+	if len(r.SessionHash) > MaxHashLen {
+		return fmt.Errorf("session_hash exceeds max length %d", MaxHashLen)
+	}
+
+	if r.InputTokens < 0 || r.OutputTokens < 0 || r.CacheReadTokens < 0 || r.CacheWriteTokens < 0 {
+		return errors.New("token counts must be non-negative")
+	}
+
+	if r.CostUSD != nil {
+		if math.IsNaN(*r.CostUSD) || math.IsInf(*r.CostUSD, 0) || *r.CostUSD < 0 {
+			return errors.New("cost_usd must be a finite non-negative number")
+		}
+	}
+
+	if r.RecordedAt.IsZero() {
+		return errors.New("recorded_at must not be zero")
+	}
+
+	return nil
+}
