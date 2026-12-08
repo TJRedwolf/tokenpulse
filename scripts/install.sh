@@ -8,37 +8,76 @@ HUB_URL=""
 DEVICE_TOKEN=""
 DEVICE_NAME=""
 VERSION="latest"
+SKIP_CHECKSUM="false"
 
 usage() {
   cat <<EOF
-Usage: install.sh --url <hub_url> --token <device_token> [--name <device_name>] [--version <tag>]
+Usage: install.sh --url <hub_url> --token <device_token> [--name <device_name>] [--version <tag>] [--skip-checksum]
 
 Options:
-  --url       TokenPulse Hub URL (required, e.g. https://tokens.example.com)
-  --token     Device Bearer token from Hub UI (required)
-  --name      Display name for this device (default: hostname)
-  --version   Release tag to install (default: latest)
-  -h, --help  Show this help message
+  --url            TokenPulse Hub URL (required, e.g. https://tokens.example.com)
+  --token          Device Bearer token from Hub UI (required)
+  --name           Display name for this device (default: hostname)
+  --version        Release tag to install (default: latest)
+  --skip-checksum  Skip SHA-256 verification (not recommended)
+  -h, --help       Show this help message
 EOF
+}
+
+require_arg() {
+  if [[ $1 -lt 2 ]]; then
+    echo "Error: $2 requires a value" >&2
+    usage >&2
+    exit 1
+  fi
+}
+
+yaml_escape() {
+  local val="$1"
+  if [[ "$val" =~ [[:cntrl:]] ]]; then
+    echo "Error: configuration value contains control characters or newlines." >&2
+    exit 1
+  fi
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '%s' "$val"
+}
+
+xml_escape() {
+  local val="$1"
+  val="${val//&/&amp;}"
+  val="${val//</&lt;}"
+  val="${val//>/&gt;}"
+  val="${val//\"/&quot;}"
+  val="${val//\'/&apos;}"
+  printf '%s' "$val"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --url)
-      HUB_URL="${2:-}"
+      require_arg $# "$1"
+      HUB_URL="$2"
       shift 2
       ;;
     --token)
-      DEVICE_TOKEN="${2:-}"
+      require_arg $# "$1"
+      DEVICE_TOKEN="$2"
       shift 2
       ;;
     --name)
-      DEVICE_NAME="${2:-}"
+      require_arg $# "$1"
+      DEVICE_NAME="$2"
       shift 2
       ;;
     --version)
-      VERSION="${2:-}"
+      require_arg $# "$1"
+      VERSION="$2"
       shift 2
+      ;;
+    --skip-checksum)
+      SKIP_CHECKSUM="true"
+      shift
       ;;
     -h|--help)
       usage
@@ -114,28 +153,35 @@ else
   DOWNLOAD_BASE="${BASE_URL}"
 fi
 
-# Verify checksum if checksums.txt is available
-if curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
-  EXPECTED_HASH="$(grep -E "[[:space:]]${ARCHIVE}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' || true)"
-  if [[ -n "$EXPECTED_HASH" ]]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-    else
-      ACTUAL_HASH=""
-    fi
-
-    if [[ -n "$ACTUAL_HASH" ]]; then
-      if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
-        echo "Error: checksum mismatch for ${ARCHIVE}" >&2
-        echo "  expected: ${EXPECTED_HASH}" >&2
-        echo "  actual:   ${ACTUAL_HASH}" >&2
-        exit 1
-      fi
-      echo "Checksum verified."
-    fi
+# Verify SHA-256 checksum (fail-closed unless --skip-checksum is passed)
+if [[ "$SKIP_CHECKSUM" == "true" ]]; then
+  echo "Warning: skipping SHA-256 checksum verification (--skip-checksum)." >&2
+else
+  if ! curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
+    echo "Error: failed to download checksums.txt from ${DOWNLOAD_BASE}. Pass --skip-checksum only in trusted offline environments." >&2
+    exit 1
   fi
+  EXPECTED_HASH="$(grep -E "[[:space:]]${ARCHIVE}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' || true)"
+  if [[ -z "$EXPECTED_HASH" ]]; then
+    echo "Error: checksum entry for ${ARCHIVE} not found in checksums.txt." >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+  else
+    echo "Error: neither sha256sum nor shasum is installed to verify ${ARCHIVE}. Pass --skip-checksum to bypass." >&2
+    exit 1
+  fi
+
+  if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
+    echo "Error: checksum mismatch for ${ARCHIVE}" >&2
+    echo "  expected: ${EXPECTED_HASH}" >&2
+    echo "  actual:   ${ACTUAL_HASH}" >&2
+    exit 1
+  fi
+  echo "Checksum verified."
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
@@ -163,17 +209,24 @@ fi
 BIN_PATH="${INSTALL_DIR}/${BINARY_NAME}"
 echo "Installed binary to ${BIN_PATH}"
 
-# Write config with 0600 permissions
+# Write config with 0600 permissions without umask race window
 CONFIG_DIR="${HOME}/.config/tokenpulse"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 
-cat > "$CONFIG_FILE" <<EOF
-url: "${HUB_URL}"
-token: "${DEVICE_TOKEN}"
-name: "${DEVICE_NAME}"
+YAML_URL="$(yaml_escape "$HUB_URL")"
+YAML_TOKEN="$(yaml_escape "$DEVICE_TOKEN")"
+YAML_NAME="$(yaml_escape "$DEVICE_NAME")"
+
+(
+  umask 077
+  cat > "$CONFIG_FILE" <<EOF
+url: "${YAML_URL}"
+token: "${YAML_TOKEN}"
+name: "${YAML_NAME}"
 EOF
+)
 chmod 600 "$CONFIG_FILE"
 echo "Wrote configuration to ${CONFIG_FILE} (0600)"
 
@@ -189,9 +242,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_PATH} run --config ${CONFIG_FILE}
+ExecStart="${BIN_PATH}" run --config "${CONFIG_FILE}"
 Restart=always
 RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=${CONFIG_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -211,7 +268,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_PATH} run --config ${CONFIG_FILE}
+ExecStart="${BIN_PATH}" run --config "${CONFIG_FILE}"
 Restart=always
 RestartSec=5
 
@@ -222,13 +279,17 @@ EOF
     systemctl --user enable --now tokenpulse-agent.service
     echo "Registered and started user service: tokenpulse-agent.service"
   else
-    echo "Warning: systemd not available; run manually with: ${BIN_PATH} run --config ${CONFIG_FILE}"
+    echo "Warning: systemd not available; run manually with: \"${BIN_PATH}\" run --config \"${CONFIG_FILE}\""
   fi
 elif [[ "$OS" == "darwin" ]]; then
   LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
   PLIST_FILE="${LAUNCH_AGENTS_DIR}/com.tjredwolf.tokenpulse-agent.plist"
   LOG_DIR="${HOME}/Library/Logs/tokenpulse"
   mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
+
+  XML_BIN_PATH="$(xml_escape "$BIN_PATH")"
+  XML_CONFIG_FILE="$(xml_escape "$CONFIG_FILE")"
+  XML_LOG_DIR="$(xml_escape "$LOG_DIR")"
 
   cat > "$PLIST_FILE" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -239,19 +300,19 @@ elif [[ "$OS" == "darwin" ]]; then
   <string>com.tjredwolf.tokenpulse-agent</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${BIN_PATH}</string>
+    <string>${XML_BIN_PATH}</string>
     <string>run</string>
     <string>--config</string>
-    <string>${CONFIG_FILE}</string>
+    <string>${XML_CONFIG_FILE}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_DIR}/agent.log</string>
+  <string>${XML_LOG_DIR}/agent.log</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/agent.err.log</string>
+  <string>${XML_LOG_DIR}/agent.err.log</string>
 </dict>
 </plist>
 EOF

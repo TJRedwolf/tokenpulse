@@ -10,7 +10,10 @@ param(
     [string]$Name = $env:COMPUTERNAME,
 
     [Parameter(Mandatory = $false)]
-    [string]$Version = "latest"
+    [string]$Version = "latest",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipChecksum
 )
 
 function Get-TokenPulseArch {
@@ -46,7 +49,10 @@ function Install-TokenPulseAgent {
         [string]$Name = $env:COMPUTERNAME,
 
         [Parameter(Mandatory = $false)]
-        [string]$Version = "latest"
+        [string]$Version = "latest",
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipChecksum
     )
 
     $ErrorActionPreference = "Stop"
@@ -103,24 +109,22 @@ function Install-TokenPulseAgent {
             $DownloadBase = $GitHubBaseUrl
         }
 
-        # Verify checksum if checksums.txt is available.
-        $ChecksumsPath = Join-Path $TempDir "checksums.txt"
-        try {
+        # Verify checksum (fail-closed unless -SkipChecksum is passed).
+        if ($SkipChecksum) {
+            Write-Warning "Skipping SHA-256 checksum verification (-SkipChecksum)."
+        } else {
+            $ChecksumsPath = Join-Path $TempDir "checksums.txt"
             Invoke-WebRequest -Uri "$DownloadBase/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
             $ExpectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match "\s$([regex]::Escape($Archive))$" } | Select-Object -First 1
-            if ($ExpectedLine) {
-                $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
-                $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($ActualHash -ne $ExpectedHash) {
-                    throw "Checksum mismatch for $Archive (expected: $ExpectedHash, actual: $ActualHash)"
-                }
-                Write-Host "Checksum verified."
+            if (-not $ExpectedLine) {
+                throw "Checksum entry for $Archive not found in checksums.txt."
             }
-        } catch {
-            if ($_.Exception.Message -like "Checksum mismatch*") {
-                throw
+            $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
+            $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($ActualHash -ne $ExpectedHash) {
+                throw "Checksum mismatch for $Archive (expected: $ExpectedHash, actual: $ActualHash)"
             }
-            Write-Warning "Could not verify checksums.txt; continuing."
+            Write-Host "Checksum verified."
         }
 
         $ExtractDir = Join-Path $TempDir "extract"
@@ -140,40 +144,56 @@ function Install-TokenPulseAgent {
         } catch {
             # Ignore if the task does not exist yet.
         }
-        Stop-Process -Name $BinaryName -Force -ErrorAction SilentlyContinue
+        $TargetExe = Join-Path $InstallDir "${BinaryName}.exe"
+        Get-Process -Name $BinaryName -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -eq $TargetExe
+        } | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
 
-        $TargetExe = Join-Path $InstallDir "${BinaryName}.exe"
         Copy-Item -Path $SourceExe -Destination $TargetExe -Force
         Write-Host "Installed binary to $TargetExe"
 
-        # Write config.yaml (UTF-8 without BOM)
+        # Validate & escape YAML double-quoted values, and restrict ACLs to current user.
+        foreach ($val in @($HubUrl, $Token, $Name)) {
+            if ($val -match "[\r\n\x00-\x1F]") {
+                throw "Configuration value contains invalid control characters or newlines."
+            }
+        }
+        $YamlUrl = $HubUrl.Replace('\', '\\').Replace('"', '\"')
+        $YamlToken = $Token.Replace('\', '\\').Replace('"', '\"')
+        $YamlName = $Name.Replace('\', '\\').Replace('"', '\"')
+
         $ConfigDir = Join-Path $HOME ".config\tokenpulse"
         New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
         $ConfigFile = Join-Path $ConfigDir "config.yaml"
 
         $ConfigContent = @"
-url: "$HubUrl"
-token: "$Token"
-name: "$Name"
+url: "$YamlUrl"
+token: "$YamlToken"
+name: "$YamlName"
 "@
         [System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Host "Wrote configuration to $ConfigFile"
+        try {
+            $acl = Get-Acl -Path $ConfigFile
+            $acl.SetAccessRuleProtection($true, $false)
+            $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
+            $acl.SetAccessRule($rule)
+            Set-Acl -Path $ConfigFile -AclObject $acl
+        } catch {
+            Write-Warning "Could not restrict ACLs on ${ConfigFile}: $_"
+        }
+        Write-Host "Wrote configuration to $ConfigFile (owner-only ACL)"
 
-        # Generate a hidden VBScript launcher so the agent runs with zero console window.
-        $LauncherVbs = Join-Path $InstallDir "run-hidden.vbs"
-        $VbsExe = $TargetExe.Replace('"', '""')
-        $VbsCfg = $ConfigFile.Replace('"', '""')
-        $VbsContent = @"
-Set sh = CreateObject("WScript.Shell")
-sh.Run """$VbsExe"" run --config ""$VbsCfg""", 0, True
-"@
-        Set-Content -Path $LauncherVbs -Value $VbsContent -Encoding Unicode
-
-        # Register Scheduled Task to run silently at logon without a 72h execution limit.
-        $WScriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
-        $Action = New-ScheduledTaskAction -Execute $WScriptExe -Argument "//B //Nologo `"$LauncherVbs`""
-        $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        # Register Scheduled Task using PowerShell hidden launcher (avoids deprecated VBScript).
+        $PsExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $PsEscapedExe = $TargetExe.Replace("'", "''")
+        $PsEscapedCfg = $ConfigFile.Replace("'", "''")
+        $PsCommand = "& '$PsEscapedExe' run --config '$PsEscapedCfg'"
+        $EncodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($PsCommand))
+        $Action = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $EncodedCommand"
+        $TriggerUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+        $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $TriggerUser
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
 
         Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
@@ -189,5 +209,5 @@ sh.Run """$VbsExe"" run --config ""$VbsCfg""", 0, True
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Url) -and -not [string]::IsNullOrWhiteSpace($Token)) {
-    Install-TokenPulseAgent -Url $Url -Token $Token -Name $Name -Version $Version
+    Install-TokenPulseAgent -Url $Url -Token $Token -Name $Name -Version $Version -SkipChecksum:$SkipChecksum
 }
