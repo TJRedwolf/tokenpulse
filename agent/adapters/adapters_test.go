@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
 )
 
 type memOffsetStore struct {
@@ -346,5 +348,128 @@ func TestAntigravityAdapterAndPrivacy(t *testing.T) {
 	}
 	if len(recs2) != 1 || recs2[0].Model != "gemini-4-hydrogen-medium" || recs2[0].OutputTokens != 900 {
 		t.Fatalf("expected 1 incremental antigravity record, got %+v", recs2)
+	}
+}
+
+func TestPiAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "--home-user--")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessFile := filepath.Join(sessDir, "2026-11-12T07-27-27_sess1.jsonl")
+	line1 := `{"type":"message","id":"u1","timestamp":"2026-11-12T07:29:00.000Z","message":{"role":"user","content":"SECRET_PROMPT_DO_NOT_LEAK"}}` + "\n"
+	line2 := `{"type":"message","id":"a1","timestamp":"2026-11-12T07:29:04.546Z","message":{"role":"assistant","model":"deepseek-v4.1-flash","content":"SECRET_RESPONSE_DO_NOT_LEAK","usage":{"input":1314,"output":22,"cacheRead":256,"cacheWrite":10,"reasoning":8,"cost":{"total":0.000211}}}}` + "\n"
+	if err := os.WriteFile(sessFile, []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &PiAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected 1 pi session file, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 pi record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolPi || recs[0].Model != "deepseek-v4.1-flash" ||
+		recs[0].InputTokens != 1314 || recs[0].OutputTokens != 30 || recs[0].CacheReadTokens != 256 || recs[0].CacheWriteTokens != 10 {
+		t.Fatalf("unexpected pi record: %+v", recs[0])
+	}
+	if recs[0].CostUSD == nil || *recs[0].CostUSD <= 0 {
+		t.Fatalf("expected positive cost on pi record, got %v", recs[0].CostUSD)
+	}
+}
+
+func TestOpenCodeSQLiteAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = db.Exec(`CREATE TABLE session_message (
+		id TEXT PRIMARY KEY,
+		session_id TEXT NOT NULL,
+		type TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		time_created INTEGER NOT NULL,
+		time_updated INTEGER NOT NULL,
+		data TEXT NOT NULL
+	);`)
+	if err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	payload1 := `{"content":"SECRET_PROMPT_DO_NOT_LEAK","model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode"},"tokens":{"input":3440,"output":23,"reasoning":38,"cache":{"read":1792,"write":0}},"cost":0,"time":{"created":1792055728394}}`
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_1','ses_1','assistant',1,1792055728394,1792055732619,?)`, payload1); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	_ = db.Close()
+
+	adapter := &OpenCodeAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected opencode.db detected, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 opencode sqlite record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolOpenCode || recs[0].Model != "deepseek-v4.1-flash-free" ||
+		recs[0].InputTokens != 3440 || recs[0].OutputTokens != 61 || recs[0].CacheReadTokens != 1792 {
+		t.Fatalf("unexpected opencode record: %+v", recs[0])
+	}
+
+	// Second run with no new rows should yield 0 records.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 incremental records, got %d (err=%v)", len(recs2), err)
+	}
+}
+
+func TestHermesAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	cronDir := filepath.Join(dir, "cron")
+	if err := os.MkdirAll(cronDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(cronDir, "usage_audit.jsonl")
+	line1 := `{"ts":"2026-12-08T04:00:00Z","job_id":"j1","fire_id":"f1","prompt_tokens":null,"completion_tokens":null,"model":"gemini-4-hydrogen","error":"SECRET_RESPONSE_DO_NOT_LEAK"}` + "\n"
+	line2 := `{"ts":"2026-12-08T04:05:00Z","job_id":"j1","fire_id":"f2","prompt_tokens":1200,"completion_tokens":300,"cache_read_tokens":400,"model":"gemini-4-hydrogen","deliver_target":"SECRET_PROMPT_DO_NOT_LEAK"}` + "\n"
+	if err := os.WriteFile(auditPath, []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &HermesAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected 1 hermes audit file, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 hermes record (null-token line skipped), got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolHermes || recs[0].Model != "gemini-4-hydrogen" ||
+		recs[0].InputTokens != 1200 || recs[0].OutputTokens != 300 || recs[0].CacheReadTokens != 400 {
+		t.Fatalf("unexpected hermes record: %+v", recs[0])
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -50,7 +51,16 @@ func DefaultAdapters() []AgentAdapter {
 		&OpenCodeAdapter{},
 		&ClineAdapter{},
 		&AntigravityAdapter{},
+		&PiAdapter{},
+		&HermesAdapter{},
 	}
+}
+
+func sqliteReadOnlyDSN(dbPath string) string {
+	slashed := filepath.ToSlash(dbPath)
+	slashed = strings.ReplaceAll(slashed, "?", "%3F")
+	slashed = strings.ReplaceAll(slashed, "#", "%23")
+	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
 }
 
 func expandHome(p string) string {

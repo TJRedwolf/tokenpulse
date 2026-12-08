@@ -20,7 +20,10 @@ func (a *CodexAdapter) Name() string {
 }
 
 func codexDefaultRoots() []string {
-	return []string{"~/.codex/sessions"}
+	return []string{
+		"~/.codex/sessions",
+		"~/.codex/archived_sessions",
+	}
 }
 
 func (a *CodexAdapter) Detect(roots []string) DetectResult {

@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -11,9 +12,10 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
 )
 
-// OpenCodeAdapter reads anonymized token usage from OpenCode local storage and logs.
+// OpenCodeAdapter reads anonymized token usage from OpenCode local SQLite DB (opencode.db) and legacy JSON/JSONL logs.
 type OpenCodeAdapter struct{}
 
 func (a *OpenCodeAdapter) Name() string {
@@ -32,7 +34,7 @@ func isOpenCodeFile(_ string, d fs.DirEntry) bool {
 		return false
 	}
 	lower := strings.ToLower(d.Name())
-	return strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonl")
+	return lower == "opencode.db" || strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonl")
 }
 
 func (a *OpenCodeAdapter) Detect(roots []string) DetectResult {
@@ -40,12 +42,13 @@ func (a *OpenCodeAdapter) Detect(roots []string) DetectResult {
 }
 
 type opencodeEntry struct {
-	ID         string `json:"id"`
-	SessionID  string `json:"sessionID"`
-	SessionID2 string `json:"session_id"`
-	ModelID    string `json:"modelID"`
-	Model      string `json:"model"`
-	Timestamp  any    `json:"timestamp"`
+	ID         string          `json:"id"`
+	SessionID  string          `json:"sessionID"`
+	SessionID2 string          `json:"session_id"`
+	ModelID    string          `json:"modelID"`
+	ModelRaw   json.RawMessage `json:"model"`
+	Timestamp  any             `json:"timestamp"`
+	Cost       float64         `json:"cost"`
 	Path       *struct {
 		CWD  string `json:"cwd"`
 		Root string `json:"root"`
@@ -55,9 +58,10 @@ type opencodeEntry struct {
 		Completed any `json:"completed"`
 	} `json:"time"`
 	Tokens *struct {
-		Input  int64 `json:"input"`
-		Output int64 `json:"output"`
-		Cache  *struct {
+		Input     int64 `json:"input"`
+		Output    int64 `json:"output"`
+		Reasoning int64 `json:"reasoning"`
+		Cache     *struct {
 			Read  int64 `json:"read"`
 			Write int64 `json:"write"`
 		} `json:"cache"`
@@ -68,6 +72,32 @@ type opencodeEntry struct {
 		CacheReadTokens  int64 `json:"cache_read_tokens"`
 		CacheWriteTokens int64 `json:"cache_write_tokens"`
 	} `json:"usage"`
+}
+
+func extractOpenCodeModel(modelID string, raw json.RawMessage) string {
+	if strings.TrimSpace(modelID) != "" {
+		return strings.TrimSpace(modelID)
+	}
+	if len(raw) == 0 {
+		return ""
+	}
+	var asStr string
+	if err := json.Unmarshal(raw, &asStr); err == nil && strings.TrimSpace(asStr) != "" {
+		return strings.TrimSpace(asStr)
+	}
+	var asObj struct {
+		ID      string `json:"id"`
+		ModelID string `json:"modelID"`
+	}
+	if err := json.Unmarshal(raw, &asObj); err == nil {
+		if strings.TrimSpace(asObj.ID) != "" {
+			return strings.TrimSpace(asObj.ID)
+		}
+		if strings.TrimSpace(asObj.ModelID) != "" {
+			return strings.TrimSpace(asObj.ModelID)
+		}
+	}
+	return ""
 }
 
 func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
@@ -84,9 +114,15 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		if ctx.Err() != nil {
 			break
 		}
-		if strings.HasSuffix(strings.ToLower(path), ".jsonl") {
+		lower := strings.ToLower(path)
+		if filepath.Base(lower) == "opencode.db" {
+			dbRecs := collectOpenCodeSQLite(ctx, path, deviceID, state)
+			records = append(records, dbRecs...)
+			continue
+		}
+		if strings.HasSuffix(lower, ".jsonl") {
 			err := scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
-				if rec, ok := parseOpenCodeEntry(deviceID, path, fmt.Sprintf("off-%d", lineOffset), line); ok {
+				if rec, ok := parseOpenCodeEntry(deviceID, path, fmt.Sprintf("off-%d", lineOffset), "", 0, line); ok {
 					records = append(records, rec)
 				}
 				return nil
@@ -110,7 +146,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 			continue
 		}
 		msgFallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		if rec, ok := parseOpenCodeEntry(deviceID, path, msgFallback, data); ok {
+		if rec, ok := parseOpenCodeEntry(deviceID, path, msgFallback, "", 0, data); ok {
 			records = append(records, rec)
 		}
 		if state != nil {
@@ -121,7 +157,61 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 	return records, nil
 }
 
-func parseOpenCodeEntry(deviceID, path, fallbackMsgID string, data []byte) (protocol.UsageRecordDTO, bool) {
+func collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	tableName := ""
+	for _, cand := range []string{"session_message", "message"} {
+		var name string
+		if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", cand).Scan(&name); err == nil && name == cand {
+			tableName = cand
+			break
+		}
+	}
+	if tableName == "" {
+		return nil
+	}
+
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+
+	query := fmt.Sprintf("SELECT id, session_id, time_created, time_updated, data FROM %s WHERE time_updated > ? ORDER BY time_updated ASC", tableName)
+	rows, err := db.QueryContext(ctx, query, watermark)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []protocol.UsageRecordDTO
+	maxUpdated := watermark
+
+	for rows.Next() {
+		var msgID, sessionID, dataStr string
+		var timeCreated, timeUpdated int64
+		if err := rows.Scan(&msgID, &sessionID, &timeCreated, &timeUpdated, &dataStr); err != nil {
+			continue
+		}
+		if timeUpdated > maxUpdated {
+			maxUpdated = timeUpdated
+		}
+		if rec, ok := parseOpenCodeEntry(deviceID, dbPath, msgID, sessionID, timeCreated, []byte(dataStr)); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if state != nil && maxUpdated > watermark {
+		state.SetOffset(dbPath, maxUpdated)
+	}
+	return out
+}
+
+func parseOpenCodeEntry(deviceID, path, fallbackMsgID, overrideSessionID string, fallbackCreatedMS int64, data []byte) (protocol.UsageRecordDTO, bool) {
 	var e opencodeEntry
 	if err := json.Unmarshal(data, &e); err != nil {
 		return protocol.UsageRecordDTO{}, false
@@ -131,7 +221,7 @@ func parseOpenCodeEntry(deviceID, path, fallbackMsgID string, data []byte) (prot
 	switch {
 	case e.Tokens != nil:
 		in = e.Tokens.Input
-		out = e.Tokens.Output
+		out = e.Tokens.Output + e.Tokens.Reasoning
 		if e.Tokens.Cache != nil {
 			cacheRead = e.Tokens.Cache.Read
 			cacheWrite = e.Tokens.Cache.Write
@@ -145,15 +235,15 @@ func parseOpenCodeEntry(deviceID, path, fallbackMsgID string, data []byte) (prot
 		return protocol.UsageRecordDTO{}, false
 	}
 
-	model := e.ModelID
-	if model == "" {
-		model = e.Model
-	}
+	model := extractOpenCodeModel(e.ModelID, e.ModelRaw)
 	if model == "" {
 		return protocol.UsageRecordDTO{}, false
 	}
 
-	sessionID := e.SessionID
+	sessionID := overrideSessionID
+	if sessionID == "" {
+		sessionID = e.SessionID
+	}
 	if sessionID == "" {
 		sessionID = e.SessionID2
 	}
@@ -186,6 +276,14 @@ func parseOpenCodeEntry(deviceID, path, fallbackMsgID string, data []byte) (prot
 	if ts.IsZero() && e.Timestamp != nil {
 		ts = parseTimestamp(e.Timestamp)
 	}
+	if ts.IsZero() && fallbackCreatedMS > 0 {
+		ts = parseTimestamp(fallbackCreatedMS)
+	}
 
-	return buildRecord(deviceID, protocol.ToolOpenCode, model, sessionID, msgID, projectPath, in, out, cacheRead, cacheWrite, ts)
+	rec, ok := buildRecord(deviceID, protocol.ToolOpenCode, model, sessionID, msgID, projectPath, in, out, cacheRead, cacheWrite, ts)
+	if ok && e.Cost > 0 {
+		c := e.Cost
+		rec.CostUSD = &c
+	}
+	return rec, ok
 }

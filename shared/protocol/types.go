@@ -11,6 +11,8 @@ const (
 	ToolCline       = "cline"
 	ToolRooCode     = "roo-code"
 	ToolAntigravity = "antigravity"
+	ToolPi          = "pi"
+	ToolHermes      = "hermes"
 	ToolCustom      = "custom"
 	ToolOTLP        = "otlp"
 	ToolHook        = "hook"

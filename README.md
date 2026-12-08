@@ -40,9 +40,11 @@ tokenpulse/
 - `claude-code`（`~/.claude/projects/**/*.jsonl`，含 `cache_read` / `cache_creation`）
 - `codex`（`~/.codex/sessions/**/*.jsonl`）
 - `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
-- `opencode`（`~/.local/share/opencode/` / `~/.opencode/`）
+- `opencode`（`~/.local/share/opencode/opencode.db` SQLite 与历史 JSON 日志）
 - `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
 - `antigravity`（`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`）
+- `pi`（`~/.pi/agent/sessions/**/*.jsonl`）
+- `hermes`（`~/.hermes/cron/usage_audit.jsonl` 与 `~/.hermes/state.db`）
 
 扩展能力：
 - **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
