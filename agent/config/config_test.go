@@ -67,3 +67,20 @@ func TestSavePermissionsAndLoadPrecedence(t *testing.T) {
 		t.Fatalf("CLI override mismatch: %+v", cfg)
 	}
 }
+
+func TestLegacyYAMLKeyAliases(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := "hub_url: https://legacy.example.com/\ndevice_token: legacy-tok\ndevice_name: legacy-box\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	cfg, err := Load(LoadOptions{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.HubURL != "https://legacy.example.com" || cfg.Token != "legacy-tok" || cfg.DeviceName != "legacy-box" {
+		t.Fatalf("legacy alias mismatch: %+v", cfg)
+	}
+}

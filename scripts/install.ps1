@@ -85,9 +85,9 @@ try {
     $ConfigFile = Join-Path $ConfigDir "config.yaml"
 
     $ConfigContent = @"
-hub_url: "$Url"
-device_token: "$Token"
-device_name: "$Name"
+url: "$Url"
+token: "$Token"
+name: "$Name"
 "@
     Set-Content -Path $ConfigFile -Value $ConfigContent -Encoding UTF8
     Write-Host "Wrote configuration to $ConfigFile"

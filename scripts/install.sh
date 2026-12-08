@@ -170,9 +170,9 @@ mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 
 cat > "$CONFIG_FILE" <<EOF
-hub_url: "${HUB_URL}"
-device_token: "${DEVICE_TOKEN}"
-device_name: "${DEVICE_NAME}"
+url: "${HUB_URL}"
+token: "${DEVICE_TOKEN}"
+name: "${DEVICE_NAME}"
 EOF
 chmod 600 "$CONFIG_FILE"
 echo "Wrote configuration to ${CONFIG_FILE} (0600)"

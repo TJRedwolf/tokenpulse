@@ -175,6 +175,22 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
 		}
+		var aliases struct {
+			LegacyURL   string `yaml:"hub_url"`
+			LegacyToken string `yaml:"device_token"`
+			LegacyName  string `yaml:"device_name"`
+		}
+		if err := yaml.Unmarshal(data, &aliases); err == nil {
+			if cfg.HubURL == "" && aliases.LegacyURL != "" {
+				cfg.HubURL = aliases.LegacyURL
+			}
+			if cfg.Token == "" && aliases.LegacyToken != "" {
+				cfg.Token = aliases.LegacyToken
+			}
+			if cfg.DeviceName == "" && aliases.LegacyName != "" {
+				cfg.DeviceName = aliases.LegacyName
+			}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
