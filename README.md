@@ -38,13 +38,14 @@ tokenpulse/
 
 内置只读日志适配器：
 - `claude-code`（`~/.claude/projects/**/*.jsonl`，含 `cache_read` / `cache_creation`）
-- `codex`（`~/.codex/sessions/**/*.jsonl`）
+- `codex`（`~/.codex/sessions` 与 `~/.codex/archived_sessions` 下的 `.jsonl` / `.jsonl.zst`）
 - `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
 - `opencode`（`~/.local/share/opencode/opencode.db` SQLite 与历史 JSON 日志）
 - `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
 - `antigravity`（`~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain`）
 - `pi`（`~/.pi/agent/sessions/**/*.jsonl`）
 - `hermes`（`~/.hermes/cron/usage_audit.jsonl` 与 `~/.hermes/state.db`）
+- `cc-switch`（`~/.cc-switch/cc-switch.db`）
 
 扩展能力：
 - **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。

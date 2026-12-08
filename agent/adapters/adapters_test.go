@@ -11,6 +11,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
 )
 
@@ -471,5 +472,112 @@ func TestHermesAdapterAndPrivacy(t *testing.T) {
 	if recs[0].Tool != protocol.ToolHermes || recs[0].Model != "gemini-4-hydrogen" ||
 		recs[0].InputTokens != 1200 || recs[0].OutputTokens != 300 || recs[0].CacheReadTokens != 400 {
 		t.Fatalf("unexpected hermes record: %+v", recs[0])
+	}
+}
+
+func TestCodexZstdAdapter(t *testing.T) {
+	dir := t.TempDir()
+	zstPath := filepath.Join(dir, "rollout-2026-10-01.jsonl.zst")
+
+	payload := strings.Join([]string{
+		`{"timestamp":"2026-10-01T08:00:00Z","type":"session_meta","payload":{"id":"codex-zst-sess-1","cwd":"/Users/alice/secret-repo","model":"gpt-5.2-codex"}}`,
+		`{"timestamp":"2026-10-01T08:01:00Z","type":"event_msg","id":"evt-zst-1","payload":{"type":"token_count","info":{"model":"gpt-5.2-codex","last_token_usage":{"input_tokens":5000,"cached_input_tokens":3200,"output_tokens":450}}}}`,
+	}, "\n") + "\n"
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := enc.EncodeAll([]byte(payload), nil)
+	_ = enc.Close()
+
+	if err := os.WriteFile(zstPath, compressed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &CodexAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected 1 .jsonl.zst detected, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record from .jsonl.zst, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolCodex || recs[0].Model != "gpt-5.2-codex" ||
+		recs[0].InputTokens != 5000 || recs[0].CacheReadTokens != 3200 || recs[0].OutputTokens != 450 {
+		t.Fatalf("unexpected codex zstd record: %+v", recs[0])
+	}
+
+	// Second run on unchanged archive should skip and return 0 records.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on second run, got %d (err=%v)", len(recs2), err)
+	}
+}
+
+func TestCCSwitchAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cc-switch.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = db.Exec(`CREATE TABLE proxy_request_logs (
+		request_id TEXT PRIMARY KEY,
+		provider_id TEXT NOT NULL,
+		app_type TEXT NOT NULL,
+		model TEXT NOT NULL,
+		input_tokens INTEGER NOT NULL DEFAULT 0,
+		output_tokens INTEGER NOT NULL DEFAULT 0,
+		cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+		cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+		total_cost_usd TEXT NOT NULL DEFAULT '0',
+		error_message TEXT,
+		session_id TEXT,
+		created_at INTEGER NOT NULL
+	);`)
+	if err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-1','p1','claude','claude-sonnet-4-5',1000,250,4000,300,'0.1234','SECRET_PROMPT_DO_NOT_LEAK','sess-cc-1',1789728100)`); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	_ = db.Close()
+
+	adapter := &CCSwitchAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected cc-switch.db detected, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 cc-switch record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolCCSwitch || recs[0].Model != "claude-sonnet-4-5" ||
+		recs[0].InputTokens != 1000 || recs[0].OutputTokens != 250 ||
+		recs[0].CacheReadTokens != 4000 || recs[0].CacheWriteTokens != 300 {
+		t.Fatalf("unexpected cc-switch record: %+v", recs[0])
+	}
+	if recs[0].CostUSD == nil || *recs[0].CostUSD < 0.12 {
+		t.Fatalf("expected cost 0.1234, got %v", recs[0].CostUSD)
+	}
+
+	// Second run with no new created_at rows should yield 0 records.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 incremental records, got %d (err=%v)", len(recs2), err)
 	}
 }

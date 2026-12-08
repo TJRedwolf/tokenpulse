@@ -2,17 +2,21 @@ package adapters
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/klauspost/compress/zstd"
 )
 
-// CodexAdapter reads anonymized token usage from OpenAI Codex CLI local JSONL session logs.
+// CodexAdapter reads anonymized token usage from OpenAI Codex CLI local JSONL and .jsonl.zst session logs.
 type CodexAdapter struct{}
 
 func (a *CodexAdapter) Name() string {
@@ -26,8 +30,16 @@ func codexDefaultRoots() []string {
 	}
 }
 
+func isCodexFile(_ string, d fs.DirEntry) bool {
+	if d.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(d.Name())
+	return strings.HasSuffix(lower, ".jsonl") || strings.HasSuffix(lower, ".jsonl.zst")
+}
+
 func (a *CodexAdapter) Detect(roots []string) DetectResult {
-	return detectWithRoots(a.Name(), roots, codexDefaultRoots(), isJSONLFile)
+	return detectWithRoots(a.Name(), roots, codexDefaultRoots(), isCodexFile)
 }
 
 type codexTokenUsage struct {
@@ -62,7 +74,7 @@ type codexLogEntry struct {
 
 func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
 	resolved := resolveRoots(roots, codexDefaultRoots())
-	files, _, err := collectMatchingFiles(resolved, isJSONLFile)
+	files, _, err := collectMatchingFiles(resolved, isCodexFile)
 	if err != nil {
 		return nil, err
 	}
@@ -74,26 +86,12 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		if ctx.Err() != nil {
 			break
 		}
-		sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		base := filepath.Base(path)
+		sessionID := strings.TrimSuffix(strings.TrimSuffix(base, ".zst"), ".jsonl")
 		var cwd string
 		var model string
 
-		// If resuming from a non-zero offset, peek the first line for session_meta.
-		if state != nil && state.GetOffset(path) > 0 {
-			if sid, scwd, smodel := peekCodexSessionMeta(path); sid != "" || scwd != "" || smodel != "" {
-				if sid != "" {
-					sessionID = sid
-				}
-				if scwd != "" {
-					cwd = scwd
-				}
-				if smodel != "" {
-					model = smodel
-				}
-			}
-		}
-
-		err := scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+		handleLine := func(line []byte, lineOffset int64) error {
 			var entry codexLogEntry
 			if err := json.Unmarshal(line, &entry); err != nil {
 				return nil
@@ -183,13 +181,83 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				records = append(records, rec)
 			}
 			return nil
-		})
-		if err != nil {
+		}
+
+		if strings.HasSuffix(strings.ToLower(path), ".zst") {
+			_ = scanCodexZstd(ctx, path, state, handleLine)
+			continue
+		}
+
+		// If resuming from a non-zero offset, peek the first line for session_meta.
+		if state != nil && state.GetOffset(path) > 0 {
+			if sid, scwd, smodel := peekCodexSessionMeta(path); sid != "" || scwd != "" || smodel != "" {
+				if sid != "" {
+					sessionID = sid
+				}
+				if scwd != "" {
+					cwd = scwd
+				}
+				if smodel != "" {
+					model = smodel
+				}
+			}
+		}
+
+		if err := scanJSONLIncremental(ctx, path, state, handleLine); err != nil {
 			continue
 		}
 	}
 
 	return records, nil
+}
+
+func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLine func(line []byte, lineOffset int64) error) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if state != nil && state.GetOffset(path) == info.Size() {
+		return nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	reader := bufio.NewReaderSize(zr, 64*1024)
+	var lineOffset int64
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				_ = handleLine(trimmed, lineOffset)
+			}
+			lineOffset += int64(len(line))
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+
+	if state != nil {
+		state.SetOffset(path, info.Size())
+	}
+	return nil
 }
 
 func peekCodexSessionMeta(path string) (sessionID, cwd, model string) {

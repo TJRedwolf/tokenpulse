@@ -53,6 +53,7 @@ func DefaultAdapters() []AgentAdapter {
 		&AntigravityAdapter{},
 		&PiAdapter{},
 		&HermesAdapter{},
+		&CCSwitchAdapter{},
 	}
 }
 

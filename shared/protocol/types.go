@@ -13,6 +13,7 @@ const (
 	ToolAntigravity = "antigravity"
 	ToolPi          = "pi"
 	ToolHermes      = "hermes"
+	ToolCCSwitch    = "cc-switch"
 	ToolCustom      = "custom"
 	ToolOTLP        = "otlp"
 	ToolHook        = "hook"

@@ -120,7 +120,7 @@ services:
       TOKENPULSE_URL: "${hubUrl}"
       TOKENPULSE_TOKEN: "${deviceToken}"
       TOKENPULSE_NAME: "${deviceName}"
-      AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,antigravity=/scan/antigravity-cli,opencode=/scan/opencode,pi=/scan/pi,hermes=/scan/hermes"
+      AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,antigravity=/scan/antigravity-cli,opencode=/scan/opencode,pi=/scan/pi,hermes=/scan/hermes,cc-switch=/scan/cc-switch"
     volumes:
       - ~/.claude:/scan/claude:ro
       - ~/.codex:/scan/codex:ro
@@ -130,6 +130,7 @@ services:
       - ~/.local/share/opencode:/scan/opencode:ro
       - ~/.pi/agent/sessions:/scan/pi:ro
       - ~/.hermes:/scan/hermes:ro
+      - ~/.cc-switch:/scan/cc-switch:ro
       - agent_state:/var/lib/tokenpulse
 
 volumes:
