@@ -74,6 +74,8 @@ func setupApp(app core.App) error {
 				contentType = "text/plain; charset=utf-8"
 			} else if strings.HasSuffix(name, ".tar.gz") {
 				contentType = "application/gzip"
+			} else if strings.HasSuffix(name, ".zip") {
+				contentType = "application/zip"
 			}
 			return e.Blob(http.StatusOK, contentType, data)
 		})
