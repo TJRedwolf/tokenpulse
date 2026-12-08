@@ -129,9 +129,9 @@ const zh = {
   'addDevice.generate': '生成设备 Token',
   'addDevice.createFailed': '创建设备失败',
   'addDevice.oneTimeToken': '一次性设备 Token（{id}）',
-  'addDevice.tabDocker': 'Docker Compose',
+  'addDevice.tabDocker': '一键 Docker 安装',
   'addDevice.tabBinary': '一键二进制安装',
-  'addDevice.dockerHint': '保存为 docker-compose.yml 后执行 docker compose up -d：',
+  'addDevice.dockerHint': '直接复制到终端运行，将自动生成 ~/tokenpulse-agent/docker-compose.yml 并启动容器：',
   'addDevice.linuxMac': 'Linux / macOS（systemd / launchd）：',
   'addDevice.windows': 'Windows（PowerShell）：',
 
@@ -282,9 +282,9 @@ const en: Record<TranslationKey, string> = {
   'addDevice.generate': 'Generate Device Token',
   'addDevice.createFailed': 'Failed to create device',
   'addDevice.oneTimeToken': 'One-time Device Token ({id})',
-  'addDevice.tabDocker': 'Docker Compose',
+  'addDevice.tabDocker': 'One-Line Docker Install',
   'addDevice.tabBinary': 'One-Line Binary Install',
-  'addDevice.dockerHint': 'Save as docker-compose.yml and run docker compose up -d:',
+  'addDevice.dockerHint': 'Paste directly into your terminal to generate ~/tokenpulse-agent/docker-compose.yml and start the container:',
   'addDevice.linuxMac': 'Linux / macOS (systemd / launchd):',
   'addDevice.windows': 'Windows (PowerShell):',
 

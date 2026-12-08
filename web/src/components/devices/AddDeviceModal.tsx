@@ -110,7 +110,8 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const deviceName = created?.name || name || 'my-workstation';
   const deviceToken = created?.device_token || '<DEVICE_TOKEN>';
 
-  const dockerComposeSnippet = `services:
+  const dockerComposeSnippet = `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
+services:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
@@ -125,7 +126,9 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
       - ~/.codex:/scan/codex:ro
       - ~/.gemini/tmp:/scan/gemini:ro
       - ~/.gemini/antigravity/brain:/scan/antigravity:ro
-      - ~/.config/opencode:/scan/opencode:ro`;
+      - ~/.config/opencode:/scan/opencode:ro
+EOF
+docker compose up -d`;
 
   const bashInstallSnippet = `curl -fsSL ${hubUrl}/install.sh | bash -s -- \\
   --url "${hubUrl}" \\
