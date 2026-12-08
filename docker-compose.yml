@@ -31,6 +31,7 @@ services:
     restart: unless-stopped
     command: --http-api-update --label-enable --cleanup --no-startup-message
     environment:
+      - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}
       - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
