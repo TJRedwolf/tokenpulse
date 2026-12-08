@@ -18,17 +18,26 @@ interface PricingModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onUpdated?: () => void;
+  canEdit?: boolean;
 }
+
+const PAGE_SIZE = 100;
 
 function perMillion(perToken: number): string {
   return (perToken * 1_000_000).toFixed(4).replace(/\.?0+$/, '');
 }
 
-export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProps) {
-  const { t } = useI18n();
+export function PricingModal({
+  open,
+  onOpenChange,
+  onUpdated,
+  canEdit = true,
+}: PricingModalProps) {
+  const { locale, t } = useI18n();
   const [prices, setPrices] = React.useState<ModelPrice[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState('');
+  const [visibleCount, setVisibleCount] = React.useState(PAGE_SIZE);
   const [error, setError] = React.useState<string | null>(null);
 
   const [editingModel, setEditingModel] = React.useState<string | null>(null);
@@ -57,7 +66,12 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
     }
   }, [open, load]);
 
+  React.useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [search, open]);
+
   function startEdit(p: ModelPrice) {
+    if (!canEdit) return;
     setEditingModel(p.model);
     setInPerM(perMillion(p.input_cost_per_token));
     setOutPerM(perMillion(p.output_cost_per_token));
@@ -93,6 +107,10 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
     return prices.filter((p) => p.model.toLowerCase().includes(q));
   }, [prices, search]);
 
+  const visibleItems = filtered.slice(0, visibleCount);
+  const hasMore = visibleItems.length < filtered.length;
+  const colCount = canEdit ? 7 : 6;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-4xl" onClose={() => onOpenChange(false)}>
@@ -116,6 +134,12 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
           </Button>
         </div>
 
+        <p className="mb-3 text-xs text-muted-foreground">
+          {locale === 'zh'
+            ? '说明：手动覆盖的价格仅对后续新上报的记录以及当前未定价的记录生效。'
+            : 'Note: Manual price overrides apply only to future records and currently unpriced records.'}
+        </p>
+
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
         <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
@@ -128,25 +152,27 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                 <th className="px-3 py-2 font-medium">{t('pricing.colCacheRead')}</th>
                 <th className="px-3 py-2 font-medium">{t('pricing.colCacheWrite')}</th>
                 <th className="px-3 py-2 font-medium">{t('pricing.colSource')}</th>
-                <th className="px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
+                {canEdit && (
+                  <th className="px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
               {loading && prices.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
+                  <td colSpan={colCount} className="px-3 py-8 text-center text-muted-foreground">
                     {t('pricing.loading')}
                   </td>
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
+                  <td colSpan={colCount} className="px-3 py-8 text-center text-muted-foreground">
                     {t('pricing.empty')}
                   </td>
                 </tr>
               ) : (
-                filtered.slice(0, 150).map((p) => {
-                  const isEditing = editingModel === p.model;
+                visibleItems.map((p) => {
+                  const isEditing = canEdit && editingModel === p.model;
                   return (
                     <tr key={p.model} className="hover:bg-accent/40">
                       <td className="px-3 py-2 font-mono font-medium">{p.model}</td>
@@ -201,41 +227,43 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
                           <Badge variant="secondary">{p.source || 'litellm'}</Badge>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right">
-                        {isEditing ? (
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-emerald-500"
-                              disabled={saving}
-                              onClick={() => saveEdit(p.model)}
-                              title={t('common.save')}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </Button>
+                      {canEdit && (
+                        <td className="px-3 py-2 text-right">
+                          {isEditing ? (
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-emerald-500"
+                                disabled={saving}
+                                onClick={() => saveEdit(p.model)}
+                                title={t('common.save')}
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                onClick={() => setEditingModel(null)}
+                                title={t('common.cancel')}
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          ) : (
                             <Button
                               size="icon"
                               variant="ghost"
                               className="h-7 w-7"
-                              onClick={() => setEditingModel(null)}
-                              title={t('common.cancel')}
+                              onClick={() => startEdit(p)}
+                              title={t('pricing.overrideRate')}
                             >
-                              <X className="h-3.5 w-3.5" />
+                              <Pencil className="h-3.5 w-3.5" />
                             </Button>
-                          </div>
-                        ) : (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-7 w-7"
-                            onClick={() => startEdit(p)}
-                            title={t('pricing.overrideRate')}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
-                      </td>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -243,6 +271,25 @@ export function PricingModal({ open, onOpenChange, onUpdated }: PricingModalProp
             </tbody>
           </table>
         </div>
+
+        {filtered.length > 0 && (
+          <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
+            <span>
+              {locale === 'zh'
+                ? `显示 ${visibleItems.length} / ${filtered.length} 条`
+                : `Showing ${visibleItems.length} / ${filtered.length}`}
+            </span>
+            {hasMore && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+              >
+                {locale === 'zh' ? '显示更多' : 'Show more'}
+              </Button>
+            )}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

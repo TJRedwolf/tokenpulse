@@ -11,22 +11,31 @@ interface DialogProps {
 export function Dialog({ open, onOpenChange, children }: DialogProps) {
   React.useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onOpenChange(false);
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, onOpenChange]);
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+    >
       <div
         className="fixed inset-0 bg-black/60 backdrop-blur-xs"
         onClick={() => onOpenChange(false)}
       />
-      <div className="relative z-10 w-full max-w-lg">{children}</div>
+      <div className="relative z-10 w-full">{children}</div>
     </div>
   );
 }
@@ -40,7 +49,7 @@ export function DialogContent({
   return (
     <div
       className={cn(
-        'relative rounded-xl border border-border bg-card p-6 text-card-foreground shadow-xl max-h-[90vh] overflow-y-auto',
+        'relative mx-auto w-full max-w-lg rounded-xl border border-border bg-card p-6 text-card-foreground shadow-xl max-h-[90vh] overflow-y-auto',
         className
       )}
       {...props}

@@ -21,6 +21,32 @@ interface AddDeviceModalProps {
   onCreated: () => void;
 }
 
+function escapeYamlDoubleQuoted(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
+function escapeBashDoubleQuoted(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/`/g, '\\`')
+    .replace(/[\r\n]+/g, ' ');
+}
+
+function escapePowerShellDoubleQuoted(value: string): string {
+  return value
+    .replace(/`/g, '``')
+    .replace(/"/g, '`"')
+    .replace(/\$/g, '`$')
+    .replace(/\r/g, '`r')
+    .replace(/\n/g, '`n');
+}
+
 function CopyBlock({ code }: { code: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = React.useState(false);
@@ -109,6 +135,9 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
 
   const deviceName = created?.name || name || 'my-workstation';
   const deviceToken = created?.device_token || '<DEVICE_TOKEN>';
+  const yamlDeviceName = escapeYamlDoubleQuoted(deviceName);
+  const bashDeviceName = escapeBashDoubleQuoted(deviceName);
+  const psDeviceName = escapePowerShellDoubleQuoted(deviceName);
 
   const dockerComposeSnippet = `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
 services:
@@ -119,7 +148,7 @@ services:
     environment:
       TOKENPULSE_URL: "${hubUrl}"
       TOKENPULSE_TOKEN: "${deviceToken}"
-      TOKENPULSE_NAME: "${deviceName}"
+      TOKENPULSE_NAME: "${yamlDeviceName}"
       AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,antigravity=/scan/antigravity-cli,opencode=/scan/opencode,pi=/scan/pi,hermes=/scan/hermes,cc-switch=/scan/cc-switch"
     volumes:
       - ~/.claude:/scan/claude:ro
@@ -141,10 +170,10 @@ docker compose pull && docker compose up -d`;
   const bashInstallSnippet = `curl -fsSL ${hubUrl}/install.sh | bash -s -- \\
   --url "${hubUrl}" \\
   --token "${deviceToken}" \\
-  --name "${deviceName}"`;
+  --name "${bashDeviceName}"`;
 
-  const psInstallSnippet = `irm https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.ps1 | iex; \\
-Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${deviceName}"`;
+  const psInstallSnippet = `irm ${hubUrl}/install.ps1 | iex;
+Install-TokenPulseAgent -Url "${hubUrl}" -Token "${deviceToken}" -Name "${psDeviceName}"`;
 
   return (
     <Dialog

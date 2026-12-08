@@ -11,6 +11,9 @@ interface DeviceGridProps {
   onAddDevice: () => void;
   onEditDevice: (device: DeviceSummary) => void;
   onDeleteDevice: (device: DeviceSummary) => void;
+  currentUserId?: string;
+  isAdmin?: boolean;
+  onSelectDevice?: (deviceId: string) => void;
 }
 
 export function DeviceGrid({
@@ -18,9 +21,13 @@ export function DeviceGrid({
   onAddDevice,
   onEditDevice,
   onDeleteDevice,
+  currentUserId,
+  isAdmin,
+  onSelectDevice,
 }: DeviceGridProps) {
   const { locale, t } = useI18n();
   const onlineCount = devices.filter((d) => d.online).length;
+  const enforcePermissions = currentUserId !== undefined || isAdmin !== undefined;
 
   return (
     <Card>
@@ -68,31 +75,45 @@ export function DeviceGrid({
                         title={d.online ? t('device.online') : t('device.offline')}
                       />
                       <Laptop className="h-4 w-4 shrink-0 text-muted-foreground" />
-                      <span className="truncate text-sm font-semibold">
-                        {d.device_name || d.device_id}
-                      </span>
+                      {onSelectDevice ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectDevice(d.device_id)}
+                          className="truncate text-left text-sm font-semibold hover:text-primary hover:underline cursor-pointer"
+                        >
+                          {d.device_name || d.device_id}
+                        </button>
+                      ) : (
+                        <span className="truncate text-sm font-semibold">
+                          {d.device_name || d.device_id}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7"
-                        onClick={() => onEditDevice(d)}
-                        title={t('device.edit')}
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                        onClick={() => onDeleteDevice(d)}
-                        title={t('device.delete')}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
+                    {(!enforcePermissions ||
+                      Boolean(isAdmin) ||
+                      (Boolean(currentUserId) && d.owner === currentUserId)) && (
+                      <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7"
+                          onClick={() => onEditDevice(d)}
+                          title={t('device.edit')}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                          onClick={() => onDeleteDevice(d)}
+                          title={t('device.delete')}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Group & Tags */}
@@ -123,10 +144,10 @@ export function DeviceGrid({
                     <div>
                       <span className="text-muted-foreground block">{t('device.today')}</span>
                       <span className="font-semibold tabular-nums">
-                        {formatTokens(d.today_tokens ?? d.total_tokens)}
+                        {formatTokens(d.today_tokens ?? 0)}
                       </span>{' '}
                       <span className="text-muted-foreground tabular-nums">
-                        ({formatUSD(d.today_cost_usd ?? d.cost_usd)})
+                        ({formatUSD(d.today_cost_usd ?? 0)})
                       </span>
                     </div>
                     <div className="text-right">
