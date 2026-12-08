@@ -54,8 +54,8 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			userByID[u.Id] = u
 		}
 
-		// Load visible devices.
-		devices, err := findVisibleDevices(e)
+		// Load visible devices (reusing already-computed visibleOwners/isAll).
+		devices, err := findDevicesByOwners(e.App, visibleOwners, isAll)
 		if err != nil {
 			return e.InternalServerError("Failed to load devices.", err)
 		}
@@ -103,7 +103,22 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 				}
 			}
 			if len(groupDeviceIDs) == 0 && len(groupOwnerIDs) == 0 {
-				return e.JSON(http.StatusOK, emptyAnalyticsResponse())
+				allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
+				for _, d := range devices {
+					allFilterDevices = append(allFilterDevices, buildDeviceSummary(d, userByID[d.GetString("owner")], now, isGuest, deviceAggRow{}, deviceAggRow{}))
+				}
+				sort.Slice(allFilterDevices, func(i, j int) bool {
+					return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
+				})
+				resp := emptyAnalyticsResponse()
+				resp.Filters = protocol.FilterOptions{
+					Tools:   tools,
+					Models:  models,
+					Devices: allFilterDevices,
+					Groups:  sortedKeys(groupSet),
+					Owners:  buildOwnerFilterOptions(users, isGuest),
+				}
+				return e.JSON(http.StatusOK, resp)
 			}
 		}
 
@@ -189,50 +204,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
 		for _, d := range devices {
 			ownerRec := userByID[d.GetString("owner")]
-			ownerName := ""
-			if ownerRec != nil {
-				ownerName = ownerRec.GetString("name")
-				if ownerName == "" && !isGuest {
-					ownerName = ownerRec.GetString("email")
-				}
-			}
-			lastSeen := d.GetDateTime("last_seen").Time().UTC()
-			var lastSeenPtr *time.Time
-			if !lastSeen.IsZero() {
-				lastSeenPtr = &lastSeen
-			}
-			online := !d.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
-			rangeAgg := rangeByDev[d.Id]
-			todayAgg := todayByDev[d.Id]
-
-			updateError := d.GetString("update_error")
-			if isGuest {
-				updateError = ""
-			}
-
-			summary := protocol.DeviceSummary{
-				DeviceID:       d.Id,
-				DeviceName:     d.GetString("name"),
-				OS:             d.GetString("os"),
-				Arch:           d.GetString("arch"),
-				AgentVersion:   d.GetString("agent_version"),
-				LastSeenAt:     lastSeenPtr,
-				Online:         online,
-				TotalTokens:    rangeAgg.TotalTokens,
-				CostUSD:        rangeAgg.CostUSD,
-				TodayTokens:    todayAgg.TotalTokens,
-				TodayCostUSD:   todayAgg.CostUSD,
-				GroupName:      d.GetString("group_name"),
-				Tags:           decodeStringSlice(d.Get("tags")),
-				Owner:          d.GetString("owner"),
-				OwnerName:      ownerName,
-				ActiveTools:    decodeStringSlice(d.Get("active_tools")),
-				DeployMode:     d.GetString("deploy_mode"),
-				CanSelfUpdate:  d.GetBool("can_self_update"),
-				DesiredVersion: d.GetString("desired_version"),
-				UpdateStatus:   d.GetString("update_status"),
-				UpdateError:    updateError,
-			}
+			summary := buildDeviceSummary(d, ownerRec, now, isGuest, rangeByDev[d.Id], todayByDev[d.Id])
 			allFilterDevices = append(allFilterDevices, summary)
 
 			if ownerFilter != "" && d.GetString("owner") != ownerFilter {
@@ -244,7 +216,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			if groupFilter != "" && !matchesGroup(d, ownerRec, groupFilter) {
 				continue
 			}
-			if online {
+			if summary.Online {
 				kpi.ActiveDevices++
 			}
 			byDevice = append(byDevice, summary)
@@ -260,34 +232,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
 		})
 
-		ownerOptions := make([]protocol.OwnerFilterOption, 0, len(users))
-		for _, u := range users {
-			email := u.GetString("email")
-			name := u.GetString("name")
-			if isGuest {
-				email = ""
-				if name == "" {
-					if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
-						name = uname
-					}
-				}
-			}
-			ownerOptions = append(ownerOptions, protocol.OwnerFilterOption{
-				ID:        u.Id,
-				Name:      name,
-				Email:     email,
-				TeamGroup: u.GetString("team_group"),
-			})
-		}
-		sort.Slice(ownerOptions, func(i, j int) bool {
-			if ownerOptions[i].Email != ownerOptions[j].Email {
-				return ownerOptions[i].Email < ownerOptions[j].Email
-			}
-			if ownerOptions[i].Name != ownerOptions[j].Name {
-				return ownerOptions[i].Name < ownerOptions[j].Name
-			}
-			return ownerOptions[i].ID < ownerOptions[j].ID
-		})
+		ownerOptions := buildOwnerFilterOptions(users, isGuest)
 
 		return e.JSON(http.StatusOK, protocol.AnalyticsResponse{
 			KPI:        kpi,
@@ -305,6 +250,80 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			},
 		})
 	}
+}
+
+func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, rangeAgg, todayAgg deviceAggRow) protocol.DeviceSummary {
+	ownerName := ""
+	if ownerRec != nil {
+		ownerName = ownerRec.GetString("name")
+		if ownerName == "" && !isGuest {
+			ownerName = ownerRec.GetString("email")
+		}
+	}
+	lastSeen := d.GetDateTime("last_seen").Time().UTC()
+	var lastSeenPtr *time.Time
+	if !lastSeen.IsZero() {
+		lastSeenPtr = &lastSeen
+	}
+	updateError := d.GetString("update_error")
+	if isGuest {
+		updateError = ""
+	}
+	return protocol.DeviceSummary{
+		DeviceID:       d.Id,
+		DeviceName:     d.GetString("name"),
+		OS:             d.GetString("os"),
+		Arch:           d.GetString("arch"),
+		AgentVersion:   d.GetString("agent_version"),
+		LastSeenAt:     lastSeenPtr,
+		Online:         isDeviceOnline(d, now),
+		TotalTokens:    rangeAgg.TotalTokens,
+		CostUSD:        rangeAgg.CostUSD,
+		TodayTokens:    todayAgg.TotalTokens,
+		TodayCostUSD:   todayAgg.CostUSD,
+		GroupName:      d.GetString("group_name"),
+		Tags:           decodeStringSlice(d.Get("tags")),
+		Owner:          d.GetString("owner"),
+		OwnerName:      ownerName,
+		ActiveTools:    decodeStringSlice(d.Get("active_tools")),
+		DeployMode:     d.GetString("deploy_mode"),
+		CanSelfUpdate:  d.GetBool("can_self_update"),
+		DesiredVersion: d.GetString("desired_version"),
+		UpdateStatus:   d.GetString("update_status"),
+		UpdateError:    updateError,
+	}
+}
+
+func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.OwnerFilterOption {
+	ownerOptions := make([]protocol.OwnerFilterOption, 0, len(users))
+	for _, u := range users {
+		email := u.GetString("email")
+		name := u.GetString("name")
+		if isGuest {
+			email = ""
+			if name == "" {
+				if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
+					name = uname
+				}
+			}
+		}
+		ownerOptions = append(ownerOptions, protocol.OwnerFilterOption{
+			ID:        u.Id,
+			Name:      name,
+			Email:     email,
+			TeamGroup: u.GetString("team_group"),
+		})
+	}
+	sort.Slice(ownerOptions, func(i, j int) bool {
+		if ownerOptions[i].Email != ownerOptions[j].Email {
+			return ownerOptions[i].Email < ownerOptions[j].Email
+		}
+		if ownerOptions[i].Name != ownerOptions[j].Name {
+			return ownerOptions[i].Name < ownerOptions[j].Name
+		}
+		return ownerOptions[i].ID < ownerOptions[j].ID
+	})
+	return ownerOptions
 }
 
 func emptyAnalyticsResponse() protocol.AnalyticsResponse {
@@ -470,16 +489,18 @@ func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, dev
 	return strings.Join(clauses, " AND "), params
 }
 
+const sqliteTimeLayout = "2006-01-02 15:04:05.000Z"
+
 func buildRangeWhere(dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (string, dbx.Params) {
 	params := cloneParams(dimParams)
 	clauses := []string{dimWhere}
 	if !fromTime.IsZero() {
 		clauses = append(clauses, "recorded_at >= {:from_time}")
-		params["from_time"] = fromTime.UTC().Format("2006-01-02 15:04:05")
+		params["from_time"] = fromTime.UTC().Format(sqliteTimeLayout)
 	}
 	if !toTime.IsZero() {
 		clauses = append(clauses, "recorded_at <= {:to_time}")
-		params["to_time"] = toTime.UTC().Format("2006-01-02 15:04:05.999Z")
+		params["to_time"] = toTime.UTC().Format(sqliteTimeLayout)
 	}
 	return strings.Join(clauses, " AND "), params
 }

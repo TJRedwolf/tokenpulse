@@ -35,7 +35,7 @@ func setupApp(app core.App) error {
 	migrations.Register(app)
 
 	pricingSvc := pricing.NewService(app)
-	updatesSvc := updates.NewService(app, version)
+	updatesSvc := updates.NewService(version)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
@@ -70,19 +70,20 @@ func setupApp(app core.App) error {
 			if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
 				return e.NotFoundError("file not found.", nil)
 			}
-			data, err := readFirstExisting(filepath.Join("/downloads", name), filepath.Join("downloads", name))
-			if err != nil {
+			filePath, ok := findFirstExistingFile(filepath.Join("/downloads", name), filepath.Join("downloads", name))
+			if !ok {
 				return e.NotFoundError("file not found.", nil)
 			}
-			contentType := "application/octet-stream"
-			if name == "checksums.txt" {
-				contentType = "text/plain; charset=utf-8"
-			} else if strings.HasSuffix(name, ".tar.gz") {
-				contentType = "application/gzip"
-			} else if strings.HasSuffix(name, ".zip") {
-				contentType = "application/zip"
+			switch {
+			case name == "checksums.txt":
+				e.Response.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			case strings.HasSuffix(name, ".tar.gz"):
+				e.Response.Header().Set("Content-Type", "application/gzip")
+			case strings.HasSuffix(name, ".zip"):
+				e.Response.Header().Set("Content-Type", "application/zip")
 			}
-			return e.Blob(http.StatusOK, contentType, data)
+			http.ServeFile(e.Response, e.Request, filePath)
+			return nil
 		})
 
 		if fsys := webFS(); fsys != nil {
@@ -93,6 +94,16 @@ func setupApp(app core.App) error {
 	})
 
 	return nil
+}
+
+func findFirstExistingFile(paths ...string) (string, bool) {
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err == nil && !info.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 func readFirstExisting(paths ...string) ([]byte, error) {

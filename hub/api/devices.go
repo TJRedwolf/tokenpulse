@@ -184,13 +184,25 @@ func findVisibleDevices(e *core.RequestEvent) ([]*core.Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	return findDevicesByOwners(e.App, ownerIDs, isAll)
+}
+
+func findDevicesByOwners(app core.App, ownerIDs []string, isAll bool) ([]*core.Record, error) {
 	if isAll {
-		return e.App.FindAllRecords("devices")
+		return app.FindAllRecords("devices")
 	}
 	if len(ownerIDs) == 0 {
 		return nil, nil
 	}
-	return e.App.FindAllRecords("devices", dbx.In("owner", toAnySlice(ownerIDs)...))
+	return app.FindAllRecords("devices", dbx.In("owner", toAnySlice(ownerIDs)...))
+}
+
+func isDeviceOnline(rec *core.Record, now time.Time) bool {
+	if rec == nil || rec.GetBool("offline") {
+		return false
+	}
+	lastSeen := rec.GetDateTime("last_seen").Time().UTC()
+	return !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
 }
 
 func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
@@ -211,7 +223,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		AgentVersion:   rec.GetString("agent_version"),
 		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),
 		LastSeen:       lastSeenPtr,
-		Online:         !rec.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold,
+		Online:         isDeviceOnline(rec, now),
 		DeployMode:     rec.GetString("deploy_mode"),
 		CanSelfUpdate:  rec.GetBool("can_self_update"),
 		DesiredVersion: rec.GetString("desired_version"),

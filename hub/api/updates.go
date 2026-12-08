@@ -28,6 +28,7 @@ func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) erro
 		if auth.IsGuest(e) {
 			resp.Hub.UpdateError = ""
 			resp.Hub.WebhookEnabled = false
+			resp.CheckError = ""
 		}
 		return e.JSON(http.StatusOK, resp)
 	}
@@ -111,6 +112,9 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		if normTarget == "" {
 			return e.BadRequestError("Target version is required.", nil)
 		}
+		if !updates.IsValidSemVer(normTarget) {
+			return e.BadRequestError("Invalid target version.", nil)
+		}
 
 		devices, err := e.App.FindAllRecords("devices")
 		if err != nil {
@@ -119,24 +123,28 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 
 		now := time.Now().UTC()
 		triggered, skipped := 0, 0
-		for _, d := range devices {
-			lastSeen := d.GetDateTime("last_seen").Time().UTC()
-			online := !d.GetBool("offline") && !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
-			isBinary := d.GetString("deploy_mode") == protocol.DeployModeBinary
-			canSelf := d.GetBool("can_self_update")
-			isNewer := protocol.IsNewerVersion(normTarget, d.GetString("agent_version"))
+		if err := e.App.RunInTransaction(func(txApp core.App) error {
+			for _, d := range devices {
+				online := isDeviceOnline(d, now)
+				isBinary := d.GetString("deploy_mode") == protocol.DeployModeBinary
+				canSelf := d.GetBool("can_self_update")
+				isNewer := protocol.IsNewerVersion(normTarget, d.GetString("agent_version"))
 
-			if online && isBinary && canSelf && isNewer {
-				d.Set("desired_version", normTarget)
-				d.Set("update_status", protocol.UpdateStatusPending)
-				d.Set("update_error", "")
-				if err := e.App.Save(d); err != nil {
-					return e.InternalServerError("Failed to schedule agent update.", err)
+				if online && isBinary && canSelf && isNewer {
+					d.Set("desired_version", normTarget)
+					d.Set("update_status", protocol.UpdateStatusPending)
+					d.Set("update_error", "")
+					if err := txApp.Save(d); err != nil {
+						return err
+					}
+					triggered++
+				} else {
+					skipped++
 				}
-				triggered++
-			} else {
-				skipped++
 			}
+			return nil
+		}); err != nil {
+			return e.InternalServerError("Failed to schedule agent update.", err)
 		}
 
 		return e.JSON(http.StatusOK, protocol.TriggerUpdateResponse{
@@ -179,6 +187,9 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		normTarget := protocol.NormalizeVersion(targetVersion)
 		if normTarget == "" {
 			return e.BadRequestError("Target version is required.", nil)
+		}
+		if !updates.IsValidSemVer(normTarget) {
+			return e.BadRequestError("Invalid target version.", nil)
 		}
 
 		device.Set("desired_version", normTarget)

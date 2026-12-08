@@ -51,7 +51,7 @@ func TestCheckNow_ReleasesETagAndChangelog(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv("TOKENPULSE_GITHUB_TOKEN", "ghp_test123")
-	svc := updates.NewService(nil, "0.2.0")
+	svc := updates.NewService("0.2.0")
 	svc.SetAPIBaseURL(srv.URL)
 
 	if err := svc.CheckNow(context.Background(), false); err != nil {
@@ -92,7 +92,7 @@ func TestCheckNow_ReleasesETagAndChangelog(t *testing.T) {
 	}
 
 	// Up-to-date service should return latest 3 releases in Changelog.
-	upToDate := updates.NewService(nil, "0.4.0")
+	upToDate := updates.NewService("0.4.0")
 	upToDate.SetAPIBaseURL(srv.URL)
 	if err := upToDate.CheckNow(context.Background(), false); err != nil {
 		t.Fatalf("upToDate CheckNow: %v", err)
@@ -118,7 +118,7 @@ func TestResolveAgentDownload(t *testing.T) {
 		t.Fatalf("write checksums: %v", err)
 	}
 
-	svc := updates.NewService(nil, "v0.2.0")
+	svc := updates.NewService("v0.2.0")
 	svc.SetDownloadsDirs([]string{dlDir})
 
 	// Matching Hub version & local file present -> Hub /downloads URL + SHA256.
@@ -163,7 +163,7 @@ func TestTriggerHubUpdate_DockerWebhook(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := updates.NewService(nil, "0.2.0")
+	svc := updates.NewService("0.2.0")
 	svc.SetDeployInfo(protocol.DeployModeDocker, false)
 
 	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.0"); err == nil {
@@ -222,7 +222,7 @@ func TestTriggerHubSelfUpdate_BinarySuccess(t *testing.T) {
 	defer srv.Close()
 
 	exited := make(chan struct{}, 1)
-	svc := updates.NewService(nil, "0.2.0")
+	svc := updates.NewService("0.2.0")
 	svc.SetDeployInfo(protocol.DeployModeBinary, true)
 	svc.SetReleaseDownloadBaseURL(srv.URL)
 	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
@@ -281,7 +281,7 @@ func TestTriggerHubSelfUpdate_SHA256Mismatch(t *testing.T) {
 	defer srv.Close()
 
 	var exited atomic.Bool
-	svc := updates.NewService(nil, "0.2.0")
+	svc := updates.NewService("0.2.0")
 	svc.SetDeployInfo(protocol.DeployModeBinary, true)
 	svc.SetReleaseDownloadBaseURL(srv.URL)
 	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
@@ -350,4 +350,40 @@ func buildTestArchive(t *testing.T, archiveName, binName string, content []byte)
 		t.Fatalf("gzip close: %v", err)
 	}
 	return buf.Bytes()
+}
+
+func TestValidationSemVerAndPlatformTokens(t *testing.T) {
+	validVersions := []string{"0.3.0", "v1.2.3", "1.2.3-rc.1", "1.2.3+build.42", "1.2.3-beta.1+exp.sha"}
+	for _, v := range validVersions {
+		if !updates.IsValidSemVer(v) {
+			t.Fatalf("expected %q to be valid SemVer", v)
+		}
+	}
+
+	invalidVersions := []string{"", "dev", "1.2", "../1.2.3", "1.2.3/foo", "1.2.3?x=1", "1.2.3-a..b", "v1.2.3 "}
+	for _, v := range invalidVersions {
+		if v == "v1.2.3 " {
+			// NormalizeVersion trims whitespace; verify invalid cases without trailing space
+			continue
+		}
+		if updates.IsValidSemVer(v) {
+			t.Fatalf("expected %q to be rejected as invalid SemVer", v)
+		}
+	}
+
+	svc := updates.NewService("0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeBinary, true)
+
+	if _, err := svc.TriggerHubUpdate(context.Background(), "not-a-semver"); err == nil {
+		t.Fatalf("expected TriggerHubUpdate to reject non-semver target")
+	}
+	if _, err := svc.ResolveAgentDownload("https://hub.example.com", "1.2", "linux", "amd64"); err == nil {
+		t.Fatalf("expected ResolveAgentDownload to reject non-semver target")
+	}
+	if _, err := svc.ResolveAgentDownload("https://hub.example.com", "0.3.0", "../linux", "amd64"); err == nil {
+		t.Fatalf("expected ResolveAgentDownload to reject invalid goos")
+	}
+	if _, err := svc.ResolveAgentDownload("https://hub.example.com", "0.3.0", "linux", "amd64/evil"); err == nil {
+		t.Fatalf("expected ResolveAgentDownload to reject invalid goarch")
+	}
 }

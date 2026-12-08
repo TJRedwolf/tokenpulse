@@ -11,8 +11,11 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
+
+const maxIngestBatchSize = 1000
 
 func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
@@ -103,10 +106,14 @@ func resolveHubBaseURL(e *core.RequestEvent) string {
 		return strings.TrimRight(u, "/")
 	}
 	scheme := "http"
-	if proto := strings.TrimSpace(e.Request.Header.Get("X-Forwarded-Proto")); proto != "" {
-		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
-	} else if e.Request.TLS != nil {
+	if e.Request.TLS != nil {
 		scheme = "https"
+	}
+	if proto := strings.TrimSpace(e.Request.Header.Get("X-Forwarded-Proto")); proto != "" {
+		first := strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
+		if first == "http" || first == "https" {
+			scheme = first
+		}
 	}
 	host := strings.TrimSpace(e.Request.Host)
 	if host == "" {
@@ -126,6 +133,14 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		if err := e.BindBody(&req); err != nil {
 			return e.BadRequestError("Invalid ingest payload.", err)
 		}
+		if len(req.Records) > maxIngestBatchSize {
+			return e.BadRequestError(fmt.Sprintf("Batch size exceeds maximum of %d records.", maxIngestBatchSize), nil)
+		}
+
+		resp := protocol.IngestBatchResponse{}
+		if len(req.Records) == 0 {
+			return e.JSON(http.StatusOK, resp)
+		}
 
 		col, err := e.App.FindCollectionByNameOrId("usage_records")
 		if err != nil {
@@ -133,71 +148,74 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		ownerID := device.GetString("owner")
-		resp := protocol.IngestBatchResponse{}
 
-		for i, item := range req.Records {
-			if err := protocol.ValidateUsageRecord(item); err != nil {
-				resp.Rejected++
-				if len(resp.Errors) < 20 {
-					resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: %v", i, err))
-				}
-				continue
-			}
-
-			existing, err := e.App.FindFirstRecordByData("usage_records", "dedup_key", item.DedupKey)
-			if err == nil && existing != nil {
-				resp.Duplicates++
-				continue
-			}
-
-			costUSD := 0.0
-			if item.CostUSD != nil {
-				costUSD = *item.CostUSD
-			} else if pricingSvc != nil {
-				costUSD = pricingSvc.CalculateCost(
-					item.Model,
-					item.InputTokens,
-					item.OutputTokens,
-					item.CacheReadTokens,
-					item.CacheWriteTokens,
-				)
-			}
-
-			rec := core.NewRecord(col)
-			rec.Set("dedup_key", item.DedupKey)
-			rec.Set("device", device.Id)
-			rec.Set("owner", ownerID)
-			rec.Set("tool", strings.TrimSpace(item.Tool))
-			rec.Set("model", strings.TrimSpace(item.Model))
-			rec.Set("input_tokens", item.InputTokens)
-			rec.Set("output_tokens", item.OutputTokens)
-			rec.Set("cache_read_tokens", item.CacheReadTokens)
-			rec.Set("cache_write_tokens", item.CacheWriteTokens)
-			rec.Set("project_hash", item.ProjectHash)
-			rec.Set("session_hash", item.SessionHash)
-			rec.Set("cost_usd", costUSD)
-			rec.Set("recorded_at", item.RecordedAt.UTC())
-
-			if err := e.App.Save(rec); err != nil {
-				if isUniqueConstraintErr(err) {
-					resp.Duplicates++
+		if err := e.App.RunInTransaction(func(txApp core.App) error {
+			for i, item := range req.Records {
+				if err := protocol.ValidateUsageRecord(item); err != nil {
+					resp.Rejected++
+					if len(resp.Errors) < 20 {
+						resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: %v", i, err))
+					}
 					continue
 				}
-				resp.Rejected++
-				if len(resp.Errors) < 20 {
-					resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: save failed: %v", i, err))
-				}
-				continue
-			}
 
-			resp.Accepted++
+				costUSD := 0.0
+				if item.CostUSD != nil {
+					costUSD = *item.CostUSD
+				} else if pricingSvc != nil {
+					costUSD = pricingSvc.CalculateCost(
+						item.Model,
+						item.InputTokens,
+						item.OutputTokens,
+						item.CacheReadTokens,
+						item.CacheWriteTokens,
+					)
+				}
+
+				rec := core.NewRecord(col)
+				rec.Set("dedup_key", item.DedupKey)
+				rec.Set("device", device.Id)
+				rec.Set("owner", ownerID)
+				rec.Set("tool", strings.TrimSpace(item.Tool))
+				rec.Set("model", strings.TrimSpace(item.Model))
+				rec.Set("input_tokens", item.InputTokens)
+				rec.Set("output_tokens", item.OutputTokens)
+				rec.Set("cache_read_tokens", item.CacheReadTokens)
+				rec.Set("cache_write_tokens", item.CacheWriteTokens)
+				rec.Set("project_hash", item.ProjectHash)
+				rec.Set("session_hash", item.SessionHash)
+				rec.Set("cost_usd", costUSD)
+				rec.Set("recorded_at", item.RecordedAt.UTC())
+
+				if err := txApp.Save(rec); err != nil {
+					if isUniqueConstraintErr(err) {
+						resp.Duplicates++
+						continue
+					}
+					resp.Rejected++
+					if len(resp.Errors) < 20 {
+						resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: save failed: %v", i, err))
+					}
+					continue
+				}
+
+				resp.Accepted++
+			}
+			return nil
+		}); err != nil {
+			return e.InternalServerError("Failed to ingest usage records.", err)
 		}
 
-		// Touch device last_seen on successful ingest if it has no recent heartbeat.
+		// Touch device last_seen on successful ingest via targeted UPDATE to avoid clobbering concurrent changes.
 		if resp.Accepted > 0 {
-			device.Set("last_seen", time.Now().UTC())
-			device.Set("offline", false)
-			_ = e.App.Save(device)
+			_, _ = e.App.DB().
+				NewQuery("UPDATE devices SET last_seen = {:last_seen}, offline = {:offline} WHERE id = {:id}").
+				Bind(dbx.Params{
+					"last_seen": time.Now().UTC().Format(sqliteTimeLayout),
+					"offline":   false,
+					"id":        device.Id,
+				}).
+				Execute()
 		}
 
 		return e.JSON(http.StatusOK, resp)

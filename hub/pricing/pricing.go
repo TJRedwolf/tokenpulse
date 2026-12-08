@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -19,6 +20,8 @@ import (
 
 // DefaultLiteLLMURL is the upstream LiteLLM model pricing manifest.
 const DefaultLiteLLMURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+
+const maxLiteLLMBodyBytes = 32 << 20 // 32 MiB
 
 // ModelRate holds per-token USD pricing for a single model.
 type ModelRate struct {
@@ -40,14 +43,22 @@ type litellmEntry struct {
 	Mode                        string  `json:"mode"`
 }
 
+type prefixEntry struct {
+	key  string
+	rate ModelRate
+}
+
 // Service manages model pricing synchronization, persistence, and cost calculations.
 type Service struct {
 	app        core.App
 	httpClient *http.Client
 	sourceURL  string
 
-	mu    sync.RWMutex
-	rates map[string]ModelRate
+	mu            sync.RWMutex
+	rates         map[string]ModelRate
+	normIndex     map[string]ModelRate
+	strippedIndex map[string]ModelRate
+	prefixEntries []prefixEntry
 }
 
 // NewService constructs a pricing Service pre-populated with built-in fallback rates.
@@ -61,6 +72,7 @@ func NewService(app core.App) *Service {
 	for _, r := range FallbackRates() {
 		s.rates[r.Model] = r
 	}
+	s.rebuildIndexLocked()
 	return s
 }
 
@@ -140,6 +152,7 @@ func (s *Service) LoadFromDB() error {
 		}
 		s.rates[model] = recordToRate(rec)
 	}
+	s.rebuildIndexLocked()
 	return nil
 }
 
@@ -160,63 +173,77 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("litellm returned status %d", resp.StatusCode)
 	}
 
+	lr := &io.LimitedReader{R: resp.Body, N: maxLiteLLMBodyBytes + 1}
 	var raw map[string]litellmEntry
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(lr).Decode(&raw); err != nil {
+		if lr.N == 0 {
+			return 0, fmt.Errorf("litellm response exceeds %d bytes limit", maxLiteLLMBodyBytes)
+		}
 		return 0, fmt.Errorf("decode litellm json: %w", err)
 	}
-
-	col, err := s.app.FindCollectionByNameOrId("model_prices")
-	if err != nil {
-		return 0, fmt.Errorf("find model_prices collection: %w", err)
-	}
-
-	// Build a lookup of existing records in one pass to avoid N+1 queries.
-	existingRecords, err := s.app.FindAllRecords("model_prices")
-	if err != nil {
-		return 0, fmt.Errorf("list existing model_prices: %w", err)
-	}
-	existingByModel := make(map[string]*core.Record, len(existingRecords))
-	for _, rec := range existingRecords {
-		existingByModel[rec.GetString("model")] = rec
+	if lr.N == 0 {
+		return 0, fmt.Errorf("litellm response exceeds %d bytes limit", maxLiteLLMBodyBytes)
 	}
 
 	now := time.Now().UTC()
 	updated := 0
 	syncedRates := make(map[string]ModelRate)
 
-	for modelName, entry := range raw {
-		if modelName == "" || modelName == "sample_spec" {
-			continue
-		}
-		if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {
-			continue
-		}
-		if entry.InputCostPerToken <= 0 && entry.OutputCostPerToken <= 0 {
-			continue
+	err = s.app.RunInTransaction(func(txApp core.App) error {
+		col, err := txApp.FindCollectionByNameOrId("model_prices")
+		if err != nil {
+			return fmt.Errorf("find model_prices collection: %w", err)
 		}
 
-		rec, exists := existingByModel[modelName]
-		if exists && rec.GetBool("is_override") {
-			continue
+		// Build a lookup of existing records in one pass to avoid N+1 queries.
+		existingRecords, err := txApp.FindAllRecords("model_prices")
+		if err != nil {
+			return fmt.Errorf("list existing model_prices: %w", err)
 		}
-		if !exists {
-			rec = core.NewRecord(col)
-			rec.Set("model", modelName)
+		existingByModel := make(map[string]*core.Record, len(existingRecords))
+		for _, rec := range existingRecords {
+			existingByModel[rec.GetString("model")] = rec
 		}
 
-		rec.Set("input_cost_per_token", entry.InputCostPerToken)
-		rec.Set("output_cost_per_token", entry.OutputCostPerToken)
-		rec.Set("cache_read_cost_per_token", entry.CacheReadInputTokenCost)
-		rec.Set("cache_write_cost_per_token", entry.CacheCreationInputTokenCost)
-		rec.Set("source", "litellm")
-		rec.Set("is_override", false)
-		rec.Set("updated_at", now)
+		for modelName, entry := range raw {
+			if modelName == "" || modelName == "sample_spec" {
+				continue
+			}
+			if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {
+				continue
+			}
+			if entry.InputCostPerToken <= 0 && entry.OutputCostPerToken <= 0 {
+				continue
+			}
 
-		if err := s.app.Save(rec); err != nil {
-			continue
+			rec, exists := existingByModel[modelName]
+			if exists && rec.GetBool("is_override") {
+				continue
+			}
+			if !exists {
+				rec = core.NewRecord(col)
+				rec.Set("model", modelName)
+			}
+
+			rec.Set("input_cost_per_token", entry.InputCostPerToken)
+			rec.Set("output_cost_per_token", entry.OutputCostPerToken)
+			rec.Set("cache_read_cost_per_token", entry.CacheReadInputTokenCost)
+			rec.Set("cache_write_cost_per_token", entry.CacheCreationInputTokenCost)
+			rec.Set("source", "litellm")
+			rec.Set("is_override", false)
+			rec.Set("updated_at", now)
+
+			if err := txApp.Save(rec); err != nil {
+				log.Printf("[pricing] save synced price for %s failed: %v", modelName, err)
+				return fmt.Errorf("save synced price for %s: %w", modelName, err)
+			}
+			syncedRates[modelName] = recordToRate(rec)
+			updated++
 		}
-		syncedRates[modelName] = recordToRate(rec)
-		updated++
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 
 	s.mu.Lock()
@@ -226,12 +253,13 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 		}
 		s.rates[k] = v
 	}
+	s.rebuildIndexLocked()
 	s.mu.Unlock()
 
 	return updated, nil
 }
 
-// StartSyncLoop seeds defaults, loads DB rates, and runs non-blocking LiteLLM sync on startup and every 24h.
+// StartSyncLoop seeds defaults, loads DB rates, and runs non-blocking backfill and LiteLLM sync on startup and every 24h.
 func (s *Service) StartSyncLoop(ctx context.Context) {
 	if err := s.SeedDefaults(); err != nil {
 		log.Printf("[pricing] seed defaults failed: %v", err)
@@ -239,14 +267,21 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 	if err := s.LoadFromDB(); err != nil {
 		log.Printf("[pricing] load from db failed: %v", err)
 	}
-	if filled, err := s.BackfillZeroCosts(); err != nil {
-		log.Printf("[pricing] initial backfill failed: %v", err)
-	} else if filled > 0 {
-		log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
-	}
 
 	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if filled, err := s.BackfillZeroCosts(); err != nil {
+			log.Printf("[pricing] initial backfill failed: %v", err)
+		} else if filled > 0 {
+			log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
+		}
+
 		syncOnce := func() {
+			if ctx.Err() != nil {
+				return
+			}
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			if count, err := s.SyncFromLiteLLM(syncCtx); err != nil {
@@ -342,6 +377,67 @@ func familyFallbackCandidates(norm string) []string {
 	}
 }
 
+type indexedCandidate struct {
+	rate       ModelRate
+	exactLower bool
+}
+
+func betterCandidate(a, b indexedCandidate) bool {
+	if a.rate.IsOverride != b.rate.IsOverride {
+		return a.rate.IsOverride
+	}
+	if a.exactLower != b.exactLower {
+		return a.exactLower
+	}
+	return a.rate.Model < b.rate.Model
+}
+
+// rebuildIndexLocked rebuilds the pre-normalized lookup indexes from s.rates.
+// Caller must hold s.mu.Lock() (or be initializing s before concurrent access).
+func (s *Service) rebuildIndexLocked() {
+	normBest := make(map[string]indexedCandidate, len(s.rates)*2)
+	strippedBest := make(map[string]indexedCandidate, len(s.rates))
+
+	insert := func(m map[string]indexedCandidate, key string, cand indexedCandidate) {
+		if cur, ok := m[key]; !ok || betterCandidate(cand, cur) {
+			m[key] = cand
+		}
+	}
+
+	for k, r := range s.rates {
+		lk := strings.ToLower(k)
+		if lk == "" {
+			continue
+		}
+		stripped := stripProviderPrefix(lk)
+
+		insert(normBest, lk, indexedCandidate{rate: r, exactLower: true})
+		if stripped != lk && stripped != "" {
+			insert(normBest, stripped, indexedCandidate{rate: r, exactLower: false})
+		}
+
+		if len(stripped) >= 5 {
+			insert(strippedBest, stripped, indexedCandidate{rate: r, exactLower: lk == stripped})
+		}
+	}
+
+	s.normIndex = make(map[string]ModelRate, len(normBest))
+	for k, c := range normBest {
+		s.normIndex[k] = c.rate
+	}
+
+	s.strippedIndex = make(map[string]ModelRate, len(strippedBest))
+	entries := make([]prefixEntry, 0, len(strippedBest))
+	for k, c := range strippedBest {
+		s.strippedIndex[k] = c.rate
+		entries = append(entries, prefixEntry{key: k, rate: c.rate})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].key < entries[j].key
+	})
+	s.prefixEntries = entries
+}
+
 // LookupRate finds the best matching rate for a model name using exact match,
 // provider/suffix normalization, longest prefix match, and family-tier fallback.
 func (s *Service) LookupRate(model string) (ModelRate, bool) {
@@ -362,24 +458,14 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 		return r, true
 	}
 
-	// Build normalized lookup helper across s.rates (preferring override & non-prefixed keys).
 	findNormalized := func(target string) (ModelRate, bool) {
 		if r, ok := s.rates[target]; ok {
 			return r, true
 		}
-		var best ModelRate
-		found := false
-		for k, r := range s.rates {
-			lk := strings.ToLower(k)
-			stripped := stripProviderPrefix(lk)
-			if lk == target || stripped == target {
-				if !found || (r.IsOverride && !best.IsOverride) || (lk == target && strings.ToLower(best.Model) != target) {
-					best = r
-					found = true
-				}
-			}
+		if r, ok := s.normIndex[target]; ok {
+			return r, true
 		}
-		return best, found
+		return ModelRate{}, false
 	}
 
 	// 2. Strip provider prefix (e.g. "anthropic/claude-sonnet-4-20250514", "replicate/google/gemini-3-pro").
@@ -397,26 +483,30 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 	}
 
 	// 4. Longest prefix match against known rates (minimum length 5 to avoid accidental short matches).
-	var bestLen int
-	var bestRate ModelRate
-	for k, r := range s.rates {
-		lk := stripProviderPrefix(strings.ToLower(k))
-		if len(lk) < 5 {
-			continue
-		}
-		if strings.HasPrefix(stripped, lk) || strings.HasPrefix(lk, stripped) {
-			matchLen := len(lk)
-			if len(stripped) < matchLen {
-				matchLen = len(stripped)
+	if len(stripped) >= 5 {
+		// 4a. Known rate key has stripped as a prefix: matchLen == len(stripped), which is maximal.
+		idx := sort.Search(len(s.prefixEntries), func(i int) bool {
+			return s.prefixEntries[i].key >= stripped
+		})
+		if idx < len(s.prefixEntries) && strings.HasPrefix(s.prefixEntries[idx].key, stripped) {
+			bestRate := s.prefixEntries[idx].rate
+			if !bestRate.IsOverride {
+				for j := idx + 1; j < len(s.prefixEntries) && strings.HasPrefix(s.prefixEntries[j].key, stripped); j++ {
+					if s.prefixEntries[j].rate.IsOverride {
+						bestRate = s.prefixEntries[j].rate
+						break
+					}
+				}
 			}
-			if matchLen > bestLen || (matchLen == bestLen && r.IsOverride && !bestRate.IsOverride) {
-				bestLen = matchLen
-				bestRate = r
+			return bestRate, true
+		}
+
+		// 4b. stripped has a known rate key as a prefix: check from longest prefix down to length 5.
+		for l := len(stripped) - 1; l >= 5; l-- {
+			if r, ok := s.strippedIndex[stripped[:l]]; ok {
+				return r, true
 			}
 		}
-	}
-	if bestLen >= 5 {
-		return bestRate, true
 	}
 
 	// 5. Family-tier intelligent fallback for internal/router model names
@@ -475,51 +565,107 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
 func (s *Service) BackfillZeroCosts() (int, error) {
-	records, err := s.app.FindAllRecords("usage_records", dbx.NewExp("cost_usd <= 0"))
-	if err != nil {
-		return 0, fmt.Errorf("query zero-cost usage_records: %w", err)
+	var models []string
+	if err := s.app.DB().
+		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
+		Column(&models); err != nil {
+		return 0, fmt.Errorf("query zero-cost models: %w", err)
 	}
+	if len(models) == 0 {
+		return 0, nil
+	}
+
 	updated := 0
-	for _, rec := range records {
-		cost := s.CalculateCost(
-			rec.GetString("model"),
-			int64(rec.GetInt("input_tokens")),
-			int64(rec.GetInt("output_tokens")),
-			int64(rec.GetInt("cache_read_tokens")),
-			int64(rec.GetInt("cache_write_tokens")),
-		)
-		if cost <= 0 {
-			continue
+	err := s.app.RunInTransaction(func(txApp core.App) error {
+		for _, model := range models {
+			rate, ok := s.LookupRate(model)
+			if !ok {
+				continue
+			}
+			cacheReadRate := effectiveCacheReadRate(rate)
+			if rate.InputCostPerToken <= 0 &&
+				rate.OutputCostPerToken <= 0 &&
+				cacheReadRate <= 0 &&
+				rate.CacheWriteCostPerToken <= 0 {
+				continue
+			}
+
+			res, err := txApp.DB().NewQuery(`
+				UPDATE usage_records
+				SET cost_usd = MAX(0.0,
+					CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+					CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+					CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+					CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
+				)
+				WHERE model = {:model}
+				  AND cost_usd <= 0
+				  AND (
+					CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+					CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+					CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+					CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
+				  ) > 0
+			`).Bind(dbx.Params{
+				"model":          model,
+				"inRate":         rate.InputCostPerToken,
+				"outRate":        rate.OutputCostPerToken,
+				"cacheReadRate":  cacheReadRate,
+				"cacheWriteRate": rate.CacheWriteCostPerToken,
+			}).Execute()
+			if err != nil {
+				log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
+				return fmt.Errorf("backfill cost_usd for model %s: %w", model, err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				log.Printf("[pricing] backfill rows affected for model %s failed: %v", model, err)
+				return fmt.Errorf("backfill rows affected for model %s: %w", model, err)
+			}
+			updated += int(affected)
 		}
-		rec.Set("cost_usd", cost)
-		if err := s.app.Save(rec); err == nil {
-			updated++
-		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	return updated, nil
 }
 
 // RecalculateModelCosts recomputes stored usage_records for a specific model (e.g. after manual price override).
 func (s *Service) RecalculateModelCosts(model string) (int, error) {
-	records, err := s.app.FindAllRecords("usage_records", dbx.HashExp{"model": model})
-	if err != nil {
-		return 0, fmt.Errorf("query usage_records for model %s: %w", model, err)
+	var inRate, outRate, cacheReadRate, cacheWriteRate float64
+	if rate, ok := s.LookupRate(model); ok {
+		inRate = rate.InputCostPerToken
+		outRate = rate.OutputCostPerToken
+		cacheReadRate = effectiveCacheReadRate(rate)
+		cacheWriteRate = rate.CacheWriteCostPerToken
 	}
-	updated := 0
-	for _, rec := range records {
-		cost := s.CalculateCost(
-			model,
-			int64(rec.GetInt("input_tokens")),
-			int64(rec.GetInt("output_tokens")),
-			int64(rec.GetInt("cache_read_tokens")),
-			int64(rec.GetInt("cache_write_tokens")),
+
+	res, err := s.app.DB().NewQuery(`
+		UPDATE usage_records
+		SET cost_usd = MAX(0.0,
+			CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+			CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+			CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+			CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
 		)
-		rec.Set("cost_usd", cost)
-		if err := s.app.Save(rec); err == nil {
-			updated++
-		}
+		WHERE model = {:model}
+	`).Bind(dbx.Params{
+		"model":          model,
+		"inRate":         inRate,
+		"outRate":        outRate,
+		"cacheReadRate":  cacheReadRate,
+		"cacheWriteRate": cacheWriteRate,
+	}).Execute()
+	if err != nil {
+		return 0, fmt.Errorf("recalculate usage_records for model %s: %w", model, err)
 	}
-	return updated, nil
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("recalculate rows affected for model %s: %w", model, err)
+	}
+	return int(affected), nil
 }
 
 // UpsertManualPrice creates or updates a manual model price override.
@@ -561,6 +707,7 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	rate := recordToRate(rec)
 	s.mu.Lock()
 	s.rates[model] = rate
+	s.rebuildIndexLocked()
 	s.mu.Unlock()
 
 	if _, err := s.RecalculateModelCosts(model); err != nil {

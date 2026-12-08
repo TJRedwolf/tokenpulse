@@ -129,7 +129,7 @@ func VisibleOwnerIDs(app core.App, e *core.RequestEvent) (ownerIDs []string, isA
 	if e.Auth.GetBool("share_team_view") && teamGroup != "" {
 		peers, err := app.FindRecordsByFilter(
 			"users",
-			"team_group = {:team_group}",
+			"team_group = {:team_group} && share_team_view = true",
 			"",
 			0,
 			0,

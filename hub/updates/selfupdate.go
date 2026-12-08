@@ -91,7 +91,10 @@ func (s *Service) triggerWebhookUpdate(ctx context.Context, targetVersion string
 		return fmt.Errorf("marshal webhook payload: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+	reqCtx, cancel := context.WithTimeout(ctx, apiRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build webhook request: %w", err)
 	}
@@ -317,9 +320,14 @@ func extractBinaryToTempFile(archiveName string, archiveData []byte, destDir, bi
 		_ = os.Remove(tmpPath)
 	}
 
-	if _, err := io.Copy(tmpFile, io.LimitReader(binReader, maxHubArchiveBytes)); err != nil {
+	n, err := io.Copy(tmpFile, io.LimitReader(binReader, maxHubArchiveBytes+1))
+	if err != nil {
 		cleanup()
 		return "", fmt.Errorf("write temp binary: %w", err)
+	}
+	if n > maxHubArchiveBytes {
+		cleanup()
+		return "", fmt.Errorf("extracted binary exceeded size limit of %d bytes", maxHubArchiveBytes)
 	}
 	if err := tmpFile.Chmod(0o755); err != nil {
 		cleanup()
@@ -351,10 +359,7 @@ func replaceBinaryAtomically(tmpPath, execPath string, isWindows bool) error {
 }
 
 func isSafeVersionString(v string) bool {
-	if v == "" || strings.Contains(v, "..") || strings.ContainsAny(v, `/\?&# `) {
-		return false
-	}
-	return true
+	return IsValidSemVer(v)
 }
 
 func isTrustedReleaseURL(rawURL, allowedBase string) bool {

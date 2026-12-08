@@ -2,9 +2,11 @@ package pricing_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,5 +193,386 @@ func TestFuzzyMatchingAndBackfillZeroCosts(t *testing.T) {
 	}
 	if updated.GetFloat("cost_usd") <= 0 {
 		t.Fatalf("expected backfilled cost_usd > 0, got %v", updated.GetFloat("cost_usd"))
+	}
+}
+
+func seedTestUserAndDevice(t *testing.T, app core.App, suffix string) (userID, deviceID string) {
+	t.Helper()
+	usersCol, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users collection: %v", err)
+	}
+	u := core.NewRecord(usersCol)
+	u.SetEmail("user-" + suffix + "@example.com")
+	u.SetPassword("password123456")
+	u.Set("role", "admin")
+	if err := app.Save(u); err != nil {
+		t.Fatalf("save user: %v", err)
+	}
+
+	devCol, err := app.FindCollectionByNameOrId("devices")
+	if err != nil {
+		t.Fatalf("find devices collection: %v", err)
+	}
+	d := core.NewRecord(devCol)
+	d.Set("name", "box-"+suffix)
+	d.Set("owner", u.Id)
+	d.Set("token_hash", "hash-"+suffix)
+	if err := app.Save(d); err != nil {
+		t.Fatalf("save device: %v", err)
+	}
+	return u.Id, d.Id
+}
+
+func insertUsageRecord(t *testing.T, app core.App, dedupKey, userID, deviceID, model string, inTok, outTok, cacheRead, cacheWrite int64, costUSD float64) string {
+	t.Helper()
+	recCol, err := app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatalf("find usage_records collection: %v", err)
+	}
+	r := core.NewRecord(recCol)
+	r.Set("dedup_key", dedupKey)
+	r.Set("device", deviceID)
+	r.Set("owner", userID)
+	r.Set("tool", "claude-code")
+	r.Set("model", model)
+	r.Set("input_tokens", inTok)
+	r.Set("output_tokens", outTok)
+	r.Set("cache_read_tokens", cacheRead)
+	r.Set("cache_write_tokens", cacheWrite)
+	r.Set("cost_usd", costUSD)
+	r.Set("recorded_at", time.Now().UTC())
+	if err := app.Save(r); err != nil {
+		t.Fatalf("save usage_record %s: %v", dedupKey, err)
+	}
+	return r.Id
+}
+
+func TestRecalculateModelCostsSQL(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	svc := pricing.NewService(app)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+
+	userID, deviceID := seedTestUserAndDevice(t, app, "recalc")
+
+	// Target model records with all four token types.
+	rec1ID := insertUsageRecord(t, app, "recalc-1", userID, deviceID, "claude-sonnet-4-20250514", 200_000, 50_000, 100_000, 25_000, 0)
+	rec2ID := insertUsageRecord(t, app, "recalc-2", userID, deviceID, "claude-sonnet-4-20250514", 10_000, 2_000, 0, 0, 999.0)
+	// Control model record that must remain untouched.
+	ctrlID := insertUsageRecord(t, app, "recalc-ctrl", userID, deviceID, "gpt-4o", 50_000, 10_000, 0, 0, 12.34)
+	// Unknown model record that should be recalculated to 0.
+	unkID := insertUsageRecord(t, app, "recalc-unk", userID, deviceID, "totally-unknown-xyz", 10_000, 5_000, 0, 0, 5.55)
+
+	updated, err := svc.RecalculateModelCosts("claude-sonnet-4-20250514")
+	if err != nil {
+		t.Fatalf("RecalculateModelCosts: %v", err)
+	}
+	if updated != 2 {
+		t.Fatalf("RecalculateModelCosts updated = %d, want 2", updated)
+	}
+
+	r1, err := app.FindRecordById("usage_records", rec1ID)
+	if err != nil {
+		t.Fatalf("FindRecordById rec1: %v", err)
+	}
+	want1 := svc.CalculateCost("claude-sonnet-4-20250514", 200_000, 50_000, 100_000, 25_000)
+	if math.Abs(r1.GetFloat("cost_usd")-want1) > 1e-12 {
+		t.Fatalf("rec1 cost_usd = %v, want %v", r1.GetFloat("cost_usd"), want1)
+	}
+
+	r2, err := app.FindRecordById("usage_records", rec2ID)
+	if err != nil {
+		t.Fatalf("FindRecordById rec2: %v", err)
+	}
+	want2 := svc.CalculateCost("claude-sonnet-4-20250514", 10_000, 2_000, 0, 0)
+	if math.Abs(r2.GetFloat("cost_usd")-want2) > 1e-12 {
+		t.Fatalf("rec2 cost_usd = %v, want %v", r2.GetFloat("cost_usd"), want2)
+	}
+
+	// Control record must be unchanged.
+	ctrl, err := app.FindRecordById("usage_records", ctrlID)
+	if err != nil {
+		t.Fatalf("FindRecordById ctrl: %v", err)
+	}
+	if math.Abs(ctrl.GetFloat("cost_usd")-12.34) > 1e-12 {
+		t.Fatalf("control record cost_usd mutated: got %v, want 12.34", ctrl.GetFloat("cost_usd"))
+	}
+
+	// UpsertManualPrice with CacheReadCostPerToken == 0 must use 0.25x input fallback in SQL recalculation.
+	_, err = svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:                  "claude-sonnet-4-20250514",
+		InputCostPerToken:      0.000010,
+		OutputCostPerToken:     0.000040,
+		CacheReadCostPerToken:  0,
+		CacheWriteCostPerToken: 0.000012,
+	})
+	if err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+	r1After, err := app.FindRecordById("usage_records", rec1ID)
+	if err != nil {
+		t.Fatalf("FindRecordById rec1After: %v", err)
+	}
+	want1After := svc.CalculateCost("claude-sonnet-4-20250514", 200_000, 50_000, 100_000, 25_000)
+	if math.Abs(r1After.GetFloat("cost_usd")-want1After) > 1e-12 {
+		t.Fatalf("rec1 after override cost_usd = %v, want %v", r1After.GetFloat("cost_usd"), want1After)
+	}
+
+	// Unknown model recalculates to 0.
+	unkUpdated, err := svc.RecalculateModelCosts("totally-unknown-xyz")
+	if err != nil {
+		t.Fatalf("RecalculateModelCosts unknown: %v", err)
+	}
+	if unkUpdated != 1 {
+		t.Fatalf("unknown model updated = %d, want 1", unkUpdated)
+	}
+	unkRec, err := app.FindRecordById("usage_records", unkID)
+	if err != nil {
+		t.Fatalf("FindRecordById unk: %v", err)
+	}
+	if unkRec.GetFloat("cost_usd") != 0 {
+		t.Fatalf("unknown model cost_usd = %v, want 0", unkRec.GetFloat("cost_usd"))
+	}
+}
+
+func TestLookupRateIndexedEquivalence(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	svc := pricing.NewService(app)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+
+	// Sync prefixed, mixed-case, and prefix-overlapping models to exercise all index tiers.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"anthropic/Custom-Alpha": {
+				"input_cost_per_token": 0.000004,
+				"output_cost_per_token": 0.000008,
+				"mode": "chat"
+			},
+			"prefix-model": {
+				"input_cost_per_token": 0.000001,
+				"output_cost_per_token": 0.000002,
+				"mode": "chat"
+			},
+			"prefix-model-pro": {
+				"input_cost_per_token": 0.000005,
+				"output_cost_per_token": 0.000010,
+				"mode": "chat"
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	svc.SetSourceURL(srv.URL)
+	if _, err := svc.SyncFromLiteLLM(context.Background()); err != nil {
+		t.Fatalf("SyncFromLiteLLM: %v", err)
+	}
+
+	// Manual override on a longer prefix variant to test override preference in prefix lookup.
+	_, err = svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "prefix-model-ultra",
+		InputCostPerToken:  0.000077,
+		OutputCostPerToken: 0.000088,
+	})
+	if err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+
+	cases := []struct {
+		query     string
+		wantOK    bool
+		wantInput float64
+	}{
+		// Empty / whitespace
+		{"   ", false, 0},
+		// Exact & case-insensitive
+		{"gpt-4o", true, 2.50e-6},
+		{"GPT-4O", true, 2.50e-6},
+		// Provider prefix stripping + case folding
+		{"global.anthropic.claude-sonnet-4-20250514", true, 3.0e-6},
+		{"replicate/google/gemini-2.5-pro", true, 1.25e-6},
+		{"custom-alpha", true, 0.000004},
+		{"openai/custom-alpha", true, 0.000004},
+		// Variant suffix stripping (stacked effort + date)
+		{"gpt-4.1-mini-high", true, 0.40e-6},
+		{"custom-alpha-20250514-xhigh", true, 0.000004},
+		// Longest prefix match (Direction B: stripped is longer than known key)
+		{"prefix-model-pro-v2", true, 0.000005},
+		{"prefix-model-lite", true, 0.000001},
+		// Longest prefix match (Direction A: known key starts with stripped, preferring override)
+		{"prefix-model-", true, 0.000077},
+		// Short query (< 5 chars) must NOT trigger prefix match
+		{"pref", false, 0},
+		// Short known key ("o3", len 2) must NOT match via prefix
+		{"o3-unmatched-suffix", false, 0},
+		// Family fallback
+		{"gemini-4-neon-high", true, 1.25e-6},
+		{"claude-opus-99", true, 15.0e-6},
+	}
+
+	for _, tc := range cases {
+		rate, ok := svc.LookupRate(tc.query)
+		if ok != tc.wantOK {
+			t.Errorf("LookupRate(%q) ok = %v, want %v (rate=%+v)", tc.query, ok, tc.wantOK, rate)
+			continue
+		}
+		if tc.wantOK && math.Abs(rate.InputCostPerToken-tc.wantInput) > 1e-12 {
+			t.Errorf("LookupRate(%q) input = %v, want %v (matched model=%q)", tc.query, rate.InputCostPerToken, tc.wantInput, rate.Model)
+		}
+	}
+}
+
+func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	svc := pricing.NewService(app)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+
+	// Inject a failure on saving a specific model to verify transaction rollback.
+	app.OnRecordCreate("model_prices").BindFunc(func(e *core.RecordEvent) error {
+		if e.Record.GetString("model") == "poison-tx-model" {
+			return errors.New("simulated db failure")
+		}
+		return e.Next()
+	})
+
+	txSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"valid-tx-model": {
+				"input_cost_per_token": 0.000003,
+				"output_cost_per_token": 0.000006,
+				"mode": "chat"
+			},
+			"poison-tx-model": {
+				"input_cost_per_token": 0.000003,
+				"output_cost_per_token": 0.000006,
+				"mode": "chat"
+			}
+		}`))
+	}))
+	defer txSrv.Close()
+
+	svc.SetSourceURL(txSrv.URL)
+	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil {
+		t.Fatalf("expected SyncFromLiteLLM to fail on poisoned record")
+	}
+
+	// Transaction must have rolled back valid-tx-model in both DB and memory.
+	if rec, err := app.FindFirstRecordByData("model_prices", "model", "valid-tx-model"); err == nil && rec != nil {
+		t.Fatalf("valid-tx-model was not rolled back from DB")
+	}
+	if _, ok := svc.LookupRate("valid-tx-model"); ok {
+		t.Fatalf("valid-tx-model should not be present in memory after failed transaction")
+	}
+
+	// Oversized response (> 32 MiB) must be rejected by body limit.
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		chunk := []byte(strings.Repeat(" ", 64*1024))
+		_, _ = w.Write([]byte("{"))
+		for written := 1; written <= (32<<20)+1024; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+		_, _ = w.Write([]byte("}"))
+	}))
+	defer bigSrv.Close()
+
+	svc.SetSourceURL(bigSrv.URL)
+	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil {
+		t.Fatalf("expected SyncFromLiteLLM to reject response exceeding 32 MiB limit")
+	} else if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected body limit error, got: %v", err)
+	}
+}
+
+func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	userID, deviceID := seedTestUserAndDevice(t, app, "async-bf")
+	recID := insertUsageRecord(t, app, "async-bf-1", userID, deviceID, "claude-sonnet-4-20250514", 100_000, 10_000, 0, 0, 0)
+
+	syncHit := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case syncHit <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	svc := pricing.NewService(app)
+	svc.SetSourceURL(srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.StartSyncLoop(ctx)
+
+	select {
+	case <-syncHit:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for background startup backfill and sync attempt")
+	}
+
+	wantCost := svc.CalculateCost("claude-sonnet-4-20250514", 100_000, 10_000, 0, 0)
+	rec, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatalf("FindRecordById: %v", err)
+	}
+	if math.Abs(rec.GetFloat("cost_usd")-wantCost) > 1e-12 {
+		t.Fatalf("background backfill cost_usd = %v, want %v", rec.GetFloat("cost_usd"), wantCost)
 	}
 }

@@ -1,9 +1,14 @@
 package migrations_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
+	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
 )
@@ -33,6 +38,26 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 		}
 	}
 
+	// Verify standalone idx_usage_records_recorded_at exists and is restored idempotently on !isNew.
+	usageCol, err := app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatalf("find usage_records: %v", err)
+	}
+	if usageCol.GetIndex("idx_usage_records_recorded_at") == "" {
+		t.Fatalf("expected idx_usage_records_recorded_at to exist")
+	}
+	usageCol.RemoveIndex("idx_usage_records_recorded_at")
+	if err := app.Save(usageCol); err != nil {
+		t.Fatalf("save usage_records without index: %v", err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema after index removal: %v", err)
+	}
+	usageCol, _ = app.FindCollectionByNameOrId("usage_records")
+	if usageCol.GetIndex("idx_usage_records_recorded_at") == "" {
+		t.Fatalf("expected EnsureSchema to recreate missing idx_usage_records_recorded_at on existing collection")
+	}
+
 	usersCol, _ := app.FindCollectionByNameOrId("users")
 	for _, field := range []string{"role", "team_group", "share_team_view"} {
 		if usersCol.Fields.GetByName(field) == nil {
@@ -50,5 +75,120 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	}
 	if got := user.GetString("role"); got != "member" {
 		t.Fatalf("expected default role=member, got %q", got)
+	}
+}
+
+func TestUsersPrivilegeEscalationGuards(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	migrations.Register(app)
+
+	usersCol, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users: %v", err)
+	}
+	// Allow open registration and self-update to test request hooks directly.
+	emptyRule := ""
+	selfRule := "id = @request.auth.id || @request.auth.role = 'admin'"
+	usersCol.CreateRule = &emptyRule
+	usersCol.UpdateRule = &selfRule
+	if err := app.Save(usersCol); err != nil {
+		t.Fatalf("save users rules: %v", err)
+	}
+
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatalf("BuildMux: %v", err)
+	}
+
+	doReq := func(method, path, token string, body map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unauthenticated signup trying to claim role="admin" must be downgraded to "member".
+	createResp := doReq(http.MethodPost, "/api/collections/users/records", "", map[string]any{
+		"email":           "newmember@example.com",
+		"password":        "password12345",
+		"passwordConfirm": "password12345",
+		"role":            "admin",
+		"team_group":      "alpha",
+	})
+	if createResp.Code != http.StatusOK {
+		t.Fatalf("create user status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	created, err := app.FindAuthRecordByEmail("users", "newmember@example.com")
+	if err != nil {
+		t.Fatalf("find created user: %v", err)
+	}
+	if created.GetString("role") != "member" {
+		t.Fatalf("expected forced role=member for non-admin create, got %q", created.GetString("role"))
+	}
+
+	memberTok, err := created.NewAuthToken()
+	if err != nil {
+		t.Fatalf("member token: %v", err)
+	}
+
+	// 2. Non-admin updating own role or team_group must be rejected with 403.
+	if resp := doReq(http.MethodPatch, "/api/collections/users/records/"+created.Id, memberTok, map[string]any{
+		"role": "admin",
+	}); resp.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member role escalation, got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := doReq(http.MethodPatch, "/api/collections/users/records/"+created.Id, memberTok, map[string]any{
+		"team_group": "beta",
+	}); resp.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member team_group change, got %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	// 3. Non-admin updating own name and share_team_view must succeed.
+	if resp := doReq(http.MethodPatch, "/api/collections/users/records/"+created.Id, memberTok, map[string]any{
+		"name":            "New Member",
+		"share_team_view": true,
+	}); resp.Code != http.StatusOK {
+		t.Fatalf("expected 200 for member updating name/share_team_view, got %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	// 4. Admin user can modify role and team_group.
+	admin := core.NewRecord(usersCol)
+	admin.SetEmail("admin@example.com")
+	admin.SetPassword("password12345")
+	admin.Set("role", "admin")
+	if err := app.Save(admin); err != nil {
+		t.Fatalf("save admin: %v", err)
+	}
+	adminTok, err := admin.NewAuthToken()
+	if err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+	if resp := doReq(http.MethodPatch, "/api/collections/users/records/"+created.Id, adminTok, map[string]any{
+		"role":       "admin",
+		"team_group": "beta",
+	}); resp.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin updating role/team_group, got %d body=%s", resp.Code, resp.Body.String())
+	}
+	updated, _ := app.FindRecordById("users", created.Id)
+	if updated.GetString("role") != "admin" || updated.GetString("team_group") != "beta" {
+		t.Fatalf("expected admin update to persist role=admin team_group=beta, got role=%q team_group=%q",
+			updated.GetString("role"), updated.GetString("team_group"))
 	}
 }

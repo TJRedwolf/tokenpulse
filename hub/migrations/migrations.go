@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/pocketbase/pocketbase/core"
 )
@@ -24,6 +25,45 @@ func Register(app core.App) {
 		}
 		return e.Next()
 	})
+
+	app.OnRecordCreateRequest("users").BindFunc(func(e *core.RecordRequestEvent) error {
+		if !isAdminRecordRequest(e) {
+			e.Record.Set("role", "member")
+		}
+		return e.Next()
+	})
+
+	app.OnRecordUpdateRequest("users").BindFunc(func(e *core.RecordRequestEvent) error {
+		if !isAdminRecordRequest(e) {
+			orig := e.Record.Original()
+			if orig == nil {
+				return e.ForbiddenError("Unable to verify user permissions.", nil)
+			}
+			if e.Record.GetString("role") != orig.GetString("role") ||
+				e.Record.GetString("team_group") != orig.GetString("team_group") {
+				return e.ForbiddenError("Only admins can modify role or team_group.", nil)
+			}
+		}
+		return e.Next()
+	})
+}
+
+func isAdminRecordRequest(e *core.RecordRequestEvent) bool {
+	if e.HasSuperuserAuth() {
+		return true
+	}
+	if e.Auth == nil {
+		return false
+	}
+	return strings.EqualFold(e.Auth.GetString("role"), "admin")
+}
+
+func addIndexIfMissing(col *core.Collection, name string, unique bool, columnsExpr, optWhereExpr string) bool {
+	if col.GetIndex(name) != "" {
+		return false
+	}
+	col.AddIndex(name, unique, columnsExpr, optWhereExpr)
+	return true
 }
 
 // EnableWAL configures SQLite Write-Ahead Logging for concurrent read/write performance.
@@ -126,9 +166,11 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.TextField{Name: "update_status"})
 	addFieldIfMissing(&core.TextField{Name: "update_error"})
 
-	if isNew {
-		col.AddIndex("idx_devices_token_hash", true, "token_hash", "token_hash != ''")
-		col.AddIndex("idx_devices_owner", false, "owner", "")
+	if addIndexIfMissing(col, "idx_devices_token_hash", true, "token_hash", "token_hash != ''") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_devices_owner", false, "owner", "") {
+		changed = true
 	}
 
 	if changed {
@@ -183,12 +225,23 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	addFieldIfMissing(&core.NumberField{Name: "cost_usd"})
 	addFieldIfMissing(&core.DateField{Name: "recorded_at", Required: true})
 
-	if isNew {
-		col.AddIndex("idx_usage_records_dedup_key", true, "dedup_key", "")
-		col.AddIndex("idx_usage_records_owner_recorded", false, "owner, recorded_at", "")
-		col.AddIndex("idx_usage_records_device_recorded", false, "device, recorded_at", "")
-		col.AddIndex("idx_usage_records_tool", false, "tool", "")
-		col.AddIndex("idx_usage_records_model", false, "model", "")
+	if addIndexIfMissing(col, "idx_usage_records_dedup_key", true, "dedup_key", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_recorded_at", false, "recorded_at", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_owner_recorded", false, "owner, recorded_at", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_device_recorded", false, "device, recorded_at", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_tool", false, "tool", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_model", false, "model", "") {
+		changed = true
 	}
 
 	if changed {
@@ -227,8 +280,8 @@ func ensureModelPricesCollection(app core.App) error {
 	addFieldIfMissing(&core.BoolField{Name: "is_override"})
 	addFieldIfMissing(&core.DateField{Name: "updated_at"})
 
-	if isNew {
-		col.AddIndex("idx_model_prices_model", true, "model", "")
+	if addIndexIfMissing(col, "idx_model_prices_model", true, "model", "") {
+		changed = true
 	}
 
 	if changed {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 const (
@@ -27,9 +27,22 @@ const (
 	releaseRepoPath                  = "/repos/TJRedwolf/tokenpulse/releases?per_page=15"
 	checkInterval                    = 6 * time.Hour
 	manualCheckCooldown              = time.Minute
+	apiRequestTimeout                = 30 * time.Second
 	UpdateStatusRestarting           = "restarting"
 	maxChecksumsBytes          int64 = 1 << 20 // 1 MiB
+	maxReleasesResponseBytes   int64 = 4 << 20 // 4 MiB
 )
+
+var (
+	semverRe        = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	platformTokenRe = regexp.MustCompile(`^[a-z0-9]+$`)
+)
+
+// IsValidSemVer reports whether v (after normalization) is a strict SemVer string without path traversal.
+func IsValidSemVer(v string) bool {
+	norm := protocol.NormalizeVersion(v)
+	return semverRe.MatchString(norm) && !strings.Contains(norm, "..")
+}
 
 var (
 	ErrUpdateInProgress    = errors.New("hub update is already in progress")
@@ -51,7 +64,6 @@ type githubRelease struct {
 // Service checks GitHub Releases for TokenPulse updates, resolves agent download URLs,
 // and coordinates Hub self-update or webhook-based Docker updates.
 type Service struct {
-	app            core.App
 	currentVersion string
 	deployMode     string
 	canSelfUpdate  bool
@@ -85,7 +97,7 @@ type Service struct {
 }
 
 // NewService constructs a Hub updates Service initialized from environment variables.
-func NewService(app core.App, currentVersion string) *Service {
+func NewService(currentVersion string) *Service {
 	ver := strings.TrimSpace(currentVersion)
 	if ver == "" {
 		ver = "dev"
@@ -100,11 +112,10 @@ func NewService(app core.App, currentVersion string) *Service {
 	}
 
 	return &Service{
-		app:                    app,
 		currentVersion:         ver,
 		deployMode:             mode,
 		canSelfUpdate:          canSelf,
-		httpClient:             &http.Client{Timeout: 30 * time.Second},
+		httpClient:             &http.Client{},
 		apiBaseURL:             defaultGitHubAPIBase,
 		releaseDownloadBaseURL: defaultReleaseDownloadBase,
 		downloadsDirs:          []string{"/downloads", "downloads"},
@@ -264,7 +275,10 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 	token := s.githubToken
 	s.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+releaseRepoPath, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, apiRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiBase+releaseRepoPath, nil)
 	if err != nil {
 		s.recordCheckError(now, fmt.Errorf("build github request: %w", err))
 		return err
@@ -301,7 +315,7 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 	}
 
 	var rawReleases []githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rawReleases); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleasesResponseBytes)).Decode(&rawReleases); err != nil {
 		err = fmt.Errorf("decode github releases: %w", err)
 		s.recordCheckError(now, err)
 		return err
@@ -449,13 +463,13 @@ func (s *Service) GetUpdates(outdatedDevices int) protocol.UpdatesResponse {
 // or directly from GitHub Releases.
 func (s *Service) ResolveAgentDownload(hubBaseURL, targetVersion, goos, goarch string) (*protocol.AgentUpdateCommand, error) {
 	normTarget := protocol.NormalizeVersion(targetVersion)
-	if normTarget == "" {
+	if !IsValidSemVer(normTarget) {
 		return nil, ErrInvalidTargetVer
 	}
 	goos = strings.ToLower(strings.TrimSpace(goos))
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
-	if goos == "" || goarch == "" {
-		return nil, fmt.Errorf("agent os and arch are required")
+	if !platformTokenRe.MatchString(goos) || !platformTokenRe.MatchString(goarch) {
+		return nil, fmt.Errorf("invalid agent os or arch")
 	}
 
 	archive := archiveFilename("tokenpulse-agent", goos, goarch)

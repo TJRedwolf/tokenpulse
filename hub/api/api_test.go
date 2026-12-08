@@ -47,7 +47,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("LoadFromDB: %v", err)
 	}
 
-	updatesSvc := updates.NewService(app, "0.2.0")
+	updatesSvc := updates.NewService("0.2.0")
 	updatesSvc.SetCheckEnabled(false)
 
 	r, err := apis.NewRouter(app)
@@ -294,12 +294,12 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 		t.Fatalf("alice expected 1 device, got %d", len(aliceList))
 	}
 
-	// - Bob (team_group=alpha, share_team_view=true) sees Alice's device (1), NOT Carol's.
+	// - Bob (team_group=alpha, share_team_view=true) must NOT see Alice's device because Alice opted out (share_team_view=false).
 	bobDevs := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", bobTok, nil)
 	var bobList []protocol.DeviceDTO
 	_ = json.Unmarshal(bobDevs.Body.Bytes(), &bobList)
-	if len(bobList) != 1 || bobList[0].ID != aliceDev.DeviceID {
-		t.Fatalf("bob expected alice's device via team_group, got %+v", bobList)
+	if len(bobList) != 0 {
+		t.Fatalf("bob expected 0 devices when teammate alice opted out of share_team_view, got %+v", bobList)
 	}
 
 	// - Bob cannot modify Alice's device (403).
@@ -502,12 +502,15 @@ func TestAnalyticsSQLAggregationAccuracy(t *testing.T) {
 		t.Fatalf("group=server mismatch: KPI=%+v devices=%d", anGrpDev.KPI, len(anGrpDev.ByDevice))
 	}
 
-	// - Non-matching group returns empty analytics
+	// - Non-matching group returns empty analytics while preserving filter options
 	respGrpNone := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&group=nonexistent", adminTok, nil)
 	var anGrpNone protocol.AnalyticsResponse
 	_ = json.Unmarshal(respGrpNone.Body.Bytes(), &anGrpNone)
 	if anGrpNone.KPI.RecordCount != 0 || len(anGrpNone.ByDevice) != 0 || len(anGrpNone.Heatmap) != 0 {
 		t.Fatalf("expected empty analytics for nonexistent group, got %+v", anGrpNone)
+	}
+	if len(anGrpNone.Filters.Tools) == 0 || len(anGrpNone.Filters.Models) == 0 || len(anGrpNone.Filters.Devices) != 2 || len(anGrpNone.Filters.Groups) == 0 || len(anGrpNone.Filters.Owners) != 3 {
+		t.Fatalf("expected non-matching group to preserve Filters, got %+v", anGrpNone.Filters)
 	}
 }
 
@@ -940,5 +943,181 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 				t.Fatalf("expected succeeded and cleared error/desired_version, got %+v", d)
 			}
 		}
+	}
+}
+
+func TestShareTeamViewSymmetry(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, optedOutTok := env.createUser(t, "optout@example.com", "member", "alpha", false)
+	_, peer1Tok := env.createUser(t, "peer1@example.com", "member", "alpha", true)
+	_, peer2Tok := env.createUser(t, "peer2@example.com", "member", "alpha", true)
+	_, otherTeamTok := env.createUser(t, "other@example.com", "member", "beta", true)
+
+	createDev := func(tok, name string) string {
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("create device %s: status=%d", name, resp.Code)
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(resp.Body.Bytes(), &out)
+		return out.DeviceID
+	}
+
+	optOutDev := createDev(optedOutTok, "OptOut-Dev")
+	peer1Dev := createDev(peer1Tok, "Peer1-Dev")
+	peer2Dev := createDev(peer2Tok, "Peer2-Dev")
+	_ = createDev(otherTeamTok, "Other-Dev")
+
+	// Peer1 (opted-in, alpha) sees Peer1 + Peer2, NOT OptOut and NOT Other.
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", peer1Tok, nil)
+	var list []protocol.DeviceDTO
+	_ = json.Unmarshal(resp.Body.Bytes(), &list)
+	if len(list) != 2 {
+		t.Fatalf("expected peer1 to see 2 opted-in alpha devices, got %+v", list)
+	}
+	seen := map[string]bool{}
+	for _, d := range list {
+		seen[d.ID] = true
+	}
+	if !seen[peer1Dev] || !seen[peer2Dev] || seen[optOutDev] {
+		t.Fatalf("unexpected visible devices for peer1: %+v", list)
+	}
+}
+
+func TestIngestBatchCapAndTargetedDeviceUpdate(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "ingest-cap@example.com", "member", "alpha", false)
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "Cap Device"})
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(createResp.Body.Bytes(), &dev)
+
+	// Exceeding maxIngestBatchSize (1000) must return 400.
+	oversized := make([]protocol.UsageRecordDTO, 1001)
+	overResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records:  oversized,
+	})
+	if overResp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for batch size 1001, got %d body=%s", overResp.Code, overResp.Body.String())
+	}
+
+	// Mark device offline first, then ingest 1 valid record -> targeted SQL update clears offline & sets last_seen.
+	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device: %v", err)
+	}
+	rec.Set("offline", true)
+	rec.Set("desired_version", "0.9.0")
+	if err := env.app.Save(rec); err != nil {
+		t.Fatalf("save device: %v", err)
+	}
+
+	ingResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records: []protocol.UsageRecordDTO{
+			{
+				DedupKey:     "targeted_upd_1",
+				Tool:         protocol.ToolClaudeCode,
+				Model:        "claude-sonnet-4-20250514",
+				InputTokens:  100,
+				OutputTokens: 50,
+				RecordedAt:   time.Now().UTC(),
+			},
+		},
+	})
+	if ingResp.Code != http.StatusOK {
+		t.Fatalf("ingest status=%d body=%s", ingResp.Code, ingResp.Body.String())
+	}
+
+	after, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device after ingest: %v", err)
+	}
+	if after.GetBool("offline") || after.GetDateTime("last_seen").Time().IsZero() {
+		t.Fatalf("expected targeted SQL update to clear offline and set last_seen, got offline=%v last_seen=%v",
+			after.GetBool("offline"), after.GetDateTime("last_seen"))
+	}
+	if after.GetString("desired_version") != "0.9.0" {
+		t.Fatalf("expected desired_version to be preserved, got %q", after.GetString("desired_version"))
+	}
+}
+
+func TestUpdatesValidationAndGuestCheckError(t *testing.T) {
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "upd-admin@example.com", "admin", "core", true)
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "Val Device"})
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(createResp.Body.Bytes(), &dev)
+
+	canSelfTrue := true
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      dev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeBinary,
+		CanSelfUpdate: &canSelfTrue,
+		Timestamp:     time.Now().UTC(),
+	})
+
+	// Invalid SemVer must be rejected with 400 on both device and bulk agent update endpoints.
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+dev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "../evil"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid device target_version, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "not-semver"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid agents target_version, got %d", r.Code)
+	}
+
+	// Valid SemVer accepted, and heartbeat with malicious X-Forwarded-Proto must not inject non-http(s) scheme.
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+dev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid device target_version, got %d body=%s", r.Code, r.Body.String())
+	}
+	bodyBytes, _ := json.Marshal(protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		OS:           "linux",
+		Arch:         "amd64",
+		AgentVersion: "0.2.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/heartbeat", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+	req.Header.Set("X-Forwarded-Proto", "javascript")
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d", rec.Code)
+	}
+	var hb protocol.HeartbeatResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &hb)
+	if hb.UpdateCommand == nil || strings.HasPrefix(hb.UpdateCommand.DownloadURL, "javascript:") {
+		t.Fatalf("unexpected UpdateCommand with invalid X-Forwarded-Proto: %+v", hb.UpdateCommand)
+	}
+
+	// Trigger a failed GitHub check so CheckError is populated, then verify guest sees empty CheckError.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "internal secret error", http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	env.updatesSvc.SetAPIBaseURL(failSrv.URL)
+	env.updatesSvc.SetCheckEnabled(true)
+	_ = env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/check", adminTok, nil)
+
+	adminUpd := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", adminTok, nil)
+	var adminUpdResp protocol.UpdatesResponse
+	_ = json.Unmarshal(adminUpd.Body.Bytes(), &adminUpdResp)
+	if adminUpdResp.CheckError == "" {
+		t.Fatalf("expected admin to see CheckError after failed check")
+	}
+
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	guestUpd := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", "", nil)
+	var guestUpdResp protocol.UpdatesResponse
+	_ = json.Unmarshal(guestUpd.Body.Bytes(), &guestUpdResp)
+	if guestUpdResp.CheckError != "" {
+		t.Fatalf("expected guest CheckError to be cleared, got %q", guestUpdResp.CheckError)
 	}
 }
