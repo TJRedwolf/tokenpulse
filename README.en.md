@@ -67,8 +67,10 @@ Extensions:
 ### 1. Start the Hub Server (Docker Compose)
 
 ```bash
-docker compose up -d tokenpulse-hub
+docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
+
+Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
 The Hub listens on `http://localhost:8090` by default with data persisted in the `pb_data` volume. Log in to the dashboard and use **Add Device** to generate a pre-configured **Docker Compose** snippet or **one-line install command**.
 

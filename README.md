@@ -67,8 +67,10 @@ tokenpulse/
 ### 1. 启动 Hub 服务端（Docker Compose）
 
 ```bash
-docker compose up -d tokenpulse-hub
+docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
+
+默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
 默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
 
