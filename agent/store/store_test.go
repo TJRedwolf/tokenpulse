@@ -268,3 +268,61 @@ func TestStoreCorruptedStateRecovery(t *testing.T) {
 		t.Fatalf("reloaded DeviceID = %q, want %q", reloaded.DeviceID(), st.DeviceID())
 	}
 }
+
+func TestBindTargetResetsOnTargetChange(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	origDeviceID := st.DeviceID()
+	st.SetOffset("/tmp/a.jsonl", 123)
+	st.Enqueue([]protocol.UsageRecordDTO{{
+		DedupKey:    protocol.MakeDedupKey(origDeviceID, "codex", "s1", "m1"),
+		Tool:        "codex",
+		Model:       "gpt-5",
+		InputTokens: 100,
+		RecordedAt:  time.Now().UTC(),
+	}})
+	st.RecordSent(1)
+
+	// 1. Legacy state (empty TargetHash): first BindTarget preserves existing offsets & queue.
+	if st.BindTarget("hashA") {
+		t.Fatal("expected first BindTarget on legacy state to return false")
+	}
+	if st.GetOffset("/tmp/a.jsonl") != 123 || st.QueueLen() != 1 || st.TodaySent() != 1 {
+		t.Fatalf("expected legacy state preserved, got offset=%d queue=%d sent=%d", st.GetOffset("/tmp/a.jsonl"), st.QueueLen(), st.TodaySent())
+	}
+
+	// 2. Same target hash: no-op.
+	if st.BindTarget("hashA") {
+		t.Fatal("expected same TargetHash to return false")
+	}
+	if st.GetOffset("/tmp/a.jsonl") != 123 || st.QueueLen() != 1 {
+		t.Fatalf("expected state preserved for same target")
+	}
+
+	// 3. Different target hash: resets offsets, queue, daily counters, and rotates DeviceID.
+	if !st.BindTarget("hashB") {
+		t.Fatal("expected BindTarget with new hash to return true")
+	}
+	if st.GetOffset("/tmp/a.jsonl") != 0 || st.QueueLen() != 0 || st.TodaySent() != 0 {
+		t.Fatalf("expected state cleared, got offset=%d queue=%d sent=%d", st.GetOffset("/tmp/a.jsonl"), st.QueueLen(), st.TodaySent())
+	}
+	if st.DeviceID() == "" || st.DeviceID() == origDeviceID {
+		t.Fatalf("expected rotated DeviceID, got %q (orig %q)", st.DeviceID(), origDeviceID)
+	}
+
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open reload: %v", err)
+	}
+	if reloaded.BindTarget("hashB") {
+		t.Fatal("expected reloaded store to remember hashB")
+	}
+}

@@ -28,10 +28,11 @@ type FileOffset struct {
 }
 
 type persistedState struct {
-	DeviceID  string                    `json:"device_id"`
-	Offsets   map[string]FileOffset     `json:"offsets,omitempty"`
-	Queue     []protocol.UsageRecordDTO `json:"queue,omitempty"`
-	DailySent map[string]int64          `json:"daily_sent,omitempty"`
+	DeviceID   string                    `json:"device_id"`
+	TargetHash string                    `json:"target_hash,omitempty"`
+	Offsets    map[string]FileOffset     `json:"offsets,omitempty"`
+	Queue      []protocol.UsageRecordDTO `json:"queue,omitempty"`
+	DailySent  map[string]int64          `json:"daily_sent,omitempty"`
 }
 
 // Store is a thread-safe, atomic local JSON state store for incremental file offsets,
@@ -143,6 +144,36 @@ func (s *Store) SetDeviceID(id string) {
 		s.version++
 		s.dirty = true
 	}
+}
+
+// BindTarget binds the store to a one-way hash of (HubURL, DeviceToken).
+// On legacy state (empty TargetHash) it records the hash without clearing offsets.
+// If TargetHash changes (e.g. reinstalled against a new Hub or device token), it resets
+// offsets, pending queue, daily counters, and rotates DeviceID so historical logs backfill cleanly.
+func (s *Store) BindTarget(targetHash string) bool {
+	if targetHash == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.TargetHash == "" {
+		s.state.TargetHash = targetHash
+		s.version++
+		s.dirty = true
+		return false
+	}
+	if s.state.TargetHash == targetHash {
+		return false
+	}
+	s.state.Offsets = make(map[string]FileOffset)
+	s.state.Queue = nil
+	s.state.DailySent = make(map[string]int64)
+	s.headSeq = 0
+	s.state.DeviceID = generateDeviceID()
+	s.state.TargetHash = targetHash
+	s.version++
+	s.dirty = true
+	return true
 }
 
 // GetOffset returns the stored byte/size offset for path (0 if unseen).

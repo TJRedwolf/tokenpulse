@@ -233,6 +233,9 @@ echo "Wrote configuration to ${CONFIG_FILE} (0600)"
 # Register background service
 if [[ "$OS" == "linux" ]]; then
   if [[ "$(id -u)" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+    STATE_DIR="${HOME}/.local/state/tokenpulse"
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
     SERVICE_FILE="/etc/systemd/system/tokenpulse-agent.service"
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
@@ -248,13 +251,14 @@ RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=${CONFIG_DIR}
+ReadWritePaths=${CONFIG_DIR} ${STATE_DIR} ${INSTALL_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now tokenpulse-agent.service
+    systemctl enable tokenpulse-agent.service
+    systemctl restart tokenpulse-agent.service
     echo "Registered and started system service: tokenpulse-agent.service"
   elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     USER_UNIT_DIR="${HOME}/.config/systemd/user"
@@ -276,7 +280,8 @@ RestartSec=5
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload
-    systemctl --user enable --now tokenpulse-agent.service
+    systemctl --user enable tokenpulse-agent.service
+    systemctl --user restart tokenpulse-agent.service
     echo "Registered and started user service: tokenpulse-agent.service"
   else
     echo "Warning: systemd not available; run manually with: \"${BIN_PATH}\" run --config \"${CONFIG_FILE}\""

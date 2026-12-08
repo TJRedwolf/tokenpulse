@@ -212,6 +212,12 @@ func runCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	if cfg.HubURL != "" && cfg.Token != "" {
+		targetHash := protocol.HashOneWay(cfg.HubURL + "|" + cfg.Token)
+		if st.BindTarget(targetHash) {
+			log.Printf("hub url or device token changed; reset local offsets and queue for fresh backfill")
+		}
+	}
 	if cfg.DeviceID != "" {
 		st.SetDeviceID(cfg.DeviceID)
 	}
