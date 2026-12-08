@@ -4,15 +4,16 @@ import "time"
 
 // Supported AI coding tool identifiers.
 const (
-	ToolClaudeCode = "claude-code"
-	ToolCodex      = "codex"
-	ToolGeminiCLI  = "gemini-cli"
-	ToolOpenCode   = "opencode"
-	ToolCline      = "cline"
-	ToolRooCode    = "roo-code"
-	ToolCustom     = "custom"
-	ToolOTLP       = "otlp"
-	ToolHook       = "hook"
+	ToolClaudeCode  = "claude-code"
+	ToolCodex       = "codex"
+	ToolGeminiCLI   = "gemini-cli"
+	ToolOpenCode    = "opencode"
+	ToolCline       = "cline"
+	ToolRooCode     = "roo-code"
+	ToolAntigravity = "antigravity"
+	ToolCustom      = "custom"
+	ToolOTLP        = "otlp"
+	ToolHook        = "hook"
 )
 
 // HeartbeatRequest is sent periodically by an agent to register or refresh its online status.

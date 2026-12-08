@@ -286,3 +286,65 @@ func TestCustomRulesAdapter(t *testing.T) {
 		t.Fatalf("unexpected custom record: %+v", recs[0])
 	}
 }
+
+func TestAntigravityAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "conv-uuid-1234", ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptPath := filepath.Join(logsDir, "transcript.jsonl")
+	fullPath := filepath.Join(logsDir, "transcript_full.jsonl")
+
+	line1 := `{"step_index":0,"type":"USER_INPUT","content":"SECRET_PROMPT_DO_NOT_LEAK","created_at":"2026-12-08T02:23:00Z"}` + "\n"
+	line2 := `{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-medium","input_tokens":17958,"output_tokens":341,"cache_read_tokens":15901,"content":"SECRET_RESPONSE_DO_NOT_LEAK","thinking":"sk-live-secret-api-key-99999","created_at":"2026-12-08T02:23:04Z"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// transcript_full.jsonl must be ignored to avoid duplicate counting.
+	if err := os.WriteFile(fullPath, []byte(line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &AntigravityAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected 1 transcript.jsonl detected, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 antigravity record, got %d", len(recs))
+	}
+	assertNoSecretLeak(t, recs)
+
+	r := recs[0]
+	if r.Tool != protocol.ToolAntigravity || r.Model != "gemini-4-neon-medium" ||
+		r.InputTokens != 17958 || r.OutputTokens != 341 || r.CacheReadTokens != 15901 {
+		t.Fatalf("unexpected antigravity record: %+v", r)
+	}
+	if r.SessionHash != protocol.HashOneWay("conv-uuid-1234") {
+		t.Fatalf("unexpected session hash: %s", r.SessionHash)
+	}
+
+	// Append a new step and verify incremental offset resume.
+	f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"step_index":3,"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-medium","input_tokens":2653,"output_tokens":900,"cache_read_tokens":15901,"created_at":"2026-12-08T02:23:11Z"}` + "\n")
+	_ = f.Close()
+
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("second Collect failed: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].Model != "gemini-4-hydrogen-medium" || recs2[0].OutputTokens != 900 {
+		t.Fatalf("expected 1 incremental antigravity record, got %+v", recs2)
+	}
+}

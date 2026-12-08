@@ -49,6 +49,7 @@ func DefaultAdapters() []AgentAdapter {
 		&GeminiCLIAdapter{},
 		&OpenCodeAdapter{},
 		&ClineAdapter{},
+		&AntigravityAdapter{},
 	}
 }
 

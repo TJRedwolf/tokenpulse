@@ -29,11 +29,12 @@ services:
   #     - TOKENPULSE_URL=http://tokenpulse-hub:8090
   #     - TOKENPULSE_TOKEN=replace-with-device-token
   #     - TOKENPULSE_NAME=docker-host
-  #     - AGENT_SCAN_ROOTS=/mnt/claude,/mnt/codex,/mnt/gemini
+  #     - AGENT_SCAN_ROOTS=/mnt/claude,/mnt/codex,/mnt/gemini,/mnt/antigravity
   #   volumes:
   #     - ${HOME}/.claude:/mnt/claude:ro
   #     - ${HOME}/.codex:/mnt/codex:ro
-  #     - ${HOME}/.gemini:/mnt/gemini:ro
+  #     - ${HOME}/.gemini/tmp:/mnt/gemini:ro
+  #     - ${HOME}/.gemini/antigravity/brain:/mnt/antigravity:ro
   #     - agent_state:/home/nonroot/.tokenpulse
 
 volumes:

@@ -119,11 +119,12 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
       TOKENPULSE_URL: "${hubUrl}"
       TOKENPULSE_TOKEN: "${deviceToken}"
       TOKENPULSE_NAME: "${deviceName}"
-      AGENT_SCAN_ROOTS: "/scan/claude,/scan/codex,/scan/gemini,/scan/opencode"
+      AGENT_SCAN_ROOTS: "/scan/claude,/scan/codex,/scan/gemini,/scan/antigravity,/scan/opencode"
     volumes:
       - ~/.claude:/scan/claude:ro
       - ~/.codex:/scan/codex:ro
-      - ~/.gemini:/scan/gemini:ro
+      - ~/.gemini/tmp:/scan/gemini:ro
+      - ~/.gemini/antigravity/brain:/scan/antigravity:ro
       - ~/.config/opencode:/scan/opencode:ro`;
 
   const bashInstallSnippet = `curl -fsSL ${hubUrl}/install.sh | bash -s -- \\

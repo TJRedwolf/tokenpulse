@@ -42,6 +42,7 @@ tokenpulse/
 - `gemini-cli`（`~/.gemini/tmp/**/chats/*.json`）
 - `opencode`（`~/.local/share/opencode/` / `~/.opencode/`）
 - `cline` / `roo-code`（VS Code globalStorage 任务历史与统计）
+- `antigravity`（`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`）
 
 扩展能力：
 - **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
