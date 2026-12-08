@@ -120,13 +120,17 @@ services:
       TOKENPULSE_URL: "${hubUrl}"
       TOKENPULSE_TOKEN: "${deviceToken}"
       TOKENPULSE_NAME: "${deviceName}"
-      AGENT_SCAN_ROOTS: "/scan/claude,/scan/codex,/scan/gemini,/scan/antigravity,/scan/opencode"
+      AGENT_SCAN_ROOTS: "claude-code=/scan/claude,codex=/scan/codex,gemini-cli=/scan/gemini,antigravity=/scan/antigravity,opencode=/scan/opencode"
     volumes:
       - ~/.claude:/scan/claude:ro
       - ~/.codex:/scan/codex:ro
       - ~/.gemini/tmp:/scan/gemini:ro
       - ~/.gemini/antigravity/brain:/scan/antigravity:ro
-      - ~/.config/opencode:/scan/opencode:ro
+      - ~/.local/share/opencode:/scan/opencode:ro
+      - agent_state:/var/lib/tokenpulse
+
+volumes:
+  agent_state:
 EOF
 docker compose up -d`;
 

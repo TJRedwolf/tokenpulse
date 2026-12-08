@@ -152,12 +152,14 @@ func detectWithRoots(tool string, roots []string, defaults []string, match func(
 		res.Error = err.Error()
 	}
 	for _, r := range resolved {
-		if _, statErr := os.Stat(r); statErr == nil {
-			res.Paths = append(res.Paths, r)
-			if len(files) == 0 {
-				// Root directory exists even if no log files yet.
-				res.Detected = true
-				res.Readable = true
+		info, statErr := os.Stat(r)
+		if statErr != nil {
+			continue
+		}
+		res.Paths = append(res.Paths, r)
+		if info.IsDir() {
+			if _, readErr := os.ReadDir(r); readErr != nil && res.Error == "" {
+				res.Error = readErr.Error()
 			}
 		}
 	}
