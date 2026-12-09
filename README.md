@@ -51,7 +51,7 @@ tokenpulse/
 
 ## 支持的 AI 工具与扩展
 
-内置 **25 个**纯只读本地适配器（覆盖 **26 款** AI 编程工具，均只读取脱敏后的精确 Token 元数据，绝不读取 Prompt 或回复正文）：
+内置 **26 个**纯只读本地适配器（覆盖 **27 款** AI 编程工具，均只读取脱敏后的精确 Token 元数据，绝不读取 Prompt 或回复正文）：
 
 ### 1. CLI 与终端编程助手
 
@@ -66,6 +66,7 @@ tokenpulse/
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
 | `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | 兼容 `providerData.rawUsage` 与 `message.usage` |
+| `deepseek-harness` | `~/.dsh/storages/session_projcache/sessions/*.json` | 增量采集 `tokenUsage.val.totals` |
 | `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | 兼容原生与内嵌 CC / Codex 引擎 |
 | `qoder` | `~/.qoder/logs/sessions`、`~/.qoder-cn/projects/**/*.jsonl` | 兼容国际版增量段日志与国内版项目会话日志 |
 | `grok` | `~/.grok/sessions/**/updates.jsonl` | 按轮次计算增量 Token |

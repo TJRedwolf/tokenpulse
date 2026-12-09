@@ -51,7 +51,7 @@ tokenpulse/
 
 ## Supported AI Tools & Extensions
 
-**25 built-in** read-only local adapters covering **26 AI coding tools** (reading only anonymized, exact token metadata — never prompts or assistant responses):
+**26 built-in** read-only local adapters covering **27 AI coding tools** (reading only anonymized, exact token metadata — never prompts or assistant responses):
 
 ### 1. CLI & Terminal Coding Agents
 
@@ -66,6 +66,7 @@ tokenpulse/
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | Respects `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | Supports `rawUsage` and `message.usage` |
 | `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | Supports `providerData.rawUsage` and `message.usage` |
+| `deepseek-harness` | `~/.dsh/storages/session_projcache/sessions/*.json` | Incremental `tokenUsage.val.totals` delta |
 | `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | Native + embedded CC / Codex engines |
 | `qoder` | `~/.qoder/logs/sessions`, `~/.qoder-cn/projects/**/*.jsonl` | Segment JSONL + CN edition project logs |
 | `grok` | `~/.grok/sessions/**/updates.jsonl` | Per-turn token delta tracking |
