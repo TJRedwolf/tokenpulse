@@ -29,6 +29,8 @@ func Register(app core.App) {
 	app.OnRecordCreateRequest("users").BindFunc(func(e *core.RecordRequestEvent) error {
 		if !isAdminRecordRequest(e) {
 			e.Record.Set("role", "member")
+			e.Record.Set("team_group", "")
+			e.Record.Set("share_team_view", false)
 		}
 		return e.Next()
 	})

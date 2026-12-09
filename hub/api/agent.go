@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -15,7 +16,27 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
-const maxIngestBatchSize = 1000
+const (
+	maxIngestBatchSize      = 1000
+	maxHeartbeatShortLen    = 32
+	maxHeartbeatVersionLen  = 64
+	maxHeartbeatErrorLen    = 512
+	maxHeartbeatActiveTools = 64
+)
+
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
@@ -41,24 +62,33 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 		}
 
 		osVal := device.GetString("os")
-		if v := strings.TrimSpace(req.OS); v != "" {
+		if v := clampUTF8Bytes(strings.TrimSpace(req.OS), maxHeartbeatShortLen); v != "" {
 			osVal = v
 			setClauses = append(setClauses, "os = {:os}")
 			params["os"] = v
 		}
 		archVal := device.GetString("arch")
-		if v := strings.TrimSpace(req.Arch); v != "" {
+		if v := clampUTF8Bytes(strings.TrimSpace(req.Arch), maxHeartbeatShortLen); v != "" {
 			archVal = v
 			setClauses = append(setClauses, "arch = {:arch}")
 			params["arch"] = v
 		}
-		reqAgentVer := strings.TrimSpace(req.AgentVersion)
+		prevAgentVer := strings.TrimSpace(device.GetString("agent_version"))
+		reqAgentVer := clampUTF8Bytes(strings.TrimSpace(req.AgentVersion), maxHeartbeatVersionLen)
 		if reqAgentVer != "" {
 			setClauses = append(setClauses, "agent_version = {:agent_version}")
 			params["agent_version"] = reqAgentVer
 		}
 		if req.ActiveTools != nil {
-			toolsJSON, err := json.Marshal(req.ActiveTools)
+			n := len(req.ActiveTools)
+			if n > maxHeartbeatActiveTools {
+				n = maxHeartbeatActiveTools
+			}
+			tools := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				tools = append(tools, clampUTF8Bytes(strings.TrimSpace(req.ActiveTools[i]), maxHeartbeatShortLen))
+			}
+			toolsJSON, err := json.Marshal(tools)
 			if err != nil {
 				return e.BadRequestError("Invalid active_tools payload.", err)
 			}
@@ -66,7 +96,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			params["active_tools"] = string(toolsJSON)
 		}
 		dm := device.GetString("deploy_mode")
-		if v := strings.TrimSpace(req.DeployMode); v != "" {
+		if v := clampUTF8Bytes(strings.TrimSpace(req.DeployMode), maxHeartbeatShortLen); v != "" {
 			dm = v
 			setClauses = append(setClauses, "deploy_mode = {:deploy_mode}")
 			params["deploy_mode"] = v
@@ -109,7 +139,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 						transitioned = true
 					case protocol.UpdateStatusFailed:
 						nextStatus = protocol.UpdateStatusFailed
-						nextError = strings.TrimSpace(req.UpdateError)
+						nextError = clampUTF8Bytes(strings.TrimSpace(req.UpdateError), maxHeartbeatErrorLen)
 						nextDesired = ""
 						nextStartedAt = ""
 						updateStartedAtSet = true
@@ -145,6 +175,21 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 				}
 				desired = nextDesired
 				curStatus = nextStatus
+			}
+		} else if curStatus == protocol.UpdateStatusFailed {
+			if reqAgentVer != "" && prevAgentVer != "" &&
+				!strings.EqualFold(reqAgentVer, "dev") &&
+				!strings.EqualFold(prevAgentVer, "dev") &&
+				protocol.IsNewerVersion(reqAgentVer, prevAgentVer) {
+				setClauses = append(setClauses,
+					"update_status = {:update_status}",
+					"update_error = {:update_error}",
+					"update_started_at = {:update_started_at}",
+				)
+				params["update_status"] = protocol.UpdateStatusSucceeded
+				params["update_error"] = ""
+				params["update_started_at"] = ""
+				curStatus = protocol.UpdateStatusSucceeded
 			}
 		}
 

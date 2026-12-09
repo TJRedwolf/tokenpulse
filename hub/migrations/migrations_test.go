@@ -124,13 +124,15 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 		return rec
 	}
 
-	// 1. Unauthenticated signup trying to claim role="admin" must be downgraded to "member".
+	// 1. Unauthenticated signup trying to claim role="admin", team_group="alpha", share_team_view=true
+	// must be downgraded to role="member", team_group="", share_team_view=false.
 	createResp := doReq(http.MethodPost, "/api/collections/users/records", "", map[string]any{
 		"email":           "newmember@example.com",
 		"password":        "password12345",
 		"passwordConfirm": "password12345",
 		"role":            "admin",
 		"team_group":      "alpha",
+		"share_team_view": true,
 	})
 	if createResp.Code != http.StatusOK {
 		t.Fatalf("create user status=%d body=%s", createResp.Code, createResp.Body.String())
@@ -139,8 +141,9 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find created user: %v", err)
 	}
-	if created.GetString("role") != "member" {
-		t.Fatalf("expected forced role=member for non-admin create, got %q", created.GetString("role"))
+	if created.GetString("role") != "member" || created.GetString("team_group") != "" || created.GetBool("share_team_view") {
+		t.Fatalf("expected forced role=member, team_group=\"\", share_team_view=false for non-admin create, got role=%q team_group=%q share_team_view=%v",
+			created.GetString("role"), created.GetString("team_group"), created.GetBool("share_team_view"))
 	}
 
 	memberTok, err := created.NewAuthToken()
@@ -190,5 +193,26 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 	if updated.GetString("role") != "admin" || updated.GetString("team_group") != "beta" {
 		t.Fatalf("expected admin update to persist role=admin team_group=beta, got role=%q team_group=%q",
 			updated.GetString("role"), updated.GetString("team_group"))
+	}
+
+	// 5. Admin user creating a user can set team_group and share_team_view.
+	adminCreateResp := doReq(http.MethodPost, "/api/collections/users/records", adminTok, map[string]any{
+		"email":           "teamuser@example.com",
+		"password":        "password12345",
+		"passwordConfirm": "password12345",
+		"role":            "member",
+		"team_group":      "alpha",
+		"share_team_view": true,
+	})
+	if adminCreateResp.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin create user, got %d body=%s", adminCreateResp.Code, adminCreateResp.Body.String())
+	}
+	teamUser, err := app.FindAuthRecordByEmail("users", "teamuser@example.com")
+	if err != nil {
+		t.Fatalf("find teamuser: %v", err)
+	}
+	if teamUser.GetString("team_group") != "alpha" || !teamUser.GetBool("share_team_view") {
+		t.Fatalf("expected admin create to persist team_group=alpha share_team_view=true, got team_group=%q share_team_view=%v",
+			teamUser.GetString("team_group"), teamUser.GetBool("share_team_view"))
 	}
 }

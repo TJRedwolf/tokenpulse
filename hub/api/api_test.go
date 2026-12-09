@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/hub/api"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
@@ -1380,5 +1381,152 @@ func TestAgentUpdateHardeningAndGuards(t *testing.T) {
 		t.Fatalf("expected timed out update to fail and clear fields, got status=%q err=%q desired=%q started=%v",
 			staleAfter.GetString("update_status"), staleAfter.GetString("update_error"),
 			staleAfter.GetString("desired_version"), staleAfter.GetDateTime("update_started_at"))
+	}
+}
+
+func TestHeartbeatUpgradeSelfHealingFromFailed(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice-heal@example.com", "member", "", false)
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
+		Name: "heal-device",
+	})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode create device: %v", err)
+	}
+
+	// Set device into failed state with cleared desired_version, agent_version=0.2.0.
+	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device: %v", err)
+	}
+	rec.Set("agent_version", "0.2.0")
+	rec.Set("desired_version", "")
+	rec.Set("update_status", protocol.UpdateStatusFailed)
+	rec.Set("update_error", "previous transient failure")
+	rec.Set("update_started_at", time.Now().UTC().Add(-5*time.Minute))
+	if err := env.app.Save(rec); err != nil {
+		t.Fatalf("save device: %v", err)
+	}
+
+	// Same version or dev version should NOT self-heal.
+	respSame := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.2.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	if respSame.Code != http.StatusOK {
+		t.Fatalf("heartbeat same version status=%d", respSame.Code)
+	}
+	afterSame, _ := env.app.FindRecordById("devices", dev.DeviceID)
+	if afterSame.GetString("update_status") != protocol.UpdateStatusFailed ||
+		afterSame.GetString("update_error") != "previous transient failure" {
+		t.Fatalf("expected failed state preserved on same version, got status=%q err=%q",
+			afterSame.GetString("update_status"), afterSame.GetString("update_error"))
+	}
+
+	// Newer agent_version arrives -> self-heal to succeeded and clear update_error / update_started_at.
+	respNewer := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.3.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	if respNewer.Code != http.StatusOK {
+		t.Fatalf("heartbeat newer version status=%d", respNewer.Code)
+	}
+	afterNewer, _ := env.app.FindRecordById("devices", dev.DeviceID)
+	if afterNewer.GetString("update_status") != protocol.UpdateStatusSucceeded ||
+		afterNewer.GetString("update_error") != "" ||
+		!afterNewer.GetDateTime("update_started_at").Time().IsZero() ||
+		afterNewer.GetString("agent_version") != "0.3.0" {
+		t.Fatalf("expected self-heal to succeeded with cleared error/started_at, got status=%q err=%q started=%v ver=%q",
+			afterNewer.GetString("update_status"), afterNewer.GetString("update_error"),
+			afterNewer.GetDateTime("update_started_at"), afterNewer.GetString("agent_version"))
+	}
+}
+
+func TestHeartbeatFieldBoundsEnforcement(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice-bounds@example.com", "member", "", false)
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
+		Name: "bounds-device",
+	})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode create device: %v", err)
+	}
+
+	// Set desired_version so UpdateStatusFailed + UpdateError are persisted.
+	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device: %v", err)
+	}
+	rec.Set("desired_version", "1.0.0")
+	if err := env.app.Save(rec); err != nil {
+		t.Fatalf("save device: %v", err)
+	}
+
+	// Multi-byte UTF-8 string (each '中' is 3 bytes): 11 chars = 33 bytes -> clamped to <= 32 bytes (10 chars = 30 bytes).
+	longShortUTF8 := "  " + strings.Repeat("中", 11) + "  "
+	longVersion := strings.Repeat("v", 80)
+	longError := strings.Repeat("语", 180) // 540 bytes -> clamped to <= 512 bytes (170 chars = 510 bytes)
+
+	tools := make([]string, 70)
+	for i := range tools {
+		tools[i] = "  " + strings.Repeat("a", 40) + "  "
+	}
+
+	resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:            dev.DeviceID,
+		OS:                  longShortUTF8,
+		Arch:                strings.Repeat("x", 40),
+		AgentVersion:        longVersion,
+		DeployMode:          strings.Repeat("d", 40),
+		ActiveTools:         tools,
+		UpdateStatus:        protocol.UpdateStatusFailed,
+		UpdateTargetVersion: "1.0.0",
+		UpdateError:         longError,
+		Timestamp:           time.Now().UTC(),
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	after, _ := env.app.FindRecordById("devices", dev.DeviceID)
+	osVal := after.GetString("os")
+	if len(osVal) > 32 || !utf8.ValidString(osVal) || osVal != strings.Repeat("中", 10) {
+		t.Fatalf("expected os clamped UTF-8 safely to 30 bytes, got len=%d valid=%v val=%q", len(osVal), utf8.ValidString(osVal), osVal)
+	}
+	if got := after.GetString("arch"); len(got) != 32 {
+		t.Fatalf("expected arch len 32, got %d", len(got))
+	}
+	if got := after.GetString("deploy_mode"); len(got) != 32 {
+		t.Fatalf("expected deploy_mode len 32, got %d", len(got))
+	}
+	if got := after.GetString("agent_version"); len(got) != 64 {
+		t.Fatalf("expected agent_version len 64, got %d", len(got))
+	}
+	errVal := after.GetString("update_error")
+	if len(errVal) > 512 || !utf8.ValidString(errVal) || errVal != strings.Repeat("语", 170) {
+		t.Fatalf("expected update_error clamped UTF-8 safely to 510 bytes, got len=%d valid=%v", len(errVal), utf8.ValidString(errVal))
+	}
+
+	var storedTools []string
+	if err := json.Unmarshal([]byte(after.GetString("active_tools")), &storedTools); err != nil {
+		t.Fatalf("unmarshal active_tools: %v", err)
+	}
+	if len(storedTools) != 64 {
+		t.Fatalf("expected active_tools capped at 64 entries, got %d", len(storedTools))
+	}
+	for i, tool := range storedTools {
+		if len(tool) != 32 {
+			t.Fatalf("expected active_tools[%d] len 32, got %d", i, len(tool))
+		}
 	}
 }
