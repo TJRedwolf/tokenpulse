@@ -65,8 +65,9 @@ tokenpulse/
 | `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI semantics (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | Respects `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | Supports `rawUsage` and `message.usage` |
+| `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | Supports `providerData.rawUsage` and `message.usage` |
 | `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | Native + embedded CC / Codex engines |
-| `qoder` | `~/.qoder/logs/sessions/**/segments/*.jsonl` | Incremental segment JSONL |
+| `qoder` | `~/.qoder/logs/sessions`, `~/.qoder-cn/projects/**/*.jsonl` | Segment JSONL + CN edition project logs |
 | `grok` | `~/.grok/sessions/**/updates.jsonl` | Per-turn token delta tracking |
 | `goose` | `~/.local/share/goose/sessions/sessions.db` | Cross-platform SQLite read-only delta |
 | `zcode` | `~/.zcode/cli/db/db.sqlite` | Completed `model_usage` records |
@@ -88,11 +89,12 @@ tokenpulse/
 | `antigravity` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Session metadata |
 | `codebuddy` / `qoder` | `CodeBuddyExtension/Data`, `Qoder` desktop DB | Aggregated with CLI logs |
 
-### 3. Local Proxy Gateways & Extensions
+### 3. Extensions & Passive Receivers
 
-- **`cc-switch`**: `~/.cc-switch/cc-switch.db` (`proxy_request_logs` read-only collection)
 - **Declarative Custom Rules**: Parse custom local logs via YAML/JSON path globs and field mappings.
 - **Passive Local HTTP Receiver**: Optionally listen on `--listen 127.0.0.1:4318` to accept OTLP JSON (`/v1/metrics`) or lightweight JSON hooks (`/hook`), subject to the same anonymization and length validation.
+
+> For platform-by-platform live verification status (Windows / Linux / macOS), see [docs/ADAPTER_COMPATIBILITY.md](./docs/ADAPTER_COMPATIBILITY.md).
 
 ---
 

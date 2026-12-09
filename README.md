@@ -65,8 +65,9 @@ tokenpulse/
 | `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI 语义指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
+| `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | 兼容 `providerData.rawUsage` 与 `message.usage` |
 | `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | 兼容原生与内嵌 CC / Codex 引擎 |
-| `qoder` | `~/.qoder/logs/sessions/**/segments/*.jsonl` | 增量段日志采集 |
+| `qoder` | `~/.qoder/logs/sessions`、`~/.qoder-cn/projects/**/*.jsonl` | 兼容国际版增量段日志与国内版项目会话日志 |
 | `grok` | `~/.grok/sessions/**/updates.jsonl` | 按轮次计算增量 Token |
 | `goose` | `~/.local/share/goose/sessions/sessions.db` | 跨平台 SQLite 只读增量采集 |
 | `zcode` | `~/.zcode/cli/db/db.sqlite` | `model_usage` 已完成请求采集 |
@@ -88,11 +89,12 @@ tokenpulse/
 | `antigravity` | `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain` | 会话元数据采集 |
 | `codebuddy` / `qoder` | `CodeBuddyExtension/Data`、`Qoder` 桌面端数据库 | 与 CLI 端自动汇总 |
 
-### 3. 本地代理网关与扩展能力
+### 3. 扩展与被动接收能力
 
-- **`cc-switch`**：`~/.cc-switch/cc-switch.db`（`proxy_request_logs` 只读采集）
 - **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
 - **本地被动接收器**：可选监听 `--listen 127.0.0.1:4318`，接收标准 OTLP JSON（`/v1/metrics`）或轻量 JSON Hook（`/hook`）（同样执行脱敏与长度校验）。
+
+> 各平台（Windows / Linux / macOS）真机实测与适配差异汇总见 [docs/ADAPTER_COMPATIBILITY.md](./docs/ADAPTER_COMPATIBILITY.md)。
 
 ---
 
