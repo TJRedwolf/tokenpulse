@@ -102,7 +102,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const [error, setError] = React.useState<string | null>(null);
   const [created, setCreated] = React.useState<CreateDeviceResponse | null>(null);
   const [tab, setTab] = React.useState('docker');
-  const [includeWatchtower, setIncludeWatchtower] = React.useState(true);
+  const [includeWatchtower, setIncludeWatchtower] = React.useState(false);
   const [webhookToken, setWebhookToken] = React.useState(generateWebhookToken);
 
   const hubUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8090';
@@ -114,7 +114,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
     setError(null);
     setCreated(null);
     setTab('docker');
-    setIncludeWatchtower(true);
+    setIncludeWatchtower(false);
     setWebhookToken(generateWebhookToken());
     onOpenChange(false);
   }
@@ -155,6 +155,13 @@ services:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "com.centurylinklabs.watchtower.scope=tokenpulse-agent"
@@ -190,6 +197,13 @@ services:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
     environment:
       TOKENPULSE_URL: "${yamlHubUrl}"
       TOKENPULSE_TOKEN: "${yamlDeviceToken}"

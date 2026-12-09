@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/dialog';
 import { useI18n } from '@/contexts/I18nContext';
 import {
+  ApiError,
   checkUpdates,
   fetchPublicConfig,
   fetchUpdates,
@@ -539,13 +540,13 @@ export function UpdatesModal({
     }
   }
 
-  function startReconnectPolling(previousVersion?: string) {
+  function startReconnectPolling(previousVersion?: string, initialSawDisconnect = false) {
     stopPolling();
     const sessionId = pollSessionRef.current;
     setReconnecting(true);
     let attempts = 0;
-    let sawDisconnect = false;
-    const maxAttempts = 100;
+    let sawDisconnect = initialSawDisconnect;
+    const maxAttempts = 120;
 
     const scheduleNext = () => {
       pollTimerRef.current = window.setTimeout(async () => {
@@ -610,7 +611,17 @@ export function UpdatesModal({
       setConfirmHubOpen(false);
       startReconnectPolling(prevVersion);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('updates.hubTriggerFailed'));
+      const isRestartDisconnect =
+        !(err instanceof ApiError) ||
+        err.status === 502 ||
+        err.status === 503 ||
+        err.status === 504;
+      if (isRestartDisconnect) {
+        setConfirmHubOpen(false);
+        startReconnectPolling(prevVersion, true);
+      } else {
+        setError(err instanceof Error ? err.message : t('updates.hubTriggerFailed'));
+      }
     } finally {
       setHubUpdating(false);
     }
