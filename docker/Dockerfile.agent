@@ -11,7 +11,7 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/tokenpulse-agent ./agent
-RUN mkdir -p /out/state
+RUN mkdir -p /out/state && chmod 1777 /out/state
 
 # Stage 2: Minimal runtime image (< 15MB)
 # Uses :latest (root) instead of :nonroot (65532) because host-mounted AI logs

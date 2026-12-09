@@ -8,6 +8,13 @@ services:
     #   dockerfile: docker/Dockerfile.hub
     container_name: tokenpulse-hub
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "com.centurylinklabs.watchtower.scope=tokenpulse-hub"
@@ -21,8 +28,8 @@ services:
       # Built-in Watchtower webhook for one-click Hub updates from the Web panel.
       # Remove watchtower below (or clear this URL) if you prefer manual docker compose updates.
       - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
-      # SECURITY: Override this default token in .env (e.g. `openssl rand -hex 32`) for production.
-      - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
+      # SECURITY: Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env (e.g. `openssl rand -hex 32`) when using Watchtower.
+      - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-}
 
   # Optional sidecar for one-click Hub updates from the Web panel (not exposed on host ports).
   # If you prefer updating manually on the host, remove this service or run:
@@ -34,7 +41,7 @@ services:
     command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-hub
     environment:
       - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}
-      - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
+      - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:?Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env (e.g. openssl rand -hex 32)}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
 
@@ -48,6 +55,15 @@ services:
   #   #   dockerfile: docker/Dockerfile.agent
   #   container_name: tokenpulse-agent
   #   restart: unless-stopped
+  #   read_only: true
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   cap_drop:
+  #     - ALL
+  #   cap_add:
+  #     - DAC_READ_SEARCH
+  #   # Optional non-root mode (match host user UID/GID):
+  #   # user: "${UID:-1000}:${GID:-1000}"
   #   labels:
   #     - "com.centurylinklabs.watchtower.enable=true"
   #     # Watchtower scope: keep a separate scope (e.g. "tokenpulse-agent") with its own Watchtower sidecar,
@@ -62,7 +78,7 @@ services:
   #     - TOKENPULSE_NAME=docker-host
   #     - AGENT_HOST_HOME=/host-home
   #     - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
-  #     - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-tokenpulse-local-updater}
+  #     - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-}
   #     # Optional: use AGENT_SCAN_ROOTS instead if you prefer per-tool least-privilege mounts.
   #   volumes:
   #     - ${HOME}:/host-home:ro
