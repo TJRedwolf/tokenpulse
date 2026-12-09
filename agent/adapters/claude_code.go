@@ -73,69 +73,7 @@ func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state O
 		if ctx.Err() != nil {
 			break
 		}
-		fallbackSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		fallbackProject := filepath.Base(filepath.Dir(path))
-
-		var fileRecords []protocol.UsageRecordDTO
-		idxByDedup := make(map[string]int)
-
-		err := scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
-			return bytes.Contains(line, []byte(`"usage"`))
-		}, func(line []byte, lineOffset int64) error {
-			var entry claudeLogEntry
-			if err := json.Unmarshal(line, &entry); err != nil {
-				return nil // Skip malformed line without aborting file.
-			}
-			if entry.Message == nil || entry.Message.Usage == nil {
-				return nil
-			}
-			if isClaudeStreamingPartial(entry.Message.StopReason) {
-				return nil
-			}
-			if entry.Message.Model == "" || entry.Message.Model == "<synthetic>" {
-				return nil
-			}
-
-			sessionID := entry.SessionID
-			if sessionID == "" {
-				sessionID = fallbackSession
-			}
-			msgID := entry.Message.ID
-			if msgID == "" {
-				msgID = entry.UUID
-			}
-			if msgID == "" {
-				msgID = fmt.Sprintf("off-%d", lineOffset)
-			}
-			projectPath := entry.CWD
-			if projectPath == "" {
-				projectPath = fallbackProject
-			}
-
-			u := entry.Message.Usage
-			rec, ok := buildRecord(
-				deviceID,
-				protocol.ToolClaudeCode,
-				entry.Message.Model,
-				sessionID,
-				msgID,
-				projectPath,
-				u.InputTokens,
-				u.OutputTokens,
-				u.CacheReadInputTokens,
-				u.CacheCreationInputTokens,
-				parseTimestamp(entry.Timestamp),
-			)
-			if ok {
-				if idx, exists := idxByDedup[rec.DedupKey]; exists {
-					fileRecords[idx] = rec
-				} else {
-					idxByDedup[rec.DedupKey] = len(fileRecords)
-					fileRecords = append(fileRecords, rec)
-				}
-			}
-			return nil
-		})
+		fileRecords, err := collectClaudeStyleJSONLFile(ctx, path, deviceID, protocol.ToolClaudeCode, state)
 		records = append(records, fileRecords...)
 		if err != nil {
 			continue
@@ -143,4 +81,71 @@ func (a *ClaudeCodeAdapter) Collect(ctx context.Context, roots []string, state O
 	}
 
 	return records, nil
+}
+
+func collectClaudeStyleJSONLFile(ctx context.Context, path, deviceID, toolName string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	fallbackSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	fallbackProject := filepath.Base(filepath.Dir(path))
+
+	var fileRecords []protocol.UsageRecordDTO
+	idxByDedup := make(map[string]int)
+
+	err := scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		return bytes.Contains(line, []byte(`"usage"`))
+	}, func(line []byte, lineOffset int64) error {
+		var entry claudeLogEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return nil // Skip malformed line without aborting file.
+		}
+		if entry.Message == nil || entry.Message.Usage == nil {
+			return nil
+		}
+		if isClaudeStreamingPartial(entry.Message.StopReason) {
+			return nil
+		}
+		if entry.Message.Model == "" || entry.Message.Model == "<synthetic>" {
+			return nil
+		}
+
+		sessionID := entry.SessionID
+		if sessionID == "" {
+			sessionID = fallbackSession
+		}
+		msgID := entry.Message.ID
+		if msgID == "" {
+			msgID = entry.UUID
+		}
+		if msgID == "" {
+			msgID = fmt.Sprintf("off-%d", lineOffset)
+		}
+		projectPath := entry.CWD
+		if projectPath == "" {
+			projectPath = fallbackProject
+		}
+
+		u := entry.Message.Usage
+		rec, ok := buildRecord(
+			deviceID,
+			toolName,
+			entry.Message.Model,
+			sessionID,
+			msgID,
+			projectPath,
+			u.InputTokens,
+			u.OutputTokens,
+			u.CacheReadInputTokens,
+			u.CacheCreationInputTokens,
+			parseTimestamp(entry.Timestamp),
+		)
+		if ok {
+			if idx, exists := idxByDedup[rec.DedupKey]; exists {
+				fileRecords[idx] = rec
+			} else {
+				idxByDedup[rec.DedupKey] = len(fileRecords)
+				fileRecords = append(fileRecords, rec)
+			}
+		}
+		return nil
+	})
+	return fileRecords, err
 }

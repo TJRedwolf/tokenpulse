@@ -29,12 +29,24 @@ func (a *QoderAdapter) Name() string {
 }
 
 func qoderDefaultRoots() []string {
-	roots := []string{"~/.qoder/logs/sessions"}
+	roots := []string{
+		"~/.qoder/logs/sessions",
+		"~/.qoder/projects",
+		"~/.qoder-cn/logs/sessions",
+		"~/.qoder-cn/projects",
+	}
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-		roots = append(roots, filepath.Join(localAppData, ".qoder", "logs", "sessions"))
+		roots = append(roots,
+			filepath.Join(localAppData, ".qoder", "logs", "sessions"),
+			filepath.Join(localAppData, ".qoder-cn", "logs", "sessions"),
+			filepath.Join(localAppData, ".qoder-cn", "projects"),
+		)
 	}
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-		roots = append(roots, filepath.Join(appData, "Qoder", "logs", "sessions"))
+		roots = append(roots,
+			filepath.Join(appData, "Qoder", "logs", "sessions"),
+			filepath.Join(appData, "Qoder", "projects"),
+		)
 	}
 	roots = append(roots, ideAppGlobalStorageFile([]string{"Qoder"})...)
 	return roots
@@ -46,7 +58,11 @@ func isQoderFile(path string, d fs.DirEntry) bool {
 	}
 	lower := strings.ToLower(d.Name())
 	if strings.HasSuffix(lower, ".jsonl") {
-		return strings.EqualFold(filepath.Base(filepath.Dir(path)), "segments")
+		if strings.EqualFold(filepath.Base(filepath.Dir(path)), "segments") {
+			return true
+		}
+		slash := filepath.ToSlash(strings.ToLower(path))
+		return strings.Contains(slash, "/projects/")
 	}
 	return strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite")
 }
@@ -72,7 +88,13 @@ func (a *QoderAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 		lower := strings.ToLower(path)
 		if strings.HasSuffix(lower, ".jsonl") {
-			records = append(records, collectQoderSegmentJSONL(ctx, path, deviceID, state)...)
+			if strings.EqualFold(filepath.Base(filepath.Dir(path)), "segments") {
+				records = append(records, collectQoderSegmentJSONL(ctx, path, deviceID, state)...)
+			} else {
+				if recs, err := collectClaudeStyleJSONLFile(ctx, path, deviceID, protocol.ToolQoder, state); err == nil {
+					records = append(records, recs...)
+				}
+			}
 			continue
 		}
 		activeDBs[path] = struct{}{}

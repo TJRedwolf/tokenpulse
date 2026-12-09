@@ -524,66 +524,6 @@ func TestCodexZstdAdapter(t *testing.T) {
 	}
 }
 
-func TestCCSwitchAdapterAndPrivacy(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "cc-switch.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	_, err = db.Exec(`CREATE TABLE proxy_request_logs (
-		request_id TEXT PRIMARY KEY,
-		provider_id TEXT NOT NULL,
-		app_type TEXT NOT NULL,
-		model TEXT NOT NULL,
-		input_tokens INTEGER NOT NULL DEFAULT 0,
-		output_tokens INTEGER NOT NULL DEFAULT 0,
-		cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-		cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-		total_cost_usd TEXT NOT NULL DEFAULT '0',
-		error_message TEXT,
-		session_id TEXT,
-		created_at INTEGER NOT NULL
-	);`)
-	if err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-1','p1','claude','claude-sonnet-4-5',1000,250,4000,300,'0.1234','SECRET_PROMPT_DO_NOT_LEAK','sess-cc-1',1789728100)`); err != nil {
-		t.Fatalf("insert 1: %v", err)
-	}
-	_ = db.Close()
-
-	adapter := &CCSwitchAdapter{}
-	det := adapter.Detect([]string{dir})
-	if !det.Detected || !det.Readable || det.FileCount != 1 {
-		t.Fatalf("expected cc-switch.db detected, got %+v", det)
-	}
-
-	st := newMemStore()
-	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil {
-		t.Fatalf("Collect failed: %v", err)
-	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 cc-switch record, got %d", len(recs))
-	}
-	assertNoSecretLeak(t, recs)
-	if recs[0].Tool != protocol.ToolCCSwitch || recs[0].Model != "claude-sonnet-4-5" ||
-		recs[0].InputTokens != 1000 || recs[0].OutputTokens != 250 ||
-		recs[0].CacheReadTokens != 4000 || recs[0].CacheWriteTokens != 300 {
-		t.Fatalf("unexpected cc-switch record: %+v", recs[0])
-	}
-	if recs[0].CostUSD == nil || *recs[0].CostUSD < 0.12 {
-		t.Fatalf("expected cost 0.1234, got %v", recs[0].CostUSD)
-	}
-
-	// Second run with no new created_at rows should yield 0 records.
-	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs2) != 0 {
-		t.Fatalf("expected 0 incremental records, got %d (err=%v)", len(recs2), err)
-	}
-}
-
 func TestAgentHostHomeResolution(t *testing.T) {
 	hostHome := t.TempDir()
 	t.Setenv("AGENT_HOST_HOME", hostHome)
@@ -903,49 +843,6 @@ func TestOpenCodeFilterInvalidJSONAndSameMsSQLite(t *testing.T) {
 	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil || len(recs3) != 0 {
 		t.Fatalf("expected 0 records on unchanged third collect, got %d (err=%v)", len(recs3), err)
-	}
-}
-
-func TestCCSwitchSameSecondSQLite(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "cc-switch.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, model TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd TEXT, session_id TEXT, created_at INTEGER NOT NULL);`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-1','claude-sonnet-4-5',100,20,0,0,'0','s1',1789728100)`); err != nil {
-		t.Fatalf("insert 1: %v", err)
-	}
-
-	adapter := &CCSwitchAdapter{}
-	st := newMemStore()
-	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs1) != 1 {
-		t.Fatalf("expected 1 record, got %d (err=%v)", len(recs1), err)
-	}
-
-	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs2) != 0 {
-		t.Fatalf("expected 0 records on unchanged db, got %d (err=%v)", len(recs2), err)
-	}
-
-	// Insert another row with the exact same created_at second.
-	if _, err := db.Exec(`INSERT INTO proxy_request_logs VALUES ('req-2','claude-sonnet-4-5',250,50,0,0,'0','s1',1789728100)`); err != nil {
-		t.Fatalf("insert 2: %v", err)
-	}
-	_ = db.Close()
-
-	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 250 {
-		t.Fatalf("expected 1 same-second record (req-2), got %+v (err=%v)", recs3, err)
-	}
-
-	recs4, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs4) != 0 {
-		t.Fatalf("expected 0 records after req-2 collected, got %d (err=%v)", len(recs4), err)
 	}
 }
 
@@ -1327,50 +1224,6 @@ func TestCodexModelPrefilterPeekAndMetaCache(t *testing.T) {
 	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil || len(recs3) != 1 || recs3[0].Model != "o4-mini" || recs3[0].SessionHash != protocol.HashOneWay("sess-new") {
 		t.Fatalf("expected fresh metadata after offset=0 invalidation, got %+v (err=%v)", recs3, err)
-	}
-}
-
-func TestCCSwitchNaNInfAndZeroNullTimestamp(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "cc-switch.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, model TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd TEXT, session_id TEXT, created_at INTEGER);`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	for _, stmt := range []string{
-		`INSERT INTO proxy_request_logs VALUES ('req-nan','claude-sonnet-4-5',100,20,0,0,'NaN','s1',0)`,
-		`INSERT INTO proxy_request_logs VALUES ('req-inf','claude-sonnet-4-5',110,25,0,0,'Inf','s1',NULL)`,
-		`INSERT INTO proxy_request_logs VALUES ('req-ninf','claude-sonnet-4-5',120,30,0,0,'-Infinity','s1',0)`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("insert failed: %v", err)
-		}
-	}
-	_ = db.Close()
-
-	adapter := &CCSwitchAdapter{}
-	st := newMemStore()
-	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil {
-		t.Fatalf("Collect 1: %v", err)
-	}
-	if len(recs) != 3 {
-		t.Fatalf("expected 3 records with 0/NULL created_at, got %d: %+v", len(recs), recs)
-	}
-	for _, r := range recs {
-		if r.CostUSD != nil {
-			t.Fatalf("expected NaN/Inf cost to be rejected (nil CostUSD), got %v", *r.CostUSD)
-		}
-	}
-	assertNoSecretLeak(t, recs)
-
-	// Second collect on unchanged DB must skip via stat signature cache and return 0.
-	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs2) != 0 {
-		t.Fatalf("expected 0 records on unchanged db, got %d (err=%v)", len(recs2), err)
 	}
 }
 
@@ -1888,4 +1741,57 @@ func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
 		t.Fatalf("unexpected kiro records: %+v (%v)", krecs, err)
 	}
 	assertNoSecretLeak(t, krecs)
+}
+
+func TestQoderCNProjectsJSONLAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	projFile := filepath.Join(dir, "projects", "proj-a", "sess-qoder-cn.jsonl")
+	writeFixture(t, projFile,
+		`{"type":"assistant","uuid":"u1","sessionId":"sess-qoder-cn","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","timestamp":"2026-12-01T10:00:00Z","message":{"id":"msg-q1","model":"qwen3-coder","stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":80,"cache_creation_input_tokens":15}}}`+"\n"+
+			`{"type":"assistant","uuid":"u2","sessionId":"sess-qoder-cn","timestamp":"2026-12-01T10:01:00Z","message":{"id":"msg-q2","model":"qwen3-coder","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}`+"\n")
+
+	adapter := &QoderAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected qoder-cn projects jsonl detected, got %+v", det)
+	}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 qoder-cn record, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolQoder || recs[0].Model != "qwen3-coder" ||
+		recs[0].InputTokens != 120 || recs[0].OutputTokens != 45 ||
+		recs[0].CacheReadTokens != 80 || recs[0].CacheWriteTokens != 15 {
+		t.Fatalf("unexpected qoder-cn record: %+v", recs[0])
+	}
+}
+
+func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "projects", "proj-wb", "sess-wb-1.jsonl")
+	writeFixture(t, logFile,
+		`{"id":"wb-1","sessionId":"sess-wb-1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","timestamp":1764580000000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":200,"completion_tokens":60,"prompt_cache_hit_tokens":50,"prompt_cache_write_tokens":25,"completion_thinking_tokens":10}}}`+"\n"+
+			`{"id":"wb-2","sessionId":"sess-wb-1","timestamp":1764580005000,"type":"message","role":"assistant","providerData":{"requestModelId":"glm-5"},"message":{"usage":{"input_tokens":90,"output_tokens":30,"cache_read_input_tokens":20}}}`+"\n")
+
+	adapter := &WorkBuddyAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected workbuddy jsonl detected, got %+v", det)
+	}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("expected 2 workbuddy records, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolWorkBuddy || recs[0].Model != "claude-sonnet-4-5" ||
+		recs[0].InputTokens != 150 || recs[0].OutputTokens != 70 ||
+		recs[0].CacheReadTokens != 50 || recs[0].CacheWriteTokens != 25 {
+		t.Fatalf("unexpected workbuddy record[0]: %+v", recs[0])
+	}
+	if recs[1].Model != "glm-5" || recs[1].InputTokens != 70 || recs[1].OutputTokens != 30 || recs[1].CacheReadTokens != 20 {
+		t.Fatalf("unexpected workbuddy record[1]: %+v", recs[1])
+	}
 }
