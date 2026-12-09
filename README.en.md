@@ -4,6 +4,9 @@
 
 **TokenPulse** is a lightweight, self-hosted AI usage monitoring platform (inspired by Beszel's Hub + Agent architecture) that collects token consumption across multiple devices via 100% read-only agents, supporting both personal multi-device tracking and team-wide aggregation.
 
+> [!NOTE]
+> This project is still in its early stages and may have bugs or rough edges. Issues and PRs are very welcome!
+
 ---
 
 ## Core Principles
@@ -98,16 +101,17 @@ tokenpulse/
 ### 1. Start the Hub Server (Docker Compose)
 
 ```bash
-# Default: start Hub + Watchtower sidecar (enables one-click Hub updates from the Web panel)
+# Option 1: Hub + Watchtower sidecar (enables one-click Web updates; requires a random token)
+echo "TOKENPULSE_UPDATER_WEBHOOK_TOKEN=$(openssl rand -hex 32)" >> .env
 docker compose pull && docker compose up -d
 
-# Optional without Watchtower (least privilege; update Hub manually via docker compose):
+# Option 2: Hub only (least privilege; update manually, no token needed)
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
 
 Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
-The Hub listens on `http://localhost:8090` by default with data persisted in the `pb_data` volume. `docker-compose.yml` includes an optional `watchtower` sidecar (internal Docker network only, no host ports exposed, mounts `/var/run/docker.sock`) to handle one-click Hub updates via `TOKENPULSE_UPDATER_WEBHOOK_URL` / `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` — set a strong `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` for production. Log in to the dashboard and use **Add Device** to generate a pre-configured **Docker Compose** snippet or **one-line install command**.
+The Hub listens on `http://localhost:8090` by default with data persisted in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_PUBLIC_URL`, `TOKENPULSE_UPDATE_CHECK`, and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
 
 ### 2. Deploy the Agent
 

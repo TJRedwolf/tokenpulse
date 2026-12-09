@@ -4,6 +4,9 @@
 
 **TokenPulse** 是一个轻量级的自建 AI 用量监控平台（类似 Beszel 的 Hub + 探针架构），通过纯只读探针采集多台设备上的 AI 编程工具 Token 消耗，同时支持个人多设备与团队汇总视图。
 
+> [!NOTE]
+> 项目刚起步，可能存在不少问题或不完善之处，欢迎提 Issue 反馈或提交 PR 一起改进。
+
 ---
 
 ## 核心设计原则
@@ -98,16 +101,17 @@ tokenpulse/
 ### 1. 启动 Hub 服务端（Docker Compose）
 
 ```bash
-# 默认：同时启动 Hub 与 Watchtower 伴生容器（支持在 Web 面板一键更新 Hub）
+# 方式 1：同时启动 Hub 与 Watchtower（支持 Web 面板一键更新，需先设置随机令牌）
+echo "TOKENPULSE_UPDATER_WEBHOOK_TOKEN=$(openssl rand -hex 32)" >> .env
 docker compose pull && docker compose up -d
 
-# 可选不装 Watchtower（追求最小权限，后续手动执行 docker compose 更新）：
+# 方式 2：仅启动 Hub（最小权限，后续手动更新，无需配置令牌）
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 ```
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`docker-compose.yml` 默认附带 `watchtower` 伴生服务（仅在 Docker 内网通信、不暴露宿主机端口，用于响应面板的一键更新 Webhook；需挂载宿主机 `/var/run/docker.sock`），建议在 `.env` 中设置随机 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问可在后台/页面登录并创建设备，在网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制生成好的 **Docker Compose** 或 **一键安装命令**。
+默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
 
 ### 2. 部署探针（Agent）
 
