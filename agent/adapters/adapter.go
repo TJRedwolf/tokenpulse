@@ -61,6 +61,7 @@ func DefaultAdapters() []AgentAdapter {
 		NewKimiAdapter(),
 		&CodeBuddyAdapter{},
 		&WorkBuddyAdapter{},
+		&DeepSeekHarnessAdapter{},
 		&CodeFuseAdapter{},
 		&QoderAdapter{},
 		&GrokAdapter{},

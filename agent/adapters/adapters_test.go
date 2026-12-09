@@ -1327,8 +1327,8 @@ func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
 
 func TestDefaultAdaptersUniqueAndComplete(t *testing.T) {
 	all := DefaultAdapters()
-	if len(all) != 25 {
-		t.Fatalf("expected 25 default adapters, got %d", len(all))
+	if len(all) != 26 {
+		t.Fatalf("expected 26 default adapters, got %d", len(all))
 	}
 	seen := make(map[string]struct{}, len(all))
 	for _, a := range all {
@@ -1793,5 +1793,61 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	}
 	if recs[1].Model != "glm-5" || recs[1].InputTokens != 70 || recs[1].OutputTokens != 30 || recs[1].CacheReadTokens != 20 {
 		t.Fatalf("unexpected workbuddy record[1]: %+v", recs[1])
+	}
+}
+
+func TestDeepSeekHarnessAdapterAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	sessFile := filepath.Join(dir, "session-dsh-1.json")
+	writeFixture(t, sessFile, `{
+  "version": 1,
+  "record": {
+    "identity": { "createdAt": 1764580000000, "cwd": "/tmp/SECRET_PROMPT_DO_NOT_LEAK" },
+    "rows": {
+      "tokenUsage": { "ver": 1, "seq": 1, "val": { "totals": { "uncachedInputTokens": 300, "outputTokens": 80, "cacheReadTokens": 120, "cacheWriteTokens": 40 } } },
+      "modelSelection": { "ver": 1, "seq": 1, "val": { "lastUsed": { "model": "deepseek-reasoner" } } },
+      "sessionListMetadata": { "ver": 1, "seq": 1, "val": { "blank": false, "lastPromptAt": 1764580010000 } }
+    }
+  }
+}`)
+
+	adapter := &DeepSeekHarnessAdapter{}
+	det := adapter.Detect([]string{dir})
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected deepseek-harness json detected, got %+v", det)
+	}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 deepseek-harness record, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolDeepSeekHarness || recs[0].Model != "deepseek-reasoner" ||
+		recs[0].InputTokens != 300 || recs[0].OutputTokens != 80 ||
+		recs[0].CacheReadTokens != 120 || recs[0].CacheWriteTokens != 40 {
+		t.Fatalf("unexpected deepseek-harness record: %+v", recs[0])
+	}
+
+	// Second run on unchanged file should yield 0 records.
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged file, got %d (err=%v)", len(recs2), err)
+	}
+
+	// Update cumulative totals and ensure delta is emitted.
+	writeFixture(t, sessFile, `{
+  "version": 1,
+  "record": {
+    "identity": { "createdAt": 1764580000000, "cwd": "/tmp/SECRET_PROMPT_DO_NOT_LEAK" },
+    "rows": {
+      "tokenUsage": { "ver": 1, "seq": 2, "val": { "totals": { "uncachedInputTokens": 450, "outputTokens": 110, "cacheReadTokens": 120, "cacheWriteTokens": 40 } } },
+      "modelSelection": { "ver": 1, "seq": 1, "val": { "lastUsed": { "model": "deepseek-reasoner" } } },
+      "sessionListMetadata": { "ver": 1, "seq": 2, "val": { "blank": false, "lastPromptAt": 1764580020000 } }
+    }
+  }
+}`)
+	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 150 || recs3[0].OutputTokens != 30 {
+		t.Fatalf("expected delta record (150 in, 30 out), got %+v (err=%v)", recs3, err)
 	}
 }
