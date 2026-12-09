@@ -210,6 +210,20 @@ func runCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	rawReleaseLock, alreadyRunning, lockErr := acquireInstanceLock(cfg.StatePath, 3*time.Second)
+	if lockErr != nil {
+		log.Printf("instance lock unavailable, continuing anyway: %v", lockErr)
+		rawReleaseLock = func() {}
+	} else if alreadyRunning {
+		log.Printf("another tokenpulse-agent instance is already running for %s, exiting", cfg.StatePath)
+		return nil
+	}
+	var releaseLockOnce sync.Once
+	releaseLock := func() {
+		releaseLockOnce.Do(rawReleaseLock)
+	}
+	defer releaseLock()
+
 	st, err := store.Open(cfg.StatePath)
 	if err != nil {
 		return err
@@ -579,6 +593,7 @@ func runCmd(args []string) error {
 				reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, fmt.Sprintf("save state before update: %v", err), upd.cmd.TargetVersion)
 				return err
 			}
+			releaseLock()
 			res, err := upd.staged.ApplyAndRestart()
 			if err != nil {
 				upd.staged.Cleanup()

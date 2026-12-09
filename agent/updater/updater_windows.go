@@ -11,9 +11,16 @@ import (
 const platformBinaryName = "tokenpulse-agent.exe"
 
 const (
-	windowsDetachedProcess       = 0x00000008
+	windowsCreateNoWindow        = 0x08000000
 	windowsCreateNewProcessGroup = 0x00000200
 )
+
+func buildRestartSysProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow | windowsCreateNewProcessGroup,
+	}
+}
 
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	oldPath := exePath + ".old"
@@ -28,9 +35,7 @@ func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	}
 
 	cmd := exec.Command(exePath, os.Args[1:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windowsDetachedProcess | windowsCreateNewProcessGroup,
-	}
+	cmd.SysProcAttr = buildRestartSysProcAttr()
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(exePath)
 		_ = os.Rename(oldPath, exePath)

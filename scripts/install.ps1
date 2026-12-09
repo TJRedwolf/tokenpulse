@@ -185,14 +185,16 @@ name: "$YamlName"
         }
         Write-Host "Wrote configuration to $ConfigFile (owner-only ACL)"
 
-        # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript).
+        # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript)
+        # with both logon and 5-minute keep-alive triggers.
         $ConhostExe = Join-Path $env:SystemRoot "System32\conhost.exe"
         $Action = New-ScheduledTaskAction -Execute $ConhostExe -Argument "--headless `"$TargetExe`" run --config `"$ConfigFile`""
         $TriggerUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
-        $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $TriggerUser
-        $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+        $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $TriggerUser
+        $KeepAliveTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Hidden
 
-        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($LogonTrigger, $KeepAliveTrigger) -Settings $Settings -Force | Out-Null
         Start-ScheduledTask -TaskName $TaskName
         Write-Host "Registered and started Scheduled Task: $TaskName"
         Write-Host "TokenPulse Agent installation complete."
