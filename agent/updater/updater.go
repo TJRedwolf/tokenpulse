@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -160,6 +162,14 @@ func validateRedirectURL(u *url.URL, hubBaseURL string) error {
 	return nil
 }
 
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func hasDotDotSegment(p string) bool {
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
@@ -188,6 +198,9 @@ func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) 
 	dlURL, err := url.Parse(strings.TrimSpace(cmd.DownloadURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse download url: %w", err)
+	}
+	if strings.EqualFold(dlURL.Scheme, "http") && !isLoopbackHost(dlURL.Hostname()) {
+		log.Printf("WARNING: downloading agent update over insecure HTTP (%s); use HTTPS in production", dlURL.Host)
 	}
 	archiveName := path.Base(dlURL.Path)
 

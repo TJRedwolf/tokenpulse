@@ -30,6 +30,8 @@ import (
 
 var version = "dev"
 
+const dockerRecreateWaitTimeout = 5 * time.Minute
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -434,11 +436,14 @@ func runCmd(args []string) error {
 		if deployMode == protocol.DeployModeDocker {
 			reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
 			if err := updater.TriggerWebhookUpdate(ctx, version, cmd.TargetVersion); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				fail(err)
 				return
 			}
 			log.Printf("triggered docker updater webhook for version %s; waiting for container recreation", cmd.TargetVersion)
-			timer := time.NewTimer(60 * time.Second)
+			timer := time.NewTimer(dockerRecreateWaitTimeout)
 			defer timer.Stop()
 			select {
 			case <-ctx.Done():

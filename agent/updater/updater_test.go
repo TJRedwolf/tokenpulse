@@ -602,3 +602,26 @@ func TestTriggerWebhookUpdateTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestIsLoopbackHost(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{host: "localhost", want: true},
+		{host: "LOCALHOST", want: true},
+		{host: "127.0.0.1", want: true},
+		{host: "127.0.1.1", want: true},
+		{host: "::1", want: true},
+		{host: "192.168.1.10", want: false},
+		{host: "hub.example.com", want: false},
+		{host: "watchtower.local", want: false},
+		{host: "", want: false},
+	}
+
+	for _, tc := range tests {
+		if got := isLoopbackHost(tc.host); got != tc.want {
+			t.Errorf("isLoopbackHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
