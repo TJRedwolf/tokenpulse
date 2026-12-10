@@ -578,3 +578,86 @@ func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
 		t.Fatalf("background backfill cost_usd = %v, want %v", rec.GetFloat("cost_usd"), wantCost)
 	}
 }
+
+func TestNormalizeDisplayModel(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		// Provider prefixes
+		{"deepseek/deepseek-flash", "deepseek-flash"},
+		{"deepseek/deepseek-v4-pro", "deepseek-v4-pro"},
+		{"anthropic/claude-sonnet-4-20250514", "claude-sonnet-4"},
+		{"global.anthropic.claude-opus-5-5-medium", "claude-opus-5-5"},
+		{"us.anthropic.claude-sonnet-4-20250514", "claude-sonnet-4"},
+		{"openrouter/deepseek/deepseek-r1:free", "deepseek-r1"},
+		// Thinking & internal tier suffixes (including stacked)
+		{"claude-opus-5-5-medium", "claude-opus-5-5"},
+		{"gemini-4-argon-medium", "gemini-4-argon"},
+		{"gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"},
+		{"gemini-4-hydrogen-high", "gemini-4-hydrogen"},
+		{"claude-sonnet-4-20250514-thinking-xhigh", "claude-sonnet-4"},
+		// Dates & latest
+		{"claude-sonnet-4-20250514", "claude-sonnet-4"},
+		{"claude-sonnet-4@20250514", "claude-sonnet-4"},
+		{"gpt-4o-2024-08-06", "gpt-4o"},
+		{"claude-3-5-sonnet-latest", "claude-3-5-sonnet"},
+		{"gpt-4o:latest", "gpt-4o"},
+		// Free suffixes
+		{"deepseek-v4.1-flash-free", "deepseek-v4.1-flash"},
+		{"deepseek-r1:free", "deepseek-r1"},
+		// Preserved release tags and distinct specs
+		{"gemini-2.5-pro-preview", "gemini-2.5-pro-preview"},
+		{"gemini-2.5-pro-preview-high", "gemini-2.5-pro-preview"},
+		{"gemini-2.5-pro-exp", "gemini-2.5-pro-exp"},
+		{"claude-opus-5", "claude-opus-5"},
+		{"claude-opus-5-5", "claude-opus-5-5"},
+		{"deepseek-v4-flash", "deepseek-v4-flash"},
+		{"deepseek-v4.1-flash", "deepseek-v4.1-flash"},
+		{"deepseek-v4-pro", "deepseek-v4-pro"},
+		// Empty / degenerate safety
+		{"", ""},
+		{"   ", ""},
+		{"-high", "-high"},
+	}
+
+	for _, tc := range cases {
+		if got := pricing.NormalizeDisplayModel(tc.raw); got != tc.want {
+			t.Errorf("NormalizeDisplayModel(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	svc := pricing.NewService(app)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "deepseek-v4.1-flash",
+		InputCostPerToken:  0.000002,
+		OutputCostPerToken: 0.000008,
+	}); err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+
+	freeRate, ok := svc.LookupRate("deepseek-v4.1-flash-free")
+	if !ok || math.Abs(freeRate.InputCostPerToken-0.000002) > 1e-12 {
+		t.Fatalf("LookupRate(deepseek-v4.1-flash-free) = ok:%v rate:%+v, want input 2e-6", ok, freeRate)
+	}
+
+	previewRate, ok := svc.LookupRate("gemini-2.5-pro-preview")
+	if !ok || math.Abs(previewRate.InputCostPerToken-1.25e-6) > 1e-12 {
+		t.Fatalf("LookupRate(gemini-2.5-pro-preview) = ok:%v rate:%+v, want gemini-2.5-pro fallback 1.25e-6", ok, previewRate)
+	}
+}

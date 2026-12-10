@@ -1588,3 +1588,159 @@ func TestIngestDedupScopedPerDeviceAndAnalyticsFromAfterTo(t *testing.T) {
 		t.Fatalf("expected 400 for from > to, got %d (%s)", badRange.Code, badRange.Body.String())
 	}
 }
+
+func TestAnalyticsMergedModelDisplayAndFiltering(t *testing.T) {
+	env := newTestEnv(t)
+	user, tok := env.createUser(t, "merge-models@example.com", "member", "team-m", false)
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: "merge-dev"})
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode device: %v", err)
+	}
+
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "deepseek-v4.1-flash",
+		InputCostPerToken:  0.000001,
+		OutputCostPerToken: 0.000004,
+	}); err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+
+	col, err := env.app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatalf("find usage_records: %v", err)
+	}
+	now := time.Now().UTC()
+	insertRec := func(dedup, tool, model string, inTok, outTok int64, cost float64) {
+		r := core.NewRecord(col)
+		r.Set("dedup_key", dedup)
+		r.Set("device", dev.DeviceID)
+		r.Set("owner", user.Id)
+		r.Set("tool", tool)
+		r.Set("model", model)
+		r.Set("input_tokens", inTok)
+		r.Set("output_tokens", outTok)
+		r.Set("cache_read_tokens", 0)
+		r.Set("cache_write_tokens", 0)
+		r.Set("cost_usd", cost)
+		r.Set("recorded_at", now.Add(-10*time.Minute))
+		if err := env.app.Save(r); err != nil {
+			t.Fatalf("save usage_record %s: %v", dedup, err)
+		}
+	}
+
+	// Thinking & tier variants -> gemini-4-hydrogen
+	insertRec("m1", protocol.ToolAntigravity, "gemini-4-hydrogen-high", 1000, 200, 0.10)
+	insertRec("m2", protocol.ToolAntigravity, "gemini-4-hydrogen-medium", 500, 100, 0.05)
+	insertRec("m3", protocol.ToolAntigravity, "gemini-4-hydrogen-tiered-high", 300, 100, 0.03)
+	// Provider prefix -> deepseek-v4-pro
+	insertRec("m4", protocol.ToolOpenCode, "deepseek-v4-pro", 400, 100, 0.04)
+	insertRec("m5", protocol.ToolPi, "deepseek/deepseek-v4-pro", 600, 200, 0.06)
+	// Free variant (cost=0 to verify fallback applies before merging) -> deepseek-v4.1-flash
+	insertRec("m6", protocol.ToolPi, "deepseek-v4.1-flash", 1000, 500, 0.02)
+	insertRec("m7", protocol.ToolOpenCode, "deepseek-v4.1-flash-free", 2000, 500, 0)
+	// Date & latest -> claude-sonnet-4
+	insertRec("m8", protocol.ToolClaudeCode, "claude-sonnet-4-20250514", 800, 200, 0.08)
+	insertRec("m9", protocol.ToolClaudeCode, "claude-sonnet-4-latest", 200, 50, 0.02)
+	// Preview must NOT merge into base
+	insertRec("m10", protocol.ToolGeminiCLI, "gemini-2.5-pro-preview", 450, 50, 0.07)
+
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d", tok, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("analytics status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	var an protocol.AnalyticsResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &an); err != nil {
+		t.Fatalf("decode analytics: %v", err)
+	}
+
+	wantFilterModels := []string{
+		"claude-sonnet-4",
+		"deepseek-v4-pro",
+		"deepseek-v4.1-flash",
+		"gemini-2.5-pro-preview",
+		"gemini-4-hydrogen",
+	}
+	if len(an.Filters.Models) != len(wantFilterModels) {
+		t.Fatalf("Filters.Models = %v, want %v", an.Filters.Models, wantFilterModels)
+	}
+	for i, want := range wantFilterModels {
+		if an.Filters.Models[i] != want {
+			t.Fatalf("Filters.Models[%d] = %q, want %q (all=%v)", i, an.Filters.Models[i], want, an.Filters.Models)
+		}
+	}
+
+	byModelMap := make(map[string]protocol.BreakdownItem, len(an.ByModel))
+	var sumModelTokens int64
+	var sumModelCost float64
+	for _, item := range an.ByModel {
+		byModelMap[item.Key] = item
+		sumModelTokens += item.TotalTokens
+		sumModelCost += item.CostUSD
+		if item.Label != item.Key {
+			t.Fatalf("expected Label == Key (%q), got %q", item.Key, item.Label)
+		}
+	}
+	if len(byModelMap) != len(wantFilterModels) {
+		t.Fatalf("ByModel len = %d, want %d: %+v", len(byModelMap), len(wantFilterModels), an.ByModel)
+	}
+	if sumModelTokens != an.KPI.TotalTokens || math.Abs(sumModelCost-an.KPI.TotalCostUSD) > 1e-9 {
+		t.Fatalf("ByModel sums (tokens=%d cost=%v) != KPI (tokens=%d cost=%v)",
+			sumModelTokens, sumModelCost, an.KPI.TotalTokens, an.KPI.TotalCostUSD)
+	}
+
+	// Verify gemini-4-hydrogen merged totals.
+	h := byModelMap["gemini-4-hydrogen"]
+	if h.TotalTokens != 2200 || h.RecordCount != 3 || math.Abs(h.CostUSD-0.18) > 1e-9 {
+		t.Fatalf("gemini-4-hydrogen breakdown mismatch: %+v", h)
+	}
+
+	// Verify deepseek-v4.1-flash includes zero-cost fallback for the -free variant:
+	// tokens: (1000+500) + (2000+500) = 4000;
+	// explicit 0.02 + fallback(2000*1e-6 + 500*4e-6 = 0.004) = 0.024.
+	dsFreeFallback := env.pricingSvc.CalculateCost("deepseek-v4.1-flash-free", 2000, 500, 0, 0)
+	f := byModelMap["deepseek-v4.1-flash"]
+	if f.InputTokens != 3000 || f.OutputTokens != 1000 || f.TotalTokens != 4000 || f.RecordCount != 2 || math.Abs(f.CostUSD-(0.02+dsFreeFallback)) > 1e-9 {
+		t.Fatalf("deepseek-v4.1-flash breakdown mismatch: got %+v, want input=3000 output=1000 tokens=4000 records=2 cost=%v", f, 0.02+dsFreeFallback)
+	}
+
+	// Filtering by canonical name returns all 3 hydrogen variants across KPI, ByModel, Timeseries, Heatmap, ByDevice.
+	respCanon := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&model=gemini-4-hydrogen", tok, nil)
+	if respCanon.Code != http.StatusOK {
+		t.Fatalf("canonical filter status=%d", respCanon.Code)
+	}
+	var anCanon protocol.AnalyticsResponse
+	_ = json.Unmarshal(respCanon.Body.Bytes(), &anCanon)
+	if anCanon.KPI.RecordCount != 3 || anCanon.KPI.TotalTokens != 2200 || len(anCanon.ByModel) != 1 || anCanon.ByModel[0].Key != "gemini-4-hydrogen" {
+		t.Fatalf("canonical model filter mismatch: KPI=%+v ByModel=%+v", anCanon.KPI, anCanon.ByModel)
+	}
+	if len(anCanon.Timeseries) == 0 || anCanon.Timeseries[0].TotalTokens != 2200 || len(anCanon.Heatmap) == 0 || anCanon.Heatmap[0].TotalTokens != 2200 || len(anCanon.ByDevice) != 1 || anCanon.ByDevice[0].TotalTokens != 2200 {
+		t.Fatalf("canonical filter dimensions mismatch: ts=%+v hm=%+v dev=%+v", anCanon.Timeseries, anCanon.Heatmap, anCanon.ByDevice)
+	}
+
+	// Filtering by raw variant name resolves to canonical group (backward-compatible URLs).
+	respRaw := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&model=deepseek/deepseek-v4-pro", tok, nil)
+	if respRaw.Code != http.StatusOK {
+		t.Fatalf("raw variant filter status=%d", respRaw.Code)
+	}
+	var anRaw protocol.AnalyticsResponse
+	_ = json.Unmarshal(respRaw.Body.Bytes(), &anRaw)
+	if anRaw.KPI.RecordCount != 2 || anRaw.KPI.TotalTokens != 1300 || len(anRaw.ByModel) != 1 || anRaw.ByModel[0].Key != "deepseek-v4-pro" {
+		t.Fatalf("raw variant filter mismatch: KPI=%+v ByModel=%+v", anRaw.KPI, anRaw.ByModel)
+	}
+
+	// Filtering by nonexistent model returns 0 records while preserving Filters.Models.
+	respNone := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&model=nonexistent-model", tok, nil)
+	if respNone.Code != http.StatusOK {
+		t.Fatalf("nonexistent filter status=%d", respNone.Code)
+	}
+	var anNone protocol.AnalyticsResponse
+	_ = json.Unmarshal(respNone.Body.Bytes(), &anNone)
+	if anNone.KPI.RecordCount != 0 || anNone.KPI.TotalTokens != 0 || len(anNone.ByModel) != 0 || len(anNone.Filters.Models) != len(wantFilterModels) {
+		t.Fatalf("nonexistent filter mismatch: KPI=%+v ByModel=%+v Filters=%+v", anNone.KPI, anNone.ByModel, anNone.Filters)
+	}
+}

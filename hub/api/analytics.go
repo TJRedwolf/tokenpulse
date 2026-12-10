@@ -72,9 +72,30 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		if err != nil {
 			return e.InternalServerError("Failed to query distinct tools.", err)
 		}
-		models, err := queryDistinctField(e.App, "model", visWhere, visParams)
+		rawModels, err := queryDistinctField(e.App, "model", visWhere, visParams)
 		if err != nil {
 			return e.InternalServerError("Failed to query distinct models.", err)
+		}
+		canonicalToRaw := make(map[string][]string, len(rawModels))
+		canonicalSet := make(map[string]struct{}, len(rawModels))
+		for _, raw := range rawModels {
+			canon := canonicalModelName(raw)
+			if canon == "" {
+				continue
+			}
+			canonicalSet[canon] = struct{}{}
+			canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
+		}
+		models := sortedKeys(canonicalSet)
+
+		var modelFilters []string
+		if modelFilter != "" {
+			canonFilter := canonicalModelName(modelFilter)
+			if rawList, ok := canonicalToRaw[canonFilter]; ok && len(rawList) > 0 {
+				modelFilters = rawList
+			} else {
+				modelFilters = []string{modelFilter}
+			}
 		}
 
 		groupSet := make(map[string]struct{})
@@ -123,7 +144,7 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		}
 
 		// Build dimension WHERE clause (visibility + owner/device/tool/model/group filters).
-		dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilter, groupDeviceIDs, groupOwnerIDs)
+		dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilters, groupDeviceIDs, groupOwnerIDs)
 
 		// 1. 365-day heatmap SQL aggregation.
 		heatmapStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -364)
@@ -143,14 +164,14 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		rangeWhere, rangeParams := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
 
 		// 3. Range stats: by_model, by_tool, by_device, timeseries, and MIN(recorded_at).
-		byModel, err := queryBreakdown(e.App, "model", rangeWhere, rangeParams)
+		rawByModel, err := queryBreakdown(e.App, "model", rangeWhere, rangeParams)
 		if err != nil {
 			return e.InternalServerError("Failed to query model breakdown.", err)
 		}
 
 		var kpi protocol.KPISummary
-		for i := range byModel {
-			m := &byModel[i]
+		for i := range rawByModel {
+			m := &rawByModel[i]
 			if pricingSvc != nil && m.CacheReadTokens > 0 {
 				kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(m.Key, m.CacheReadTokens)
 			}
@@ -180,19 +201,20 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		}
 
 		// Ensure fallback pricing for any zero-cost records is applied consistently across KPI,
-		// byModel, byTool, rangeByDev, and timeseries.
+		// rawByModel, byTool, rangeByDev, and timeseries before merging model variants.
 		hasZeroCostModel := false
-		for i := range byModel {
-			if byModel[i].CostUSD <= 0 && byModel[i].TotalTokens > 0 {
+		for i := range rawByModel {
+			if rawByModel[i].CostUSD <= 0 && rawByModel[i].TotalTokens > 0 {
 				hasZeroCostModel = true
 				break
 			}
 		}
 		if hasZeroCostModel && pricingSvc != nil {
-			if err := applyRangeZeroCostFallback(e.App, pricingSvc, rangeWhere, rangeParams, useHourly, &kpi, byModel, byTool, rangeByDev, timeseries); err != nil {
+			if err := applyRangeZeroCostFallback(e.App, pricingSvc, rangeWhere, rangeParams, useHourly, &kpi, rawByModel, byTool, rangeByDev, timeseries); err != nil {
 				return e.InternalServerError("Failed to compute fallback pricing.", err)
 			}
 		}
+		byModel := mergeModelBreakdown(rawByModel)
 
 		var earliestInRange time.Time
 		if fromTime.IsZero() {
@@ -476,7 +498,7 @@ func buildVisibilityWhere(isAll bool, visibleOwners []string) (string, dbx.Param
 	return buildInClause("owner", visibleOwners, "vis_owner", params), params
 }
 
-func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, deviceFilter, toolFilter, modelFilter string, groupDeviceIDs, groupOwnerIDs []string) (string, dbx.Params) {
+func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, deviceFilter, toolFilter string, modelFilters, groupDeviceIDs, groupOwnerIDs []string) (string, dbx.Params) {
 	params := cloneParams(visParams)
 	clauses := []string{visWhere}
 	if ownerFilter != "" {
@@ -491,9 +513,11 @@ func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, dev
 		clauses = append(clauses, "tool = {:tool_filter}")
 		params["tool_filter"] = toolFilter
 	}
-	if modelFilter != "" {
+	if len(modelFilters) == 1 {
 		clauses = append(clauses, "model = {:model_filter}")
-		params["model_filter"] = modelFilter
+		params["model_filter"] = modelFilters[0]
+	} else if len(modelFilters) > 1 {
+		clauses = append(clauses, buildInClause("model", modelFilters, "model_filter", params))
 	}
 	if len(groupDeviceIDs) > 0 && len(groupOwnerIDs) > 0 {
 		devIn := buildInClause("device", groupDeviceIDs, "grp_dev", params)
@@ -722,6 +746,50 @@ func parseSQLiteTime(raw string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("unrecognized recorded_at timestamp: %q", raw)
+}
+
+func canonicalModelName(raw string) string {
+	if norm := pricing.NormalizeDisplayModel(raw); norm != "" {
+		return norm
+	}
+	return strings.TrimSpace(raw)
+}
+
+func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownItem {
+	grouped := make(map[string]protocol.BreakdownItem, len(items))
+	for _, item := range items {
+		key := canonicalModelName(item.Key)
+		if key == "" {
+			key = "unknown"
+		}
+		acc, ok := grouped[key]
+		if !ok {
+			acc = protocol.BreakdownItem{
+				Key:   key,
+				Label: key,
+			}
+		}
+		acc.InputTokens += item.InputTokens
+		acc.OutputTokens += item.OutputTokens
+		acc.CacheReadTokens += item.CacheReadTokens
+		acc.CacheWriteTokens += item.CacheWriteTokens
+		acc.TotalTokens += item.TotalTokens
+		acc.CostUSD += item.CostUSD
+		acc.RecordCount += item.RecordCount
+		grouped[key] = acc
+	}
+
+	out := make([]protocol.BreakdownItem, 0, len(grouped))
+	for _, item := range grouped {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalTokens != out[j].TotalTokens {
+			return out[i].TotalTokens > out[j].TotalTokens
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
 }
 
 func sortedKeys(m map[string]struct{}) []string {

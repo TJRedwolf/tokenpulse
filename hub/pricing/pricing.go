@@ -340,36 +340,75 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 	}()
 }
 
-var trailingDateRe = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
+var trailingDateRe = regexp.MustCompile(`[-@](\d{8}|\d{4}-\d{2}-\d{2})$`)
 
-var effortTierSuffixes = []string{
+var displayVariantSuffixes = []string{
 	"-xhigh", "-high", "-medium", "-low", "-minimal",
-	"-tiered", "-thinking", "-preview", "-latest", "-exp",
+	"-tiered", "-thinking", ":thinking",
+	"-latest", ":latest",
+	"-free", ":free",
+}
+
+var pricingVariantSuffixes = append(
+	append([]string(nil), displayVariantSuffixes...),
+	"-preview", "-exp",
+)
+
+var dotProviderPrefixes = []string{
+	"global.anthropic.", "us.anthropic.", "eu.anthropic.", "apac.anthropic.",
+	"global.openai.", "us.openai.", "eu.openai.",
+	"global.google.", "us.google.", "eu.google.",
+	"global.deepseek.", "us.deepseek.", "eu.deepseek.",
+	"global.meta.", "us.meta.", "eu.meta.",
+	"anthropic.", "openai.", "google.", "deepseek.", "meta.",
+	"mistral.", "cohere.", "amazon.", "bedrock.", "vertex.",
 }
 
 func stripProviderPrefix(s string) string {
 	if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
 		s = s[idx+1:]
 	}
-	for _, p := range []string{"global.anthropic.", "global.openai.", "global.google.", "anthropic.", "openai.", "google."} {
+	for _, p := range dotProviderPrefixes {
 		if strings.HasPrefix(s, p) && len(s) > len(p) {
 			s = s[len(p):]
+			break
 		}
 	}
 	return s
 }
 
-func stripVariantSuffixes(s string) string {
+func stripSuffixes(s string, suffixes []string) string {
 	for {
 		prev := s
-		s = trailingDateRe.ReplaceAllString(s, "")
-		for _, suf := range effortTierSuffixes {
-			s = strings.TrimSuffix(s, suf)
+		if next := trailingDateRe.ReplaceAllString(s, ""); next != "" {
+			s = next
+		}
+		for _, suf := range suffixes {
+			if strings.HasSuffix(s, suf) && len(s) > len(suf) {
+				s = s[:len(s)-len(suf)]
+			}
 		}
 		if s == prev {
 			return s
 		}
 	}
+}
+
+func stripVariantSuffixes(s string) string {
+	return stripSuffixes(s, pricingVariantSuffixes)
+}
+
+// NormalizeDisplayModel canonicalizes a raw model identifier for dashboard display and filtering.
+// It lowercases, strips provider prefixes, and removes date, reasoning effort, latest, and free
+// suffixes while preserving preview/experimental release tags (e.g. -preview, -exp).
+func NormalizeDisplayModel(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	if s == "" {
+		return ""
+	}
+	s = stripProviderPrefix(s)
+	s = stripSuffixes(s, displayVariantSuffixes)
+	return s
 }
 
 func familyFallbackCandidates(norm string) []string {
