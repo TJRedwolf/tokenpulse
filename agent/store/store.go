@@ -17,7 +17,7 @@ import (
 
 const (
 	// DefaultMaxQueueSize bounds the offline pending queue to prevent unbounded disk growth.
-	DefaultMaxQueueSize    = 10000
+	DefaultMaxQueueSize    = 100000
 	maxDailyHistoryDays    = 30
 	maxPersistedWatermarks = 20000
 )
@@ -322,6 +322,7 @@ func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
 		copy(trimmed, s.state.Queue[excess:])
 		s.state.Queue = trimmed
 		s.headSeq += uint64(excess)
+		log.Printf("warning: offline queue exceeded max size (%d), dropped %d oldest records", s.maxQueueSize, excess)
 	}
 	s.version++
 	s.dirty = true
@@ -399,6 +400,13 @@ func (s *Store) ackLocked(n int) {
 	s.headSeq += uint64(n)
 	s.version++
 	s.dirty = true
+}
+
+// MaxQueueSize returns the configured maximum size of the offline pending queue.
+func (s *Store) MaxQueueSize() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxQueueSize
 }
 
 // QueueLen returns the number of pending records in the offline queue.

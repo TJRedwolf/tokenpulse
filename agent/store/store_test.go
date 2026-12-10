@@ -19,6 +19,16 @@ func TestStoreOffsetsQueueAndCounters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWithMaxQueue failed: %v", err)
 	}
+	if st.MaxQueueSize() != 3 {
+		t.Fatalf("expected MaxQueueSize 3, got %d", st.MaxQueueSize())
+	}
+	defaultSt, err := Open(filepath.Join(dir, "default_state.json"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if defaultSt.MaxQueueSize() != DefaultMaxQueueSize {
+		t.Fatalf("expected default MaxQueueSize %d, got %d", DefaultMaxQueueSize, defaultSt.MaxQueueSize())
+	}
 	devID := st.DeviceID()
 	if devID == "" {
 		t.Fatal("expected generated DeviceID")

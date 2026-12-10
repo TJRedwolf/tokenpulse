@@ -308,6 +308,16 @@ func runCmd(args []string) error {
 		}
 	}
 
+	var flushMu sync.Mutex
+	runFlush := func(fctx context.Context) {
+		if cfg.HubURL == "" {
+			return
+		}
+		flushMu.Lock()
+		defer flushMu.Unlock()
+		flushQueue(fctx, cli, st)
+	}
+
 	var wg sync.WaitGroup
 
 	// Collector worker: runs local log adapters without blocking on Hub network I/O.
@@ -319,7 +329,6 @@ func runCmd(args []string) error {
 			if !full && dw != nil {
 				targets = dw.matchingAdapters(paths, adapterList)
 			}
-			var collected []protocol.UsageRecordDTO
 			for _, a := range targets {
 				if ctx.Err() != nil {
 					break
@@ -329,11 +338,9 @@ func runCmd(args []string) error {
 					log.Printf("adapter %s collect error: %v", a.Name(), err)
 					continue
 				}
-				collected = append(collected, recs...)
-			}
-			if len(collected) > 0 {
-				st.Enqueue(collected)
-				triggerFlush()
+				if len(recs) > 0 {
+					enqueueCollected(ctx, st, cfg.HubURL != "", runFlush, triggerFlush, recs)
+				}
 			}
 			if st.Dirty() {
 				if err := st.Save(); err != nil {
@@ -380,9 +387,7 @@ func runCmd(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-flushCh:
-				if cfg.HubURL != "" {
-					flushQueue(ctx, cli, st)
-				}
+				runFlush(ctx)
 				if st.Dirty() {
 					if err := st.Save(); err != nil {
 						log.Printf("state save error: %v", err)
@@ -676,6 +681,75 @@ func runCmd(args []string) error {
 				scheduleScan(false, paths)
 			}
 		}
+	}
+}
+
+func enqueueCollected(
+	ctx context.Context,
+	st *store.Store,
+	hubConfigured bool,
+	flushFn func(context.Context),
+	triggerFlush func(),
+	recs []protocol.UsageRecordDTO,
+) {
+	if len(recs) == 0 {
+		return
+	}
+	maxQ := st.MaxQueueSize()
+	if maxQ <= 0 {
+		maxQ = store.DefaultMaxQueueSize
+	}
+	if st.QueueLen()+len(recs) <= maxQ {
+		st.Enqueue(recs)
+		if triggerFlush != nil {
+			triggerFlush()
+		}
+		return
+	}
+
+	chunkSize := maxQ / 2
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+	if chunkSize > 2000 {
+		chunkSize = 2000
+	}
+
+	hubReachable := hubConfigured && flushFn != nil
+	for start := 0; start < len(recs); start += chunkSize {
+		if ctx.Err() != nil {
+			st.Enqueue(recs[start:])
+			break
+		}
+		end := start + chunkSize
+		if end > len(recs) {
+			end = len(recs)
+		}
+		chunk := recs[start:end]
+
+		if hubReachable && st.QueueLen()+len(chunk) > maxQ {
+			before := st.QueueLen()
+			flushFn(ctx)
+			if st.QueueLen() >= before {
+				hubReachable = false
+			}
+		}
+		if !hubReachable {
+			st.Enqueue(recs[start:])
+			break
+		}
+
+		st.Enqueue(chunk)
+		if hubReachable && end < len(recs) && st.QueueLen() >= maxQ-chunkSize {
+			before := st.QueueLen()
+			flushFn(ctx)
+			if st.QueueLen() >= before {
+				hubReachable = false
+			}
+		}
+	}
+	if triggerFlush != nil {
+		triggerFlush()
 	}
 }
 

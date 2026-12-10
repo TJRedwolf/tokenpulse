@@ -1,0 +1,97 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/agent/store"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+func makeTestUsageRecords(n int) []protocol.UsageRecordDTO {
+	recs := make([]protocol.UsageRecordDTO, n)
+	now := time.Now().UTC()
+	for i := 0; i < n; i++ {
+		recs[i] = protocol.UsageRecordDTO{
+			DedupKey:    protocol.MakeDedupKey("dev-test", "claude-code", "sess-1", fmt.Sprintf("msg-%d", i)),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: int64(i + 1),
+			RecordedAt:  now,
+		}
+	}
+	return recs
+}
+
+func TestEnqueueCollectedStreamsLargeBackfillWithoutDrops(t *testing.T) {
+	st, err := store.OpenWithMaxQueue(filepath.Join(t.TempDir(), "state.json"), 10)
+	if err != nil {
+		t.Fatalf("OpenWithMaxQueue: %v", err)
+	}
+
+	recs := makeTestUsageRecords(35)
+	var uploaded []int64
+	drain := func(context.Context) {
+		for {
+			batch, tok := st.PeekBatchWithToken(5)
+			if len(batch) == 0 {
+				return
+			}
+			for _, item := range batch {
+				uploaded = append(uploaded, item.InputTokens)
+			}
+			st.AckBatchToken(tok, len(batch))
+		}
+	}
+
+	triggerCalled := false
+	enqueueCollected(context.Background(), st, true, drain, func() {
+		triggerCalled = true
+		drain(context.Background())
+	}, recs)
+
+	if !triggerCalled {
+		t.Fatal("expected triggerFlush to be called")
+	}
+	if st.QueueLen() != 0 {
+		t.Fatalf("expected empty queue after streaming flush, got %d", st.QueueLen())
+	}
+	if len(uploaded) != len(recs) {
+		t.Fatalf("expected %d uploaded records without drops, got %d", len(recs), len(uploaded))
+	}
+	for i, got := range uploaded {
+		want := int64(i + 1)
+		if got != want {
+			t.Fatalf("uploaded[%d] = %d, want %d", i, got, want)
+		}
+	}
+}
+
+func TestEnqueueCollectedStopsFlushingWhenHubUnreachable(t *testing.T) {
+	st, err := store.OpenWithMaxQueue(filepath.Join(t.TempDir(), "state.json"), 10)
+	if err != nil {
+		t.Fatalf("OpenWithMaxQueue: %v", err)
+	}
+
+	recs := makeTestUsageRecords(35)
+	flushCalls := 0
+	noopFlush := func(context.Context) {
+		flushCalls++
+	}
+
+	enqueueCollected(context.Background(), st, true, noopFlush, func() {}, recs)
+
+	if flushCalls > 1 {
+		t.Fatalf("expected flushFn to be called at most once when unreachable, got %d", flushCalls)
+	}
+	if st.QueueLen() != 10 {
+		t.Fatalf("expected bounded queue length 10, got %d", st.QueueLen())
+	}
+	rem := st.PeekBatch(10)
+	if len(rem) != 10 || rem[0].InputTokens != 26 || rem[9].InputTokens != 35 {
+		t.Fatalf("expected last 10 records [26..35], got first=%d last=%d len=%d", rem[0].InputTokens, rem[len(rem)-1].InputTokens, len(rem))
+	}
+}
