@@ -51,51 +51,14 @@ tokenpulse/
 
 ## 支持的 AI 工具与扩展
 
-内置 **26 个**纯只读本地适配器（覆盖 **27 款** AI 编程工具，均只读取脱敏后的精确 Token 元数据，绝不读取 Prompt 或回复正文）：
+内置 **36 个**纯只读本地适配器（覆盖 **37 款** AI 工具，绝不读取 Prompt 或回复正文）：
 
-### 1. CLI 与终端编程助手
+- **CLI / 终端助手**：`claude-code`、`codex`、`gemini-cli`、`opencode`、`openclaw`、`copilot`、`kimi`、`codebuddy`、`workbuddy`、`deepseek-harness`、`codefuse`、`qoder`、`grok`、`goose`、`zcode`、`pi`、`omp`、`craft`、`droid`、`devin`、`minimax-code`、`stepcode`、`dim`、`liveagent`、`openmausbot`、`hermes`
+- **IDE / 桌面端 / 扩展**：`cursor`、`cline`、`roo-code`、`kilocode`、`zed`、`kiro`、`antigravity`、`raft`、`cindy`、`alma`、`catpaw`
+- **自定义扩展与被动接收**：支持 YAML/JSON 自定义声明式规则，以及可选本地 HTTP 被动接收器（`--listen 127.0.0.1:4318`，支持 OTLP `/v1/metrics` 与 `/hook`）。
 
-| 工具标识 | 默认日志 / 数据库路径 | 说明 |
-|---|---|---|
-| `claude-code` | `~/.claude/projects/**/*.jsonl`、Claude Desktop Cowork | 含 `cache_read` / `cache_creation` |
-| `codex` | `~/.codex/sessions`、`~/.codex/archived_sessions` | 支持 `.jsonl` 与 `.jsonl.zst` |
-| `gemini-cli` | `~/.gemini/tmp/**/chats/*.{json,jsonl}` | 会话 JSON / 追加式 JSONL（支持 `GEMINI_CLI_HOME`） |
-| `opencode` | `~/.local/share/opencode/opencode.db` | SQLite 与历史 JSON 日志 |
-| `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | 跳过 `.checkpoint.`，含日志成本 |
-| `copilot` | `~/.copilot/session-state/*/events.jsonl`、`~/.copilot/otel/*.jsonl` | 会话用量事件与 OTel GenAI 指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
-| `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
-| `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
-| `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | 兼容 `providerData.rawUsage` 与 `message.usage` |
-| `deepseek-harness` | `~/.dsh/sessions/**/session*.jsonl[.zstd]`、`session_projcache` | 逐次调用流（`DSH_HOME`），回退累计缓存 |
-| `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | 兼容原生与内嵌 CC / Codex 引擎 |
-| `qoder` | `~/.{qoder,qoder-cn}/{logs/sessions,projects}` | 支持 `QODER_CONFIG_DIR`；自有模型需 `QODER_EXPOSE_TOKEN_USAGE` |
-| `grok` | `~/.grok/sessions/**/updates.jsonl` | 按轮次计算增量 Token |
-| `goose` | `~/.local/share/goose/sessions/sessions.db` | 跨平台 SQLite 只读增量采集 |
-| `zcode` | `~/.zcode/cli/db/db.sqlite` | `model_usage` 已完成请求采集 |
-| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | 含非对话 `usage`/`model_usage` 与 `--fork` 去重 |
-| `omp` | `~/.omp/agent/sessions/**/*.jsonl` | oh-my-pi 会话日志 |
-| `craft` | `~/.craft-agent/**/*.jsonl` | 支持 `CRAFT_CONFIG_DIR` |
-| `droid` | `~/.factory/sessions/**/*.settings.json`、`~/.droid/sessions` | 支持 `FACTORY_HOME_OVERRIDE` |
-| `hermes` | `~/.hermes/cron/usage_audit.jsonl`、`~/.hermes/state.db` | 审计日志与状态库增量采集 |
-
-### 2. IDE、桌面端与编辑器扩展
-
-| 工具标识 | 默认日志 / 数据库路径 | 说明 |
-|---|---|---|
-| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（新版 / Grok Build 实测本地计数均为 0，仅在本地写入非零计数时生效） |
-| `cline` / `roo-code` | IDE `globalStorage`、`~/.cline/data/sessions` | 支持 VS Code 等扩展与 Cline CLI 3（`*.messages.json`） |
-| `kilocode` | `globalStorage/kilocode.kilo-code`、`~/.local/share/kilo/kilo.db` | 同时支持 IDE 扩展与 CLI SQLite |
-| `zed` | `~/.local/share/zed/threads/threads.db` | 支持 `json` 与 `zstd` 压缩会话数据 |
-| `kiro` | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` | 仅采集精确 Token 记录 |
-| `antigravity` | `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain` | 会话元数据采集 |
-| `codebuddy` / `qoder` | `CodeBuddyExtension/Data`、`Qoder` 桌面端数据库 | 与 CLI 端自动汇总 |
-
-### 3. 扩展与被动接收能力
-
-- **自定义声明式规则**：支持通过 YAML/JSON 配置路径 Glob 与字段映射规则解析本地日志。
-- **本地被动接收器**：可选监听 `--listen 127.0.0.1:4318`，接收标准 OTLP JSON（`/v1/metrics`）或轻量 JSON Hook（`/hook`）（同样执行脱敏与长度校验）。
-
-> 各平台（Windows / Linux / macOS）真机实测与适配差异汇总见 [docs/ADAPTER_COMPATIBILITY.md](./docs/ADAPTER_COMPATIBILITY.md)。
+> [!NOTE]
+> **数据准确性说明**：由于探针坚持 100% 纯只读、不做流量代理，各工具的本地日志格式、统计口径与落盘完整性随版本和平台变化较大，**统计结果可能并不完全精确，且部分工具在不同版本下可能无法采到用量**（例如新版 Cursor / Grok Build 本地计数器恒为 0，Qoder 自有模型需配置 `QODER_EXPOSE_TOKEN_USAGE` 才会写入 Token，部分工具仅落盘会话累计值）。实际使用请以账单为准；对本地不落盘精确 Token 的工具，可配合 OTLP / Hook 被动接收器补齐。部分路径与日志字段口径参考了 [`yetone/magpie`](https://github.com/yetone/magpie)。
 
 ---
 

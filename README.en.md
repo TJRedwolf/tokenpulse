@@ -51,51 +51,14 @@ tokenpulse/
 
 ## Supported AI Tools & Extensions
 
-**26 built-in** read-only local adapters covering **27 AI coding tools** (reading only anonymized, exact token metadata — never prompts or assistant responses):
+**36 built-in** read-only local adapters covering **37 AI coding tools** (never reading prompts or assistant responses):
 
-### 1. CLI & Terminal Coding Agents
+- **CLI & Terminal Agents**: `claude-code`, `codex`, `gemini-cli`, `opencode`, `openclaw`, `copilot`, `kimi`, `codebuddy`, `workbuddy`, `deepseek-harness`, `codefuse`, `qoder`, `grok`, `goose`, `zcode`, `pi`, `omp`, `craft`, `droid`, `devin`, `minimax-code`, `stepcode`, `dim`, `liveagent`, `openmausbot`, `hermes`
+- **IDEs, Desktop Apps & Extensions**: `cursor`, `cline`, `roo-code`, `kilocode`, `zed`, `kiro`, `antigravity`, `raft`, `cindy`, `alma`, `catpaw`
+- **Custom Rules & Passive Receiver**: Declarative YAML/JSON log rules and an optional passive local HTTP receiver (`--listen 127.0.0.1:4318`) for OTLP JSON (`/v1/metrics`) and lightweight hooks (`/hook`).
 
-| Tool ID | Default Log / Database Path | Notes |
-|---|---|---|
-| `claude-code` | `~/.claude/projects/**/*.jsonl`, Claude Desktop Cowork | Includes `cache_read` / `cache_creation` |
-| `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` | Supports `.jsonl` and `.jsonl.zst` |
-| `gemini-cli` | `~/.gemini/tmp/**/chats/*.{json,jsonl}` | Session JSON & append-only JSONL (`GEMINI_CLI_HOME`) |
-| `opencode` | `~/.local/share/opencode/opencode.db` | SQLite & legacy JSON logs |
-| `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | Skips `.checkpoint.`, includes logged cost |
-| `copilot` | `~/.copilot/session-state/*/events.jsonl`, `~/.copilot/otel/*.jsonl` | Session usage events & OTel GenAI semantics (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
-| `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | Respects `KIMI_CODE_HOME` / `KIMI_HOME` |
-| `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | Supports `rawUsage` and `message.usage` |
-| `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | Supports `providerData.rawUsage` and `message.usage` |
-| `deepseek-harness` | `~/.dsh/sessions/**/session*.jsonl[.zstd]`, `session_projcache` | Per-call stream (`DSH_HOME`) with cache fallback |
-| `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | Native + embedded CC / Codex engines |
-| `qoder` | `~/.{qoder,qoder-cn}/{logs/sessions,projects}` | Respects `QODER_CONFIG_DIR`; built-in models need `QODER_EXPOSE_TOKEN_USAGE` |
-| `grok` | `~/.grok/sessions/**/updates.jsonl` | Per-turn token delta tracking |
-| `goose` | `~/.local/share/goose/sessions/sessions.db` | Cross-platform SQLite read-only delta |
-| `zcode` | `~/.zcode/cli/db/db.sqlite` | Completed `model_usage` records |
-| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | Includes `usage`/`model_usage` & `--fork` dedup |
-| `omp` | `~/.omp/agent/sessions/**/*.jsonl` | oh-my-pi session logs |
-| `craft` | `~/.craft-agent/**/*.jsonl` | Respects `CRAFT_CONFIG_DIR` |
-| `droid` | `~/.factory/sessions/**/*.settings.json`, `~/.droid/sessions` | Respects `FACTORY_HOME_OVERRIDE` |
-| `hermes` | `~/.hermes/cron/usage_audit.jsonl`, `~/.hermes/state.db` | Audit JSONL & state DB delta |
-
-### 2. IDEs, Desktop Apps & Editor Extensions
-
-| Tool ID | Default Log / Database Path | Notes |
-|---|---|---|
-| `cursor` | `Cursor/User/globalStorage/state.vscdb` | Reads `cursorDiskKV` `tokenCount` / `usageData` (newer Cursor / Grok Build writes zero counts locally; only works when non-zero counts are logged) |
-| `cline` / `roo-code` | IDE `globalStorage`, `~/.cline/data/sessions` | Supports IDE extensions & Cline CLI 3 (`*.messages.json`) |
-| `kilocode` | `globalStorage/kilocode.kilo-code`, `~/.local/share/kilo/kilo.db` | Supports both IDE extension & CLI SQLite |
-| `zed` | `~/.local/share/zed/threads/threads.db` | Supports `json` and `zstd`-compressed threads |
-| `kiro` | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` | Exact token counters only |
-| `antigravity` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Session metadata |
-| `codebuddy` / `qoder` | `CodeBuddyExtension/Data`, `Qoder` desktop DB | Aggregated with CLI logs |
-
-### 3. Extensions & Passive Receivers
-
-- **Declarative Custom Rules**: Parse custom local logs via YAML/JSON path globs and field mappings.
-- **Passive Local HTTP Receiver**: Optionally listen on `--listen 127.0.0.1:4318` to accept OTLP JSON (`/v1/metrics`) or lightweight JSON hooks (`/hook`), subject to the same anonymization and length validation.
-
-> For platform-by-platform live verification status (Windows / Linux / macOS), see [docs/ADAPTER_COMPATIBILITY.md](./docs/ADAPTER_COMPATIBILITY.md).
+> [!NOTE]
+> **Accuracy Disclaimer**: Because TokenPulse is 100% read-only and never proxies API traffic, local log schemas and token accounting vary widely across tools, OSes, and versions. **Reported usage may be approximate or incomplete, and some tool versions may not log usable counts locally** (e.g., newer Cursor / Grok Build writes zero counts locally, Qoder built-in models require `QODER_EXPOSE_TOKEN_USAGE`, and some tools only persist cumulative session totals). Treat provider billing as the source of truth; for tools without local token logs, use the OTLP / Hook receiver instead. Selected log path conventions and field semantics reference [`yetone/magpie`](https://github.com/yetone/magpie).
 
 ---
 
