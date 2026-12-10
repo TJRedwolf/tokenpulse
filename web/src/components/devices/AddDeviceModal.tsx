@@ -108,6 +108,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const hubUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8090';
 
   function resetAndClose() {
+    if (submitting) return;
     setName('');
     setGroupName('');
     setTagsInput('');
@@ -121,6 +122,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
     try {

@@ -114,7 +114,7 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
   React.useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    chart.setOption(option, { notMerge: true });
+    chart.setOption(option, { replaceMerge: ['series'] });
   }, [option]);
 
   return (

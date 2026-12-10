@@ -223,10 +223,13 @@ export function Dashboard() {
     return () => controller.abort();
   }, [isAuthenticated]);
 
+  const anyModalOpenRef = React.useRef(anyModalOpen);
+  anyModalOpenRef.current = anyModalOpen;
+
   React.useEffect(() => {
     let activeController: AbortController | null = null;
     const timer = setInterval(() => {
-      if (document.hidden || anyModalOpen) return;
+      if (document.hidden || anyModalOpenRef.current) return;
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
@@ -244,25 +247,25 @@ export function Dashboard() {
       clearInterval(timer);
       activeController?.abort();
     };
-  }, [anyModalOpen, isAuthenticated]);
+  }, [isAuthenticated]);
 
   React.useEffect(() => {
     const timer = setInterval(() => {
-      if (document.hidden || anyModalOpen) return;
+      if (document.hidden || anyModalOpenRef.current) return;
       loadAnalytics();
     }, 30_000);
     return () => clearInterval(timer);
-  }, [loadAnalytics, anyModalOpen]);
+  }, [loadAnalytics]);
 
   React.useEffect(() => {
     const onVisibilityChange = () => {
-      if (!document.hidden && !anyModalOpen) {
+      if (!document.hidden && !anyModalOpenRef.current) {
         loadAnalytics();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [loadAnalytics, anyModalOpen]);
+  }, [loadAnalytics]);
 
   const handleSelectTool = React.useCallback((tool: string) => {
     setQuery((prev) => ({ ...prev, tool: prev.tool === tool ? undefined : tool }));

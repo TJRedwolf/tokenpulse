@@ -129,12 +129,13 @@ export function BreakdownCharts({
         formatter: (p: unknown) => {
           const item = p as { name: string; value: number; percent: number; dataIndex: number };
           const row = byTool[item.dataIndex];
+          const pct = Number.isFinite(item.percent) ? item.percent : 0;
           const tokensText = row ? formatTokens(row.total_tokens) : formatTokens(item.value);
           const costText = row ? formatUSD(row.cost_usd) : formatUSD(item.value);
           return [
             `<b>${escapeHtml(item.name)}</b>`,
-            `${escapeHtml(t('common.tokens'))}: ${escapeHtml(tokensText)}${metric === 'tokens' ? ` (${item.percent}%)` : ''}`,
-            `${escapeHtml(t('common.cost'))}: ${escapeHtml(costText)}${metric === 'cost' ? ` (${item.percent}%)` : ''}`,
+            `${escapeHtml(t('common.tokens'))}: ${escapeHtml(tokensText)}${metric === 'tokens' ? ` (${pct}%)` : ''}`,
+            `${escapeHtml(t('common.cost'))}: ${escapeHtml(costText)}${metric === 'cost' ? ` (${pct}%)` : ''}`,
           ].join('<br/>');
         },
       },

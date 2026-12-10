@@ -27,35 +27,66 @@ export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
-  const headers = new Headers(init.headers);
-  if (!headers.has('Content-Type') && init.body) {
+type RequestOptions = RequestInit & {
+  auth?: boolean;
+  timeoutMs?: number;
+};
+
+async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
+  const { auth = true, timeoutMs = 20000, signal: callerSignal, ...fetchInit } = init;
+  const token = auth ? getStoredToken() : null;
+  const headers = new Headers(fetchInit.headers);
+  if (!headers.has('Content-Type') && fetchInit.body) {
     headers.set('Content-Type', 'application/json');
   }
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(path, { ...init, headers });
-  if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
-    try {
-      const data = (await res.json()) as { message?: string; error?: string };
-      msg = data.message || data.error || msg;
-    } catch {
-      // ignore non-json error body
+  const timeoutCtrl = new AbortController();
+  const timerId = window.setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+  const onCallerAbort = () => timeoutCtrl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      timeoutCtrl.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    throw new ApiError(res.status, msg);
   }
-  if (res.status === 204) {
-    return undefined as T;
+
+  try {
+    const res = await fetch(path, { ...fetchInit, headers, signal: timeoutCtrl.signal });
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      try {
+        const data = (await res.json()) as { message?: string; error?: string };
+        msg = data.message || data.error || msg;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new ApiError(res.status, msg);
+    }
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new ApiError(res.status, 'Invalid JSON response');
+    }
+  } finally {
+    window.clearTimeout(timerId);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
-  return (await res.json()) as T;
 }
 
 export async function fetchPublicConfig(): Promise<PublicConfigResponse> {
-  return request<PublicConfigResponse>('/api/tokenpulse/public-config');
+  return request<PublicConfigResponse>('/api/tokenpulse/public-config', {
+    auth: false,
+    timeoutMs: 5000,
+  });
 }
 
 export async function loginWithPassword(
@@ -64,6 +95,7 @@ export async function loginWithPassword(
 ): Promise<AuthResponse> {
   return request<AuthResponse>('/api/collections/users/auth-with-password', {
     method: 'POST',
+    auth: false,
     body: JSON.stringify({ identity, password }),
   });
 }

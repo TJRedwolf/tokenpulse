@@ -38,23 +38,24 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const innerWidth = Math.max(containerWidth, 32 + 53 * cellSize + 12);
   const chartHeight = 24 + 7 * cellSize + 8;
 
+  const hasScrolledRef = React.useRef(false);
   React.useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
-      el.scrollLeft = el.scrollWidth;
-    }
+    if (!el || hasScrolledRef.current) return;
+    el.scrollLeft = el.scrollWidth;
+    hasScrolledRef.current = true;
   }, [data, innerWidth]);
 
   const { option, emptyCell, scaleColors, thresholds } = React.useMemo(() => {
-    const end = new Date();
-    end.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const start = new Date(end);
-    start.setDate(end.getDate() - 364);
+    start.setUTCDate(end.getUTCDate() - 364);
 
     const fmtDate = (d: Date) => {
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
       return `${y}-${m}-${day}`;
     };
     const range: [string, string] = [fmtDate(start), fmtDate(end)];
@@ -76,7 +77,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       const key = fmtDate(cursor);
       const entry = dayMap.get(key);
       seriesData.push([key, entry?.total_tokens ?? 0]);
-      cursor.setDate(cursor.getDate() + 1);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
 
     const effectiveMax = Math.max(maxTokens, 4);
@@ -119,7 +120,9 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         borderColor: tooltipBorder,
         textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
         formatter: (p: unknown) => {
-          const [date, val] = (p as { value: [string, number] }).value;
+          const value = (p as { value?: unknown })?.value;
+          if (!Array.isArray(value) || value.length < 2) return '';
+          const [date, val] = value as [string, number];
           const entry = dayMap.get(date);
           return [
             `<b>${escapeHtml(date)}</b>`,
@@ -202,9 +205,9 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
         <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
           <span>{locale === 'zh' ? '少' : 'Less'}</span>
           <div className="flex items-center gap-1">
-            {legendItems.map((item) => (
+            {legendItems.map((item, idx) => (
               <span
-                key={item.title}
+                key={idx}
                 title={item.title}
                 className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
                 style={{ backgroundColor: item.color }}

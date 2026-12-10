@@ -39,7 +39,7 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!device) return;
+    if (!device || saving) return;
     setSaving(true);
     setError(null);
     try {

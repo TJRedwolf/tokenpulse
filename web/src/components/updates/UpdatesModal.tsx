@@ -494,11 +494,15 @@ export function UpdatesModal({
   React.useEffect(() => {
     if (!open || !hasActiveUpdate || reconnecting) return;
     let cancelled = false;
+    let activeController: AbortController | null = null;
     const timer = window.setInterval(() => {
-      if (cancelled) return;
-      void fetchUpdates()
+      if (cancelled || document.hidden) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      void fetchUpdates(controller.signal)
         .then((res) => {
-          if (!cancelled) onUpdatesChange(res);
+          if (!cancelled && !controller.signal.aborted) onUpdatesChange(res);
         })
         .catch(() => {
           // ignore transient polling errors during live progress refresh
@@ -508,6 +512,7 @@ export function UpdatesModal({
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      activeController?.abort();
     };
   }, [open, hasActiveUpdate, reconnecting, onUpdatesChange, onRefreshAnalytics]);
 
@@ -982,7 +987,7 @@ export function UpdatesModal({
                             </div>
 
                             <div className="flex items-center gap-2">
-                              {isDocker && !canSelf ? (
+                              {canManage && isDocker && !canSelf ? (
                                 <Button size="sm" variant="outline" disabled>
                                   {t('updates.selfUpdateDisabled')}
                                 </Button>
@@ -1018,7 +1023,7 @@ export function UpdatesModal({
                             </p>
                           )}
 
-                          {isDocker && !canSelf && outdated && (
+                          {canManage && isDocker && !canSelf && outdated && (
                             <div className="mt-2.5 space-y-2">
                               <p className="text-[11px] text-muted-foreground">
                                 {t('updates.dockerNoSelfUpdate')}

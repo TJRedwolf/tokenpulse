@@ -72,32 +72,46 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
     };
   }, [drawerOpen]);
 
-  const groupOptions = [
-    { value: '', label: t('filter.allGroups') },
-    ...groups.map((g) => ({ value: g, label: g })),
-  ];
-  const memberOptions = [
-    { value: '', label: t('filter.allMembers') },
-    ...Array.from(ownerMap.entries()).map(([id, label]) => ({
-      value: id,
-      label,
-    })),
-  ];
-  const deviceOptions = [
-    { value: '', label: t('filter.allDevices') },
-    ...devices.map((d) => ({
-      value: d.device_id,
-      label: d.device_name || d.device_id,
-    })),
-  ];
-  const toolOptions = [
-    { value: '', label: t('filter.allTools') },
-    ...tools.map((tool) => ({ value: tool, label: tool })),
-  ];
-  const modelOptions = [
-    { value: '', label: t('filter.allModels') },
-    ...models.map((m) => ({ value: m, label: m })),
-  ];
+  const withSelected = (
+    opts: Array<{ value: string; label: string }>,
+    selected?: string
+  ) => {
+    if (!selected || opts.some((o) => o.value === selected)) return opts;
+    return [...opts, { value: selected, label: selected }];
+  };
+
+  const groupOptions = withSelected(
+    [{ value: '', label: t('filter.allGroups') }, ...groups.map((g) => ({ value: g, label: g }))],
+    query.group
+  );
+  const memberOptions = withSelected(
+    [
+      { value: '', label: t('filter.allMembers') },
+      ...Array.from(ownerMap.entries()).map(([id, label]) => ({
+        value: id,
+        label,
+      })),
+    ],
+    query.owner
+  );
+  const deviceOptions = withSelected(
+    [
+      { value: '', label: t('filter.allDevices') },
+      ...devices.map((d) => ({
+        value: d.device_id,
+        label: d.device_name || d.device_id,
+      })),
+    ],
+    query.device
+  );
+  const toolOptions = withSelected(
+    [{ value: '', label: t('filter.allTools') }, ...tools.map((tool) => ({ value: tool, label: tool }))],
+    query.tool
+  );
+  const modelOptions = withSelected(
+    [{ value: '', label: t('filter.allModels') }, ...models.map((m) => ({ value: m, label: m }))],
+    query.model
+  );
 
   const renderRangePills = (scrollable?: boolean) => (
     <div
