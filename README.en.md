@@ -62,7 +62,7 @@ tokenpulse/
 | `gemini-cli` | `~/.gemini/tmp/**/chats/*.json` | Session JSON stats |
 | `opencode` | `~/.local/share/opencode/opencode.db` | SQLite & legacy JSON logs |
 | `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | Skips `.checkpoint.`, includes logged cost |
-| `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI semantics (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
+| `copilot` | `~/.copilot/session-state/*/events.jsonl`, `~/.copilot/otel/*.jsonl` | Session usage events & OTel GenAI semantics (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | Respects `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | Supports `rawUsage` and `message.usage` |
 | `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | Supports `providerData.rawUsage` and `message.usage` |
@@ -82,7 +82,7 @@ tokenpulse/
 
 | Tool ID | Default Log / Database Path | Notes |
 |---|---|---|
-| `cursor` | `Cursor/User/globalStorage/state.vscdb` | Reads only `cursorDiskKV` `tokenCount` / `usageData` (never message text) |
+| `cursor` | `Cursor/User/globalStorage/state.vscdb` | Reads `cursorDiskKV` `tokenCount` / `usageData` (newer Cursor / Grok Build writes zero counts locally; legacy versions only) |
 | `cline` / `roo-code` | `Code`/`Cursor`/`Windsurf`/`VSCodium` `globalStorage` | Auto-detects `saoudrizwan.claude-dev` & `rooveterinaryinc.roo-cline` |
 | `kilocode` | `globalStorage/kilocode.kilo-code`, `~/.local/share/kilo/kilo.db` | Supports both IDE extension & CLI SQLite |
 | `zed` | `~/.local/share/zed/threads/threads.db` | Supports `json` and `zstd`-compressed threads |

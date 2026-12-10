@@ -62,7 +62,7 @@ tokenpulse/
 | `gemini-cli` | `~/.gemini/tmp/**/chats/*.json` | 会话 JSON 统计 |
 | `opencode` | `~/.local/share/opencode/opencode.db` | SQLite 与历史 JSON 日志 |
 | `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | 跳过 `.checkpoint.`，含日志成本 |
-| `copilot` | `~/.copilot/otel/*.jsonl` | OTel GenAI 语义指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
+| `copilot` | `~/.copilot/session-state/*/events.jsonl`、`~/.copilot/otel/*.jsonl` | 会话用量事件与 OTel GenAI 指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
 | `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | 兼容 `providerData.rawUsage` 与 `message.usage` |
@@ -82,7 +82,7 @@ tokenpulse/
 
 | 工具标识 | 默认日志 / 数据库路径 | 说明 |
 |---|---|---|
-| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（不读对话正文） |
+| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（新版 / Grok Build 本地不再写入精确计数，仅旧版可用） |
 | `cline` / `roo-code` | `Code`/`Cursor`/`Windsurf`/`VSCodium` `globalStorage` | 自动识别 `saoudrizwan.claude-dev` 与 `rooveterinaryinc.roo-cline` |
 | `kilocode` | `globalStorage/kilocode.kilo-code`、`~/.local/share/kilo/kilo.db` | 同时支持 IDE 扩展与 CLI SQLite |
 | `zed` | `~/.local/share/zed/threads/threads.db` | 支持 `json` 与 `zstd` 压缩会话数据 |
