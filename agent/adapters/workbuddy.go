@@ -130,11 +130,12 @@ func collectWorkBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 				}
 			}
 			outTok = firstPositiveInt64(ru.CompletionTokens, ru.OutputTokens)
-			think := ru.CompletionThinkingToken
-			if think == 0 && ru.CompletionTokensDetails != nil {
-				think = ru.CompletionTokensDetails.ReasoningTokens
+			if outTok == 0 {
+				outTok = ru.CompletionThinkingToken
+				if outTok == 0 && ru.CompletionTokensDetails != nil {
+					outTok = ru.CompletionTokensDetails.ReasoningTokens
+				}
 			}
-			outTok += think
 			cwTok = firstPositiveInt64(ru.PromptCacheWriteTokens, ru.CacheCreationInputToken)
 		case entry.Message != nil && entry.Message.Usage != nil:
 			mu := entry.Message.Usage

@@ -1467,7 +1467,8 @@ func TestCopilotAdapter(t *testing.T) {
 	writeFixture(t, filepath.Join(dir, "otel.jsonl"), content)
 
 	adapter := &CopilotAdapter{}
-	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil {
 		t.Fatalf("Collect failed: %v", err)
 	}
@@ -1477,6 +1478,38 @@ func TestCopilotAdapter(t *testing.T) {
 	assertNoSecretLeak(t, recs)
 	if recs[0].InputTokens != 100 || recs[0].OutputTokens != 50 || recs[0].CacheReadTokens != 50 {
 		t.Fatalf("unexpected copilot tokens: %+v", recs[0])
+	}
+
+	// Verify ~/.copilot/session-state/*/events.jsonl (session.usage_record).
+	sessionDir := t.TempDir()
+	eventsPath := filepath.Join(sessionDir, "sess-1", "events.jsonl")
+	eventsContent := strings.Join([]string{
+		`{"type":"user.message","id":"u1","timestamp":"2026-12-10T08:40:00Z","data":{"content":"SECRET_PROMPT_DO_NOT_LEAK"}}`,
+		`{"type":"session.usage_record","id":"ev-1","timestamp":"2026-12-10T08:40:07.129Z","data":{"usage":{"model":"mai-code-2-flash","inputTokens":37522,"outputTokens":28,"cacheReadTokens":37376,"cacheWriteTokens":0,"reasoningTokens":20,"cost":1.0,"serviceRequestId":"req-copilot-1","accounting":{"sourceSessionId":"sess-1","sequence":2}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, eventsPath, eventsContent)
+
+	stSess := newMemStore()
+	sessRecs, err := adapter.Collect(context.Background(), []string{sessionDir}, stSess)
+	if err != nil {
+		t.Fatalf("Collect session-state failed: %v", err)
+	}
+	if len(sessRecs) != 1 {
+		t.Fatalf("expected 1 session-state record, got %d", len(sessRecs))
+	}
+	assertNoSecretLeak(t, sessRecs)
+	if sessRecs[0].Model != "mai-code-2-flash" ||
+		sessRecs[0].InputTokens != 146 ||
+		sessRecs[0].OutputTokens != 28 ||
+		sessRecs[0].CacheReadTokens != 37376 ||
+		sessRecs[0].CostUSD != nil {
+		t.Fatalf("unexpected copilot session-state record: %+v", sessRecs[0])
+	}
+
+	// Second Collect on unchanged file must return 0 records.
+	sessRecs2, err := adapter.Collect(context.Background(), []string{sessionDir}, stSess)
+	if err != nil || len(sessRecs2) != 0 {
+		t.Fatalf("expected 0 records on second Collect, got %d (err=%v)", len(sessRecs2), err)
 	}
 }
 
@@ -1773,7 +1806,8 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	logFile := filepath.Join(dir, "projects", "proj-wb", "sess-wb-1.jsonl")
 	writeFixture(t, logFile,
 		`{"id":"wb-1","sessionId":"sess-wb-1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","timestamp":1764580000000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":200,"completion_tokens":60,"prompt_cache_hit_tokens":50,"prompt_cache_write_tokens":25,"completion_thinking_tokens":10}}}`+"\n"+
-			`{"id":"wb-2","sessionId":"sess-wb-1","timestamp":1764580005000,"type":"message","role":"assistant","providerData":{"requestModelId":"glm-5"},"message":{"usage":{"input_tokens":90,"output_tokens":30,"cache_read_input_tokens":20}}}`+"\n")
+			`{"id":"wb-2","sessionId":"sess-wb-1","timestamp":1764580005000,"type":"message","role":"assistant","providerData":{"requestModelId":"glm-5"},"message":{"usage":{"input_tokens":90,"output_tokens":30,"cache_read_input_tokens":20}}}`+"\n"+
+			`{"id":"wb-3","sessionId":"sess-wb-1","timestamp":1764580010000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":100,"completion_tokens":0,"completion_thinking_tokens":15}}}`+"\n")
 
 	adapter := &WorkBuddyAdapter{}
 	det := adapter.Detect([]string{dir})
@@ -1782,17 +1816,20 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	}
 	st := newMemStore()
 	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs) != 2 {
-		t.Fatalf("expected 2 workbuddy records, got %d (err=%v)", len(recs), err)
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("expected 3 workbuddy records, got %d (err=%v)", len(recs), err)
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolWorkBuddy || recs[0].Model != "claude-sonnet-4-5" ||
-		recs[0].InputTokens != 150 || recs[0].OutputTokens != 70 ||
+		recs[0].InputTokens != 150 || recs[0].OutputTokens != 60 ||
 		recs[0].CacheReadTokens != 50 || recs[0].CacheWriteTokens != 25 {
 		t.Fatalf("unexpected workbuddy record[0]: %+v", recs[0])
 	}
 	if recs[1].Model != "glm-5" || recs[1].InputTokens != 70 || recs[1].OutputTokens != 30 || recs[1].CacheReadTokens != 20 {
 		t.Fatalf("unexpected workbuddy record[1]: %+v", recs[1])
+	}
+	if recs[2].InputTokens != 100 || recs[2].OutputTokens != 15 {
+		t.Fatalf("unexpected workbuddy record[2] fallback: %+v", recs[2])
 	}
 }
 

@@ -7,13 +7,15 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
-// CopilotAdapter is a read-only adapter for GitHub Copilot OpenTelemetry JSONL logs (~/.copilot/otel).
+// CopilotAdapter is a read-only adapter for GitHub Copilot session event logs (~/.copilot/session-state/*/events.jsonl)
+// and OpenTelemetry JSONL logs (~/.copilot/otel).
 type CopilotAdapter struct{}
 
 func (a *CopilotAdapter) Name() string {
@@ -25,7 +27,7 @@ func copilotDefaultRoots() []string {
 	if v := strings.TrimSpace(os.Getenv("COPILOT_OTEL_FILE_EXPORTER_PATH")); v != "" {
 		roots = append(roots, v)
 	}
-	roots = append(roots, "~/.copilot/otel")
+	roots = append(roots, "~/.copilot/session-state", "~/.copilot/otel")
 	return roots
 }
 
@@ -64,8 +66,68 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 		var fallbacks []candidate
 
 		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
-			return bytes.Contains(line, []byte("gen_ai.usage"))
+			return bytes.Contains(line, []byte("gen_ai.usage")) || bytes.Contains(line, []byte(`"session.usage_record"`))
 		}, func(line []byte, lineOffset int64) error {
+			if bytes.Contains(line, []byte(`"session.usage_record"`)) {
+				var ev struct {
+					ID        string `json:"id"`
+					Type      string `json:"type"`
+					Timestamp any    `json:"timestamp"`
+					Data      *struct {
+						Usage *struct {
+							Model            string `json:"model"`
+							InputTokens      int64  `json:"inputTokens"`
+							OutputTokens     int64  `json:"outputTokens"`
+							CacheReadTokens  int64  `json:"cacheReadTokens"`
+							CacheWriteTokens int64  `json:"cacheWriteTokens"`
+							ReasoningTokens  int64  `json:"reasoningTokens"`
+							ServiceRequestID string `json:"serviceRequestId"`
+							Accounting       *struct {
+								SourceSessionID string `json:"sourceSessionId"`
+								Sequence        int64  `json:"sequence"`
+							} `json:"accounting"`
+						} `json:"usage"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(line, &ev); err != nil || ev.Type != "session.usage_record" || ev.Data == nil || ev.Data.Usage == nil {
+					return nil
+				}
+				u := ev.Data.Usage
+				crTok := maxInt64Zero(u.CacheReadTokens)
+				cwTok := maxInt64Zero(u.CacheWriteTokens)
+				inTok := maxInt64Zero(u.InputTokens) - crTok
+				if inTok < 0 {
+					inTok = 0
+				}
+				outTok := maxInt64Zero(u.OutputTokens)
+				if outTok == 0 {
+					outTok = maxInt64Zero(u.ReasoningTokens)
+				}
+				if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+					return nil
+				}
+
+				model := firstNonEmpty(u.Model, "unknown")
+				var accSession, seqID string
+				if u.Accounting != nil {
+					accSession = u.Accounting.SourceSessionID
+					if u.Accounting.Sequence > 0 {
+						seqID = fmt.Sprintf("seq-%d", u.Accounting.Sequence)
+					}
+				}
+				dirSession := filepath.Base(filepath.Dir(path))
+				if dirSession == "." || dirSession == string(filepath.Separator) {
+					dirSession = ""
+				}
+				sessionID := firstNonEmpty(accSession, dirSession, fileSession)
+				msgID := firstNonEmpty(u.ServiceRequestID, ev.ID, seqID, fmt.Sprintf("off-%d", lineOffset))
+				ts := parseTimestamp(ev.Timestamp)
+				if rec, ok := buildRecord(deviceID, protocol.ToolCopilot, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts); ok {
+					records = append(records, rec)
+				}
+				return nil
+			}
+
 			var raw struct {
 				Name              string         `json:"name"`
 				TraceID           string         `json:"traceId"`
