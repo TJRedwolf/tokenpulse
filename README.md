@@ -114,7 +114,7 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_PUBLIC_URL`（生成安装命令的外部地址）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
+默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_GITHUB_TOKEN`（GitHub API 版本检查令牌，提高限流配额）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
 
 ### 2. 部署探针（Agent）
 
@@ -166,8 +166,8 @@ go test -race -count=1 ./shared/... ./hub/... ./agent/...
 # 前端类型检查与生产构建
 cd web && npm ci && npm run typecheck && npm run build && cd ..
 
-# 编译内嵌前端的 Hub 单二进制与 Agent 二进制
-make build-web && make build-hub
+# 编译内嵌前端的 Hub 单二进制与 Agent 二进制（build-hub 已自动触发 build-web）
+make build-hub
 make build-agent
 ./bin/tokenpulse-hub serve --http=0.0.0.0:8090
 ```

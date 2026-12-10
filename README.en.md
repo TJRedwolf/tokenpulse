@@ -114,7 +114,7 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
-The Hub listens on `http://localhost:8090` by default with data persisted in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_PUBLIC_URL`, `TOKENPULSE_UPDATE_CHECK`, and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
+The Hub listens on `http://localhost:8090` by default with data persisted in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_UPDATE_CHECK`, `TOKENPULSE_GITHUB_TOKEN` (GitHub API token for release checks), and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
 
 ### 2. Deploy the Agent
 
@@ -166,8 +166,8 @@ go test -race -count=1 ./shared/... ./hub/... ./agent/...
 # Frontend typecheck and production build
 cd web && npm ci && npm run typecheck && npm run build && cd ..
 
-# Build Hub (with embedded frontend) and Agent binaries
-make build-web && make build-hub
+# Build Hub (with embedded frontend; build-hub runs build-web automatically) and Agent binaries
+make build-hub
 make build-agent
 ./bin/tokenpulse-hub serve --http=0.0.0.0:8090
 ```

@@ -17,8 +17,19 @@
 | `zcode` | CLI | ⏳ | ✅ | ⏳ | `~/.zcode/cli/db/db.sqlite`（`model_usage`） |
 | `cursor` | IDE | ⚙️ | ⚠️ | ⏳ | `Cursor/User/globalStorage/state.vscdb`（见下方说明） |
 | `codebuddy` | CLI / IDE | ⚙️ | ⏳ | ⏳ | `%LOCALAPPDATA%\CodeBuddyExtension\Data` |
-| `grok` | CLI | ⚙️ | ⏳ | ⏳ | `~/.grok/hooks/` |
+| `grok` | CLI | ⚙️ | ⏳ | ⏳ | `~/.grok/sessions/**/updates.jsonl` |
 | `droid` | CLI | ⚙️ | ⏳ | ⏳ | `~/.factory/sessions/**/*.settings.json` |
+| `gemini-cli` | CLI | ⏳ | ⏳ | ⏳ | `~/.gemini/tmp/**/chats/*.{json,jsonl}` |
+| `cline` / `roo-code` | IDE / CLI | ⏳ | ⏳ | ⏳ | IDE `globalStorage`、`~/.cline/data/sessions` |
+| `kilocode` | IDE / CLI | ⏳ | ⏳ | ⏳ | `globalStorage/kilocode.kilo-code`、`~/.local/share/kilo/kilo.db` |
+| `openclaw` | CLI | ⏳ | ⏳ | ⏳ | `~/.openclaw/agents/*/sessions/*.jsonl` |
+| `kimi` | CLI | ⏳ | ⏳ | ⏳ | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` |
+| `codefuse` | CLI | ⏳ | ⏳ | ⏳ | `~/.codefuse/{projects,engine/cc,engine/codex}` |
+| `zed` | IDE | ⏳ | ⏳ | ⏳ | `~/.local/share/zed/threads/threads.db` |
+| `goose` | CLI | ⏳ | ⏳ | ⏳ | `~/.local/share/goose/sessions/sessions.db` |
+| `kiro` | IDE / CLI | ⏳ | ⏳ | ⏳ | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` |
+| `omp` | CLI | ⏳ | ⏳ | ⏳ | `~/.omp/agent/sessions/**/*.jsonl` |
+| `craft` | CLI | ⏳ | ⏳ | ⏳ | `~/.craft-agent/**/*.jsonl` |
 
 ## 实测异常与纯只读边界说明
 
