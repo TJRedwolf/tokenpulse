@@ -93,13 +93,38 @@ function Install-TokenPulseAgent {
         $ZipPath = Join-Path $TempDir $Archive
         Write-Host "Downloading $BinaryName (windows/$Arch, version: $Version)..."
 
+        $NoCacheHeaders = @{
+            "Cache-Control" = "no-cache"
+            "Pragma"        = "no-cache"
+        }
+        $CacheBust = [System.Guid]::NewGuid().ToString("N")
+
         $DownloadBase = $GitHubBaseUrl
         $Downloaded = $false
+        $FromHub = $false
         if ($Version -eq "latest") {
+            $HubDownloadBase = "$HubUrl/downloads"
             try {
-                Invoke-WebRequest -Uri "$HubUrl/downloads/$Archive" -OutFile $ZipPath -UseBasicParsing
-                $DownloadBase = "$HubUrl/downloads"
+                $pubCfg = Invoke-RestMethod -Uri "$HubUrl/api/tokenpulse/public-config?_cb=$CacheBust" -Headers $NoCacheHeaders -UseBasicParsing
+                if ($pubCfg -and $pubCfg.versioned_downloads -eq $true -and -not [string]::IsNullOrWhiteSpace($pubCfg.hub_version)) {
+                    $rawHubVer = $pubCfg.hub_version.Trim()
+                    if ($rawHubVer -match '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+                        if (-not $rawHubVer.StartsWith("v")) {
+                            $rawHubVer = "v$rawHubVer"
+                        }
+                        $escapedVer = [System.Uri]::EscapeDataString($rawHubVer)
+                        $HubDownloadBase = "$HubUrl/downloads/$escapedVer"
+                    }
+                }
+            } catch {
+                # Fall back to unversioned /downloads on older Hubs or transient public-config errors.
+            }
+
+            try {
+                Invoke-WebRequest -Uri "$HubDownloadBase/$Archive`?_cb=$CacheBust" -OutFile $ZipPath -Headers $NoCacheHeaders -UseBasicParsing
+                $DownloadBase = $HubDownloadBase
                 $Downloaded = $true
+                $FromHub = $true
             } catch {
                 $Downloaded = $false
             }
@@ -114,15 +139,40 @@ function Install-TokenPulseAgent {
             Write-Warning "Skipping SHA-256 checksum verification (-SkipChecksum)."
         } else {
             $ChecksumsPath = Join-Path $TempDir "checksums.txt"
-            Invoke-WebRequest -Uri "$DownloadBase/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
-            $ExpectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match "\s$([regex]::Escape($Archive))$" } | Select-Object -First 1
-            if (-not $ExpectedLine) {
-                throw "Checksum entry for $Archive not found in checksums.txt."
+            $ArchivePattern = "\s\*?$([regex]::Escape($Archive))\s*$"
+
+            $VerifyAttempt = {
+                param([string]$BustToken)
+                if ($FromHub) {
+                    Invoke-WebRequest -Uri "$DownloadBase/checksums.txt?_cb=$BustToken" -OutFile $ChecksumsPath -Headers $NoCacheHeaders -UseBasicParsing
+                } else {
+                    Invoke-WebRequest -Uri "$DownloadBase/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
+                }
+                $expectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match $ArchivePattern } | Select-Object -First 1
+                if (-not $expectedLine) {
+                    throw "Checksum entry for $Archive not found in checksums.txt."
+                }
+                $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
+                if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+                    throw "Invalid SHA-256 checksum entry for $Archive in checksums.txt."
+                }
+                $actualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                return @{
+                    Expected = $expectedHash
+                    Actual   = $actualHash
+                    Matched  = ($actualHash -eq $expectedHash)
+                }
             }
-            $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
-            $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($ActualHash -ne $ExpectedHash) {
-                throw "Checksum mismatch for $Archive (expected: $ExpectedHash, actual: $ActualHash)"
+
+            $verifyResult = & $VerifyAttempt $CacheBust
+            if (-not $verifyResult.Matched -and $FromHub) {
+                Write-Warning "Checksum mismatch on first download of $Archive (expected: $($verifyResult.Expected), actual: $($verifyResult.Actual)); retrying with cache bypass..."
+                $RetryBust = [System.Guid]::NewGuid().ToString("N")
+                Invoke-WebRequest -Uri "$DownloadBase/$Archive`?_cb=$RetryBust" -OutFile $ZipPath -Headers $NoCacheHeaders -UseBasicParsing
+                $verifyResult = & $VerifyAttempt $RetryBust
+            }
+            if (-not $verifyResult.Matched) {
+                throw "Checksum mismatch for $Archive (expected: $($verifyResult.Expected), actual: $($verifyResult.Actual))"
             }
             Write-Host "Checksum verified."
         }

@@ -18,6 +18,7 @@ export interface AuthResponse {
 export interface PublicConfigResponse {
   public_readonly: boolean;
   hub_version?: string;
+  versioned_downloads?: boolean;
 }
 
 export interface KPISummary {

@@ -15,13 +15,15 @@ import (
 func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service, updatesSvc *updates.Service) {
 	// Public runtime capability flags for the Web UI.
 	r.GET("/api/tokenpulse/public-config", func(e *core.RequestEvent) error {
+		e.Response.Header().Set("Cache-Control", "no-store")
 		hubVersion := ""
 		if updatesSvc != nil {
 			hubVersion = updatesSvc.CurrentVersion()
 		}
 		return e.JSON(http.StatusOK, map[string]any{
-			"public_readonly": auth.IsPublicReadOnly(),
-			"hub_version":     hubVersion,
+			"public_readonly":     auth.IsPublicReadOnly(),
+			"hub_version":         hubVersion,
+			"versioned_downloads": true,
 		})
 	})
 

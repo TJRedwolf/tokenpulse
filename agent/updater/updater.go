@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -209,15 +210,11 @@ func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) 
 		return nil, err
 	}
 
-	dlPath, actualSHA, err := u.downloadArchive(ctx, cmd.DownloadURL)
+	dlPath, err := u.downloadAndVerifyArchive(ctx, cmd.DownloadURL, archiveName, expectedSHA)
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(dlPath)
-
-	if !strings.EqualFold(actualSHA, expectedSHA) {
-		return nil, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", archiveName, actualSHA, expectedSHA)
-	}
 
 	binName := u.binaryName
 	if binName == "" {
@@ -265,6 +262,8 @@ func (u *Updater) resolveExpectedSHA256(ctx context.Context, cmd protocol.AgentU
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch checksums: %w", err)
@@ -318,11 +317,77 @@ func isHexSHA256(s string) bool {
 	return true
 }
 
+func (u *Updater) downloadAndVerifyArchive(ctx context.Context, rawURL, archiveName, expectedSHA string) (string, error) {
+	dlPath, actualSHA, err := u.downloadArchive(ctx, rawURL)
+	if err == nil && strings.EqualFold(actualSHA, expectedSHA) {
+		return dlPath, nil
+	}
+	if err == nil {
+		_ = os.Remove(dlPath)
+		log.Printf("WARNING: sha256 mismatch on first download of %s (got %s, want %s); retrying with cache bypass", archiveName, actualSHA, expectedSHA)
+	} else if strings.Contains(err.Error(), "incomplete archive download") {
+		log.Printf("WARNING: %v for %s; retrying once", err, archiveName)
+	} else {
+		return "", err
+	}
+
+	retryURL := rawURL
+	if isSameOriginHubURL(rawURL, u.hubBaseURL) {
+		busted, bustErr := withCacheBuster(rawURL, strconv.FormatInt(time.Now().UnixNano(), 10))
+		if bustErr != nil {
+			return "", bustErr
+		}
+		if err := ValidateDownloadURL(busted, u.hubBaseURL); err != nil {
+			return "", err
+		}
+		retryURL = busted
+	}
+
+	dlPath, actualSHA, err = u.downloadArchive(ctx, retryURL)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		_ = os.Remove(dlPath)
+		return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", archiveName, actualSHA, expectedSHA)
+	}
+	return dlPath, nil
+}
+
+func isSameOriginHubURL(rawURL, hubBaseURL string) bool {
+	hubBaseURL = strings.TrimSpace(hubBaseURL)
+	if hubBaseURL == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	hubU, err := url.Parse(hubBaseURL)
+	if err != nil || hubU.Scheme == "" || hubU.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, hubU.Scheme) && strings.EqualFold(u.Host, hubU.Host)
+}
+
+func withCacheBuster(rawURL, token string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("_cb", token)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 func (u *Updater) downloadArchive(ctx context.Context, rawURL string) (string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", "", err
 	}
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("download archive: %w", err)
@@ -353,6 +418,9 @@ func (u *Updater) downloadArchive(ctx context.Context, rawURL string) (string, s
 	}
 	if n > maxArchiveSize {
 		return "", "", fmt.Errorf("archive exceeds %d byte limit", maxArchiveSize)
+	}
+	if !resp.Uncompressed && resp.ContentLength >= 0 && n != resp.ContentLength {
+		return "", "", fmt.Errorf("incomplete archive download: got %d bytes, want %d", n, resp.ContentLength)
 	}
 	if err := tmpFile.Close(); err != nil {
 		return "", "", err

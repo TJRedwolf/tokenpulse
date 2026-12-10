@@ -524,10 +524,15 @@ func (s *Service) ResolveAgentDownload(hubBaseURL, targetVersion, goos, goarch s
 				if data, err := os.ReadFile(filepath.Join(dir, "checksums.txt")); err == nil {
 					sha, _ = parseChecksumForFile(data, archive)
 				}
+				versionSeg := url.PathEscape("v" + normTarget)
+				downloadURL := fmt.Sprintf("%s/downloads/%s/%s", base, versionSeg, archive)
+				if len(sha) >= 12 {
+					downloadURL += "?sha=" + sha[:12]
+				}
 				return &protocol.AgentUpdateCommand{
 					TargetVersion: normTarget,
-					DownloadURL:   base + "/downloads/" + archive,
-					ChecksumURL:   base + "/downloads/checksums.txt",
+					DownloadURL:   downloadURL,
+					ChecksumURL:   fmt.Sprintf("%s/downloads/%s/checksums.txt", base, versionSeg),
 					SHA256:        sha,
 				}, nil
 			}

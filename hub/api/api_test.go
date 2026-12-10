@@ -770,15 +770,21 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 	env.updatesSvc.SetAPIBaseURL(ghSrv.URL)
 	env.updatesSvc.SetCheckEnabled(true)
 
-	// 1. public-config includes hub_version.
+	// 1. public-config includes hub_version, versioned_downloads, and no-store caching.
 	pubResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
 	if pubResp.Code != http.StatusOK {
 		t.Fatalf("public-config status=%d", pubResp.Code)
+	}
+	if got := pubResp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store on public-config, got %q", got)
 	}
 	var pubCfg map[string]any
 	_ = json.Unmarshal(pubResp.Body.Bytes(), &pubCfg)
 	if pubCfg["hub_version"] != "0.2.0" {
 		t.Fatalf("expected hub_version=0.2.0, got %v", pubCfg["hub_version"])
+	}
+	if pubCfg["versioned_downloads"] != true {
+		t.Fatalf("expected versioned_downloads=true, got %v", pubCfg["versioned_downloads"])
 	}
 
 	// 2. Non-admin cannot check or trigger hub/agents updates.

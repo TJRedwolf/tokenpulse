@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -623,5 +624,120 @@ func TestIsLoopbackHost(t *testing.T) {
 		if got := isLoopbackHost(tc.host); got != tc.want {
 			t.Errorf("isLoopbackHost(%q) = %v, want %v", tc.host, got, tc.want)
 		}
+	}
+}
+
+func TestPrepareVersionedHubZipAndNoCacheHeaders(t *testing.T) {
+	payload := []byte("MZ-versioned-windows-binary")
+	archiveBytes := buildZip(t, map[string][]byte{
+		"tokenpulse-agent.exe": payload,
+	})
+	archiveSum := sha256Hex(archiveBytes)
+	archiveName := "tokenpulse-agent_windows_amd64.zip"
+
+	var sawChecksumHeaders bool
+	var sawArchiveHeaders bool
+	var sawSHAQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/v0.2.9/checksums.txt":
+			sawChecksumHeaders = r.Header.Get("Cache-Control") == "no-cache" && r.Header.Get("Pragma") == "no-cache"
+			_, _ = fmt.Fprintf(w, "%s  *%s\n", archiveSum, archiveName)
+		case "/downloads/v0.2.9/" + archiveName:
+			sawArchiveHeaders = r.Header.Get("Cache-Control") == "no-cache" && r.Header.Get("Pragma") == "no-cache"
+			sawSHAQuery = r.URL.Query().Get("sha")
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dlURL := srv.URL + "/downloads/v0.2.9/" + archiveName + "?sha=" + archiveSum[:12]
+	u := New(srv.URL)
+	if err := ValidateDownloadURL(dlURL, srv.URL); err != nil {
+		t.Fatalf("ValidateDownloadURL failed for versioned URL: %v", err)
+	}
+	u.exePath = filepath.Join(t.TempDir(), "tokenpulse-agent.exe")
+	u.binaryName = "tokenpulse-agent.exe"
+
+	staged, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "0.2.9",
+		DownloadURL:   dlURL,
+		ChecksumURL:   srv.URL + "/downloads/v0.2.9/checksums.txt",
+	})
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	defer staged.Cleanup()
+
+	if !sawChecksumHeaders {
+		t.Fatal("expected Cache-Control: no-cache and Pragma: no-cache on checksums request")
+	}
+	if !sawArchiveHeaders {
+		t.Fatal("expected Cache-Control: no-cache and Pragma: no-cache on archive request")
+	}
+	if sawSHAQuery != archiveSum[:12] {
+		t.Fatalf("expected sha query %q, got %q", archiveSum[:12], sawSHAQuery)
+	}
+
+	got, err := os.ReadFile(staged.TmpPath)
+	if err != nil {
+		t.Fatalf("read staged binary: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("extracted payload mismatch")
+	}
+}
+
+func TestPrepareRetriesWithCacheBusterOnStaleHubArchive(t *testing.T) {
+	staleZip := buildZip(t, map[string][]byte{
+		"tokenpulse-agent.exe": []byte("stale-old-binary"),
+	})
+	freshPayload := []byte("MZ-fresh-windows-binary")
+	freshZip := buildZip(t, map[string][]byte{
+		"tokenpulse-agent.exe": freshPayload,
+	})
+	freshSum := sha256Hex(freshZip)
+	archiveName := "tokenpulse-agent_windows_amd64.zip"
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/downloads/"+archiveName {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		if r.URL.Query().Get("_cb") == "" {
+			_, _ = w.Write(staleZip)
+			return
+		}
+		_, _ = w.Write(freshZip)
+	}))
+	defer srv.Close()
+
+	u := New(srv.URL)
+	u.exePath = filepath.Join(t.TempDir(), "tokenpulse-agent.exe")
+	u.binaryName = "tokenpulse-agent.exe"
+
+	staged, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "0.2.9",
+		DownloadURL:   srv.URL + "/downloads/" + archiveName,
+		SHA256:        freshSum,
+	})
+	if err != nil {
+		t.Fatalf("Prepare should succeed on cache-busted retry, got: %v", err)
+	}
+	defer staged.Cleanup()
+
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 download attempts, got %d", hits.Load())
+	}
+	got, err := os.ReadFile(staged.TmpPath)
+	if err != nil {
+		t.Fatalf("read staged binary: %v", err)
+	}
+	if !bytes.Equal(got, freshPayload) {
+		t.Fatalf("expected fresh payload after retry")
 	}
 }

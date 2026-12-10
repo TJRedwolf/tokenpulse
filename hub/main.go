@@ -9,14 +9,17 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/api"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
 )
 
 var version = "dev"
@@ -52,42 +55,12 @@ func setupApp(app core.App) error {
 
 		api.Register(se.Router, pricingSvc, updatesSvc)
 
-		se.Router.GET("/install.sh", func(e *core.RequestEvent) error {
-			data, err := readFirstExisting("/scripts/install.sh", "scripts/install.sh")
-			if err != nil {
-				return e.NotFoundError("install.sh not found.", nil)
-			}
-			return e.Blob(http.StatusOK, "text/x-shellscript; charset=utf-8", data)
-		})
-
-		se.Router.GET("/install.ps1", func(e *core.RequestEvent) error {
-			data, err := readFirstExisting("/scripts/install.ps1", "scripts/install.ps1")
-			if err != nil {
-				return e.NotFoundError("install.ps1 not found.", nil)
-			}
-			return e.Blob(http.StatusOK, "text/plain; charset=utf-8", data)
-		})
-
-		se.Router.GET("/downloads/{file}", func(e *core.RequestEvent) error {
-			name := e.Request.PathValue("file")
-			if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
-				return e.NotFoundError("file not found.", nil)
-			}
-			filePath, ok := findFirstExistingFile(filepath.Join("/downloads", name), filepath.Join("downloads", name))
-			if !ok {
-				return e.NotFoundError("file not found.", nil)
-			}
-			switch {
-			case name == "checksums.txt":
-				e.Response.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			case strings.HasSuffix(name, ".tar.gz"):
-				e.Response.Header().Set("Content-Type", "application/gzip")
-			case strings.HasSuffix(name, ".zip"):
-				e.Response.Header().Set("Content-Type", "application/zip")
-			}
-			http.ServeFile(e.Response, e.Request, filePath)
-			return nil
-		})
+		registerDownloadAndScriptRoutes(
+			se.Router,
+			updatesSvc.CurrentVersion,
+			[]string{"/scripts", "scripts"},
+			[]string{"/downloads", "downloads"},
+		)
 
 		if fsys := webFS(); fsys != nil {
 			se.Router.GET("/{path...}", apis.Static(fsys, true))
@@ -96,6 +69,105 @@ func setupApp(app core.App) error {
 		return se.Next()
 	})
 
+	return nil
+}
+
+func setNoCacheHeaders(h http.Header) {
+	h.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	h.Set("CDN-Cache-Control", "no-store")
+	h.Set("Cloudflare-CDN-Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+}
+
+func registerDownloadAndScriptRoutes(
+	r *router.Router[*core.RequestEvent],
+	currentVersionFn func() string,
+	scriptsDirs []string,
+	downloadsDirs []string,
+) {
+	r.GET("/install.sh", func(e *core.RequestEvent) error {
+		setNoCacheHeaders(e.Response.Header())
+		paths := make([]string, 0, len(scriptsDirs))
+		for _, dir := range scriptsDirs {
+			paths = append(paths, filepath.Join(dir, "install.sh"))
+		}
+		data, err := readFirstExisting(paths...)
+		if err != nil {
+			return e.NotFoundError("install.sh not found.", nil)
+		}
+		return e.Blob(http.StatusOK, "text/x-shellscript; charset=utf-8", data)
+	})
+
+	r.GET("/install.ps1", func(e *core.RequestEvent) error {
+		setNoCacheHeaders(e.Response.Header())
+		paths := make([]string, 0, len(scriptsDirs))
+		for _, dir := range scriptsDirs {
+			paths = append(paths, filepath.Join(dir, "install.ps1"))
+		}
+		data, err := readFirstExisting(paths...)
+		if err != nil {
+			return e.NotFoundError("install.ps1 not found.", nil)
+		}
+		return e.Blob(http.StatusOK, "text/plain; charset=utf-8", data)
+	})
+
+	r.GET("/downloads/{file}", func(e *core.RequestEvent) error {
+		return serveDownloadFile(e, e.Request.PathValue("file"), downloadsDirs)
+	})
+
+	r.GET("/downloads/{version}/{file}", func(e *core.RequestEvent) error {
+		setNoCacheHeaders(e.Response.Header())
+		reqVer := protocol.NormalizeVersion(e.Request.PathValue("version"))
+		curVer := ""
+		if currentVersionFn != nil {
+			curVer = protocol.NormalizeVersion(currentVersionFn())
+		}
+		if reqVer == "" || curVer == "" || reqVer != curVer {
+			return e.NotFoundError("file not found.", nil)
+		}
+		return serveDownloadFile(e, e.Request.PathValue("file"), downloadsDirs)
+	})
+
+	r.GET("/downloads/{path...}", func(e *core.RequestEvent) error {
+		setNoCacheHeaders(e.Response.Header())
+		return e.NotFoundError("file not found.", nil)
+	})
+}
+
+func serveDownloadFile(e *core.RequestEvent, name string, dirs []string) error {
+	setNoCacheHeaders(e.Response.Header())
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+		return e.NotFoundError("file not found.", nil)
+	}
+	candidates := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
+	filePath, ok := findFirstExistingFile(candidates...)
+	if !ok {
+		return e.NotFoundError("file not found.", nil)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return e.NotFoundError("file not found.", nil)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return e.NotFoundError("file not found.", nil)
+	}
+
+	switch {
+	case name == "checksums.txt":
+		e.Response.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	case strings.HasSuffix(name, ".tar.gz"):
+		e.Response.Header().Set("Content-Type", "application/gzip")
+	case strings.HasSuffix(name, ".zip"):
+		e.Response.Header().Set("Content-Type", "application/zip")
+	}
+	// Pass a zero modtime so http.ServeContent omits Last-Modified and prevents heuristic proxy caching or stale 304s.
+	http.ServeContent(e.Response, e.Request, name, time.Time{}, f)
 	return nil
 }
 

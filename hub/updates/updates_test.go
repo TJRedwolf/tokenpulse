@@ -122,16 +122,18 @@ func TestResolveAgentDownload(t *testing.T) {
 	svc := updates.NewService("v0.2.0")
 	svc.SetDownloadsDirs([]string{dlDir})
 
-	// Matching Hub version & local file present -> Hub /downloads URL + SHA256.
+	// Matching Hub version & local file present -> versioned Hub /downloads URL + SHA256.
 	cmd, err := svc.ResolveAgentDownload("https://hub.example.com/", "0.2.0", "linux", "amd64")
 	if err != nil {
 		t.Fatalf("ResolveAgentDownload local: %v", err)
 	}
-	if cmd.DownloadURL != "https://hub.example.com/downloads/"+archiveName {
-		t.Fatalf("unexpected DownloadURL: %s", cmd.DownloadURL)
+	wantLocalDL := "https://hub.example.com/downloads/v0.2.0/" + archiveName + "?sha=aaaaaaaaaaaa"
+	if cmd.DownloadURL != wantLocalDL {
+		t.Fatalf("unexpected DownloadURL: got %s, want %s", cmd.DownloadURL, wantLocalDL)
 	}
-	if cmd.ChecksumURL != "https://hub.example.com/downloads/checksums.txt" {
-		t.Fatalf("unexpected ChecksumURL: %s", cmd.ChecksumURL)
+	wantLocalChecksum := "https://hub.example.com/downloads/v0.2.0/checksums.txt"
+	if cmd.ChecksumURL != wantLocalChecksum {
+		t.Fatalf("unexpected ChecksumURL: got %s, want %s", cmd.ChecksumURL, wantLocalChecksum)
 	}
 	if cmd.SHA256 != expectedSHA {
 		t.Fatalf("expected SHA256=%s, got %s", expectedSHA, cmd.SHA256)
@@ -644,5 +646,8 @@ func TestSecurity_RedirectWhitelistAndURLAndChecksumValidation(t *testing.T) {
 	}
 	if cmd.SHA256 != "" {
 		t.Fatalf("expected non-hex checksum to be rejected, got %q", cmd.SHA256)
+	}
+	if cmd.DownloadURL != "https://hub.example.com/downloads/v0.2.0/"+archiveName {
+		t.Fatalf("expected versioned DownloadURL without ?sha= when checksum rejected, got %s", cmd.DownloadURL)
 	}
 }
