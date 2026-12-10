@@ -23,6 +23,8 @@ const TIME_RANGES: Array<{ value: TimeRange; labelKey: TranslationKey }> = [
 export function FilterBar({ query, filters, onChange }: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [popoverOpen, setPopoverOpen] = React.useState(false);
+  const popoverRef = React.useRef<HTMLDivElement | null>(null);
 
   const devices = filters?.devices ?? [];
   const tools = filters?.tools ?? [];
@@ -49,6 +51,9 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
     }
   }
 
+  const showGroup = groups.length > 0 || Boolean(query.group);
+  const showOwner = ownerMap.size > 1 || Boolean(query.owner);
+
   const activeSubFilterCount = [
     query.group,
     query.owner,
@@ -57,6 +62,24 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
     query.model,
   ].filter(Boolean).length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
+
+  React.useEffect(() => {
+    if (!popoverOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopoverOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [popoverOpen]);
 
   React.useEffect(() => {
     if (!drawerOpen) return;
@@ -128,7 +151,7 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
             onClick={() => onChange({ ...query, range: r.value })}
             className={`shrink-0 whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
               active
-                ? 'bg-card text-foreground shadow-xs'
+                ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
@@ -141,28 +164,32 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
 
   const renderSelects = (fullWidth?: boolean) => (
     <>
-      <Select
-        aria-label={t('filter.groupAria')}
-        value={query.group ?? ''}
-        onValueChange={(val) => onChange({ ...query, group: val || undefined })}
-        options={groupOptions}
-        wrapperClassName={fullWidth ? 'w-full' : undefined}
-      />
+      {showGroup && (
+        <Select
+          aria-label={t('filter.groupAria')}
+          value={query.group ?? ''}
+          onValueChange={(val) => onChange({ ...query, group: val || undefined })}
+          options={groupOptions}
+          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+        />
+      )}
 
-      <Select
-        aria-label={t('filter.memberAria')}
-        value={query.owner ?? ''}
-        onValueChange={(val) => onChange({ ...query, owner: val || undefined })}
-        options={memberOptions}
-        wrapperClassName={fullWidth ? 'w-full' : undefined}
-      />
+      {showOwner && (
+        <Select
+          aria-label={t('filter.memberAria')}
+          value={query.owner ?? ''}
+          onValueChange={(val) => onChange({ ...query, owner: val || undefined })}
+          options={memberOptions}
+          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+        />
+      )}
 
       <Select
         aria-label={t('filter.deviceAria')}
         value={query.device ?? ''}
         onValueChange={(val) => onChange({ ...query, device: val || undefined })}
         options={deviceOptions}
-        wrapperClassName={fullWidth ? 'w-full' : undefined}
+        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
 
       <Select
@@ -170,7 +197,7 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
         value={query.tool ?? ''}
         onValueChange={(val) => onChange({ ...query, tool: val || undefined })}
         options={toolOptions}
-        wrapperClassName={fullWidth ? 'w-full' : undefined}
+        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
 
       <Select
@@ -178,15 +205,15 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
         value={query.model ?? ''}
         onValueChange={(val) => onChange({ ...query, model: val || undefined })}
         options={modelOptions}
-        wrapperClassName={fullWidth ? 'w-full' : undefined}
+        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
     </>
   );
 
   return (
     <div className="border-b border-border pb-3">
-      {/* Desktop Toolbar */}
-      <div className="hidden lg:flex items-center justify-between gap-3">
+      {/* Wide Desktop Toolbar (>=1280px) */}
+      <div className="hidden xl:flex items-center justify-between gap-3">
         {renderRangePills(false)}
 
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -206,15 +233,68 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
         </div>
       </div>
 
-      {/* Mobile Toolbar */}
-      <div className="flex lg:hidden items-center gap-2">
+      {/* Medium Desktop Toolbar (768px - 1279px, prevents crushing at 1024-1280px) */}
+      <div className="hidden md:flex xl:hidden items-center justify-between gap-3">
+        {renderRangePills(false)}
+
+        <div ref={popoverRef} className="relative flex items-center gap-2">
+          {hasActiveSubFilters && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onChange({ range: query.range })}
+              className="h-8 px-2 text-xs text-muted-foreground"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              {t('filter.reset')}
+            </Button>
+          )}
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setPopoverOpen((prev) => !prev)}
+            aria-expanded={popoverOpen}
+            className="h-8 shrink-0 gap-1.5 bg-card px-2.5 text-xs"
+          >
+            <Filter className="h-3.5 w-3.5" />
+            <span>{t('filter.label')}</span>
+            {activeSubFilterCount > 0 && (
+              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                {activeSubFilterCount}
+              </span>
+            )}
+          </Button>
+
+          {popoverOpen && (
+            <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-card-foreground shadow-lg">
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-xs font-semibold">{t('filter.drawerTitle')}</span>
+                {hasActiveSubFilters && (
+                  <button
+                    type="button"
+                    onClick={() => onChange({ range: query.range })}
+                    className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    {t('filter.reset')}
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2">{renderSelects(true)}</div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile Toolbar (<768px) */}
+      <div className="flex md:hidden items-center gap-2">
         {renderRangePills(true)}
 
         <Button
           variant="outline"
           size="sm"
           onClick={() => setDrawerOpen(true)}
-          className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+          className="h-8 shrink-0 gap-1.5 bg-card px-2.5 text-xs"
         >
           <Filter className="h-3.5 w-3.5" />
           <span>{t('filter.label')}</span>
@@ -229,7 +309,7 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
       {/* Mobile Bottom Sheet Drawer */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden"
+          className="fixed inset-0 z-50 md:hidden"
           role="dialog"
           aria-modal="true"
           aria-label={t('filter.drawerTitle')}

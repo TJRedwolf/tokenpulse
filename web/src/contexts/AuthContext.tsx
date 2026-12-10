@@ -12,6 +12,7 @@ interface AuthContextValue {
   publicReadOnly: boolean;
   configLoaded: boolean;
   isGuest: boolean;
+  hubVersion?: string;
   login: (identity: string, password: string) => Promise<void>;
   logout: () => void;
 }
@@ -31,6 +32,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   });
   const [publicReadOnly, setPublicReadOnly] = React.useState(false);
   const [configLoaded, setConfigLoaded] = React.useState(false);
+  const [hubVersion, setHubVersion] = React.useState<string | undefined>(undefined);
 
   const login = React.useCallback(async (identity: string, password: string) => {
     const res = await loginWithPassword(identity, password);
@@ -53,6 +55,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       .then((cfg) => {
         if (cancelled) return;
         setPublicReadOnly(Boolean(cfg.public_readonly));
+        setHubVersion(cfg.hub_version);
       })
       .catch(() => {
         if (cancelled) return;
@@ -102,6 +105,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         publicReadOnly,
         configLoaded,
         isGuest,
+        hubVersion,
         login,
         logout,
       }}

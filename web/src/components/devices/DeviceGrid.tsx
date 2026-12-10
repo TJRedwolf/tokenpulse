@@ -1,13 +1,25 @@
-import { Container, Laptop, Pencil, Plus, Server, Terminal, Trash2 } from 'lucide-react';
+import * as React from 'react';
+import {
+  Container,
+  Laptop,
+  Monitor,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Server,
+  Trash2,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useI18n } from '@/contexts/I18nContext';
-import { formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
-import type { DeviceSummary } from '@/types/api';
+import { cn, formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
+import type { BreakdownItem, DeviceSummary } from '@/types/api';
 
 interface DeviceGridProps {
   devices: DeviceSummary[];
+  byTool?: BreakdownItem[];
+  selectedDeviceId?: string;
   onAddDevice: () => void;
   onEditDevice: (device: DeviceSummary) => void;
   onDeleteDevice: (device: DeviceSummary) => void;
@@ -17,6 +29,8 @@ interface DeviceGridProps {
   onSelectDevice?: (deviceId: string) => void;
 }
 
+const MAX_VISIBLE_TOOLS = 4;
+
 function formatAgentVersion(v?: string): string {
   if (!v) return '';
   const trimmed = v.trim();
@@ -25,8 +39,19 @@ function formatAgentVersion(v?: string): string {
   return /^[vV]/.test(trimmed) ? trimmed : `v${trimmed}`;
 }
 
+function DeviceFormIcon({ os, deployMode }: { os?: string; deployMode?: string }) {
+  const cls = 'h-4 w-4 shrink-0 text-muted-foreground';
+  if (deployMode === 'docker') return <Container className={cls} />;
+  const lower = (os ?? '').toLowerCase();
+  if (lower.includes('win')) return <Monitor className={cls} />;
+  if (lower.includes('darwin') || lower.includes('mac')) return <Laptop className={cls} />;
+  return <Server className={cls} />;
+}
+
 export function DeviceGrid({
   devices,
+  byTool = [],
+  selectedDeviceId,
   onAddDevice,
   onEditDevice,
   onDeleteDevice,
@@ -36,6 +61,44 @@ export function DeviceGrid({
   onSelectDevice,
 }: DeviceGridProps) {
   const { locale, t } = useI18n();
+  const [openMenuId, setOpenMenuId] = React.useState<string | null>(null);
+  const [expandedToolsId, setExpandedToolsId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!openMenuId && !expandedToolsId) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-device-popover]')) return;
+      setOpenMenuId(null);
+      setExpandedToolsId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenuId(null);
+        setExpandedToolsId(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenuId, expandedToolsId]);
+
+  const toolUsageMap = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of byTool) {
+      map.set(item.key, item.total_tokens);
+    }
+    return map;
+  }, [byTool]);
+
+  const totalRangeTokens = React.useMemo(
+    () => devices.reduce((sum, d) => sum + (d.total_tokens || 0), 0),
+    [devices]
+  );
+
   const onlineCount = devices.filter((d) => d.online).length;
   const enforcePermissions = currentUserId !== undefined || isAdmin !== undefined;
 
@@ -44,12 +107,17 @@ export function DeviceGrid({
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
         <div>
           <CardTitle className="text-base">{t('device.title')}</CardTitle>
-          <p className="text-xs text-muted-foreground mt-0.5">
+          <p className="mt-0.5 text-xs text-muted-foreground">
             {t('device.summary', { online: onlineCount, total: devices.length })}
           </p>
         </div>
         {canAdd && (
-          <Button size="sm" onClick={onAddDevice}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onAddDevice}
+            className="border-border-strong bg-transparent text-foreground hover:bg-muted"
+          >
             <Plus className="h-3.5 w-3.5" />
             {t('device.addDevice')}
           </Button>
@@ -58,13 +126,18 @@ export function DeviceGrid({
       <CardContent>
         {devices.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-10 text-center">
-            <Server className="h-8 w-8 text-muted-foreground/60 mb-2" />
+            <Server className="mb-2 h-8 w-8 text-muted-foreground/60" />
             <p className="text-sm font-medium">{t('device.emptyTitle')}</p>
-            <p className="text-xs text-muted-foreground mt-1 mb-3">
+            <p className="mb-3 mt-1 text-xs text-muted-foreground">
               {t('device.emptyDesc')}
             </p>
             {canAdd && (
-              <Button size="sm" onClick={onAddDevice}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onAddDevice}
+                className="border-border-strong bg-transparent text-foreground hover:bg-muted"
+              >
                 <Plus className="h-3.5 w-3.5" />
                 {t('device.addFirst')}
               </Button>
@@ -72,166 +145,266 @@ export function DeviceGrid({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {devices.map((d) => (
-              <div
-                key={d.device_id}
-                className="group flex flex-col justify-between rounded-lg border border-border bg-background/40 p-4 transition-colors hover:bg-muted/30"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                          d.online
-                            ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
-                            : 'bg-zinc-400 dark:bg-zinc-600'
-                        }`}
-                        title={d.online ? t('device.online') : t('device.offline')}
-                      />
-                      <Laptop className="h-4 w-4 shrink-0 text-muted-foreground" />
-                      {onSelectDevice ? (
-                        <button
-                          type="button"
-                          onClick={() => onSelectDevice(d.device_id)}
-                          className="truncate text-left text-sm font-semibold hover:underline cursor-pointer"
-                        >
-                          {d.device_name || d.device_id}
-                        </button>
-                      ) : (
-                        <span className="truncate text-sm font-semibold">
+            {devices.map((d) => {
+              const canManage =
+                !enforcePermissions ||
+                Boolean(isAdmin) ||
+                (Boolean(currentUserId) && d.owner === currentUserId);
+              const isSelected = selectedDeviceId === d.device_id;
+
+              const sortedTools = [...(d.active_tools ?? [])].sort((a, b) => {
+                const diff = (toolUsageMap.get(b) ?? 0) - (toolUsageMap.get(a) ?? 0);
+                return diff !== 0 ? diff : a.localeCompare(b);
+              });
+              const visibleTools = sortedTools.slice(0, MAX_VISIBLE_TOOLS);
+              const hiddenTools = sortedTools.slice(MAX_VISIBLE_TOOLS);
+
+              const deployLabel =
+                d.deploy_mode === 'docker'
+                  ? t('device.deployDocker')
+                  : d.deploy_mode === 'binary'
+                  ? t('device.deployBinary')
+                  : '';
+
+              const sharePct =
+                totalRangeTokens > 0 ? ((d.total_tokens || 0) / totalRangeTokens) * 100 : 0;
+
+              const timeStatusText = !d.last_seen_at
+                ? t('device.awaitingHeartbeat')
+                : d.online
+                ? t('device.heartbeat', { time: formatRelativeTime(d.last_seen_at, locale) })
+                : t('device.offlineSince', { time: formatRelativeTime(d.last_seen_at, locale) });
+
+              return (
+                <div
+                  key={d.device_id}
+                  onClick={() => onSelectDevice?.(d.device_id)}
+                  className={cn(
+                    'group relative flex h-full flex-col justify-between rounded-lg border p-4 transition-all',
+                    onSelectDevice && 'cursor-pointer',
+                    d.online
+                      ? 'border-border bg-card hover:bg-muted/40 dark:bg-background/40 dark:hover:bg-muted/30'
+                      : 'border-border bg-zinc-50/80 opacity-75 hover:opacity-95 dark:bg-background/20',
+                    isSelected &&
+                      'border-emerald-500/60 ring-1 ring-emerald-500/50 dark:border-emerald-500/50'
+                  )}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                            d.online
+                              ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
+                              : 'bg-zinc-400 dark:bg-zinc-600'
+                          }`}
+                          title={d.online ? t('device.online') : t('device.offline')}
+                        />
+                        <DeviceFormIcon os={d.os} deployMode={d.deploy_mode} />
+                        <span className="truncate text-sm font-semibold text-foreground">
                           {d.device_name || d.device_id}
                         </span>
+                      </div>
+
+                      {canManage && (
+                        <div
+                          data-device-popover
+                          className="relative shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-muted-foreground/80 hover:text-foreground"
+                            onClick={() =>
+                              setOpenMenuId((prev) =>
+                                prev === d.device_id ? null : d.device_id
+                              )
+                            }
+                            title={t('device.moreActions')}
+                            aria-label={t('device.moreActions')}
+                            aria-expanded={openMenuId === d.device_id}
+                            aria-haspopup="menu"
+                          >
+                            <MoreHorizontal className="h-4 w-4" />
+                          </Button>
+
+                          {openMenuId === d.device_id && (
+                            <div
+                              role="menu"
+                              className="absolute right-0 top-full z-30 mt-1 w-36 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  onEditDevice(d);
+                                }}
+                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                                <span>{t('device.edit')}</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  onDeleteDevice(d);
+                                }}
+                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>{t('device.delete')}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
 
-                    {(!enforcePermissions ||
-                      Boolean(isAdmin) ||
-                      (Boolean(currentUserId) && d.owner === currentUserId)) && (
-                      <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          onClick={() => onEditDevice(d)}
-                          title={t('device.edit')}
-                          aria-label={t('device.edit')}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                          onClick={() => onDeleteDevice(d)}
-                          title={t('device.delete')}
-                          aria-label={t('device.delete')}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                    {/* Group, Tags & Update Status (no deploy mode badge here) */}
+                    {(d.group_name ||
+                      (d.tags && d.tags.length > 0) ||
+                      d.update_status === 'pending' ||
+                      d.update_status === 'downloading' ||
+                      d.update_status === 'applying' ||
+                      d.update_status === 'restarting' ||
+                      d.update_status === 'failed') && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {d.update_status === 'downloading' && (
+                          <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>
+                        )}
+                        {d.update_status === 'applying' && (
+                          <Badge variant="warning">{t('device.updateStatus.applying')}</Badge>
+                        )}
+                        {d.update_status === 'restarting' && (
+                          <Badge variant="warning">{t('device.updateStatus.restarting')}</Badge>
+                        )}
+                        {d.update_status === 'pending' && (
+                          <Badge variant="warning">{t('device.updateStatus.pending')}</Badge>
+                        )}
+                        {d.update_status === 'failed' && (
+                          <Badge variant="destructive" title={d.update_error || undefined}>
+                            {t('device.updateStatus.failed')}
+                          </Badge>
+                        )}
+                        {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
+                        {(d.tags ?? []).map((tag) => (
+                          <Badge key={tag} variant="outline">
+                            #{tag}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Active Tools: single-line primary tools + +N overflow popover */}
+                    {sortedTools.length > 0 && (
+                      <div
+                        data-device-popover
+                        className="relative mt-2.5 flex items-center gap-1 overflow-x-auto no-scrollbar"
+                      >
+                        {visibleTools.map((tool) => (
+                          <span
+                            key={tool}
+                            className="inline-flex shrink-0 items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-zinc-700 whitespace-nowrap dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
+                          >
+                            {tool}
+                          </span>
+                        ))}
+                        {hiddenTools.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedToolsId((prev) =>
+                                prev === d.device_id ? null : d.device_id
+                              );
+                            }}
+                            title={hiddenTools.join(', ')}
+                            className="inline-flex shrink-0 items-center rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            +{hiddenTools.length}
+                          </button>
+                        )}
+
+                        {expandedToolsId === d.device_id && hiddenTools.length > 0 && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute left-0 top-full z-30 mt-1.5 w-60 rounded-lg border border-border bg-card p-2.5 text-card-foreground shadow-lg"
+                          >
+                            <div className="mb-1.5 text-[10px] font-medium text-muted-foreground">
+                              {t('device.allToolsTitle')} ({sortedTools.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {sortedTools.map((tool) => (
+                                <span
+                                  key={tool}
+                                  className="inline-flex items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
+                                >
+                                  {tool}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
 
-                  {/* Group, Tags, Deploy Mode & Update Status */}
-                  {(d.group_name ||
-                    (d.tags && d.tags.length > 0) ||
-                    d.deploy_mode === 'docker' ||
-                    d.deploy_mode === 'binary' ||
-                    d.update_status === 'pending' ||
-                    d.update_status === 'downloading' ||
-                    d.update_status === 'applying' ||
-                    d.update_status === 'restarting' ||
-                    d.update_status === 'failed') && (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {d.deploy_mode === 'docker' && (
-                        <Badge variant="secondary">
-                          <Container className="h-3 w-3" />
-                          {t('device.deployDocker')}
-                        </Badge>
-                      )}
-                      {d.deploy_mode === 'binary' && (
-                        <Badge variant="secondary">
-                          <Terminal className="h-3 w-3" />
-                          {t('device.deployBinary')}
-                        </Badge>
-                      )}
-                      {d.update_status === 'downloading' && (
-                        <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>
-                      )}
-                      {d.update_status === 'applying' && (
-                        <Badge variant="warning">{t('device.updateStatus.applying')}</Badge>
-                      )}
-                      {d.update_status === 'restarting' && (
-                        <Badge variant="warning">{t('device.updateStatus.restarting')}</Badge>
-                      )}
-                      {d.update_status === 'pending' && (
-                        <Badge variant="warning">{t('device.updateStatus.pending')}</Badge>
-                      )}
-                      {d.update_status === 'failed' && (
-                        <Badge
-                          variant="destructive"
-                          title={d.update_error || undefined}
-                        >
-                          {t('device.updateStatus.failed')}
-                        </Badge>
-                      )}
-                      {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
-                      {(d.tags ?? []).map((tag) => (
-                        <Badge key={tag} variant="outline">
-                          #{tag}
-                        </Badge>
-                      ))}
+                  {/* Metrics, Share Bar & Metadata */}
+                  <div className="mt-4 pt-2">
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div>
+                        <span className="block text-muted-foreground">{t('device.today')}</span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          {formatTokens(d.today_tokens ?? 0)}
+                        </span>{' '}
+                        <span className="font-mono text-muted-foreground tabular-nums">
+                          ({formatUSD(d.today_cost_usd ?? 0)})
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="block text-muted-foreground">
+                          {t('device.rangeTotal')}
+                        </span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          {formatTokens(d.total_tokens)}
+                        </span>{' '}
+                        <span className="font-mono text-muted-foreground tabular-nums">
+                          ({formatUSD(d.cost_usd)})
+                        </span>
+                      </div>
                     </div>
-                  )}
 
-                  {/* Active Tools */}
-                  {d.active_tools && d.active_tools.length > 0 && (
-                    <div className="mt-2.5 flex flex-wrap gap-1">
-                      {d.active_tools.map((tool) => (
-                        <Badge key={tool} variant="outline" className="text-foreground/85">
-                          {tool}
-                        </Badge>
-                      ))}
+                    {/* Global usage share progress bar (2px) */}
+                    <div
+                      className="mt-2 h-0.5 w-full overflow-hidden rounded-full bg-track"
+                      title={t('device.usageShare', { pct: `${sharePct.toFixed(1)}%` })}
+                    >
+                      <div
+                        className="h-full rounded-full bg-emerald-500/80 transition-all dark:bg-emerald-500/70"
+                        style={{
+                          width: `${Math.max(sharePct, (d.total_tokens || 0) > 0 ? 2 : 0)}%`,
+                        }}
+                      />
                     </div>
-                  )}
-                </div>
 
-                {/* Metrics & Metadata */}
-                <div className="mt-4 border-t border-border pt-3">
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div>
-                      <span className="text-muted-foreground block">{t('device.today')}</span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        {formatTokens(d.today_tokens ?? 0)}
-                      </span>{' '}
-                      <span className="font-mono text-muted-foreground tabular-nums">
-                        ({formatUSD(d.today_cost_usd ?? 0)})
+                    <div className="mt-2.5 flex items-center justify-between border-t border-zinc-200/80 pt-2.5 text-[11px] text-muted-foreground dark:border-border">
+                      <span className="truncate">
+                        {[d.os, d.arch, deployLabel, formatAgentVersion(d.agent_version)]
+                          .filter(Boolean)
+                          .join(' · ') || t('device.awaitingHeartbeat')}
                       </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-muted-foreground block">{t('device.rangeTotal')}</span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        {formatTokens(d.total_tokens)}
-                      </span>{' '}
-                      <span className="font-mono text-muted-foreground tabular-nums">
-                        ({formatUSD(d.cost_usd)})
+                      <span className="ml-2 shrink-0 font-mono tabular-nums">
+                        {timeStatusText}
                       </span>
                     </div>
                   </div>
-
-                  <div className="mt-2.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                    <span className="truncate">
-                      {[d.os, d.arch, formatAgentVersion(d.agent_version)]
-                        .filter(Boolean)
-                        .join(' · ') || t('device.awaitingHeartbeat')}
-                    </span>
-                    <span className="shrink-0 ml-2 font-mono tabular-nums">
-                      {formatRelativeTime(d.last_seen_at, locale)}
-                    </span>
-                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </CardContent>

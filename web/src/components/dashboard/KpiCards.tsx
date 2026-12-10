@@ -45,42 +45,109 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
   const totalDeviceCount = devices.length;
   const burnRate = kpi?.burn_rate_tokens_per_hour ?? 0;
 
-  const cards = [
-    {
-      title: t('kpi.totalTokens'),
-      value: formatTokens(totalTokens),
-      sub: t('kpi.inOut', { in: formatTokens(inputTokens), out: formatTokens(outputTokens) }),
-    },
-    {
-      title: t('kpi.apiCost'),
-      value: formatUSD(totalCost),
-      sub: t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString() }),
-    },
-    {
-      title: t('kpi.cacheHitRate'),
-      value: formatPercent(computedCacheRate),
-      sub: t('kpi.estSavings', { amount: formatUSD(cacheSavings) }),
-    },
-    {
-      title: t('kpi.onlineDevicesBurn'),
-      value: `${onlineCount} / ${totalDeviceCount}`,
-      sub: t('kpi.burnRate', { rate: formatTokens(Math.round(burnRate)) }),
-    },
-  ];
+  const regularTokens = inputTokens + outputTokens;
+  const cacheTokens = cacheRead + cacheWrite;
 
   return (
-    <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-4">
-      {cards.map((c) => (
-        <div key={c.title} className="bg-card p-3.5 sm:p-4">
-          <div className="truncate text-xs font-medium text-muted-foreground">{c.title}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
-            {c.value}
+    <div className="grid grid-cols-2 gap-px rounded-lg border border-border bg-border shadow-xs dark:shadow-none md:grid-cols-4">
+      {/* Card 1: Total Tokens with 4-item breakdown tooltip */}
+      <div className="group relative rounded-tl-lg bg-card p-3.5 sm:p-4 md:rounded-bl-lg">
+        <div className="truncate text-xs font-medium text-muted-foreground">
+          {t('kpi.totalTokens')}
+        </div>
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+          {formatTokens(totalTokens)}
+        </div>
+        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+          {t('kpi.regularCache', {
+            regular: formatTokens(regularTokens),
+            cache: formatTokens(cacheTokens),
+          })}
+        </div>
+
+        <div className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100">
+          <div className="mb-1.5 border-b border-border pb-1 text-[11px] font-medium text-muted-foreground">
+            {t('kpi.tokenBreakdown')}
           </div>
-          <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-            {c.sub}
+          <div className="space-y-1 font-mono text-[11px] tabular-nums">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted-foreground">{t('chart.series.input')}</span>
+              <span className="font-medium text-foreground">{formatTokens(inputTokens)}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted-foreground">{t('chart.series.output')}</span>
+              <span className="font-medium text-foreground">{formatTokens(outputTokens)}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted-foreground">{t('chart.series.cacheRead')}</span>
+              <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                {formatTokens(cacheRead)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted-foreground">{t('chart.series.cacheWrite')}</span>
+              <span className="font-medium text-cyan-600 dark:text-cyan-400">
+                {formatTokens(cacheWrite)}
+              </span>
+            </div>
           </div>
         </div>
-      ))}
+      </div>
+
+      {/* Card 2: API Equivalent Cost */}
+      <div className="rounded-tr-lg bg-card p-3.5 sm:p-4 md:rounded-tr-none">
+        <div className="truncate text-xs font-medium text-muted-foreground">
+          {t('kpi.apiCost')}
+        </div>
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+          {formatUSD(totalCost)}
+        </div>
+        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+          {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString() })}
+        </div>
+      </div>
+
+      {/* Card 3: Cache Hit Rate */}
+      <div className="rounded-bl-lg bg-card p-3.5 sm:p-4 md:rounded-bl-none">
+        <div className="truncate text-xs font-medium text-muted-foreground">
+          {t('kpi.cacheHitRate')}
+        </div>
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+          {formatPercent(computedCacheRate)}
+        </div>
+        <div
+          className={`mt-1 truncate font-mono text-[11px] tabular-nums ${
+            cacheSavings > 0
+              ? 'font-medium text-emerald-600 dark:text-emerald-400'
+              : 'text-muted-foreground'
+          }`}
+        >
+          {t('kpi.estSavings', { amount: formatUSD(cacheSavings) })}
+        </div>
+      </div>
+
+      {/* Card 4: Online Devices / Burn Rate */}
+      <div className="rounded-br-lg bg-card p-3.5 sm:p-4 md:rounded-tr-lg">
+        <div className="truncate text-xs font-medium text-muted-foreground">
+          {t('kpi.onlineDevicesBurn')}
+        </div>
+        <div className="mt-1.5 flex items-center gap-2 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              onlineCount > 0
+                ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.55)]'
+                : 'bg-zinc-400 dark:bg-zinc-600'
+            }`}
+            aria-hidden="true"
+          />
+          <span>
+            {onlineCount} / {totalDeviceCount}
+          </span>
+        </div>
+        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+          {t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) })}
+        </div>
+      </div>
     </div>
   );
 }

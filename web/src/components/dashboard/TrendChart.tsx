@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { useI18n } from '@/contexts/I18nContext';
@@ -101,11 +102,15 @@ function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): Timeser
   return data;
 }
 
-function formatBucketDisplay(ts: string): { axisLabel: string; tooltipLabel: string } {
+function formatBucketDisplay(
+  ts: string,
+  range?: TimeRange,
+  prevYear?: string
+): { axisLabel: string; tooltipLabel: string; year: string } {
   if (ts.length > 10) {
     const d = new Date(ts);
     if (!Number.isNaN(d.getTime())) {
-      const y = d.getFullYear();
+      const y = String(d.getFullYear());
       const m = String(d.getMonth() + 1).padStart(2, '0');
       const day = String(d.getDate()).padStart(2, '0');
       const hh = String(d.getHours()).padStart(2, '0');
@@ -113,10 +118,22 @@ function formatBucketDisplay(ts: string): { axisLabel: string; tooltipLabel: str
       return {
         axisLabel: `${m}-${day} ${hh}:${mm}`,
         tooltipLabel: `${y}-${m}-${day} ${hh}:${mm}`,
+        year: y,
       };
     }
   }
-  return { axisLabel: ts, tooltipLabel: ts };
+  const dayMatch = /^(\d{4})-(\d{2}-\d{2})$/.exec(ts);
+  if (dayMatch) {
+    const [, year, mmdd] = dayMatch;
+    const omitYear = range === '24h' || range === '7d' || range === '30d' || range === '90d';
+    const isYearTransition = prevYear !== undefined && prevYear !== year;
+    return {
+      axisLabel: omitYear && !isYearTransition ? mmdd : ts,
+      tooltipLabel: ts,
+      year,
+    };
+  }
+  return { axisLabel: ts, tooltipLabel: ts, year: ts.slice(0, 4) };
 }
 
 export function TrendChart({ data, range }: TrendChartProps) {
@@ -137,12 +154,28 @@ export function TrendChart({ data, range }: TrendChartProps) {
     });
   }, []);
 
+  const cacheHidden = hiddenSeries.has('cacheRead') && hiddenSeries.has('cacheWrite');
+
+  const toggleCacheSeries = React.useCallback(() => {
+    setHiddenSeries((prev) => {
+      const next = new Set(prev);
+      if (next.has('cacheRead') && next.has('cacheWrite')) {
+        next.delete('cacheRead');
+        next.delete('cacheWrite');
+      } else {
+        next.add('cacheRead');
+        next.add('cacheWrite');
+      }
+      return next;
+    });
+  }, []);
+
   const palette = React.useMemo(
     () => ({
-      input: isDark ? '#52525b' : '#3f3f46',
-      output: isDark ? '#a1a1aa' : '#71717a',
+      input: isDark ? '#71717a' : '#3f3f46',
+      output: isDark ? '#d4d4d8' : '#71717a',
       cacheRead: isDark ? '#10b981' : '#059669',
-      cacheWrite: isDark ? '#047857' : '#065f46',
+      cacheWrite: isDark ? '#06b6d4' : '#0891b2',
       cost: isDark ? '#f59e0b' : '#d97706',
     }),
     [isDark]
@@ -172,13 +205,18 @@ export function TrendChart({ data, range }: TrendChartProps) {
   const seriesData = React.useMemo(() => fillMissingBuckets(data, range), [data, range]);
 
   const option = React.useMemo<EChartsOption>(() => {
-    const textColor = isDark ? '#a1a1aa' : '#71717a';
-    const splitLineColor = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
-    const axisLineColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)';
+    const textColor = isDark ? '#a1a1aa' : '#6b7280';
+    const splitLineColor = isDark ? 'rgba(255,255,255,0.07)' : '#e5e7eb';
+    const axisLineColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.09)';
     const tooltipBg = isDark ? '#111113' : '#ffffff';
     const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
 
-    const displays = seriesData.map((p) => formatBucketDisplay(p.timestamp));
+    let prevYear: string | undefined;
+    const displays = seriesData.map((p) => {
+      const display = formatBucketDisplay(p.timestamp, range, prevYear);
+      prevYear = display.year;
+      return display;
+    });
     const labels = displays.map((d) => d.axisLabel);
 
     const rowStyle =
@@ -282,10 +320,10 @@ export function TrendChart({ data, range }: TrendChartProps) {
         {
           type: 'value',
           name: t('chart.axisUSD'),
-          nameTextStyle: { color: textColor, fontSize: 11 },
+          nameTextStyle: { color: palette.cost, fontSize: 11 },
           splitLine: { show: false },
           axisLabel: {
-            color: textColor,
+            color: palette.cost,
             fontSize: 11,
             formatter: (v: number) => `$${v.toFixed(2)}`,
           },
@@ -293,7 +331,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
       ],
       series: allSeries,
     };
-  }, [seriesData, isDark, palette, hiddenSeries, t]);
+  }, [seriesData, range, isDark, palette, hiddenSeries, t]);
 
   return (
     <Card>
@@ -328,6 +366,21 @@ export function TrendChart({ data, range }: TrendChartProps) {
               </button>
             );
           })}
+
+          <button
+            type="button"
+            aria-pressed={cacheHidden}
+            onClick={toggleCacheSeries}
+            className={cn(
+              'inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors',
+              cacheHidden
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+            )}
+          >
+            {cacheHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+            <span>{cacheHidden ? t('chart.showCache') : t('chart.hideCache')}</span>
+          </button>
         </div>
       </CardHeader>
       <CardContent>

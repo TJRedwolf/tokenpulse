@@ -3,17 +3,18 @@ import {
   Activity,
   ArrowUpCircle,
   Check,
+  ChevronDown,
   Container,
   Copy,
   DollarSign,
   Languages,
   LogIn,
   LogOut,
-  Menu,
   Moon,
   RefreshCw,
   Sun,
   Terminal,
+  User,
 } from 'lucide-react';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
@@ -99,7 +100,7 @@ function syncQueryToUrl(q: AnalyticsQuery) {
 }
 
 export function Dashboard() {
-  const { user, logout, isAuthenticated, isGuest } = useAuth();
+  const { user, logout, isAuthenticated, isGuest, hubVersion } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale, t } = useI18n();
 
@@ -112,6 +113,7 @@ export function Dashboard() {
   const [data, setData] = React.useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = React.useState<Date | null>(null);
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
@@ -178,6 +180,7 @@ export function Dashboard() {
       const res = await fetchAnalytics(query, controller.signal);
       if (controller.signal.aborted) return;
       setData(res);
+      setLastSyncedAt(new Date());
     } catch (err) {
       if (
         controller.signal.aborted ||
@@ -317,11 +320,20 @@ export function Dashboard() {
   const roleLabel =
     role === 'admin' ? t('role.admin') : role === 'guest' ? t('role.guest') : t('role.member');
   const userIdentity = isAuthenticated ? user?.name || user?.email || user?.username : undefined;
+  const displayVersion = updatesInfo?.hub.current_version || hubVersion;
+  const formattedVersion = displayVersion
+    ? /^[vV]/.test(displayVersion)
+      ? displayVersion
+      : `v${displayVersion}`
+    : '';
+  const lastSyncText = lastSyncedAt
+    ? lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : '';
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-border bg-card/85 backdrop-blur-md dark:bg-background/85">
         <div className="mx-auto flex h-12 max-w-7xl items-center justify-between px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-foreground" />
@@ -331,113 +343,46 @@ export function Dashboard() {
             </span>
           </div>
 
-          {/* Desktop Actions */}
-          <div className="hidden md:flex items-center gap-1">
-            {userIdentity && (
-              <span className="max-w-[180px] truncate px-2 font-mono text-xs text-muted-foreground">
-                {userIdentity}
-              </span>
-            )}
-
-            <Button variant="ghost" size="sm" onClick={() => setPricingOpen(true)}>
+          <div ref={menuRef} className="relative flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setPricingOpen(true)}
+              className="hidden sm:inline-flex"
+            >
               <DollarSign className="h-3.5 w-3.5" />
               <span>{t('app.pricing')}</span>
             </Button>
 
             <Button
               variant="ghost"
-              size="sm"
-              onClick={() => setUpdatesOpen(true)}
-              className="relative"
+              size="icon"
+              onClick={loadAnalytics}
+              disabled={loading}
+              title={t('common.refresh')}
+              aria-label={t('common.refresh')}
             >
-              <ArrowUpCircle className="h-3.5 w-3.5" />
-              <span>{t('app.updates')}</span>
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              title={t('app.accountSettings')}
+              aria-label={t('app.accountSettings')}
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              className="relative gap-1 px-2"
+            >
+              <User className="h-4 w-4" />
+              <ChevronDown className="h-3 w-3 text-muted-foreground" />
               {hasUpdates && (
                 <span
-                  className="h-2 w-2 rounded-full bg-amber-500"
+                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-amber-500"
                   aria-hidden="true"
                 />
               )}
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={loadAnalytics}
-              disabled={loading}
-              title={t('common.refresh')}
-              aria-label={t('common.refresh')}
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={toggleLocale}
-              title={t('common.toggleLanguage')}
-              className="gap-1 px-2 text-xs"
-            >
-              <Languages className="h-3.5 w-3.5" />
-              <span>{locale === 'zh' ? '中' : 'EN'}</span>
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={toggleTheme}
-              title={t('common.toggleTheme')}
-              aria-label={t('common.toggleTheme')}
-            >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </Button>
-
-            {isGuest ? (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setLoginModalOpen(true)}
-                className="ml-1"
-              >
-                <LogIn className="h-3.5 w-3.5" />
-                <span>{t('app.adminLogin')}</span>
-              </Button>
-            ) : (
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={logout}
-                title={t('app.signOut')}
-                aria-label={t('app.signOut')}
-              >
-                <LogOut className="h-4 w-4" />
-              </Button>
-            )}
-          </div>
-
-          {/* Mobile Actions */}
-          <div ref={menuRef} className="relative flex md:hidden items-center gap-1">
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={loadAnalytics}
-              disabled={loading}
-              title={t('common.refresh')}
-              aria-label={t('common.refresh')}
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setMenuOpen((prev) => !prev)}
-              title={t('common.menu')}
-              aria-label={t('common.menu')}
-              aria-expanded={menuOpen}
-              aria-haspopup="menu"
-            >
-              <Menu className="h-4 w-4" />
             </Button>
 
             {menuOpen && (
@@ -445,11 +390,16 @@ export function Dashboard() {
                 role="menu"
                 className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-card p-1.5 text-card-foreground shadow-lg"
               >
-                {userIdentity && (
-                  <div className="mb-1 border-b border-border px-2.5 py-1.5 font-mono text-xs text-muted-foreground truncate">
-                    {userIdentity}
-                  </div>
-                )}
+                <div className="mb-1 flex items-center justify-between gap-2 border-b border-border px-2.5 py-1.5">
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+                    {userIdentity || roleLabel}
+                  </span>
+                  {userIdentity && (
+                    <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {roleLabel}
+                    </span>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -458,7 +408,7 @@ export function Dashboard() {
                     setMenuOpen(false);
                     setPricingOpen(true);
                   }}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full sm:hidden items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
                 >
                   <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>{t('app.pricing')}</span>
@@ -504,14 +454,19 @@ export function Dashboard() {
                   type="button"
                   role="menuitem"
                   onClick={toggleTheme}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
                 >
-                  {theme === 'dark' ? (
-                    <Sun className="h-3.5 w-3.5 text-muted-foreground" />
-                  ) : (
-                    <Moon className="h-3.5 w-3.5 text-muted-foreground" />
-                  )}
-                  <span>{t('common.toggleTheme')}</span>
+                  <span className="flex items-center gap-2">
+                    {theme === 'dark' ? (
+                      <Sun className="h-3.5 w-3.5 text-muted-foreground" />
+                    ) : (
+                      <Moon className="h-3.5 w-3.5 text-muted-foreground" />
+                    )}
+                    <span>{t('common.toggleTheme')}</span>
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {theme === 'dark' ? t('app.themeDark') : t('app.themeLight')}
+                  </span>
                 </button>
 
                 <div className="my-1 border-t border-border" />
@@ -603,6 +558,8 @@ export function Dashboard() {
 
               <DeviceGrid
                 devices={data?.by_device ?? []}
+                byTool={data?.by_tool ?? []}
+                selectedDeviceId={query.device}
                 currentUserId={user?.id}
                 isAdmin={isAdmin}
                 canAdd={isAuthenticated}
@@ -628,6 +585,16 @@ export function Dashboard() {
             </>
           )}
         </ErrorBoundary>
+
+        <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-4 font-mono text-[11px] text-muted-foreground/80">
+          <span className="tabular-nums">
+            TokenPulse{formattedVersion ? ` ${formattedVersion}` : ''}
+          </span>
+          <span className="tabular-nums">
+            {t('footer.autoRefresh')}
+            {lastSyncText ? ` · ${t('footer.lastSync', { time: lastSyncText })}` : ''}
+          </span>
+        </footer>
       </main>
 
       {/* Lazy-loaded Modals */}

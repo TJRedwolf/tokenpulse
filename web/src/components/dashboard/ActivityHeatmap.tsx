@@ -10,6 +10,10 @@ interface ActivityHeatmapProps {
   data: HeatmapDay[];
 }
 
+const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const ZH_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const { theme } = useTheme();
   const { locale, t } = useI18n();
@@ -46,7 +50,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     hasScrolledRef.current = true;
   }, [data, innerWidth]);
 
-  const { option, emptyCell, scaleColors, thresholds } = React.useMemo(() => {
+  const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
     const now = new Date();
     const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const start = new Date(end);
@@ -59,6 +63,9 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       return `${y}-${m}-${day}`;
     };
     const range: [string, string] = [fmtDate(start), fmtDate(end)];
+    const spansYears = start.getUTCFullYear() !== end.getUTCFullYear();
+    const startYm = `${start.getUTCFullYear()}-${start.getUTCMonth() + 1}`;
+    const endYm = `${end.getUTCFullYear()}-${end.getUTCMonth() + 1}`;
 
     const dayMap = new Map<string, HeatmapDay>();
     const positive: number[] = [];
@@ -72,18 +79,48 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     }
 
     const seriesData: Array<[string, number]> = [];
+    let activeDays = 0;
     const cursor = new Date(start);
     while (cursor <= end) {
       const key = fmtDate(cursor);
       const entry = dayMap.get(key);
-      seriesData.push([key, entry?.total_tokens ?? 0]);
+      const val = entry?.total_tokens ?? 0;
+      if (val > 0) activeDays += 1;
+      seriesData.push([key, val]);
       cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+
+    // Compute current consecutive active streak ending today or yesterday
+    let currentStreak = 0;
+    const streakCursor = new Date(end);
+    if ((dayMap.get(fmtDate(streakCursor))?.total_tokens ?? 0) <= 0) {
+      streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
+    }
+    while (streakCursor >= start) {
+      const val = dayMap.get(fmtDate(streakCursor))?.total_tokens ?? 0;
+      if (val > 0) {
+        currentStreak += 1;
+        streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
+      } else {
+        break;
+      }
     }
 
     const effectiveMax = Math.max(maxTokens, 4);
     let t1: number;
     let t2: number;
     let t3: number;
+
+    const computeLogThresholds = () => {
+      const minPos = positive.length > 0 ? Math.max(1, Math.min(...positive)) : 1;
+      const logMin = Math.log1p(minPos);
+      const logMax = Math.log1p(effectiveMax);
+      const span = Math.max(logMax - logMin, 1);
+      const a = Math.max(1, Math.round(Math.expm1(logMin + span * 0.25)));
+      const b = Math.max(a + 1, Math.round(Math.expm1(logMin + span * 0.55)));
+      const c = Math.max(b + 1, Math.round(Math.expm1(logMin + span * 0.85)));
+      return [a, b, c] as const;
+    };
 
     if (positive.length >= 4) {
       positive.sort((a, b) => a - b);
@@ -93,24 +130,20 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       };
       t1 = Math.max(1, quantile(0.25));
       t2 = Math.max(t1 + 1, quantile(0.5));
-      t3 = Math.max(t2 + 1, quantile(0.75));
+      t3 = Math.max(t2 + 1, quantile(0.85));
       if (t3 >= effectiveMax) {
-        t1 = Math.max(1, Math.round(effectiveMax * 0.25));
-        t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
-        t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+        [t1, t2, t3] = computeLogThresholds();
       }
     } else {
-      t1 = Math.max(1, Math.round(effectiveMax * 0.25));
-      t2 = Math.max(t1 + 1, Math.round(effectiveMax * 0.5));
-      t3 = Math.max(t2 + 1, Math.round(effectiveMax * 0.75));
+      [t1, t2, t3] = computeLogThresholds();
     }
 
-    const empty = isDark ? '#18181b' : '#f4f4f5';
+    const empty = isDark ? '#18181b' : '#ebedf0';
     const colors = isDark
       ? ['#064e3b', '#047857', '#10b981', '#34d399']
       : ['#d1fae5', '#6ee7b7', '#10b981', '#047857'];
-    const borderColor = isDark ? '#111113' : '#fafafa';
-    const textColor = isDark ? '#a1a1aa' : '#71717a';
+    const borderColor = isDark ? '#111113' : '#ffffff';
+    const textColor = isDark ? '#a1a1aa' : '#6b7280';
     const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
     const tooltipBg = isDark ? '#111113' : '#ffffff';
 
@@ -124,10 +157,19 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           if (!Array.isArray(value) || value.length < 2) return '';
           const [date, val] = value as [string, number];
           const entry = dayMap.get(date);
+          const parsed = new Date(`${date}T00:00:00Z`);
+          const weekday = Number.isNaN(parsed.getTime())
+            ? ''
+            : locale === 'zh'
+            ? ZH_WEEKDAYS[parsed.getUTCDay()]
+            : EN_WEEKDAYS[parsed.getUTCDay()];
           return [
-            `<b>${escapeHtml(date)}</b>`,
+            `<b>${escapeHtml(date)}${weekday ? ` (${escapeHtml(weekday)})` : ''}</b>`,
             `${escapeHtml(t('common.tokens'))}: ${escapeHtml(formatTokens(val))}`,
             entry ? `${escapeHtml(t('common.cost'))}: ${escapeHtml(formatUSD(entry.cost_usd))}` : '',
+            entry && entry.record_count > 0
+              ? `${escapeHtml(t('chart.records'))}: ${escapeHtml(entry.record_count.toLocaleString())}`
+              : '',
           ]
             .filter(Boolean)
             .join('<br/>');
@@ -158,12 +200,23 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           color: empty,
         },
         yearLabel: { show: false },
-        monthLabel: { color: textColor, fontSize: 10, nameMap: locale === 'zh' ? 'ZH' : 'EN' },
+        monthLabel: {
+          color: textColor,
+          fontSize: 10,
+          formatter: (param: { yyyy: string; MM: string; M: number }) => {
+            const yy = param.yyyy.slice(-2);
+            const ym = `${param.yyyy}-${param.M}`;
+            if (param.M === 1 || (spansYears && (ym === startYm || ym === endYm))) {
+              return `${yy}/${param.MM}`;
+            }
+            return locale === 'zh' ? `${param.M}月` : EN_MONTHS[param.M - 1] ?? param.MM;
+          },
+        },
         dayLabel: {
           color: textColor,
           fontSize: 10,
           firstDay: 1,
-          nameMap: locale === 'zh' ? 'ZH' : 'EN',
+          nameMap: locale === 'zh' ? ['', '一', '', '三', '', '五', ''] : ['', 'Mon', '', 'Wed', '', 'Fri', ''],
         },
         splitLine: { show: false },
       },
@@ -186,6 +239,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       emptyCell: empty,
       scaleColors: colors,
       thresholds: [t1, t2, t3] as const,
+      summary: { activeDays, currentStreak, peakTokens: maxTokens },
     };
   }, [data, isDark, locale, t, cellSize, cellGap]);
 
@@ -200,21 +254,41 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
-        <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
-        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>{locale === 'zh' ? '少' : 'Less'}</span>
-          <div className="flex items-center gap-1">
-            {legendItems.map((item, idx) => (
-              <span
-                key={idx}
-                title={item.title}
-                className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
-                style={{ backgroundColor: item.color }}
-              />
-            ))}
+      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
+          <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {t('chart.heatmapScope')}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end">
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            {t('chart.heatmapSummary', {
+              active: summary.activeDays,
+              streak: summary.currentStreak,
+              peak: formatTokens(summary.peakTokens),
+            })}
+          </span>
+
+          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span>{locale === 'zh' ? '少' : 'Less'}</span>
+            <div className="flex items-center gap-1">
+              {legendItems.map((item, idx) => (
+                <div key={idx} className="group relative flex items-center">
+                  <span
+                    title={item.title}
+                    className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
+                    style={{ backgroundColor: item.color }}
+                  />
+                  <span className="pointer-events-none invisible absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100 tabular-nums">
+                    {item.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <span>{locale === 'zh' ? '多' : 'More'}</span>
           </div>
-          <span>{locale === 'zh' ? '多' : 'More'}</span>
         </div>
       </CardHeader>
       <CardContent>

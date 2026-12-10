@@ -18,26 +18,28 @@
   --color-brand: var(--brand);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-fg);
+  --color-track: var(--track);
   --font-mono: 'JetBrains Mono', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root {
   color-scheme: light;
-  --bg: #ffffff;
+  --bg: #f4f5f7;
   --fg: #09090b;
-  --card: #fafafa;
+  --card: #ffffff;
   --card-fg: #09090b;
-  --muted: #f4f4f5;
-  --muted-fg: #71717a;
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.14);
+  --muted: #e9ebef;
+  --muted-fg: #6b7280;
+  --border: rgba(0, 0, 0, 0.09);
+  --border-strong: rgba(0, 0, 0, 0.16);
   --primary: #09090b;
   --primary-fg: #fafafa;
-  --accent: #f4f4f5;
+  --accent: #e9ebef;
   --accent-fg: #09090b;
   --brand: #059669;
   --destructive: #dc2626;
   --destructive-fg: #ffffff;
+  --track: #e5e7eb;
   --scrollbar-thumb: rgba(0, 0, 0, 0.16);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.30);
   --scrollbar-thumb-active: rgba(0, 0, 0, 0.42);
@@ -60,6 +62,7 @@
   --brand: #10b981;
   --destructive: #ef4444;
   --destructive-fg: #ffffff;
+  --track: rgba(255, 255, 255, 0.08);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
   --scrollbar-thumb-active: rgba(255, 255, 255, 0.38);

@@ -35,6 +35,9 @@ const zh = {
   'app.updates': '更新',
   'app.adminLogin': '管理员登录',
   'app.signOut': '退出登录',
+  'app.accountSettings': '账户与设置',
+  'app.themeDark': '深色',
+  'app.themeLight': '浅色',
   'app.loadFailed': '加载统计数据失败',
   'app.deleteFailed': '删除设备失败',
   'app.deleteDeviceTitle': '删除设备',
@@ -81,12 +84,15 @@ const zh = {
   // KPI Cards
   'kpi.totalTokens': '总 Token 消耗',
   'kpi.inOut': '输入 {in} · 输出 {out}',
+  'kpi.regularCache': '常规 {regular} · 缓存 {cache}',
+  'kpi.tokenBreakdown': 'Token 明细',
   'kpi.apiCost': 'API 等效费用',
   'kpi.recordsCount': '{count} 条用量记录',
   'kpi.cacheHitRate': '缓存命中率',
   'kpi.estSavings': '预计节省 {amount}',
   'kpi.onlineDevicesBurn': '在线设备 / 消耗速率',
   'kpi.burnRate': '{rate} tok/小时',
+  'kpi.burnRateAvg': '区间均值 {rate} tok/小时',
 
   // TrendChart
   'chart.trendTitle': 'Token 与费用趋势',
@@ -98,15 +104,22 @@ const zh = {
   'chart.series.cacheRead': '缓存读取',
   'chart.series.cacheWrite': '缓存写入',
   'chart.series.cost': '费用 (USD)',
+  'chart.hideCache': '隐藏缓存',
+  'chart.showCache': '显示缓存',
 
   // BreakdownCharts
   'chart.toolTitle': 'AI 工具占比',
   'chart.toolEmpty': '暂无工具使用记录。',
+  'chart.otherTools': '其他',
+  'chart.otherToolsCount': '其他 ({count})',
   'chart.modelTitle': '热门模型排行',
   'chart.modelEmpty': '暂无模型使用记录。',
 
   // ActivityHeatmap
   'chart.heatmapTitle': '365 天活跃热力图',
+  'chart.heatmapScope': '近 365 天',
+  'chart.heatmapSummary': '活跃 {active} 天 · 连续 {streak} 天 · 峰值 {peak}',
+  'chart.records': '记录',
 
   // DeviceGrid
   'device.title': '已接入设备',
@@ -122,6 +135,11 @@ const zh = {
   'device.today': '今日消耗',
   'device.rangeTotal': '当前区间总计',
   'device.awaitingHeartbeat': '等待探针心跳',
+  'device.moreActions': '更多操作',
+  'device.heartbeat': '心跳 {time}',
+  'device.offlineSince': '离线 · {time}',
+  'device.usageShare': '占当前区间总用量 {pct}',
+  'device.allToolsTitle': '全部活跃工具',
   'device.deployDocker': 'Docker',
   'device.deployBinary': '二进制',
   'device.deployUnknown': '未知',
@@ -239,6 +257,10 @@ const zh = {
   'errorBoundary.title': '页面渲染出现异常',
   'errorBoundary.desc': '渲染面板时发生意外错误，请重试或刷新页面。',
   'errorBoundary.retry': '重试',
+
+  // Footer
+  'footer.autoRefresh': '自动刷新 30s',
+  'footer.lastSync': '最后同步 {time}',
 } as const;
 
 export type TranslationKey = keyof typeof zh;
@@ -271,6 +293,9 @@ const en: Record<TranslationKey, string> = {
   'app.updates': 'Updates',
   'app.adminLogin': 'Admin Login',
   'app.signOut': 'Sign out',
+  'app.accountSettings': 'Account & Settings',
+  'app.themeDark': 'Dark',
+  'app.themeLight': 'Light',
   'app.loadFailed': 'Failed to load analytics',
   'app.deleteFailed': 'Failed to delete device',
   'app.deleteDeviceTitle': 'Delete Device',
@@ -314,12 +339,15 @@ const en: Record<TranslationKey, string> = {
 
   'kpi.totalTokens': 'Total Tokens',
   'kpi.inOut': 'In {in} · Out {out}',
+  'kpi.regularCache': 'Regular {regular} · Cache {cache}',
+  'kpi.tokenBreakdown': 'Token Breakdown',
   'kpi.apiCost': 'API Equivalent Cost',
   'kpi.recordsCount': '{count} usage records',
   'kpi.cacheHitRate': 'Cache Hit Rate',
   'kpi.estSavings': 'Est. savings {amount}',
   'kpi.onlineDevicesBurn': 'Online Devices / Burn',
   'kpi.burnRate': '{rate} tok/hr',
+  'kpi.burnRateAvg': 'Range avg {rate} tok/hr',
 
   'chart.trendTitle': 'Token & Cost Trend',
   'chart.trendEmpty': 'No timeseries data for the selected filters.',
@@ -330,13 +358,20 @@ const en: Record<TranslationKey, string> = {
   'chart.series.cacheRead': 'Cache Read',
   'chart.series.cacheWrite': 'Cache Write',
   'chart.series.cost': 'Cost (USD)',
+  'chart.hideCache': 'Hide Cache',
+  'chart.showCache': 'Show Cache',
 
   'chart.toolTitle': 'AI Tool Distribution',
   'chart.toolEmpty': 'No tool usage recorded yet.',
+  'chart.otherTools': 'Other',
+  'chart.otherToolsCount': 'Other ({count})',
   'chart.modelTitle': 'Top Models',
   'chart.modelEmpty': 'No model usage recorded yet.',
 
   'chart.heatmapTitle': '365-Day Activity Heatmap',
+  'chart.heatmapScope': 'Last 365d',
+  'chart.heatmapSummary': '{active} active · {streak}d streak · Peak {peak}',
+  'chart.records': 'Records',
 
   'device.title': 'Connected Devices',
   'device.summary': '{online} online · {total} total',
@@ -351,6 +386,11 @@ const en: Record<TranslationKey, string> = {
   'device.today': 'Today',
   'device.rangeTotal': 'Range Total',
   'device.awaitingHeartbeat': 'Awaiting heartbeat',
+  'device.moreActions': 'More actions',
+  'device.heartbeat': 'Heartbeat {time}',
+  'device.offlineSince': 'Offline · {time}',
+  'device.usageShare': '{pct} of range total',
+  'device.allToolsTitle': 'All active tools',
   'device.deployDocker': 'Docker',
   'device.deployBinary': 'Binary',
   'device.deployUnknown': 'Unknown',
@@ -463,6 +503,9 @@ const en: Record<TranslationKey, string> = {
   'errorBoundary.title': 'Something went wrong',
   'errorBoundary.desc': 'An unexpected error occurred while rendering the dashboard.',
   'errorBoundary.retry': 'Retry',
+
+  'footer.autoRefresh': 'Auto-refresh 30s',
+  'footer.lastSync': 'Last synced {time}',
 };
 
 const DICTS: Record<Locale, Record<TranslationKey, string>> = { zh, en };
