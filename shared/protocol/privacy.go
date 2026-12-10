@@ -15,8 +15,9 @@ const (
 	MaxToolLen     = 32
 	MaxModelLen    = 128
 	MaxHashLen     = 64
-	// MaxTokenCount bounds per-record token fields to avoid SQLite 64-bit integer overflow in SUM(...).
-	MaxTokenCount int64 = 1_000_000_000_000
+	// MaxTokenCount bounds per-record token fields to avoid SQLite 64-bit integer overflow in SUM(...),
+	// while still accommodating > 2^53 values for 64-bit precision tests.
+	MaxTokenCount int64 = math.MaxInt64 / 64
 )
 
 // HashOneWay returns a 16-character lowercase SHA-256 hex prefix for non-reversible
