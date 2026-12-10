@@ -57,33 +57,33 @@ tokenpulse/
 
 | 工具标识 | 默认日志 / 数据库路径 | 说明 |
 |---|---|---|
-| `claude-code` | `~/.claude/projects/**/*.jsonl` | 含 `cache_read` / `cache_creation` |
+| `claude-code` | `~/.claude/projects/**/*.jsonl`、Claude Desktop Cowork | 含 `cache_read` / `cache_creation` |
 | `codex` | `~/.codex/sessions`、`~/.codex/archived_sessions` | 支持 `.jsonl` 与 `.jsonl.zst` |
-| `gemini-cli` | `~/.gemini/tmp/**/chats/*.json` | 会话 JSON 统计 |
+| `gemini-cli` | `~/.gemini/tmp/**/chats/*.{json,jsonl}` | 会话 JSON / 追加式 JSONL（支持 `GEMINI_CLI_HOME`） |
 | `opencode` | `~/.local/share/opencode/opencode.db` | SQLite 与历史 JSON 日志 |
 | `openclaw` | `~/.openclaw/agents/*/sessions/*.jsonl` | 跳过 `.checkpoint.`，含日志成本 |
 | `copilot` | `~/.copilot/session-state/*/events.jsonl`、`~/.copilot/otel/*.jsonl` | 会话用量事件与 OTel GenAI 指标（含 `COPILOT_OTEL_FILE_EXPORTER_PATH`） |
 | `kimi` | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | 支持 `KIMI_CODE_HOME` / `KIMI_HOME` |
 | `codebuddy` | `~/.codebuddy/projects/**/*.jsonl` | 兼容 `rawUsage` 与 `message.usage` |
 | `workbuddy` | `~/.workbuddy/projects/**/*.jsonl` | 兼容 `providerData.rawUsage` 与 `message.usage` |
-| `deepseek-harness` | `~/.dsh/storages/session_projcache/sessions/*.json` | 增量采集 `tokenUsage.val.totals` |
+| `deepseek-harness` | `~/.dsh/sessions/**/session*.jsonl[.zstd]`、`session_projcache` | 逐次调用流（`DSH_HOME`），回退累计缓存 |
 | `codefuse` | `~/.codefuse/{projects,engine/cc,engine/codex}` | 兼容原生与内嵌 CC / Codex 引擎 |
-| `qoder` | `~/.qoder/logs/sessions`、`~/.qoder-cn/projects/**/*.jsonl` | 兼容国际版增量段日志与国内版项目会话日志 |
+| `qoder` | `~/.{qoder,qoder-cn}/{logs/sessions,projects}` | 支持 `QODER_CONFIG_DIR`；自有模型需 `QODER_EXPOSE_TOKEN_USAGE` |
 | `grok` | `~/.grok/sessions/**/updates.jsonl` | 按轮次计算增量 Token |
 | `goose` | `~/.local/share/goose/sessions/sessions.db` | 跨平台 SQLite 只读增量采集 |
 | `zcode` | `~/.zcode/cli/db/db.sqlite` | `model_usage` 已完成请求采集 |
-| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | 含 `reasoning` 与日志成本 |
+| `pi` | `~/.pi/agent/sessions/**/*.jsonl` | 含非对话 `usage`/`model_usage` 与 `--fork` 去重 |
 | `omp` | `~/.omp/agent/sessions/**/*.jsonl` | oh-my-pi 会话日志 |
 | `craft` | `~/.craft-agent/**/*.jsonl` | 支持 `CRAFT_CONFIG_DIR` |
-| `droid` | `~/.droid/sessions/**/*.jsonl` | Droid 会话日志 |
+| `droid` | `~/.factory/sessions/**/*.settings.json`、`~/.droid/sessions` | 支持 `FACTORY_HOME_OVERRIDE` |
 | `hermes` | `~/.hermes/cron/usage_audit.jsonl`、`~/.hermes/state.db` | 审计日志与状态库增量采集 |
 
 ### 2. IDE、桌面端与编辑器扩展
 
 | 工具标识 | 默认日志 / 数据库路径 | 说明 |
 |---|---|---|
-| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（新版 / Grok Build 本地不再写入精确计数，仅旧版可用） |
-| `cline` / `roo-code` | `Code`/`Cursor`/`Windsurf`/`VSCodium` `globalStorage` | 自动识别 `saoudrizwan.claude-dev` 与 `rooveterinaryinc.roo-cline` |
+| `cursor` | `Cursor/User/globalStorage/state.vscdb` | 仅读取 `cursorDiskKV` 的 `tokenCount` / `usageData`（新版 / Grok Build 实测本地计数均为 0，仅在本地写入非零计数时生效） |
+| `cline` / `roo-code` | IDE `globalStorage`、`~/.cline/data/sessions` | 支持 VS Code 等扩展与 Cline CLI 3（`*.messages.json`） |
 | `kilocode` | `globalStorage/kilocode.kilo-code`、`~/.local/share/kilo/kilo.db` | 同时支持 IDE 扩展与 CLI SQLite |
 | `zed` | `~/.local/share/zed/threads/threads.db` | 支持 `json` 与 `zstd` 压缩会话数据 |
 | `kiro` | `Kiro/.../kiro.kiroagent/dev_data/{devdata.sqlite,tokens_generated.jsonl}` | 仅采集精确 Token 记录 |
