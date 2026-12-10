@@ -21,8 +21,9 @@ import (
 
 // ZedAdapter is a read-only adapter for Zed AI threads SQLite database (threads.db).
 type ZedAdapter struct {
-	mu   sync.Mutex
-	seen map[string]map[string]sessionTokenWatermark
+	mu          sync.Mutex
+	seen        map[string]map[string]sessionTokenWatermark
+	lastUpdated map[string]string
 }
 
 func (a *ZedAdapter) Name() string {
@@ -86,7 +87,7 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		return nil
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -111,8 +112,24 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		createdExpr = "COALESCE(created_at, '')"
 	}
 
-	q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads`, updatedExpr, createdExpr)
-	rows, err := db.QueryContext(ctx, q)
+	a.mu.Lock()
+	prevLastUpdated := a.lastUpdated[dbPath]
+	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
+	for k, v := range a.seen[dbPath] {
+		prevDBSeen[k] = v
+	}
+	a.mu.Unlock()
+
+	var (
+		rows *sql.Rows
+	)
+	if cols["updated_at"] && prevLastUpdated != "" {
+		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE updated_at >= ?`, updatedExpr, createdExpr)
+		rows, err = db.QueryContext(ctx, q, prevLastUpdated)
+	} else {
+		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads`, updatedExpr, createdExpr)
+		rows, err = db.QueryContext(ctx, q)
+	}
 	if err != nil {
 		return nil
 	}
@@ -123,14 +140,11 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		defer dec.Close()
 	}
 
-	a.mu.Lock()
-	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
-	for k, v := range a.seen[dbPath] {
-		prevDBSeen[k] = v
-	}
-	a.mu.Unlock()
-
 	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
+	for k, v := range prevDBSeen {
+		nextSeen[k] = v
+	}
+	maxUpdated := prevLastUpdated
 	var out []protocol.UsageRecordDTO
 
 	for rows.Next() {
@@ -141,6 +155,9 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		}
 		if id == "" || len(rawData) == 0 {
 			continue
+		}
+		if updatedAt != "" && updatedAt > maxUpdated {
+			maxUpdated = updatedAt
 		}
 
 		var jsonBytes []byte
@@ -216,10 +233,14 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 
 		nextSeen[id] = wm
 		prev, hasPrev := prevDBSeen[id]
+		if !hasPrev {
+			prev, hasPrev = loadSessionWatermark(state, "zed:"+dbPath+":"+id)
+		}
 		emitIn, emitOut, emitCR, emitCW, changed := wm.delta(prev, hasPrev)
 		if !changed {
 			continue
 		}
+		saveSessionWatermark(state, "zed:"+dbPath+":"+id, wm)
 
 		model := "unknown"
 		if thread.Model != nil && strings.TrimSpace(thread.Model.Model) != "" {
@@ -243,7 +264,13 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		if a.seen == nil {
 			a.seen = make(map[string]map[string]sessionTokenWatermark)
 		}
+		if a.lastUpdated == nil {
+			a.lastUpdated = make(map[string]string)
+		}
 		a.seen[dbPath] = nextSeen
+		if maxUpdated != "" {
+			a.lastUpdated[dbPath] = maxUpdated
+		}
 		a.mu.Unlock()
 		if state != nil && sig != 0 {
 			state.SetOffset(dbPath, sig)

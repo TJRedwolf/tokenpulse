@@ -64,7 +64,7 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 		if strings.HasSuffix(strings.ToLower(path), ".settings.json") {
 			activeSettings[path] = struct{}{}
-			if rec, ok := a.collectSettingsFile(path, deviceID); ok {
+			if rec, ok := a.collectSettingsFile(path, deviceID, state); ok {
 				records = append(records, rec)
 			}
 			continue
@@ -103,7 +103,7 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 	return records, nil
 }
 
-func (a *DroidAdapter) collectSettingsFile(path, deviceID string) (protocol.UsageRecordDTO, bool) {
+func (a *DroidAdapter) collectSettingsFile(path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return protocol.UsageRecordDTO{}, false
@@ -119,6 +119,9 @@ func (a *DroidAdapter) collectSettingsFile(path, deviceID string) (protocol.Usag
 	a.mu.Unlock()
 	if hasSig && prevSig == sig {
 		return protocol.UsageRecordDTO{}, false
+	}
+	if !hasPrev {
+		prevWM, hasPrev = loadSessionWatermark(state, "droid:"+path)
 	}
 
 	raw, err := readFileBounded(path, maxReadFileBytes)
@@ -161,6 +164,7 @@ func (a *DroidAdapter) collectSettingsFile(path, deviceID string) (protocol.Usag
 	if !changed {
 		return protocol.UsageRecordDTO{}, false
 	}
+	saveSessionWatermark(state, "droid:"+path, curWM)
 
 	model := strings.TrimSpace(doc.Model)
 	if model == "" {

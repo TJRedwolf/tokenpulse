@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/agent/config"
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
@@ -2068,5 +2069,41 @@ func TestQoderEnvRoots(t *testing.T) {
 	recs, err := adapter.Collect(context.Background(), nil, newMemStore())
 	if err != nil || len(recs) != 1 || recs[0].InputTokens != 80 || recs[0].OutputTokens != 20 {
 		t.Fatalf("unexpected qoder env records: %+v (err=%v)", recs, err)
+	}
+}
+
+func TestDroidWatermarkSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	settingsPath := filepath.Join(dir, "sessions", "sess-1.settings.json")
+	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4","tokenUsage":{"inputTokens":100,"outputTokens":40,"cacheReadTokens":10,"cacheCreationTokens":5}}`)
+
+	st1, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	a1 := &DroidAdapter{}
+	recs1, err := a1.Collect(context.Background(), []string{filepath.Join(dir, "sessions")}, st1)
+	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 100 || recs1[0].OutputTokens != 40 {
+		t.Fatalf("first collect unexpected: %+v (err=%v)", recs1, err)
+	}
+	if err := st1.Save(); err != nil {
+		t.Fatalf("st1.Save: %v", err)
+	}
+
+	// Simulate session growth after agent restart (fresh adapter & reloaded store).
+	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4","tokenUsage":{"inputTokens":130,"outputTokens":55,"cacheReadTokens":10,"cacheCreationTokens":5}}`)
+	st2, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open reload: %v", err)
+	}
+	a2 := &DroidAdapter{}
+	recs2, err := a2.Collect(context.Background(), []string{filepath.Join(dir, "sessions")}, st2)
+	if err != nil || len(recs2) != 1 {
+		t.Fatalf("second collect unexpected: %+v (err=%v)", recs2, err)
+	}
+	if recs2[0].InputTokens != 30 || recs2[0].OutputTokens != 15 || recs2[0].CacheReadTokens != 0 || recs2[0].CacheWriteTokens != 0 {
+		t.Fatalf("expected delta (30,15,0,0) after restart, got (%d,%d,%d,%d)",
+			recs2[0].InputTokens, recs2[0].OutputTokens, recs2[0].CacheReadTokens, recs2[0].CacheWriteTokens)
 	}
 }

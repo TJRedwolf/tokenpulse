@@ -133,8 +133,7 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		return nil
 	}
 
-	dsn := sqliteReadOnlyDSN(dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -230,10 +229,14 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		nextSeen[id] = curWM
 
 		prev, seenBefore := prevDBSeen[id]
+		if !seenBefore {
+			prev, seenBefore = loadSessionWatermark(state, "hermes:"+dbPath+":"+id)
+		}
 		emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, seenBefore)
 		if !changed {
 			continue
 		}
+		saveSessionWatermark(state, "hermes:"+dbPath+":"+id, curWM)
 
 		totalTok := inTok + outTok + crTok + cwTok
 		msgID := fmt.Sprintf("%s-%d", id, totalTok)

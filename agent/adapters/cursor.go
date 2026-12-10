@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -76,7 +75,7 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 		return nil
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -156,24 +155,20 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 	nextSeen := make(map[string]sessionTokenWatermark, len(composers))
 	var out []protocol.UsageRecordDTO
 
-	for _, c := range composers {
-		if ctx.Err() != nil {
-			break
-		}
-		bRows, err := db.QueryContext(ctx,
-			`SELECT CAST(value AS TEXT) FROM cursorDiskKV WHERE key >= ? AND key < ?`,
-			"bubbleId:"+c.id+":",
-			"bubbleId:"+c.id+";",
-		)
-		if err != nil {
-			continue
-		}
-		var inTok, outTok int64
+	// Single sequential scan for all bubbleId:<composerID>:<bubbleID> rows instead of N+1 queries.
+	bubbleTotals := make(map[string]sessionTokenWatermark, len(composers))
+	if bRows, bErr := db.QueryContext(ctx, `SELECT key, CAST(value AS TEXT) FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;'`); bErr == nil {
 		for bRows.Next() {
-			var bVal string
-			if err := bRows.Scan(&bVal); err != nil {
+			var bKey, bVal string
+			if err := bRows.Scan(&bKey, &bVal); err != nil {
 				continue
 			}
+			rest := strings.TrimPrefix(bKey, "bubbleId:")
+			sep := strings.IndexByte(rest, ':')
+			if sep <= 0 {
+				continue
+			}
+			cid := rest[:sep]
 			var bubble struct {
 				TokenCount *struct {
 					InputTokens  int64 `json:"inputTokens"`
@@ -181,24 +176,36 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 				} `json:"tokenCount"`
 			}
 			if json.Unmarshal([]byte(bVal), &bubble) == nil && bubble.TokenCount != nil {
+				cur := bubbleTotals[cid]
 				if bubble.TokenCount.InputTokens > 0 {
-					inTok += bubble.TokenCount.InputTokens
+					cur.input += bubble.TokenCount.InputTokens
 				}
 				if bubble.TokenCount.OutputTokens > 0 {
-					outTok += bubble.TokenCount.OutputTokens
+					cur.output += bubble.TokenCount.OutputTokens
 				}
+				bubbleTotals[cid] = cur
 			}
 		}
 		_ = bRows.Close()
+	}
 
-		curWM := sessionTokenWatermark{input: inTok, output: outTok}
+	for _, c := range composers {
+		if ctx.Err() != nil {
+			break
+		}
+		curWM := bubbleTotals[c.id]
+		inTok, outTok := curWM.input, curWM.output
 		nextSeen[c.id] = curWM
 
 		prev, hasPrev := prevDBSeen[c.id]
+		if !hasPrev {
+			prev, hasPrev = loadSessionWatermark(state, "cursor:"+dbPath+":"+c.id)
+		}
 		emitIn, emitOut, _, _, changed := curWM.delta(prev, hasPrev)
 		if !changed {
 			continue
 		}
+		saveSessionWatermark(state, "cursor:"+dbPath+":"+c.id, curWM)
 		ts := parseTimestamp(c.createdAt)
 		if ts.IsZero() {
 			ts = time.Now().UTC()

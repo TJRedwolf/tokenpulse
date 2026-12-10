@@ -153,7 +153,7 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 			continue
 		}
 		active[path] = struct{}{}
-		if rec, ok := a.collectSessionFile(path, deviceID); ok {
+		if rec, ok := a.collectSessionFile(path, deviceID, state); ok {
 			records = append(records, rec)
 		}
 	}
@@ -327,7 +327,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	return fileRecs, sessionID, hasAssistantUsage || len(fileRecs) > 0
 }
 
-func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID string) (protocol.UsageRecordDTO, bool) {
+func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return protocol.UsageRecordDTO{}, false
@@ -343,6 +343,9 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID string) (prot
 	a.mu.Unlock()
 	if hasSig && prevSig == sig {
 		return protocol.UsageRecordDTO{}, false
+	}
+	if !hasPrev {
+		prevWM, hasPrev = loadSessionWatermark(state, "dsh:"+path)
 	}
 
 	raw, err := readFileBounded(path, maxReadFileBytes)
@@ -413,6 +416,7 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID string) (prot
 	if !changed {
 		return protocol.UsageRecordDTO{}, false
 	}
+	saveSessionWatermark(state, "dsh:"+path, curWM)
 
 	model := ""
 	if ms := doc.Record.Rows.ModelSelection; ms != nil && ms.Val != nil && ms.Val.LastUsed != nil {

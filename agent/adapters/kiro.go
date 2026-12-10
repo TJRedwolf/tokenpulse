@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -23,7 +23,10 @@ var (
 )
 
 // KiroAdapter is a read-only adapter for Kiro dev_data (devdata.sqlite tokens_generated & tokens_generated.jsonl).
-type KiroAdapter struct{}
+type KiroAdapter struct {
+	mu     sync.Mutex
+	dbSigs map[string]int64
+}
 
 func (a *KiroAdapter) Name() string {
 	return protocol.ToolKiro
@@ -66,7 +69,7 @@ func (a *KiroAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		}
 		switch strings.ToLower(filepath.Base(path)) {
 		case "devdata.sqlite":
-			records = append(records, collectKiroSQLite(ctx, path, deviceID, state)...)
+			records = append(records, a.collectKiroSQLite(ctx, path, deviceID, state)...)
 		case "tokens_generated.jsonl":
 			records = append(records, collectKiroJSONL(ctx, path, deviceID, state)...)
 		}
@@ -90,13 +93,23 @@ func normalizeKiroModel(raw string) string {
 	return s
 }
 
-func collectKiroSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	sig := sqliteSigHash(dbPath)
+	if sig != 0 {
+		a.mu.Lock()
+		prevSig := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if prevSig == sig {
+			return nil
+		}
+	}
+
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -139,8 +152,18 @@ func collectKiroSQLite(ctx context.Context, dbPath, deviceID string, state Offse
 		}
 	}
 
-	if rows.Err() == nil && ctx.Err() == nil && state != nil && maxID > watermark {
-		state.SetOffset(dbPath, maxID)
+	if rows.Err() == nil && ctx.Err() == nil {
+		if sig != 0 {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]int64)
+			}
+			a.dbSigs[dbPath] = sig
+			a.mu.Unlock()
+		}
+		if state != nil && maxID > watermark {
+			state.SetOffset(dbPath, maxID)
+		}
 	}
 	return out
 }

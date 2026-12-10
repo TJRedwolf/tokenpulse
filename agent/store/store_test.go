@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -324,5 +325,55 @@ func TestBindTargetResetsOnTargetChange(t *testing.T) {
 	}
 	if reloaded.BindTarget("hashB") {
 		t.Fatal("expected reloaded store to remember hashB")
+	}
+}
+
+func TestStoreWatermarkPersistenceAndPruning(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	st.nowFn = func() time.Time { return now }
+
+	st.SetWatermark("zed:sess-1", TokenWatermark{Input: 100, Output: 50, Total: 150})
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	wm, ok := reloaded.GetWatermark("zed:sess-1")
+	if !ok || wm.Input != 100 || wm.Output != 50 || wm.Total != 150 {
+		t.Fatalf("unexpected reloaded watermark: ok=%v wm=%+v", ok, wm)
+	}
+
+	// Changing target clears watermarks too.
+	reloaded.BindTarget("hashA")
+	if !reloaded.BindTarget("hashB") {
+		t.Fatal("expected BindTarget to reset on target change")
+	}
+	if _, ok := reloaded.GetWatermark("zed:sess-1"); ok {
+		t.Fatal("expected watermarks cleared after target change")
+	}
+
+	// Capacity pruning keeps map bounded when exceeding maxPersistedWatermarks.
+	for i := 0; i < maxPersistedWatermarks+50; i++ {
+		now = now.Add(time.Second)
+		reloaded.SetWatermark(fmt.Sprintf("k-%d", i), TokenWatermark{Total: int64(i)})
+	}
+	reloaded.mu.Lock()
+	count := len(reloaded.state.Watermarks)
+	reloaded.mu.Unlock()
+	if count > maxPersistedWatermarks {
+		t.Fatalf("watermarks count %d exceeds cap %d", count, maxPersistedWatermarks)
+	}
+	if _, ok := reloaded.GetWatermark(fmt.Sprintf("k-%d", maxPersistedWatermarks+49)); !ok {
+		t.Fatal("expected newest watermark to be retained")
 	}
 }

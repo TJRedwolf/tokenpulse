@@ -17,8 +17,9 @@ import (
 
 const (
 	// DefaultMaxQueueSize bounds the offline pending queue to prevent unbounded disk growth.
-	DefaultMaxQueueSize = 10000
-	maxDailyHistoryDays = 30
+	DefaultMaxQueueSize    = 10000
+	maxDailyHistoryDays    = 30
+	maxPersistedWatermarks = 20000
 )
 
 // FileOffset tracks the last processed byte or size offset for an individual log file.
@@ -27,10 +28,21 @@ type FileOffset struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// TokenWatermark stores cumulative token watermarks across agent restarts.
+type TokenWatermark struct {
+	Input      int64     `json:"in,omitempty"`
+	Output     int64     `json:"out,omitempty"`
+	CacheRead  int64     `json:"cr,omitempty"`
+	CacheWrite int64     `json:"cw,omitempty"`
+	Total      int64     `json:"total,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
 type persistedState struct {
 	DeviceID   string                    `json:"device_id"`
 	TargetHash string                    `json:"target_hash,omitempty"`
 	Offsets    map[string]FileOffset     `json:"offsets,omitempty"`
+	Watermarks map[string]TokenWatermark `json:"watermarks,omitempty"`
 	Queue      []protocol.UsageRecordDTO `json:"queue,omitempty"`
 	DailySent  map[string]int64          `json:"daily_sent,omitempty"`
 }
@@ -65,8 +77,9 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 		maxQueueSize: maxQueue,
 		nowFn:        time.Now,
 		state: persistedState{
-			Offsets:   make(map[string]FileOffset),
-			DailySent: make(map[string]int64),
+			Offsets:    make(map[string]FileOffset),
+			Watermarks: make(map[string]TokenWatermark),
+			DailySent:  make(map[string]int64),
 		},
 	}
 
@@ -81,8 +94,9 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 					log.Printf("warning: corrupted state file %s (%v); backed up to %s and initializing fresh state", path, err, backupPath)
 				}
 				s.state = persistedState{
-					Offsets:   make(map[string]FileOffset),
-					DailySent: make(map[string]int64),
+					Offsets:    make(map[string]FileOffset),
+					Watermarks: make(map[string]TokenWatermark),
+					DailySent:  make(map[string]int64),
 				}
 				s.version++
 				s.dirty = true
@@ -94,6 +108,9 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 
 	if s.state.Offsets == nil {
 		s.state.Offsets = make(map[string]FileOffset)
+	}
+	if s.state.Watermarks == nil {
+		s.state.Watermarks = make(map[string]TokenWatermark)
 	}
 	if s.state.DailySent == nil {
 		s.state.DailySent = make(map[string]int64)
@@ -166,6 +183,7 @@ func (s *Store) BindTarget(targetHash string) bool {
 		return false
 	}
 	s.state.Offsets = make(map[string]FileOffset)
+	s.state.Watermarks = make(map[string]TokenWatermark)
 	s.state.Queue = nil
 	s.state.DailySent = make(map[string]int64)
 	s.headSeq = 0
@@ -199,6 +217,53 @@ func (s *Store) SetOffset(path string, offset int64) {
 	s.state.Offsets[path] = FileOffset{
 		Offset:    offset,
 		UpdatedAt: s.nowFn().UTC(),
+	}
+	s.version++
+	s.dirty = true
+}
+
+// GetWatermark returns the persisted cumulative token watermark for a key.
+func (s *Store) GetWatermark(key string) (TokenWatermark, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wm, ok := s.state.Watermarks[key]
+	return wm, ok
+}
+
+// SetWatermark stores a cumulative token watermark and bounds map growth.
+func (s *Store) SetWatermark(key string, wm TokenWatermark) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Watermarks == nil {
+		s.state.Watermarks = make(map[string]TokenWatermark)
+	}
+	wm.UpdatedAt = s.nowFn().UTC()
+	s.state.Watermarks[key] = wm
+	if len(s.state.Watermarks) > maxPersistedWatermarks {
+		// Evict the oldest 10% to avoid pruning on every single write.
+		targetEvict := len(s.state.Watermarks) - maxPersistedWatermarks + maxPersistedWatermarks/10
+		for i := 0; i < targetEvict && len(s.state.Watermarks) > 0; i++ {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range s.state.Watermarks {
+				if k == key {
+					continue
+				}
+				if first || v.UpdatedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.UpdatedAt
+					first = false
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(s.state.Watermarks, oldestKey)
+		}
 	}
 	s.version++
 	s.dirty = true

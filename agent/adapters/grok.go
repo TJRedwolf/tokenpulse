@@ -66,15 +66,19 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		defaultSession := filepath.Base(filepath.Dir(path))
 
 		a.mu.Lock()
-		fstate := a.files[path]
+		fstate, inMem := a.files[path]
 		a.mu.Unlock()
 		if fstate.model == "" {
 			fstate.model = "grok-unknown"
 		}
 
-		// Reset in-memory watermark if file offset was rewound to 0.
+		// Reset in-memory watermark if file offset was rewound to 0; otherwise restore persisted watermark on cold start.
 		if state != nil && state.GetOffset(path) == 0 {
 			fstate.lastTotal = 0
+		} else if !inMem {
+			if savedTotal, ok := loadTotalWatermark(state, "grok:"+path); ok {
+				fstate.lastTotal = savedTotal
+			}
 		}
 
 		turnBaseline := fstate.lastTotal
@@ -212,6 +216,9 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		}
 		a.files[path] = fstate
 		a.mu.Unlock()
+		if fstate.lastTotal > 0 {
+			saveTotalWatermark(state, "grok:"+path, fstate.lastTotal)
+		}
 	}
 
 	if ctx.Err() == nil {

@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -87,7 +86,7 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		return nil
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -168,10 +167,14 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		nextSeen[id] = curWM
 
 		prev, hasPrev := prevDBSeen[id]
+		if !hasPrev {
+			prev, hasPrev = loadSessionWatermark(state, "goose:"+dbPath+":"+id)
+		}
 		emitIn, emitOut, _, _, changed := curWM.delta(prev, hasPrev)
 		if !changed {
 			continue
 		}
+		saveSessionWatermark(state, "goose:"+dbPath+":"+id, curWM)
 		ts := parseTimestamp(createdAt)
 		if ts.IsZero() {
 			ts = time.Now().UTC()

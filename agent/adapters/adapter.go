@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -35,6 +37,63 @@ type OffsetStore interface {
 	GetOffset(path string) int64
 	SetOffset(path string, offset int64)
 	DeviceID() string
+}
+
+// WatermarkStore is an optional extension of OffsetStore for persisting cumulative token watermarks.
+type WatermarkStore interface {
+	GetWatermark(key string) (store.TokenWatermark, bool)
+	SetWatermark(key string, wm store.TokenWatermark)
+}
+
+func loadSessionWatermark(state OffsetStore, key string) (sessionTokenWatermark, bool) {
+	ws, ok := state.(WatermarkStore)
+	if !ok || ws == nil {
+		return sessionTokenWatermark{}, false
+	}
+	wm, found := ws.GetWatermark(key)
+	if !found {
+		return sessionTokenWatermark{}, false
+	}
+	return sessionTokenWatermark{
+		input:      wm.Input,
+		output:     wm.Output,
+		cacheRead:  wm.CacheRead,
+		cacheWrite: wm.CacheWrite,
+	}, true
+}
+
+func saveSessionWatermark(state OffsetStore, key string, wm sessionTokenWatermark) {
+	ws, ok := state.(WatermarkStore)
+	if !ok || ws == nil {
+		return
+	}
+	ws.SetWatermark(key, store.TokenWatermark{
+		Input:      wm.input,
+		Output:     wm.output,
+		CacheRead:  wm.cacheRead,
+		CacheWrite: wm.cacheWrite,
+		Total:      wm.input + wm.output + wm.cacheRead + wm.cacheWrite,
+	})
+}
+
+func loadTotalWatermark(state OffsetStore, key string) (int64, bool) {
+	ws, ok := state.(WatermarkStore)
+	if !ok || ws == nil {
+		return 0, false
+	}
+	wm, found := ws.GetWatermark(key)
+	if !found {
+		return 0, false
+	}
+	return wm.Total, true
+}
+
+func saveTotalWatermark(state OffsetStore, key string, total int64) {
+	ws, ok := state.(WatermarkStore)
+	if !ok || ws == nil {
+		return
+	}
+	ws.SetWatermark(key, store.TokenWatermark{Total: total})
 }
 
 // AgentAdapter is a 100% read-only local log collector for a specific AI coding tool.
@@ -169,6 +228,35 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	slashed = strings.ReplaceAll(slashed, "?", "%3F")
 	slashed = strings.ReplaceAll(slashed, "#", "%23")
 	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
+}
+
+// openSQLiteReadOnly opens a SQLite database strictly in read-only mode.
+// On read-only mounts (e.g. Docker :ro) where SQLite cannot create -shm for WAL,
+// it safely falls back to immutable=1 when no non-empty -wal sidecar exists.
+func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
+	dsn := sqliteReadOnlyDSN(dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if pingErr := db.Ping(); pingErr == nil {
+		return db, nil
+	} else {
+		_ = db.Close()
+		walInfo, walErr := os.Stat(dbPath + "-wal")
+		if walErr == nil && walInfo.Size() > 0 {
+			return nil, pingErr
+		}
+		immDB, immErr := sql.Open("sqlite", dsn+"&immutable=1")
+		if immErr != nil {
+			return nil, pingErr
+		}
+		if immPing := immDB.Ping(); immPing != nil {
+			_ = immDB.Close()
+			return nil, pingErr
+		}
+		return immDB, nil
+	}
 }
 
 func sqliteSigHash(dbPath string) int64 {
@@ -312,11 +400,17 @@ func outputOrReasoning(output, reasoning int64) int64 {
 
 const racyDirectory = 2 * time.Second
 
+const (
+	maxDirListCacheEntries = 4096
+	dirListCacheTTL        = 15 * time.Minute
+)
+
 type cachedDirEntry struct {
-	modTime  time.Time
-	size     int64
-	listedAt time.Time
-	entries  []fs.DirEntry
+	modTime    time.Time
+	size       int64
+	listedAt   time.Time
+	lastAccess time.Time
+	entries    []fs.DirEntry
 }
 
 var dirListCache = struct {
@@ -324,6 +418,34 @@ var dirListCache = struct {
 	entries map[string]cachedDirEntry
 }{
 	entries: make(map[string]cachedDirEntry),
+}
+
+func pruneDirListCacheLocked(now time.Time) {
+	for k, v := range dirListCache.entries {
+		if now.Sub(v.lastAccess) > dirListCacheTTL {
+			delete(dirListCache.entries, k)
+		}
+	}
+	if len(dirListCache.entries) <= maxDirListCacheEntries {
+		return
+	}
+	excess := len(dirListCache.entries) - maxDirListCacheEntries + maxDirListCacheEntries/8
+	for i := 0; i < excess && len(dirListCache.entries) > 0; i++ {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, v := range dirListCache.entries {
+			if first || v.lastAccess.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastAccess
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dirListCache.entries, oldestKey)
+	}
 }
 
 func readDirCached(dir string) ([]fs.DirEntry, error) {
@@ -337,6 +459,10 @@ func readDirCached(dir string) ([]fs.DirEntry, error) {
 		}
 		dirListCache.mu.Lock()
 		cached, ok := dirListCache.entries[dir]
+		if ok {
+			cached.lastAccess = time.Now()
+			dirListCache.entries[dir] = cached
+		}
 		dirListCache.mu.Unlock()
 		if ok {
 			return cached.entries, nil
@@ -350,11 +476,14 @@ func readDirCached(dir string) ([]fs.DirEntry, error) {
 
 	dirListCache.mu.Lock()
 	cached, ok := dirListCache.entries[dir]
-	dirListCache.mu.Unlock()
 	if ok && cached.modTime.Equal(mod) && cached.size == sz &&
 		cached.listedAt.Sub(mod) >= racyDirectory && now.Sub(mod) >= racyDirectory {
+		cached.lastAccess = now
+		dirListCache.entries[dir] = cached
+		dirListCache.mu.Unlock()
 		return cached.entries, nil
 	}
+	dirListCache.mu.Unlock()
 
 	entries, readErr := os.ReadDir(dir)
 	if readErr != nil {
@@ -372,10 +501,14 @@ func readDirCached(dir string) ([]fs.DirEntry, error) {
 
 	dirListCache.mu.Lock()
 	dirListCache.entries[dir] = cachedDirEntry{
-		modTime:  mod,
-		size:     sz,
-		listedAt: now,
-		entries:  entries,
+		modTime:    mod,
+		size:       sz,
+		listedAt:   now,
+		lastAccess: now,
+		entries:    entries,
+	}
+	if len(dirListCache.entries) > maxDirListCacheEntries {
+		pruneDirListCacheLocked(now)
 	}
 	dirListCache.mu.Unlock()
 	return entries, nil

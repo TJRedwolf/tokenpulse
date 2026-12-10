@@ -322,7 +322,7 @@ func runCmd(args []string) error {
 			var collected []protocol.UsageRecordDTO
 			for _, a := range targets {
 				if ctx.Err() != nil {
-					return
+					break
 				}
 				recs, err := a.Collect(ctx, cfg.ScanRoots.RootsFor(a.Name()), st)
 				if err != nil {
@@ -432,9 +432,11 @@ func runCmd(args []string) error {
 		tools  []string
 		staged *updater.StagedUpdate
 	}
+	var updateWg sync.WaitGroup
 	applyUpdateCh := make(chan pendingSelfUpdate, 1)
 
 	startSelfUpdate := func(cmd protocol.AgentUpdateCommand, tools []string) {
+		defer updateWg.Done()
 		handedOff := false
 		defer func() {
 			if !handedOff {
@@ -513,6 +515,7 @@ func runCmd(args []string) error {
 				protocol.IsNewerVersion(cmd.TargetVersion, version) &&
 				updating.CompareAndSwap(false, true) {
 				toolsSnapshot := append([]string(nil), cachedActiveTools...)
+				updateWg.Add(1)
 				go startSelfUpdate(cmd, toolsSnapshot)
 			}
 		}
@@ -610,6 +613,7 @@ func runCmd(args []string) error {
 				debounceTimer.Stop()
 			}
 			wg.Wait()
+			updateWg.Wait()
 			if cfg.HubURL != "" {
 				offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_, _ = cli.Heartbeat(offCtx, buildHeartbeatReq(true, cachedActiveTools))

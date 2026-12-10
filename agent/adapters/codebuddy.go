@@ -19,6 +19,7 @@ import (
 type CodeBuddyAdapter struct {
 	mu      sync.Mutex
 	ideSeen map[string]sessionTokenWatermark
+	ideSigs map[string]int64
 }
 
 func (a *CodeBuddyAdapter) Name() string {
@@ -91,7 +92,7 @@ func (a *CodeBuddyAdapter) Collect(ctx context.Context, roots []string, state Of
 			break
 		}
 		activeIDEDirs[msgDir] = struct{}{}
-		if rec, ok := a.collectCodeBuddyIDEConversation(msgDir, msgFiles, deviceID); ok {
+		if rec, ok := a.collectCodeBuddyIDEConversation(msgDir, msgFiles, deviceID, state); ok {
 			records = append(records, rec)
 		}
 	}
@@ -101,6 +102,11 @@ func (a *CodeBuddyAdapter) Collect(ctx context.Context, roots []string, state Of
 		for dir := range a.ideSeen {
 			if _, ok := activeIDEDirs[dir]; !ok {
 				delete(a.ideSeen, dir)
+			}
+		}
+		for dir := range a.ideSigs {
+			if _, ok := activeIDEDirs[dir]; !ok {
+				delete(a.ideSigs, dir)
 			}
 		}
 		a.mu.Unlock()
@@ -239,7 +245,21 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 	return out
 }
 
-func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files []string, deviceID string) (protocol.UsageRecordDTO, bool) {
+func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files []string, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+	var dirSig int64 = 17
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil {
+			dirSig = dirSig*31 ^ info.Size() ^ info.ModTime().UnixNano()
+		}
+	}
+	if dirSig != 0 {
+		a.mu.Lock()
+		prevSig, hasSig := a.ideSigs[msgDir]
+		a.mu.Unlock()
+		if hasSig && prevSig == dirSig {
+			return protocol.UsageRecordDTO{}, false
+		}
+	}
 	type parsedExtra struct {
 		Model                string `json:"model"`
 		ModelName            string `json:"modelName"`
@@ -325,15 +345,25 @@ func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files 
 	}
 
 	a.mu.Lock()
+	if a.ideSigs == nil {
+		a.ideSigs = make(map[string]int64)
+	}
+	a.ideSigs[msgDir] = dirSig
 	prev, hasPrev := a.ideSeen[msgDir]
+	a.mu.Unlock()
+	if !hasPrev {
+		prev, hasPrev = loadSessionWatermark(state, "codebuddy-ide:"+msgDir)
+	}
 	emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, hasPrev)
 	if changed {
+		a.mu.Lock()
 		if a.ideSeen == nil {
 			a.ideSeen = make(map[string]sessionTokenWatermark)
 		}
 		a.ideSeen[msgDir] = curWM
+		a.mu.Unlock()
+		saveSessionWatermark(state, "codebuddy-ide:"+msgDir, curWM)
 	}
-	a.mu.Unlock()
 
 	if !changed {
 		return protocol.UsageRecordDTO{}, false
