@@ -165,6 +165,8 @@ func (s *Service) SetReleaseDownloadBaseURL(baseURL string) {
 
 // SetDownloadsDirs overrides the local downloads directories searched for bundled agent archives (for tests).
 func (s *Service) SetDownloadsDirs(dirs []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.downloadsDirs = dirs
 }
 
@@ -507,8 +509,14 @@ func (s *Service) ResolveAgentDownload(hubBaseURL, targetVersion, goos, goarch s
 	archive := archiveFilename("tokenpulse-agent", goos, goarch)
 	base := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/")
 
-	if base != "" && protocol.NormalizeVersion(s.currentVersion) == normTarget {
-		for _, dir := range s.downloadsDirs {
+	s.mu.RLock()
+	currentVer := s.currentVersion
+	downloadsDirs := append([]string(nil), s.downloadsDirs...)
+	dlBase := strings.TrimRight(s.releaseDownloadBaseURL, "/")
+	s.mu.RUnlock()
+
+	if base != "" && protocol.NormalizeVersion(currentVer) == normTarget {
+		for _, dir := range downloadsDirs {
 			archivePath := filepath.Join(dir, archive)
 			info, err := os.Stat(archivePath)
 			if err == nil && !info.IsDir() {
@@ -526,7 +534,6 @@ func (s *Service) ResolveAgentDownload(hubBaseURL, targetVersion, goos, goarch s
 		}
 	}
 
-	dlBase := strings.TrimRight(s.releaseDownloadBaseURL, "/")
 	return &protocol.AgentUpdateCommand{
 		TargetVersion: normTarget,
 		DownloadURL:   fmt.Sprintf("%s/v%s/%s", dlBase, normTarget, archive),
@@ -596,6 +603,9 @@ func isExecutableDirWritable(execFn func() (string, error)) bool {
 	exe, err := execFn()
 	if err != nil || exe == "" {
 		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
 	}
 	dir := filepath.Dir(exe)
 	f, err := os.CreateTemp(dir, ".tokenpulse-write-check-*")

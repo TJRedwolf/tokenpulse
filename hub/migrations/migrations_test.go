@@ -46,6 +46,18 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	if usageCol.GetIndex("idx_usage_records_recorded_at") == "" {
 		t.Fatalf("expected idx_usage_records_recorded_at to exist")
 	}
+	if usageCol.GetIndex("idx_usage_records_device_dedup") == "" {
+		t.Fatalf("expected idx_usage_records_device_dedup to exist")
+	}
+	if usageCol.GetIndex("idx_usage_records_zero_cost") == "" {
+		t.Fatalf("expected idx_usage_records_zero_cost to exist")
+	}
+	// Verify legacy global idx_usage_records_dedup_key is migrated to per-device composite index.
+	usageCol.RemoveIndex("idx_usage_records_device_dedup")
+	usageCol.AddIndex("idx_usage_records_dedup_key", true, "dedup_key", "")
+	if err := app.Save(usageCol); err != nil {
+		t.Fatalf("save legacy dedup index: %v", err)
+	}
 	usageCol.RemoveIndex("idx_usage_records_recorded_at")
 	if err := app.Save(usageCol); err != nil {
 		t.Fatalf("save usage_records without index: %v", err)
@@ -56,6 +68,12 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	usageCol, _ = app.FindCollectionByNameOrId("usage_records")
 	if usageCol.GetIndex("idx_usage_records_recorded_at") == "" {
 		t.Fatalf("expected EnsureSchema to recreate missing idx_usage_records_recorded_at on existing collection")
+	}
+	if usageCol.GetIndex("idx_usage_records_dedup_key") != "" {
+		t.Fatalf("expected legacy idx_usage_records_dedup_key to be removed")
+	}
+	if usageCol.GetIndex("idx_usage_records_device_dedup") == "" {
+		t.Fatalf("expected idx_usage_records_device_dedup to be recreated")
 	}
 
 	usersCol, _ := app.FindCollectionByNameOrId("users")

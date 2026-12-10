@@ -15,6 +15,8 @@ const (
 	MaxToolLen     = 32
 	MaxModelLen    = 128
 	MaxHashLen     = 64
+	// MaxTokenCount bounds per-record token fields to avoid SQLite 64-bit integer overflow in SUM(...).
+	MaxTokenCount int64 = 1_000_000_000_000
 )
 
 // HashOneWay returns a 16-character lowercase SHA-256 hex prefix for non-reversible
@@ -71,6 +73,9 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 
 	if r.InputTokens < 0 || r.OutputTokens < 0 || r.CacheReadTokens < 0 || r.CacheWriteTokens < 0 {
 		return errors.New("token counts must be non-negative")
+	}
+	if r.InputTokens > MaxTokenCount || r.OutputTokens > MaxTokenCount || r.CacheReadTokens > MaxTokenCount || r.CacheWriteTokens > MaxTokenCount {
+		return fmt.Errorf("token count exceeds max bound %d", MaxTokenCount)
 	}
 
 	if r.CostUSD != nil {

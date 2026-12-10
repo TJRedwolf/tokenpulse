@@ -14,6 +14,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/security"
 )
 
 const (
@@ -86,7 +87,9 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			}
 			tools := make([]string, 0, n)
 			for i := 0; i < n; i++ {
-				tools = append(tools, clampUTF8Bytes(strings.TrimSpace(req.ActiveTools[i]), maxHeartbeatShortLen))
+				if trimmed := clampUTF8Bytes(strings.TrimSpace(req.ActiveTools[i]), maxHeartbeatShortLen); trimmed != "" {
+					tools = append(tools, trimmed)
+				}
 			}
 			toolsJSON, err := json.Marshal(tools)
 			if err != nil {
@@ -148,7 +151,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 				}
 			}
 
-			if !transitioned && (curStatus == protocol.UpdateStatusDownloading || curStatus == protocol.UpdateStatusApplying) {
+			if !transitioned && (curStatus == protocol.UpdateStatusPending || curStatus == protocol.UpdateStatusDownloading || curStatus == protocol.UpdateStatusApplying) {
 				startedAt := device.GetDateTime("update_started_at").Time().UTC()
 				if !startedAt.IsZero() && now.Sub(startedAt) > deviceUpdateTimeout {
 					nextStatus = protocol.UpdateStatusFailed
@@ -211,6 +214,15 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 					hubBaseURL := resolveRequestBaseURL(e)
 					if cmd, err := updatesSvc.ResolveAgentDownload(hubBaseURL, desired, osVal, archVal); err == nil {
 						resp.UpdateCommand = cmd
+					} else {
+						_, _ = e.App.DB().
+							NewQuery("UPDATE devices SET desired_version = '', update_status = {:status}, update_error = {:err}, update_started_at = '' WHERE id = {:id}").
+							Bind(dbx.Params{
+								"status": protocol.UpdateStatusFailed,
+								"err":    clampUTF8Bytes(err.Error(), maxHeartbeatErrorLen),
+								"id":     device.Id,
+							}).
+							Execute()
 					}
 				}
 			case protocol.DeployModeDocker:
@@ -267,12 +279,14 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			return e.JSON(http.StatusOK, resp)
 		}
 
-		col, err := e.App.FindCollectionByNameOrId("usage_records")
-		if err != nil {
+		ownerID := device.GetString("owner")
+		if _, err := e.App.FindCollectionByNameOrId("usage_records"); err != nil {
 			return e.InternalServerError("usage_records collection not found.", err)
 		}
 
-		ownerID := device.GetString("owner")
+		const insertSQL = `INSERT OR IGNORE INTO usage_records
+			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, recorded_at)
+			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:recorded_at})`
 
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			for i, item := range req.Records {
@@ -297,33 +311,34 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					)
 				}
 
-				rec := core.NewRecord(col)
-				rec.Set("dedup_key", item.DedupKey)
-				rec.Set("device", device.Id)
-				rec.Set("owner", ownerID)
-				rec.Set("tool", strings.TrimSpace(item.Tool))
-				rec.Set("model", strings.TrimSpace(item.Model))
-				rec.Set("input_tokens", item.InputTokens)
-				rec.Set("output_tokens", item.OutputTokens)
-				rec.Set("cache_read_tokens", item.CacheReadTokens)
-				rec.Set("cache_write_tokens", item.CacheWriteTokens)
-				rec.Set("project_hash", item.ProjectHash)
-				rec.Set("session_hash", item.SessionHash)
-				rec.Set("cost_usd", costUSD)
-				rec.Set("recorded_at", item.RecordedAt.UTC())
-
-				if err := txApp.Save(rec); err != nil {
-					if isUniqueConstraintErr(err) {
-						resp.Duplicates++
-						continue
-					}
+				res, err := txApp.DB().NewQuery(insertSQL).Bind(dbx.Params{
+					"id":                 security.RandomString(15),
+					"dedup_key":          item.DedupKey,
+					"device":             device.Id,
+					"owner":              ownerID,
+					"tool":               strings.TrimSpace(item.Tool),
+					"model":              strings.TrimSpace(item.Model),
+					"input_tokens":       item.InputTokens,
+					"output_tokens":      item.OutputTokens,
+					"cache_read_tokens":  item.CacheReadTokens,
+					"cache_write_tokens": item.CacheWriteTokens,
+					"project_hash":       item.ProjectHash,
+					"session_hash":       item.SessionHash,
+					"cost_usd":           costUSD,
+					"recorded_at":        item.RecordedAt.UTC().Format(sqliteTimeLayout),
+				}).Execute()
+				if err != nil {
 					resp.Rejected++
 					if len(resp.Errors) < 20 {
 						resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: save failed: %v", i, err))
 					}
 					continue
 				}
-
+				rowsAffected, _ := res.RowsAffected()
+				if rowsAffected == 0 {
+					resp.Duplicates++
+					continue
+				}
 				resp.Accepted++
 			}
 			return nil

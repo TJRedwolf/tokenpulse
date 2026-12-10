@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +96,10 @@ func TestValidateUsageRecord(t *testing.T) {
 		{"negative cache_read_tokens", func(r *UsageRecordDTO) { r.CacheReadTokens = -1 }},
 		{"negative cache_write_tokens", func(r *UsageRecordDTO) { r.CacheWriteTokens = -1 }},
 		{"negative cost_usd", func(r *UsageRecordDTO) { r.CostUSD = &negCost }},
+		{"token exceeds max bound", func(r *UsageRecordDTO) { r.InputTokens = MaxTokenCount + 1 }},
+		{"NaN cost_usd", func(r *UsageRecordDTO) { v := math.NaN(); r.CostUSD = &v }},
+		{"+Inf cost_usd", func(r *UsageRecordDTO) { v := math.Inf(1); r.CostUSD = &v }},
+		{"-Inf cost_usd", func(r *UsageRecordDTO) { v := math.Inf(-1); r.CostUSD = &v }},
 		{"zero recorded_at", func(r *UsageRecordDTO) { r.RecordedAt = time.Time{} }},
 	}
 

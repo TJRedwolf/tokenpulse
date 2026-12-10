@@ -22,6 +22,7 @@ import (
 var version = "dev"
 
 func main() {
+	updates.WaitForPreviousProcess()
 	updates.CleanupOldBinary()
 
 	app := pocketbase.New()

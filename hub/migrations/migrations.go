@@ -228,7 +228,11 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	addFieldIfMissing(&core.NumberField{Name: "cost_usd"})
 	addFieldIfMissing(&core.DateField{Name: "recorded_at", Required: true})
 
-	if addIndexIfMissing(col, "idx_usage_records_dedup_key", true, "dedup_key", "") {
+	if col.GetIndex("idx_usage_records_dedup_key") != "" {
+		col.RemoveIndex("idx_usage_records_dedup_key")
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_device_dedup", true, "device, dedup_key", "") {
 		changed = true
 	}
 	if addIndexIfMissing(col, "idx_usage_records_recorded_at", false, "recorded_at", "") {
@@ -244,6 +248,15 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 		changed = true
 	}
 	if addIndexIfMissing(col, "idx_usage_records_model", false, "model", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_owner_tool", false, "owner, tool", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_owner_model", false, "owner, model", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_zero_cost", false, "model", "cost_usd <= 0") {
 		changed = true
 	}
 

@@ -1530,3 +1530,61 @@ func TestHeartbeatFieldBoundsEnforcement(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestDedupScopedPerDeviceAndAnalyticsFromAfterTo(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice-dedup@example.com", "member", "", false)
+	_, bobTok := env.createUser(t, "bob-dedup@example.com", "member", "", false)
+
+	var devA, devB protocol.CreateDeviceResponse
+	respA := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "dev-a"})
+	if respA.Code != http.StatusCreated || json.Unmarshal(respA.Body.Bytes(), &devA) != nil {
+		t.Fatalf("create devA failed: %d %s", respA.Code, respA.Body.String())
+	}
+	respB := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", bobTok, protocol.CreateDeviceRequest{Name: "dev-b"})
+	if respB.Code != http.StatusCreated || json.Unmarshal(respB.Body.Bytes(), &devB) != nil {
+		t.Fatalf("create devB failed: %d %s", respB.Code, respB.Body.String())
+	}
+
+	sharedKey := strings.Repeat("a", 64)
+	rec := protocol.UsageRecordDTO{
+		DedupKey:     sharedKey,
+		Tool:         "codex",
+		Model:        "gpt-5",
+		InputTokens:  100,
+		OutputTokens: 20,
+		RecordedAt:   time.Now().UTC(),
+	}
+
+	// Device A ingests once (accepted=1), then repeats (duplicates=1).
+	inA1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devA.DeviceToken, protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{rec}})
+	if inA1.Code != http.StatusOK {
+		t.Fatalf("ingest A1 status=%d body=%s", inA1.Code, inA1.Body.String())
+	}
+	var outA1 protocol.IngestBatchResponse
+	_ = json.Unmarshal(inA1.Body.Bytes(), &outA1)
+	if outA1.Accepted != 1 || outA1.Duplicates != 0 {
+		t.Fatalf("unexpected A1 resp: %+v", outA1)
+	}
+
+	inA2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devA.DeviceToken, protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{rec}})
+	var outA2 protocol.IngestBatchResponse
+	_ = json.Unmarshal(inA2.Body.Bytes(), &outA2)
+	if outA2.Accepted != 0 || outA2.Duplicates != 1 {
+		t.Fatalf("unexpected A2 resp: %+v", outA2)
+	}
+
+	// Device B with the exact same dedup_key must NOT collide with Device A.
+	inB1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devB.DeviceToken, protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{rec}})
+	var outB1 protocol.IngestBatchResponse
+	_ = json.Unmarshal(inB1.Body.Bytes(), &outB1)
+	if outB1.Accepted != 1 || outB1.Duplicates != 0 {
+		t.Fatalf("expected Device B to accept same dedup_key independently, got %+v", outB1)
+	}
+
+	// Analytics with from > to must return 400 Bad Request.
+	badRange := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?from=2026-12-10&to=2026-12-01", aliceTok, nil)
+	if badRange.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for from > to, got %d (%s)", badRange.Code, badRange.Body.String())
+	}
+}

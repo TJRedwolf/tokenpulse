@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -33,9 +34,37 @@ func handleListDevices(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, out)
 }
 
+const (
+	maxDeviceNameLen  = 128
+	maxDeviceGroupLen = 64
+	maxDeviceTags     = 32
+	maxDeviceTagLen   = 64
+)
+
+func sanitizeDeviceTags(tags []string) ([]string, error) {
+	if len(tags) > maxDeviceTags {
+		return nil, fmt.Errorf("too many tags (max %d)", maxDeviceTags)
+	}
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if len(t) > maxDeviceTagLen {
+			return nil, fmt.Errorf("tag exceeds max length %d", maxDeviceTagLen)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 func handleCreateDevice(e *core.RequestEvent) error {
 	if e.Auth == nil {
 		return e.UnauthorizedError("Authentication required.", nil)
+	}
+	if e.Auth.Collection() == nil || e.Auth.Collection().Name != "users" {
+		return e.BadRequestError("Only user accounts can own devices.", nil)
 	}
 
 	var req protocol.CreateDeviceRequest
@@ -46,6 +75,17 @@ func handleCreateDevice(e *core.RequestEvent) error {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return e.BadRequestError("Device name is required.", nil)
+	}
+	if len(name) > maxDeviceNameLen {
+		return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+	}
+	groupName := strings.TrimSpace(req.GroupName)
+	if len(groupName) > maxDeviceGroupLen {
+		return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+	}
+	tags, err := sanitizeDeviceTags(req.Tags)
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
 	}
 
 	col, err := e.App.FindCollectionByNameOrId("devices")
@@ -61,12 +101,8 @@ func handleCreateDevice(e *core.RequestEvent) error {
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
 	rec.Set("owner", e.Auth.Id)
-	rec.Set("group_name", strings.TrimSpace(req.GroupName))
-	if req.Tags != nil {
-		rec.Set("tags", req.Tags)
-	} else {
-		rec.Set("tags", []string{})
-	}
+	rec.Set("group_name", groupName)
+	rec.Set("tags", tags)
 	rec.Set("active_tools", []string{})
 	rec.Set("token_hash", tokenHash)
 
@@ -103,13 +139,24 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		if trimmed == "" {
 			return e.BadRequestError("Device name must not be empty.", nil)
 		}
+		if len(trimmed) > maxDeviceNameLen {
+			return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+		}
 		device.Set("name", trimmed)
 	}
 	if req.GroupName != nil {
-		device.Set("group_name", strings.TrimSpace(*req.GroupName))
+		groupName := strings.TrimSpace(*req.GroupName)
+		if len(groupName) > maxDeviceGroupLen {
+			return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+		}
+		device.Set("group_name", groupName)
 	}
 	if req.Tags != nil {
-		device.Set("tags", req.Tags)
+		tags, err := sanitizeDeviceTags(req.Tags)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		device.Set("tags", tags)
 	}
 
 	if err := e.App.Save(device); err != nil {

@@ -151,9 +151,6 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		var kpi protocol.KPISummary
 		for i := range byModel {
 			m := &byModel[i]
-			if m.CostUSD <= 0 && pricingSvc != nil {
-				m.CostUSD = pricingSvc.CalculateCost(m.Key, m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheWriteTokens)
-			}
 			if pricingSvc != nil && m.CacheReadTokens > 0 {
 				kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(m.Key, m.CacheReadTokens)
 			}
@@ -180,6 +177,21 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 		timeseries, err := queryTimeseries(e.App, rangeWhere, rangeParams, useHourly)
 		if err != nil {
 			return e.InternalServerError("Failed to query timeseries.", err)
+		}
+
+		// Ensure fallback pricing for any zero-cost records is applied consistently across KPI,
+		// byModel, byTool, rangeByDev, and timeseries.
+		hasZeroCostModel := false
+		for i := range byModel {
+			if byModel[i].CostUSD <= 0 && byModel[i].TotalTokens > 0 {
+				hasZeroCostModel = true
+				break
+			}
+		}
+		if hasZeroCostModel && pricingSvc != nil {
+			if err := applyRangeZeroCostFallback(e.App, pricingSvc, rangeWhere, rangeParams, useHourly, &kpi, byModel, byTool, rangeByDev, timeseries); err != nil {
+				return e.InternalServerError("Failed to compute fallback pricing.", err)
+			}
 		}
 
 		var earliestInRange time.Time
@@ -362,6 +374,9 @@ func resolveTimeWindow(rangeParam, fromParam, toParam string, now time.Time) (ti
 		} else {
 			toTime = now
 		}
+		if !fromTime.IsZero() && !toTime.IsZero() && fromTime.After(toTime) {
+			return time.Time{}, time.Time{}, fmt.Errorf("from must not be after to")
+		}
 		return fromTime, toTime, nil
 	}
 
@@ -441,6 +456,9 @@ func cloneParams(src dbx.Params) dbx.Params {
 }
 
 func buildInClause(col string, ids []string, prefix string, params dbx.Params) string {
+	if len(ids) == 0 {
+		return "1=0"
+	}
 	placeholders := make([]string, len(ids))
 	for i, id := range ids {
 		key := fmt.Sprintf("%s_%d", prefix, i)
@@ -506,6 +524,11 @@ func buildRangeWhere(dimWhere string, dimParams dbx.Params, fromTime, toTime tim
 }
 
 func queryDistinctField(app core.App, field, where string, params dbx.Params) ([]string, error) {
+	switch field {
+	case "tool", "model":
+	default:
+		return nil, fmt.Errorf("unsupported distinct field %q", field)
+	}
 	type row struct {
 		Val string `db:"val"`
 	}
@@ -534,7 +557,7 @@ func queryHeatmap(app core.App, dimWhere string, dimParams dbx.Params, start, en
 	var rows []row
 	q := fmt.Sprintf(`SELECT
 		substr(recorded_at, 1, 10) AS date,
-		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd,
 		COUNT(*) AS record_count
 	FROM usage_records
@@ -561,7 +584,7 @@ func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTim
 	var rows []deviceAggRow
 	q := fmt.Sprintf(`SELECT
 		device AS device_id,
-		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
 	FROM usage_records
 	WHERE %s
@@ -577,6 +600,11 @@ func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTim
 }
 
 func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
+	switch field {
+	case "tool", "model":
+	default:
+		return nil, fmt.Errorf("unsupported breakdown field %q", field)
+	}
 	type row struct {
 		Key              string  `db:"key"`
 		InputTokens      int64   `db:"input_tokens"`
@@ -594,7 +622,7 @@ func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Para
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd,
 		COUNT(*) AS record_count
 	FROM usage_records
@@ -642,7 +670,7 @@ func queryTimeseries(app core.App, rangeWhere string, rangeParams dbx.Params, us
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
 	FROM usage_records
 	WHERE %s
@@ -703,4 +731,86 @@ func sortedKeys(m map[string]struct{}) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func applyRangeZeroCostFallback(
+	app core.App,
+	pricingSvc *pricing.Service,
+	rangeWhere string,
+	rangeParams dbx.Params,
+	useHourly bool,
+	kpi *protocol.KPISummary,
+	byModel []protocol.BreakdownItem,
+	byTool []protocol.BreakdownItem,
+	rangeByDev map[string]deviceAggRow,
+	timeseries []protocol.TimeseriesPoint,
+) error {
+	bucketExpr := "substr(recorded_at, 1, 10)"
+	if useHourly {
+		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
+	}
+	type zeroRow struct {
+		Model            string `db:"model"`
+		Tool             string `db:"tool"`
+		DeviceID         string `db:"device_id"`
+		Bucket           string `db:"bucket"`
+		InputTokens      int64  `db:"input_tokens"`
+		OutputTokens     int64  `db:"output_tokens"`
+		CacheReadTokens  int64  `db:"cache_read_tokens"`
+		CacheWriteTokens int64  `db:"cache_write_tokens"`
+	}
+	var rows []zeroRow
+	q := fmt.Sprintf(`SELECT
+		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
+		device AS device_id,
+		%s AS bucket,
+		COALESCE(SUM(input_tokens), 0) AS input_tokens,
+		COALESCE(SUM(output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
+	FROM usage_records
+	WHERE (%s) AND COALESCE(cost_usd, 0) <= 0
+	GROUP BY model, tool, device_id, bucket`, bucketExpr, rangeWhere)
+	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	modelIdx := make(map[string]int, len(byModel))
+	for i := range byModel {
+		modelIdx[byModel[i].Key] = i
+	}
+	toolIdx := make(map[string]int, len(byTool))
+	for i := range byTool {
+		toolIdx[byTool[i].Key] = i
+	}
+	tsIdx := make(map[string]int, len(timeseries))
+	for i := range timeseries {
+		tsIdx[timeseries[i].Timestamp] = i
+	}
+
+	for _, r := range rows {
+		cost := pricingSvc.CalculateCost(r.Model, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens)
+		if cost <= 0 {
+			continue
+		}
+		kpi.TotalCostUSD += cost
+		if idx, ok := modelIdx[r.Model]; ok {
+			byModel[idx].CostUSD += cost
+		}
+		if idx, ok := toolIdx[r.Tool]; ok {
+			byTool[idx].CostUSD += cost
+		}
+		if dev, ok := rangeByDev[r.DeviceID]; ok {
+			dev.CostUSD += cost
+			rangeByDev[r.DeviceID] = dev
+		}
+		if idx, ok := tsIdx[r.Bucket]; ok {
+			timeseries[idx].CostUSD += cost
+		}
+	}
+	return nil
 }

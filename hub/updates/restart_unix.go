@@ -18,6 +18,9 @@ func isRunningUnderServiceManager() bool {
 	return false
 }
 
+// WaitForPreviousProcess is a no-op on Unix where syscall.Exec replaces the process in-place.
+func WaitForPreviousProcess() {}
+
 func replaceBinaryWithBackup(tmpPath, execPath string) (bool, error) {
 	oldPath := execPath + ".old"
 	_ = os.Remove(oldPath)

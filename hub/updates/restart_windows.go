@@ -6,13 +6,40 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 const (
 	windowsDetachedProcess       = 0x00000008
 	windowsCreateNewProcessGroup = 0x00000200
+	windowsSynchronize           = 0x00100000
+	waitPreviousPIDEnv           = "TOKENPULSE_WAIT_PID"
 )
+
+// WaitForPreviousProcess waits briefly for a previous Hub process (set via TOKENPULSE_WAIT_PID)
+// to exit and release listening ports after a Windows binary self-update.
+func WaitForPreviousProcess() {
+	raw := strings.TrimSpace(os.Getenv(waitPreviousPIDEnv))
+	if raw == "" {
+		return
+	}
+	_ = os.Unsetenv(waitPreviousPIDEnv)
+	pid, err := strconv.Atoi(raw)
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	h, err := syscall.OpenProcess(windowsSynchronize, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer syscall.CloseHandle(h)
+	_, _ = syscall.WaitForSingleObject(h, 5000)
+	// Brief grace delay for socket teardown after process exit.
+	time.Sleep(150 * time.Millisecond)
+}
 
 func isRunningUnderServiceManager() bool {
 	if os.Getenv("INVOCATION_ID") != "" {
@@ -53,6 +80,7 @@ func (s *Service) restartProcess(execPath string, hadOld bool) error {
 	}
 
 	cmd := exec.Command(execPath, os.Args[1:]...)
+	cmd.Env = append(os.Environ(), waitPreviousPIDEnv+"="+strconv.Itoa(os.Getpid()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windowsDetachedProcess | windowsCreateNewProcessGroup,
 	}

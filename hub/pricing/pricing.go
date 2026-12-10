@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"regexp"
 	"sort"
@@ -225,12 +226,27 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 			if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {
 				continue
 			}
+			if !isValidCost(entry.InputCostPerToken) ||
+				!isValidCost(entry.OutputCostPerToken) ||
+				!isValidCost(entry.CacheReadInputTokenCost) ||
+				!isValidCost(entry.CacheCreationInputTokenCost) {
+				continue
+			}
 			if entry.InputCostPerToken <= 0 && entry.OutputCostPerToken <= 0 {
 				continue
 			}
 
 			rec, exists := existingByModel[modelName]
 			if exists && rec.GetBool("is_override") {
+				continue
+			}
+			if exists &&
+				rec.GetString("source") == "litellm" &&
+				rec.GetFloat("input_cost_per_token") == entry.InputCostPerToken &&
+				rec.GetFloat("output_cost_per_token") == entry.OutputCostPerToken &&
+				rec.GetFloat("cache_read_cost_per_token") == entry.CacheReadInputTokenCost &&
+				rec.GetFloat("cache_write_cost_per_token") == entry.CacheCreationInputTokenCost {
+				syncedRates[modelName] = recordToRate(rec)
 				continue
 			}
 			if !exists {
@@ -645,40 +661,81 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 	return updated, nil
 }
 
-// RecalculateModelCosts recomputes stored usage_records for a specific model (e.g. after manual price override).
+// RecalculateModelCosts recomputes stored usage_records for a specific model (and any stored variants
+// whose normalized pricing lookup resolves to that model, e.g. after a manual price override).
 func (s *Service) RecalculateModelCosts(model string) (int, error) {
-	var inRate, outRate, cacheReadRate, cacheWriteRate float64
-	if rate, ok := s.LookupRate(model); ok {
-		inRate = rate.InputCostPerToken
-		outRate = rate.OutputCostPerToken
-		cacheReadRate = effectiveCacheReadRate(rate)
-		cacheWriteRate = rate.CacheWriteCostPerToken
+	type modelRow struct {
+		Model string `db:"model"`
+	}
+	var distinctRows []modelRow
+	_ = s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows)
+
+	targetNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(model)))
+	targets := make([]string, 0, len(distinctRows)+1)
+	seen := make(map[string]struct{})
+	addTarget := func(m string) {
+		if m == "" {
+			return
+		}
+		if _, ok := seen[m]; !ok {
+			seen[m] = struct{}{}
+			targets = append(targets, m)
+		}
+	}
+	addTarget(model)
+	for _, row := range distinctRows {
+		if row.Model == model {
+			addTarget(row.Model)
+			continue
+		}
+		rowNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(row.Model)))
+		if rate, ok := s.LookupRate(row.Model); ok && (rate.Model == model || (targetNorm != "" && stripProviderPrefix(strings.ToLower(strings.TrimSpace(rate.Model))) == targetNorm)) {
+			addTarget(row.Model)
+		} else if targetNorm != "" && rowNorm == targetNorm {
+			addTarget(row.Model)
+		}
 	}
 
-	res, err := s.app.DB().NewQuery(`
-		UPDATE usage_records
-		SET cost_usd = MAX(0.0,
-			CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
-			CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
-			CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
-			CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
-		)
-		WHERE model = {:model}
-	`).Bind(dbx.Params{
-		"model":          model,
-		"inRate":         inRate,
-		"outRate":        outRate,
-		"cacheReadRate":  cacheReadRate,
-		"cacheWriteRate": cacheWriteRate,
-	}).Execute()
-	if err != nil {
-		return 0, fmt.Errorf("recalculate usage_records for model %s: %w", model, err)
+	var totalAffected int
+	for _, targetModel := range targets {
+		var inRate, outRate, cacheReadRate, cacheWriteRate float64
+		if rate, ok := s.LookupRate(targetModel); ok {
+			inRate = rate.InputCostPerToken
+			outRate = rate.OutputCostPerToken
+			cacheReadRate = effectiveCacheReadRate(rate)
+			cacheWriteRate = rate.CacheWriteCostPerToken
+		}
+
+		res, err := s.app.DB().NewQuery(`
+			UPDATE usage_records
+			SET cost_usd = MAX(0.0,
+				CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+				CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+				CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
+			)
+			WHERE model = {:model}
+		`).Bind(dbx.Params{
+			"model":          targetModel,
+			"inRate":         inRate,
+			"outRate":        outRate,
+			"cacheReadRate":  cacheReadRate,
+			"cacheWriteRate": cacheWriteRate,
+		}).Execute()
+		if err != nil {
+			return totalAffected, fmt.Errorf("recalculate usage_records for model %s: %w", targetModel, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return totalAffected, fmt.Errorf("recalculate rows affected for model %s: %w", targetModel, err)
+		}
+		totalAffected += int(affected)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("recalculate rows affected for model %s: %w", model, err)
-	}
-	return int(affected), nil
+	return totalAffected, nil
+}
+
+func isValidCost(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
 // UpsertManualPrice creates or updates a manual model price override.
