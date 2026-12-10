@@ -767,7 +767,7 @@ export function Dashboard() {
                 {
                   key: 'unix',
                   label: t('addDevice.linuxMac'),
-                  cmd: 'systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; launchctl unload ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
+                  cmd: 'command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; command -v launchctl >/dev/null 2>&1 && launchctl unload ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
                 },
                 {
                   key: 'win',
