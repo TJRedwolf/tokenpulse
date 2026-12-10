@@ -161,9 +161,9 @@ else
     echo "Error: failed to download checksums.txt from ${DOWNLOAD_BASE}. Pass --skip-checksum only in trusted offline environments." >&2
     exit 1
   fi
-  EXPECTED_HASH="$(grep -E "[[:space:]]${ARCHIVE}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' || true)"
-  if [[ -z "$EXPECTED_HASH" ]]; then
-    echo "Error: checksum entry for ${ARCHIVE} not found in checksums.txt." >&2
+  EXPECTED_HASH="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == "*" f { print tolower($1); exit }' "${TMP_DIR}/checksums.txt")"
+  if [[ -z "$EXPECTED_HASH" ]] || ! [[ "$EXPECTED_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Error: valid SHA-256 checksum entry for ${ARCHIVE} not found in checksums.txt." >&2
     exit 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
@@ -195,22 +195,35 @@ chmod +x "${TMP_DIR}/${BINARY_NAME}"
 INSTALL_DIR=""
 if [[ -w "/usr/local/bin" ]]; then
   INSTALL_DIR="/usr/local/bin"
-  mv "${TMP_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 elif [[ "$(id -u)" -eq 0 ]]; then
   INSTALL_DIR="/usr/local/bin"
   mkdir -p "$INSTALL_DIR"
-  mv "${TMP_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 else
   INSTALL_DIR="${HOME}/.local/bin"
   mkdir -p "$INSTALL_DIR"
-  mv "${TMP_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 fi
 
 BIN_PATH="${INSTALL_DIR}/${BINARY_NAME}"
+STAGE_PATH="${INSTALL_DIR}/.${BINARY_NAME}.tmp.$$"
+cp "${TMP_DIR}/${BINARY_NAME}" "$STAGE_PATH"
+chmod 0755 "$STAGE_PATH"
+mv -f "$STAGE_PATH" "$BIN_PATH"
 echo "Installed binary to ${BIN_PATH}"
 
+TARGET_USER=""
+TARGET_GROUP=""
+TARGET_HOME="$HOME"
+if [[ "$(id -u)" -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]] && [[ "${SUDO_USER}" != "root" ]]; then
+  TARGET_USER="$SUDO_USER"
+  TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
+  SUDO_HOME="$(eval echo "~${TARGET_USER}" 2>/dev/null || true)"
+  if [[ -n "$SUDO_HOME" ]] && [[ -d "$SUDO_HOME" ]]; then
+    TARGET_HOME="$SUDO_HOME"
+  fi
+fi
+
 # Write config with 0600 permissions without umask race window
-CONFIG_DIR="${HOME}/.config/tokenpulse"
+CONFIG_DIR="${TARGET_HOME}/.config/tokenpulse"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
@@ -228,15 +241,27 @@ name: "${YAML_NAME}"
 EOF
 )
 chmod 600 "$CONFIG_FILE"
+if [[ -n "$TARGET_USER" ]]; then
+  chown -R "${TARGET_USER}:${TARGET_GROUP}" "$CONFIG_DIR"
+fi
 echo "Wrote configuration to ${CONFIG_FILE} (0600)"
 
 # Register background service
 if [[ "$OS" == "linux" ]]; then
   if [[ "$(id -u)" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-    STATE_DIR="${HOME}/.local/state/tokenpulse"
+    STATE_DIR="${TARGET_HOME}/.local/state/tokenpulse"
     mkdir -p "$STATE_DIR"
     chmod 700 "$STATE_DIR"
+    if [[ -n "$TARGET_USER" ]]; then
+      chown -R "${TARGET_USER}:${TARGET_GROUP}" "$STATE_DIR"
+    fi
     SERVICE_FILE="/etc/systemd/system/tokenpulse-agent.service"
+    USER_LINE=""
+    GROUP_LINE=""
+    if [[ -n "$TARGET_USER" ]]; then
+      USER_LINE="User=${TARGET_USER}"
+      GROUP_LINE="Group=${TARGET_GROUP}"
+    fi
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=TokenPulse Agent
@@ -245,13 +270,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+${USER_LINE}
+${GROUP_LINE}
 ExecStart="${BIN_PATH}" run --config "${CONFIG_FILE}"
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=${CONFIG_DIR} ${STATE_DIR} ${INSTALL_DIR}
+ReadWritePaths="${CONFIG_DIR}" "${STATE_DIR}" "${INSTALL_DIR}"
 
 [Install]
 WantedBy=multi-user.target
@@ -260,7 +287,7 @@ EOF
     systemctl enable tokenpulse-agent.service
     systemctl restart tokenpulse-agent.service
     echo "Registered and started system service: tokenpulse-agent.service"
-  elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     USER_UNIT_DIR="${HOME}/.config/systemd/user"
     mkdir -p "$USER_UNIT_DIR"
     SERVICE_FILE="${USER_UNIT_DIR}/tokenpulse-agent.service"

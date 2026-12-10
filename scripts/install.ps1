@@ -17,9 +17,9 @@ param(
 )
 
 function Get-TokenPulseArch {
-    $raw = $env:PROCESSOR_ARCHITECTURE
+    $raw = $env:PROCESSOR_ARCHITEW6432
     if ([string]::IsNullOrWhiteSpace($raw)) {
-        $raw = $env:PROCESSOR_ARCHITEW6432
+        $raw = $env:PROCESSOR_ARCHITECTURE
     }
     if ([string]::IsNullOrWhiteSpace($raw)) {
         try {
@@ -165,7 +165,37 @@ function Install-TokenPulseAgent {
 
         $ConfigDir = Join-Path $HOME ".config\tokenpulse"
         New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+        try {
+            $dirAcl = Get-Acl -Path $ConfigDir
+            $dirAcl.SetAccessRuleProtection($true, $false)
+            $dirRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                $currentUser,
+                "FullControl",
+                "ContainerInherit,ObjectInherit",
+                "None",
+                "Allow"
+            )
+            $dirAcl.SetAccessRule($dirRule)
+            Set-Acl -Path $ConfigDir -AclObject $dirAcl
+        } catch {
+            throw "Failed to restrict ACLs on ${ConfigDir}: $_"
+        }
+
         $ConfigFile = Join-Path $ConfigDir "config.yaml"
+        if (-not (Test-Path $ConfigFile)) {
+            New-Item -ItemType File -Path $ConfigFile -Force | Out-Null
+        }
+        try {
+            $acl = Get-Acl -Path $ConfigFile
+            $acl.SetAccessRuleProtection($true, $false)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
+            $acl.SetAccessRule($rule)
+            Set-Acl -Path $ConfigFile -AclObject $acl
+        } catch {
+            throw "Failed to restrict ACLs on ${ConfigFile}: $_"
+        }
 
         $ConfigContent = @"
 url: "$YamlUrl"
@@ -173,24 +203,13 @@ token: "$YamlToken"
 name: "$YamlName"
 "@
         [System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, (New-Object System.Text.UTF8Encoding($false)))
-        try {
-            $acl = Get-Acl -Path $ConfigFile
-            $acl.SetAccessRuleProtection($true, $false)
-            $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
-            $acl.SetAccessRule($rule)
-            Set-Acl -Path $ConfigFile -AclObject $acl
-        } catch {
-            Write-Warning "Could not restrict ACLs on ${ConfigFile}: $_"
-        }
         Write-Host "Wrote configuration to $ConfigFile (owner-only ACL)"
 
         # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript)
         # with both logon and 5-minute keep-alive triggers.
         $ConhostExe = Join-Path $env:SystemRoot "System32\conhost.exe"
         $Action = New-ScheduledTaskAction -Execute $ConhostExe -Argument "--headless `"$TargetExe`" run --config `"$ConfigFile`""
-        $TriggerUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
-        $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $TriggerUser
+        $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
         $KeepAliveTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Hidden
 
