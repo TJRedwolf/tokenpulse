@@ -17,12 +17,23 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const maxCodexZstdDecompressedBytes = 64 * 1024 * 1024 // 64 MiB
+const maxCodexZstdDecompressedBytes = 512 * 1024 * 1024 // 512 MiB
+
+type codexUsageKey struct {
+	input     int64
+	output    int64
+	cacheRead int64
+}
 
 type codexFileMeta struct {
-	sessionID string
-	cwd       string
-	model     string
+	sessionID      string
+	cwd            string
+	model          string
+	hasSessionMeta bool
+	hasPrevTCTot   bool
+	prevTCTot      codexUsageKey
+	hasPendingTUR  bool
+	pendingTUR     codexUsageKey
 }
 
 // CodexAdapter reads anonymized token usage from OpenAI Codex CLI local JSONL and .jsonl.zst session logs.
@@ -64,6 +75,26 @@ type codexTokenUsage struct {
 	} `json:"input_tokens_details"`
 }
 
+type codexThreadSettings struct {
+	Model             string `json:"model"`
+	CollaborationMode *struct {
+		Settings *struct {
+			Model string `json:"model"`
+		} `json:"settings"`
+	} `json:"collaboration_mode"`
+}
+
+func (ts *codexThreadSettings) activeModel() string {
+	if ts == nil {
+		return ""
+	}
+	var collabModel string
+	if ts.CollaborationMode != nil && ts.CollaborationMode.Settings != nil {
+		collabModel = ts.CollaborationMode.Settings.Model
+	}
+	return firstNonEmpty(ts.Model, collabModel)
+}
+
 type codexLogEntry struct {
 	ID        string           `json:"id"`
 	Timestamp string           `json:"timestamp"`
@@ -71,17 +102,45 @@ type codexLogEntry struct {
 	Model     string           `json:"model"`
 	Usage     *codexTokenUsage `json:"usage"`
 	Payload   *struct {
-		ID    string `json:"id"`
-		Type  string `json:"type"`
-		CWD   string `json:"cwd"`
-		Model string `json:"model"`
-		Info  *struct {
+		ID         string `json:"id"`
+		ResponseID string `json:"response_id"`
+		Type       string `json:"type"`
+		CWD        string `json:"cwd"`
+		Model      string `json:"model"`
+		Info       *struct {
 			Model           string           `json:"model"`
 			LastTokenUsage  *codexTokenUsage `json:"last_token_usage"`
 			TotalTokenUsage *codexTokenUsage `json:"total_token_usage"`
 		} `json:"info"`
-		Usage *codexTokenUsage `json:"usage"`
+		Usage            *codexTokenUsage     `json:"usage"`
+		ThreadTokenUsage *codexTokenUsage     `json:"thread_token_usage"`
+		ThreadSettings   *codexThreadSettings `json:"thread_settings"`
 	} `json:"payload"`
+}
+
+func codexExtractCacheRead(u *codexTokenUsage) int64 {
+	if u == nil {
+		return 0
+	}
+	cacheRead := u.CachedInputTokens
+	if cacheRead == 0 {
+		cacheRead = u.CachedTokens
+	}
+	if cacheRead == 0 && u.InputTokensDetails != nil {
+		cacheRead = u.InputTokensDetails.CachedTokens
+	}
+	return cacheRead
+}
+
+func codexUsageTuple(u *codexTokenUsage) codexUsageKey {
+	if u == nil {
+		return codexUsageKey{}
+	}
+	return codexUsageKey{
+		input:     u.InputTokens,
+		output:    u.OutputTokens,
+		cacheRead: codexExtractCacheRead(u),
+	}
 }
 
 func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
@@ -101,9 +160,9 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 		activeFiles[path] = struct{}{}
 		base := filepath.Base(path)
-		sessionID := strings.TrimSuffix(strings.TrimSuffix(base, ".zst"), ".jsonl")
-		var cwd string
-		var model string
+		meta := codexFileMeta{
+			sessionID: strings.TrimSuffix(strings.TrimSuffix(base, ".zst"), ".jsonl"),
+		}
 
 		handleLine := func(line []byte, lineOffset int64) error {
 			var entry codexLogEntry
@@ -112,88 +171,106 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			}
 
 			if entry.Model != "" {
-				model = entry.Model
+				meta.model = entry.Model
 			}
 			if entry.Payload != nil {
 				if entry.Type == "session_meta" {
-					if entry.Payload.ID != "" {
-						sessionID = entry.Payload.ID
+					if !meta.hasSessionMeta && entry.Payload.ID != "" {
+						meta.sessionID = entry.Payload.ID
+						meta.hasSessionMeta = true
 					}
 					if entry.Payload.CWD != "" {
-						cwd = entry.Payload.CWD
+						meta.cwd = entry.Payload.CWD
 					}
 					if entry.Payload.Model != "" {
-						model = entry.Payload.Model
+						meta.model = entry.Payload.Model
 					}
 					return nil
 				}
 				if entry.Type == "turn_context" {
 					if entry.Payload.CWD != "" {
-						cwd = entry.Payload.CWD
+						meta.cwd = entry.Payload.CWD
 					}
 					if entry.Payload.Model != "" {
-						model = entry.Payload.Model
+						meta.model = entry.Payload.Model
 					}
 					return nil
 				}
 				if entry.Payload.Model != "" {
-					model = entry.Payload.Model
+					meta.model = entry.Payload.Model
 				}
 				if entry.Payload.Info != nil && entry.Payload.Info.Model != "" {
-					model = entry.Payload.Info.Model
+					meta.model = entry.Payload.Info.Model
+				}
+				if m := entry.Payload.ThreadSettings.activeModel(); m != "" {
+					meta.model = m
 				}
 			}
 
 			var usage *codexTokenUsage
+			var msgID string
 			switch {
-			case entry.Payload != nil && entry.Payload.Info != nil && entry.Payload.Info.LastTokenUsage != nil:
-				usage = entry.Payload.Info.LastTokenUsage
+			case entry.Type == "token_usage_record":
+				if entry.Payload == nil || entry.Payload.Usage == nil {
+					return nil
+				}
+				usage = entry.Payload.Usage
+				meta.pendingTUR = codexUsageTuple(usage)
+				meta.hasPendingTUR = true
+				msgID = firstNonEmpty(entry.ID, entry.Payload.ResponseID, entry.Payload.ID)
+			case entry.Payload != nil && entry.Payload.Info != nil:
+				info := entry.Payload.Info
+				if info.TotalTokenUsage != nil {
+					totKey := codexUsageTuple(info.TotalTokenUsage)
+					if meta.hasPrevTCTot && totKey == meta.prevTCTot {
+						return nil
+					}
+					meta.prevTCTot = totKey
+					meta.hasPrevTCTot = true
+				}
+				if info.LastTokenUsage == nil {
+					return nil
+				}
+				usage = info.LastTokenUsage
+				lastKey := codexUsageTuple(usage)
+				if meta.hasPendingTUR {
+					matched := lastKey == meta.pendingTUR
+					meta.hasPendingTUR = false
+					if matched {
+						return nil
+					}
+				}
+				msgID = firstNonEmpty(entry.ID, entry.Payload.ID)
 			case entry.Payload != nil && entry.Payload.Usage != nil:
 				usage = entry.Payload.Usage
+				msgID = firstNonEmpty(entry.ID, entry.Payload.ID)
 			case entry.Usage != nil:
 				usage = entry.Usage
+				msgID = entry.ID
 			}
 			if usage == nil {
 				return nil
 			}
 
-			usedModel := model
+			usedModel := meta.model
 			if usedModel == "" {
 				usedModel = "codex"
 			}
 
-			cacheRead := usage.CachedInputTokens
-			if cacheRead == 0 {
-				cacheRead = usage.CachedTokens
-			}
-			if cacheRead == 0 && usage.InputTokensDetails != nil {
-				cacheRead = usage.InputTokensDetails.CachedTokens
-			}
-
-			msgID := entry.ID
-			if msgID == "" && entry.Payload != nil {
-				msgID = entry.Payload.ID
-			}
+			cacheRead := codexExtractCacheRead(usage)
 			if msgID == "" {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
 
-			uncachedInput := usage.InputTokens
-			if cacheRead > 0 {
-				if uncachedInput >= cacheRead {
-					uncachedInput -= cacheRead
-				} else {
-					uncachedInput = 0
-				}
-			}
+			uncachedInput := subtractCacheRead(usage.InputTokens, cacheRead)
 
 			rec, ok := buildRecord(
 				deviceID,
 				protocol.ToolCodex,
 				usedModel,
-				sessionID,
+				meta.sessionID,
 				msgID,
-				cwd,
+				meta.cwd,
 				uncachedInput,
 				usage.OutputTokens,
 				cacheRead,
@@ -234,30 +311,42 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			a.mu.Unlock()
 			if ok {
 				if cached.sessionID != "" {
-					sessionID = cached.sessionID
+					meta.sessionID = cached.sessionID
 				}
 				if cached.cwd != "" {
-					cwd = cached.cwd
+					meta.cwd = cached.cwd
 				}
 				if cached.model != "" {
-					model = cached.model
+					meta.model = cached.model
 				}
-			} else if sid, scwd, smodel := peekCodexSessionMeta(path, startOffset); sid != "" || scwd != "" || smodel != "" {
-				if sid != "" {
-					sessionID = sid
+				meta.hasSessionMeta = cached.hasSessionMeta
+				meta.hasPrevTCTot = cached.hasPrevTCTot
+				meta.prevTCTot = cached.prevTCTot
+				meta.hasPendingTUR = cached.hasPendingTUR
+				meta.pendingTUR = cached.pendingTUR
+			} else {
+				peeked := peekCodexSessionMeta(path, startOffset)
+				if peeked.sessionID != "" {
+					meta.sessionID = peeked.sessionID
 				}
-				if scwd != "" {
-					cwd = scwd
+				if peeked.cwd != "" {
+					meta.cwd = peeked.cwd
 				}
-				if smodel != "" {
-					model = smodel
+				if peeked.model != "" {
+					meta.model = peeked.model
 				}
+				meta.hasSessionMeta = peeked.hasSessionMeta
+				meta.hasPrevTCTot = peeked.hasPrevTCTot
+				meta.prevTCTot = peeked.prevTCTot
+				meta.hasPendingTUR = peeked.hasPendingTUR
+				meta.pendingTUR = peeked.pendingTUR
 			}
 		}
 
 		codexPrefilter := func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"usage"`)) ||
 				bytes.Contains(line, []byte(`"last_token_usage"`)) ||
+				bytes.Contains(line, []byte(`"token_usage_record"`)) ||
 				bytes.Contains(line, []byte(`"session_meta"`)) ||
 				bytes.Contains(line, []byte(`"turn_context"`)) ||
 				bytes.Contains(line, []byte(`"model"`))
@@ -270,11 +359,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		if a.metaCache == nil {
 			a.metaCache = make(map[string]codexFileMeta)
 		}
-		a.metaCache[path] = codexFileMeta{
-			sessionID: sessionID,
-			cwd:       cwd,
-			model:     model,
-		}
+		a.metaCache[path] = meta
 		a.mu.Unlock()
 	}
 
@@ -342,13 +427,14 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLi
 	return nil
 }
 
-func peekCodexSessionMeta(path string, maxOffset int64) (sessionID, cwd, model string) {
+func peekCodexSessionMeta(path string, maxOffset int64) codexFileMeta {
+	var meta codexFileMeta
 	if maxOffset <= 0 {
-		return "", "", ""
+		return meta
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", "", ""
+		return meta
 	}
 	defer f.Close()
 
@@ -358,37 +444,62 @@ func peekCodexSessionMeta(path string, maxOffset int64) (sessionID, cwd, model s
 		if n > 0 && !oversized {
 			if bytes.Contains(line, []byte(`"session_meta"`)) ||
 				bytes.Contains(line, []byte(`"turn_context"`)) ||
-				bytes.Contains(line, []byte(`"model"`)) {
+				bytes.Contains(line, []byte(`"model"`)) ||
+				bytes.Contains(line, []byte(`"token_usage_record"`)) ||
+				bytes.Contains(line, []byte(`"last_token_usage"`)) ||
+				bytes.Contains(line, []byte(`"total_token_usage"`)) {
 				var entry codexLogEntry
 				if json.Unmarshal(line, &entry) == nil {
 					if entry.Model != "" {
-						model = entry.Model
+						meta.model = entry.Model
 					}
 					if entry.Payload != nil {
 						switch entry.Type {
 						case "session_meta":
-							if entry.Payload.ID != "" && sessionID == "" {
-								sessionID = entry.Payload.ID
+							if !meta.hasSessionMeta && entry.Payload.ID != "" {
+								meta.sessionID = entry.Payload.ID
+								meta.hasSessionMeta = true
 							}
 							if entry.Payload.CWD != "" {
-								cwd = entry.Payload.CWD
+								meta.cwd = entry.Payload.CWD
 							}
 							if entry.Payload.Model != "" {
-								model = entry.Payload.Model
+								meta.model = entry.Payload.Model
 							}
 						case "turn_context":
 							if entry.Payload.CWD != "" {
-								cwd = entry.Payload.CWD
+								meta.cwd = entry.Payload.CWD
 							}
 							if entry.Payload.Model != "" {
-								model = entry.Payload.Model
+								meta.model = entry.Payload.Model
+							}
+						case "token_usage_record":
+							if entry.Payload.Usage != nil {
+								meta.pendingTUR = codexUsageTuple(entry.Payload.Usage)
+								meta.hasPendingTUR = true
+							}
+						default:
+							if entry.Payload.Info != nil {
+								if entry.Payload.Info.TotalTokenUsage != nil {
+									totKey := codexUsageTuple(entry.Payload.Info.TotalTokenUsage)
+									if !meta.hasPrevTCTot || totKey != meta.prevTCTot {
+										meta.prevTCTot = totKey
+										meta.hasPrevTCTot = true
+									}
+								}
+								if entry.Payload.Info.LastTokenUsage != nil && meta.hasPendingTUR {
+									meta.hasPendingTUR = false
+								}
 							}
 						}
 						if entry.Payload.Model != "" {
-							model = entry.Payload.Model
+							meta.model = entry.Payload.Model
 						}
 						if entry.Payload.Info != nil && entry.Payload.Info.Model != "" {
-							model = entry.Payload.Info.Model
+							meta.model = entry.Payload.Info.Model
+						}
+						if m := entry.Payload.ThreadSettings.activeModel(); m != "" {
+							meta.model = m
 						}
 					}
 				}
@@ -398,5 +509,5 @@ func peekCodexSessionMeta(path string, maxOffset int64) (sessionID, cwd, model s
 			break
 		}
 	}
-	return sessionID, cwd, model
+	return meta
 }

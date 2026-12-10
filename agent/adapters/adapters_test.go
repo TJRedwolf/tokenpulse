@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -2337,5 +2338,313 @@ func TestNewAdaptersRegressions(t *testing.T) {
 	scRecs, err := NewStepCodeAdapter().Collect(context.Background(), nil, newMemStore())
 	if err != nil || len(scRecs) != 1 || scRecs[0].Tool != protocol.ToolStepCode || scRecs[0].InputTokens != 50 {
 		t.Fatalf("expected stepcode record via absolute STEPCODE_CONFIG_DIR, got %+v (%v)", scRecs, err)
+	}
+}
+
+func TestCodexDedupTokenUsageRecordAndDuplicateSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "2026", "10", "10", "rollout-child.jsonl")
+
+	// Include:
+	// 1. First session_meta (child) + second session_meta (parent) -> first ID must win.
+	// 2. Paired token_usage_record + event_msg/token_count -> counted once.
+	// 3. Duplicate event_msg/token_count with unchanged total_token_usage -> skipped.
+	// 4. Forked initial total_token_usage carrying parent history -> only last_token_usage counted.
+	// 5. Standalone token_usage_record (e.g. compaction) without matching token_count -> counted.
+	part1Lines := []string{
+		`{"timestamp":"2026-10-10T10:00:00Z","type":"session_meta","payload":{"id":"child-sess-1","cwd":"/repo/app","model":"gpt-5.3-codex"}}`,
+		`{"timestamp":"2026-10-10T10:00:00Z","type":"session_meta","payload":{"id":"parent-sess-999","cwd":"/repo/parent"}}`,
+		`{"timestamp":"2026-10-10T10:00:05Z","type":"token_usage_record","payload":{"response_id":"resp-1","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}}`,
+		`{"timestamp":"2026-10-10T10:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50},"total_token_usage":{"input_tokens":50000,"cached_input_tokens":40000,"output_tokens":2000}}}}`,
+		`{"timestamp":"2026-10-10T10:00:07Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50},"total_token_usage":{"input_tokens":50000,"cached_input_tokens":40000,"output_tokens":2000}}}}`,
+		`{"timestamp":"2026-10-10T10:00:10Z","type":"token_usage_record","payload":{"response_id":"resp-compact","usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":25}}}`,
+	}
+	part1 := strings.Join(part1Lines, "\n") + "\n"
+	writeFixture(t, logPath, part1)
+
+	st := newMemStore()
+	adapter := &CodexAdapter{}
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("first Collect failed: %v", err)
+	}
+	if len(recs1) != 2 {
+		t.Fatalf("expected 2 deduplicated records in part1, got %d: %+v", len(recs1), recs1)
+	}
+	assertNoSecretLeak(t, recs1)
+	if recs1[0].SessionHash != protocol.HashOneWay("child-sess-1") || recs1[1].SessionHash != protocol.HashOneWay("child-sess-1") {
+		t.Fatalf("expected first session_meta ID child-sess-1 to be preserved, got %+v", recs1)
+	}
+	if recs1[0].InputTokens != 600 || recs1[0].CacheReadTokens != 400 || recs1[0].OutputTokens != 50 {
+		t.Fatalf("unexpected first record: %+v", recs1[0])
+	}
+	if recs1[1].InputTokens != 400 || recs1[1].CacheReadTokens != 100 || recs1[1].OutputTokens != 25 {
+		t.Fatalf("unexpected standalone compaction record: %+v", recs1[1])
+	}
+
+	// Append paired turn + standalone token_count across restart (fresh CodexAdapter -> peekCodexSessionMeta),
+	// plus thread_settings_applied model switch before a subsequent token_count.
+	part2Lines := []string{
+		`{"timestamp":"2026-10-10T10:00:20Z","type":"token_usage_record","payload":{"response_id":"resp-2","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":10}}}`,
+		`{"timestamp":"2026-10-10T10:00:21Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":10},"total_token_usage":{"input_tokens":50200,"cached_input_tokens":40050,"output_tokens":2010}}}}`,
+		`{"timestamp":"2026-10-10T10:00:22Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":10},"total_token_usage":{"input_tokens":50200,"cached_input_tokens":40050,"output_tokens":2010}}}}`,
+		`{"timestamp":"2026-10-10T10:00:25Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5.5","collaboration_mode":{"settings":{"model":"gpt-5.5"}}}}}`,
+		`{"timestamp":"2026-10-10T10:00:30Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":100,"output_tokens":15},"total_token_usage":{"input_tokens":50500,"cached_input_tokens":40150,"output_tokens":2025}}}}`,
+	}
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(strings.Join(part2Lines, "\n") + "\n")
+	_ = f.Close()
+
+	adapterRestart := &CodexAdapter{}
+	recs2, err := adapterRestart.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("second Collect after restart failed: %v", err)
+	}
+	if len(recs2) != 2 {
+		t.Fatalf("expected 2 records in part2, got %d: %+v", len(recs2), recs2)
+	}
+	if recs2[0].SessionHash != protocol.HashOneWay("child-sess-1") || recs2[0].Model != "gpt-5.3-codex" {
+		t.Fatalf("expected peeked session/model preserved on restart, got %+v", recs2[0])
+	}
+	if recs2[1].Model != "gpt-5.5" {
+		t.Fatalf("expected thread_settings_applied model switch to gpt-5.5, got %+v", recs2[1])
+	}
+	if recs2[0].InputTokens != 150 || recs2[0].OutputTokens != 10 || recs2[1].InputTokens != 200 || recs2[1].OutputTokens != 15 {
+		t.Fatalf("unexpected part2 token values: %+v", recs2)
+	}
+
+	// Verify peekCodexSessionMeta picks up collaboration_mode.settings.model on cold restart.
+	f2, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.WriteString(`{"timestamp":"2026-10-10T10:00:35Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"collaboration_mode":{"settings":{"model":"gpt-5.6-sol"}}}}}` + "\n")
+	_ = f2.Close()
+	if peeked := peekCodexSessionMeta(logPath, 1<<20); peeked.model != "gpt-5.6-sol" {
+		t.Fatalf("expected peekCodexSessionMeta to pick up collaboration_mode model gpt-5.6-sol, got %q", peeked.model)
+	}
+}
+
+func TestDeepSeekHarnessRequestContextModelAndIncremental(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Zstd session where assistant/message omits data.model and relies on request/context.
+	zstDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-ctx1")
+	if err := os.MkdirAll(zstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zstPath := filepath.Join(zstDir, "session.jsonl.zstd")
+	zstLines := strings.Join([]string{
+		`{"type":"session","id":"dsh-ctx1","cwd":"/tmp/dsh-repo","version":1}`,
+		`{"type":"request/context","seq":2,"time":1764580000000,"data":{"model":"deepseek-v4-pro"}}`,
+		`{"type":"assistant/message","seq":3,"time":1764580005000,"data":{"usage":{"inputTokens":250,"outputTokens":60,"cacheReadTokens":100}}}`,
+	}, "\n") + "\n"
+	zf, err := os.Create(zstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw, err := zstd.NewWriter(zf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]byte(zstLines)); err != nil {
+		t.Fatal(err)
+	}
+	_ = zw.Close()
+	_ = zf.Close()
+
+	// 2. Uncompressed incremental JSONL session across restart.
+	jsonlDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-ctx2")
+	jsonlPath := filepath.Join(jsonlDir, "session.jsonl")
+	writeFixture(t, jsonlPath, strings.Join([]string{
+		`{"type":"session","id":"dsh-ctx2","cwd":"/tmp/dsh-repo2","version":1}`,
+		`{"type":"request/context","seq":1,"time":1764580010000,"data":{"model":"deepseek-flash"}}`,
+		`{"type":"assistant/message","seq":2,"time":1764580012000,"data":{"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":0}}}`,
+	}, "\n")+"\n")
+
+	st := newMemStore()
+	roots := []string{filepath.Join(dir, "sessions")}
+	recs1, err := (&DeepSeekHarnessAdapter{}).Collect(context.Background(), roots, st)
+	if err != nil || len(recs1) != 2 {
+		t.Fatalf("expected 2 dsh records, got %d (err=%v): %+v", len(recs1), err, recs1)
+	}
+	models1 := map[string]bool{}
+	for _, r := range recs1 {
+		models1[r.Model] = true
+	}
+	if !models1["deepseek-v4-pro"] || !models1["deepseek-flash"] {
+		t.Fatalf("expected models from request/context, got %+v", recs1)
+	}
+
+	// Append another assistant/message without repeating request/context; restart adapter should still know deepseek-flash.
+	f, err := os.OpenFile(jsonlPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"assistant/message","seq":3,"time":1764580020000,"data":{"usage":{"inputTokens":50,"outputTokens":10}}}` + "\n")
+	_ = f.Close()
+
+	recs2, err := (&DeepSeekHarnessAdapter{}).Collect(context.Background(), roots, st)
+	if err != nil || len(recs2) != 1 || recs2[0].Model != "deepseek-flash" || recs2[0].InputTokens != 50 {
+		t.Fatalf("expected 1 incremental dsh record with model deepseek-flash, got %+v (err=%v)", recs2, err)
+	}
+
+	// 3. Streaming-only zstd session (no assistant/message) passes request/context model to projcache fallback.
+	streamDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-stream")
+	if err := os.MkdirAll(streamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := os.Create(filepath.Join(streamDir, "session.jsonl.zstd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	szw, err := zstd.NewWriter(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = szw.Write([]byte(strings.Join([]string{
+		`{"type":"session","id":"session-dsh-stream","cwd":"/tmp/dsh-stream","version":0}`,
+		`{"type":"request/context","seq":2,"time":1764580030000,"data":{"model":"kimi-k3-1"}}`,
+	}, "\n") + "\n"))
+	_ = szw.Close()
+	_ = sf.Close()
+
+	pcPath := filepath.Join(dir, "storages", "session_projcache", "sessions", "session-dsh-stream.json")
+	writeFixture(t, pcPath, `{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":80,"outputTokens":25,"cacheReadTokens":0}}},"modelSelection":null}}}`)
+
+	recs3, err := (&DeepSeekHarnessAdapter{}).Collect(context.Background(), []string{filepath.Join(dir, "sessions"), filepath.Join(dir, "storages", "session_projcache", "sessions")}, st)
+	if err != nil || len(recs3) != 1 || recs3[0].Model != "kimi-k3-1" || recs3[0].InputTokens != 80 {
+		t.Fatalf("expected projcache fallback to inherit stream model kimi-k3-1, got %+v (err=%v)", recs3, err)
+	}
+}
+
+func protoFieldBytes(fieldNum uint64, val []byte) []byte {
+	var out []byte
+	out = binary.AppendUvarint(out, (fieldNum<<3)|2)
+	out = binary.AppendUvarint(out, uint64(len(val)))
+	return append(out, val...)
+}
+
+func protoFieldVarint(fieldNum uint64, val uint64) []byte {
+	var out []byte
+	out = binary.AppendUvarint(out, (fieldNum<<3)|0)
+	out = binary.AppendUvarint(out, val)
+	return out
+}
+
+func buildTestAntigravityGenMeta(model, respID string, in, out, cw, cr uint64) []byte {
+	var usage []byte
+	usage = append(usage, protoFieldVarint(2, in)...)
+	usage = append(usage, protoFieldVarint(3, out)...)
+	if cw > 0 {
+		usage = append(usage, protoFieldVarint(4, cw)...)
+	}
+	if cr > 0 {
+		usage = append(usage, protoFieldVarint(5, cr)...)
+	}
+	usage = append(usage, protoFieldBytes(7, []byte(respID))...)
+
+	var inner []byte
+	inner = append(inner, protoFieldBytes(4, usage)...)
+	inner = append(inner, protoFieldBytes(19, []byte(model))...)
+	return protoFieldBytes(1, inner)
+}
+
+func buildTestAntigravityStepMeta(tsSec uint64, respID string) []byte {
+	tsMsg := protoFieldVarint(1, tsSec)
+	var out []byte
+	out = append(out, protoFieldBytes(1, tsMsg)...)
+	out = append(out, protoFieldBytes(35, []byte(respID))...)
+	return out
+}
+
+func TestAntigravityConversationDBAndTranscriptDedup(t *testing.T) {
+	dir := t.TempDir()
+	convID := "conv-db-1"
+	dbPath := filepath.Join(dir, "conversations", convID+".db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create conversations/<id>.db with 2 gen_metadata rows (first truncated from transcript.jsonl, second present in both).
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+		CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+	`)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	gen0 := buildTestAntigravityGenMeta("gemini-4-neon", "resp-a", 1000, 120, 0, 500)
+	gen1 := buildTestAntigravityGenMeta("gemini-4-hydrogen", "resp-b", 2000, 240, 0, 1500)
+	step1 := buildTestAntigravityStepMeta(1765160584, "resp-a")
+	step5 := buildTestAntigravityStepMeta(1765160600, "resp-b")
+	if _, err := db.Exec(`INSERT INTO steps (idx, metadata) VALUES (?, ?), (?, ?)`, 1, step1, 5, step5); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO gen_metadata (idx, data) VALUES (?, ?), (?, ?)`, 0, gen0, 1, gen1); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Also create a truncated transcript.jsonl containing step 5 (must NOT double-count when DB is valid).
+	tpPath := filepath.Join(dir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	writeFixture(t, tpPath, `{"step_index":5,"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-high","input_tokens":2000,"output_tokens":240,"cache_read_tokens":1500,"created_at":"2026-12-08T02:23:20Z"}`+"\n")
+
+	roots := []string{filepath.Join(dir, "conversations"), filepath.Join(dir, "brain")}
+	adapter := &AntigravityAdapter{}
+	det := adapter.Detect(roots)
+	if !det.Detected || !det.Readable || det.FileCount != 2 {
+		t.Fatalf("expected 2 antigravity files (db + transcript), got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), roots, st)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records from conversation DB without transcript duplicate, got %d: %+v", len(recs), recs)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Model != "gemini-4-neon" || recs[0].InputTokens != 1000 || recs[0].OutputTokens != 120 || recs[0].CacheReadTokens != 500 {
+		t.Fatalf("unexpected record[0]: %+v", recs[0])
+	}
+	if recs[0].RecordedAt.Unix() != 1765160584 {
+		t.Fatalf("expected step timestamp 1765160584, got %d", recs[0].RecordedAt.Unix())
+	}
+	if recs[1].DedupKey != protocol.MakeDedupKey("test-device-1", protocol.ToolAntigravity, convID, "step-5") {
+		t.Fatalf("expected step-5 dedup key parity with transcript.jsonl, got %s", recs[1].DedupKey)
+	}
+
+	// Second Collect with unchanged DB should skip both DB and transcript -> 0 records.
+	recs2, err := adapter.Collect(context.Background(), roots, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged second Collect, got %+v (err=%v)", recs2, err)
+	}
+
+	// Append gen_metadata idx=2 and verify incremental DB collection.
+	db2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen2 := buildTestAntigravityGenMeta("gemini-4-neon", "resp-c", 300, 40, 0, 800)
+	step8 := buildTestAntigravityStepMeta(1765160700, "resp-c")
+	_, _ = db2.Exec(`INSERT INTO steps (idx, metadata) VALUES (?, ?)`, 8, step8)
+	_, _ = db2.Exec(`INSERT INTO gen_metadata (idx, data) VALUES (?, ?)`, 2, gen2)
+	_ = db2.Close()
+
+	recs3, err := adapter.Collect(context.Background(), roots, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 300 || recs3[0].OutputTokens != 40 || recs3[0].CacheReadTokens != 800 {
+		t.Fatalf("expected 1 incremental DB record, got %+v (err=%v)", recs3, err)
 	}
 }

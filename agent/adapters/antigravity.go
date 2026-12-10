@@ -3,18 +3,28 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
-// AntigravityAdapter is a read-only adapter for Antigravity local transcript logs
-// under ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl.
-type AntigravityAdapter struct{}
+// AntigravityAdapter is a read-only adapter for Antigravity local conversation SQLite DBs
+// (~/.gemini/antigravity/conversations/*.db) with fallback to local transcript logs
+// (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl).
+type AntigravityAdapter struct {
+	mu       sync.Mutex
+	dbSigs   map[string]sqliteSigCacheEntry
+	validDBs map[string]bool
+}
 
 func (a *AntigravityAdapter) Name() string {
 	return protocol.ToolAntigravity
@@ -22,6 +32,8 @@ func (a *AntigravityAdapter) Name() string {
 
 func (a *AntigravityAdapter) defaultRoots() []string {
 	return []string{
+		"~/.gemini/antigravity/conversations",
+		"~/.gemini/antigravity-cli/conversations",
 		"~/.gemini/antigravity/brain",
 		"~/.gemini/antigravity-cli/brain",
 	}
@@ -31,7 +43,11 @@ func (a *AntigravityAdapter) matchFile(path string, d fs.DirEntry) bool {
 	if d != nil && d.IsDir() {
 		return false
 	}
-	if filepath.Base(path) != "transcript.jsonl" {
+	lower := strings.ToLower(filepath.Base(path))
+	if strings.HasSuffix(lower, ".db") && strings.EqualFold(filepath.Base(filepath.Dir(path)), "conversations") {
+		return true
+	}
+	if lower != "transcript.jsonl" {
 		return false
 	}
 	clean := filepath.ToSlash(path)
@@ -49,14 +65,58 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 		return nil, err
 	}
 
+	var dbFiles, transcriptFiles []string
+	for _, file := range files {
+		if strings.HasSuffix(strings.ToLower(file), ".db") {
+			dbFiles = append(dbFiles, file)
+		} else {
+			transcriptFiles = append(transcriptFiles, file)
+		}
+	}
+
 	var records []protocol.UsageRecordDTO
 	devID := deviceIDFromStore(state)
+	activeDBs := make(map[string]struct{}, len(dbFiles))
+	coveredConvs := make(map[string]struct{}, len(dbFiles))
 
-	for _, file := range files {
+	for _, dbPath := range dbFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		activeDBs[dbPath] = struct{}{}
+		dbRecs, valid := a.collectConversationDB(ctx, dbPath, devID, state)
+		if valid {
+			convID := strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
+			if convID != "" {
+				coveredConvs[convID] = struct{}{}
+			}
+		}
+		records = append(records, dbRecs...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		for dbPath := range a.validDBs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.validDBs, dbPath)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	for _, file := range transcriptFiles {
 		if ctx.Err() != nil {
 			break
 		}
 		convID := antigravityConversationID(file)
+		if _, covered := coveredConvs[convID]; covered {
+			continue
+		}
 
 		antigravityPrefilter := func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"input_tokens"`)) ||
@@ -106,6 +166,460 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 	}
 
 	return records, nil
+}
+
+type agStepRef struct {
+	idx   int
+	tsSec int64
+}
+
+type agGenMeta struct {
+	model      string
+	respID     string
+	lastStep   string
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
+func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) ([]protocol.UsageRecordDTO, bool) {
+	var nextIdx int64
+	if state != nil {
+		nextIdx = state.GetOffset(dbPath)
+	}
+
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		prevValid := a.validDBs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == nextIdx {
+			return nil, prevValid
+		}
+	}
+
+	db, err := openSQLiteReadOnly(dbPath)
+	if err != nil {
+		return nil, false
+	}
+	defer db.Close()
+
+	var genTable string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='gen_metadata'").Scan(&genTable); err != nil {
+		if hasSig && ctx.Err() == nil {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			if a.validDBs == nil {
+				a.validDBs = make(map[string]bool)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: nextIdx}
+			a.validDBs[dbPath] = false
+			a.mu.Unlock()
+		}
+		return nil, false
+	}
+
+	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx ASC", nextIdx)
+	if err != nil {
+		return nil, false
+	}
+	type genRow struct {
+		idx  int64
+		data []byte
+	}
+	var genRows []genRow
+	for rows.Next() {
+		var idx int64
+		var data []byte
+		if err := rows.Scan(&idx, &data); err != nil {
+			continue
+		}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		genRows = append(genRows, genRow{idx: idx, data: cp})
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil || ctx.Err() != nil {
+		return nil, false
+	}
+
+	if len(genRows) == 0 {
+		if hasSig {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			if a.validDBs == nil {
+				a.validDBs = make(map[string]bool)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: nextIdx}
+			a.validDBs[dbPath] = true
+			a.mu.Unlock()
+		}
+		return nil, true
+	}
+
+	m35 := make(map[string]agStepRef)
+	m9 := make(map[string]agStepRef)
+	stepTS := make(map[int]int64)
+	var stepsTable string
+	if db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='steps'").Scan(&stepsTable) == nil {
+		if sRows, sErr := db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL"); sErr == nil {
+			for sRows.Next() {
+				var sIdx int
+				var metaBytes []byte
+				if sRows.Scan(&sIdx, &metaBytes) != nil {
+					continue
+				}
+				tsSec, r35, r9 := parseAntigravityStepMeta(metaBytes)
+				if tsSec > 0 {
+					stepTS[sIdx] = tsSec
+				}
+				if r35 != "" {
+					m35[r35] = agStepRef{idx: sIdx, tsSec: tsSec}
+				}
+				if r9 != "" {
+					m9[r9] = agStepRef{idx: sIdx, tsSec: tsSec}
+				}
+			}
+			_ = sRows.Close()
+		}
+	}
+
+	fallbackTS := time.Now().UTC()
+	if info, statErr := os.Stat(dbPath); statErr == nil {
+		fallbackTS = info.ModTime().UTC()
+	}
+
+	convID := strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
+	usedSteps := make(map[int]struct{}, len(genRows))
+	var out []protocol.UsageRecordDTO
+	newNextIdx := nextIdx
+
+	for _, row := range genRows {
+		if row.idx+1 > newNextIdx {
+			newNextIdx = row.idx + 1
+		}
+		gm := parseAntigravityGenMeta(row.data)
+		if gm.input+gm.output+gm.cacheRead+gm.cacheWrite == 0 || gm.model == "" {
+			continue
+		}
+
+		var stepIdx int
+		var tsSec int64
+		if gm.respID != "" {
+			if ref, ok := m35[gm.respID]; ok {
+				stepIdx = ref.idx
+				tsSec = ref.tsSec
+			} else if ref, ok := m9[gm.respID]; ok {
+				stepIdx = ref.idx
+				tsSec = ref.tsSec
+			}
+		}
+		if tsSec == 0 && gm.lastStep != "" {
+			if li, convErr := strconv.Atoi(gm.lastStep); convErr == nil {
+				if ts := stepTS[li+1]; ts > 0 {
+					tsSec = ts
+				} else if ts := stepTS[li]; ts > 0 {
+					tsSec = ts
+				}
+			}
+		}
+
+		ts := fallbackTS
+		if tsSec > 0 {
+			ts = time.Unix(tsSec, 0).UTC()
+		}
+
+		msgID := fmt.Sprintf("gen-%d", row.idx)
+		if stepIdx > 0 {
+			if _, used := usedSteps[stepIdx]; !used {
+				usedSteps[stepIdx] = struct{}{}
+				msgID = fmt.Sprintf("step-%d", stepIdx)
+			}
+		}
+
+		if rec, ok := buildRecord(
+			deviceID,
+			protocol.ToolAntigravity,
+			gm.model,
+			convID,
+			msgID,
+			"",
+			gm.input,
+			gm.output,
+			gm.cacheRead,
+			gm.cacheWrite,
+			ts,
+		); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		if hasSig {
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: newNextIdx}
+		}
+		if a.validDBs == nil {
+			a.validDBs = make(map[string]bool)
+		}
+		a.validDBs[dbPath] = true
+		a.mu.Unlock()
+		if state != nil && newNextIdx > nextIdx {
+			state.SetOffset(dbPath, newNextIdx)
+		}
+	}
+
+	return out, true
+}
+
+func skipProtoField(b []byte, i int, wt uint64) (int, bool) {
+	switch wt {
+	case 0:
+		_, m := binary.Uvarint(b[i:])
+		if m <= 0 {
+			return 0, false
+		}
+		return i + m, true
+	case 1:
+		if i+8 > len(b) {
+			return 0, false
+		}
+		return i + 8, true
+	case 2:
+		ln, m := binary.Uvarint(b[i:])
+		if m <= 0 || ln > uint64(len(b)-i-m) {
+			return 0, false
+		}
+		return i + m + int(ln), true
+	case 5:
+		if i+4 > len(b) {
+			return 0, false
+		}
+		return i + 4, true
+	default:
+		return 0, false
+	}
+}
+
+func readProtoBytes(b []byte, i int) ([]byte, int, bool) {
+	ln, m := binary.Uvarint(b[i:])
+	if m <= 0 || ln > uint64(len(b)-i-m) {
+		return nil, 0, false
+	}
+	start := i + m
+	end := start + int(ln)
+	return b[start:end], end, true
+}
+
+func parseAntigravityUsageMsg(b []byte) (in, out, cr, cw int64, respID string) {
+	i := 0
+	for i < len(b) {
+		tag, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			return
+		}
+		i += n
+		fn, wt := tag>>3, tag&7
+		switch wt {
+		case 0:
+			v, m := binary.Uvarint(b[i:])
+			if m <= 0 {
+				return
+			}
+			i += m
+			switch fn {
+			case 2:
+				in = int64(v)
+			case 3:
+				out = int64(v)
+			case 4:
+				cw = int64(v)
+			case 5:
+				cr = int64(v)
+			}
+		case 2:
+			sub, next, ok := readProtoBytes(b, i)
+			if !ok {
+				return
+			}
+			i = next
+			if fn == 7 || (fn == 11 && respID == "") {
+				respID = string(sub)
+			}
+		default:
+			next, ok := skipProtoField(b, i, wt)
+			if !ok {
+				return
+			}
+			i = next
+		}
+	}
+	return
+}
+
+func parseAntigravityStepMeta(b []byte) (tsSec int64, respID35, respID9 string) {
+	i := 0
+	for i < len(b) {
+		tag, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			return
+		}
+		i += n
+		fn, wt := tag>>3, tag&7
+		if wt != 2 {
+			next, ok := skipProtoField(b, i, wt)
+			if !ok {
+				return
+			}
+			i = next
+			continue
+		}
+		sub, next, ok := readProtoBytes(b, i)
+		if !ok {
+			return
+		}
+		i = next
+		switch fn {
+		case 1:
+			j := 0
+			for j < len(sub) {
+				t2, n2 := binary.Uvarint(sub[j:])
+				if n2 <= 0 {
+					break
+				}
+				j += n2
+				fn2, wt2 := t2>>3, t2&7
+				if wt2 == 0 {
+					v, m2 := binary.Uvarint(sub[j:])
+					if m2 <= 0 {
+						break
+					}
+					j += m2
+					if fn2 == 1 {
+						tsSec = int64(v)
+					}
+				} else {
+					nj, ok2 := skipProtoField(sub, j, wt2)
+					if !ok2 {
+						break
+					}
+					j = nj
+				}
+			}
+		case 9:
+			_, _, _, _, respID9 = parseAntigravityUsageMsg(sub)
+		case 35:
+			respID35 = string(sub)
+		}
+	}
+	return
+}
+
+func parseAntigravityGenMeta(b []byte) agGenMeta {
+	var gm agGenMeta
+	var displayModel string
+	i := 0
+	for i < len(b) {
+		tag, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			return gm
+		}
+		i += n
+		fn, wt := tag>>3, tag&7
+		if wt != 2 {
+			next, ok := skipProtoField(b, i, wt)
+			if !ok {
+				return gm
+			}
+			i = next
+			continue
+		}
+		sub, next, ok := readProtoBytes(b, i)
+		if !ok {
+			return gm
+		}
+		i = next
+		if fn != 1 {
+			continue
+		}
+
+		j := 0
+		for j < len(sub) {
+			t2, n2 := binary.Uvarint(sub[j:])
+			if n2 <= 0 {
+				break
+			}
+			j += n2
+			fn2, wt2 := t2>>3, t2&7
+			if wt2 != 2 {
+				nj, ok2 := skipProtoField(sub, j, wt2)
+				if !ok2 {
+					break
+				}
+				j = nj
+				continue
+			}
+			s2, nj, ok2 := readProtoBytes(sub, j)
+			if !ok2 {
+				break
+			}
+			j = nj
+			switch fn2 {
+			case 4:
+				gm.input, gm.output, gm.cacheRead, gm.cacheWrite, gm.respID = parseAntigravityUsageMsg(s2)
+			case 19:
+				gm.model = strings.TrimSpace(string(s2))
+			case 21:
+				displayModel = strings.TrimSpace(string(s2))
+			case 20:
+				var mk, mv string
+				k := 0
+				for k < len(s2) {
+					t3, n3 := binary.Uvarint(s2[k:])
+					if n3 <= 0 {
+						break
+					}
+					k += n3
+					fn3, wt3 := t3>>3, t3&7
+					if wt3 != 2 {
+						nk, ok3 := skipProtoField(s2, k, wt3)
+						if !ok3 {
+							break
+						}
+						k = nk
+						continue
+					}
+					s3, nk, ok3 := readProtoBytes(s2, k)
+					if !ok3 {
+						break
+					}
+					k = nk
+					if fn3 == 1 {
+						mk = string(s3)
+					} else if fn3 == 2 {
+						mv = string(s3)
+					}
+				}
+				if mk == "last_step_index" {
+					gm.lastStep = mv
+				}
+			}
+		}
+	}
+	if gm.model == "" {
+		gm.model = displayModel
+	}
+	return gm
 }
 
 func antigravityConversationID(path string) string {
