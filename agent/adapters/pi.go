@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -46,16 +47,31 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 			break
 		}
 		sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		var sessionStart time.Time
+		var lastModel string
 
 		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
-			return bytes.Contains(line, []byte(`"usage"`))
+			return bytes.Contains(line, []byte(`"usage"`)) ||
+				bytes.Contains(line, []byte(`"model_usage"`)) ||
+				bytes.Contains(line, []byte(`"session"`))
 		}, func(line []byte, lineOffset int64) error {
 			// Parse only metadata and token usage; never read message content.
 			var entry struct {
 				Type      string `json:"type"`
 				ID        string `json:"id"`
 				Timestamp any    `json:"timestamp"`
-				Message   *struct {
+				Model     string `json:"model"`
+				Usage     *struct {
+					Input      int64 `json:"input"`
+					Output     int64 `json:"output"`
+					CacheRead  int64 `json:"cacheRead"`
+					CacheWrite int64 `json:"cacheWrite"`
+					Reasoning  int64 `json:"reasoning"`
+					Cost       *struct {
+						Total float64 `json:"total"`
+					} `json:"cost"`
+				} `json:"usage"`
+				Message *struct {
 					Role  string `json:"role"`
 					Model string `json:"model"`
 					Usage *struct {
@@ -73,15 +89,57 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 			if err := json.Unmarshal(line, &entry); err != nil {
 				return nil
 			}
-			if entry.Message == nil || entry.Message.Usage == nil {
+			ts := parseTimestamp(entry.Timestamp)
+			if entry.Type == "session" {
+				if entry.ID != "" {
+					sessionID = entry.ID
+				}
+				if !ts.IsZero() {
+					sessionStart = ts
+				}
 				return nil
 			}
-			if entry.Message.Role != "" && entry.Message.Role != "assistant" {
+			if !sessionStart.IsZero() && !ts.IsZero() && ts.Before(sessionStart) {
+				// Skip entries inherited from a parent session via --fork.
 				return nil
 			}
 
-			u := entry.Message.Usage
-			outTokens := u.Output + u.Reasoning
+			var model string
+			var u *struct {
+				Input      int64 `json:"input"`
+				Output     int64 `json:"output"`
+				CacheRead  int64 `json:"cacheRead"`
+				CacheWrite int64 `json:"cacheWrite"`
+				Reasoning  int64 `json:"reasoning"`
+				Cost       *struct {
+					Total float64 `json:"total"`
+				} `json:"cost"`
+			}
+
+			switch {
+			case entry.Message != nil && entry.Message.Usage != nil:
+				if entry.Message.Role != "" && entry.Message.Role != "assistant" {
+					return nil
+				}
+				model = strings.TrimSpace(entry.Message.Model)
+				u = entry.Message.Usage
+			case entry.Usage != nil && (entry.Type == "usage" || entry.Type == "model_usage" || entry.Type == "compaction" || entry.Type == "branch_summary"):
+				model = strings.TrimSpace(entry.Model)
+				u = entry.Usage
+			default:
+				return nil
+			}
+
+			if model != "" {
+				lastModel = model
+			} else {
+				model = lastModel
+			}
+			if model == "" || u == nil {
+				return nil
+			}
+
+			outTokens := outputOrReasoning(u.Output, u.Reasoning)
 			msgID := entry.ID
 			if msgID == "" {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
@@ -90,7 +148,7 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 			rec, ok := buildRecord(
 				deviceID,
 				protocol.ToolPi,
-				entry.Message.Model,
+				model,
 				sessionID,
 				msgID,
 				"",
@@ -98,7 +156,7 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 				outTokens,
 				u.CacheRead,
 				u.CacheWrite,
-				parseTimestamp(entry.Timestamp),
+				ts,
 			)
 			if !ok {
 				return nil

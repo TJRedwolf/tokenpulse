@@ -1,20 +1,28 @@
 package adapters
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/klauspost/compress/zstd"
 )
 
-// DeepSeekHarnessAdapter is a read-only adapter for DeepSeek Harness session cache files
+const maxDSHZstdDecompressedBytes = 64 * 1024 * 1024 // 64 MiB
+
+// DeepSeekHarnessAdapter is a read-only adapter for DeepSeek Harness session logs
+// (~/.dsh/sessions/**/session[.vN].jsonl[.zstd]) with fallback to session cache
 // (~/.dsh/storages/session_projcache/sessions/*.json).
 type DeepSeekHarnessAdapter struct {
 	mu   sync.Mutex
@@ -27,11 +35,47 @@ func (a *DeepSeekHarnessAdapter) Name() string {
 }
 
 func deepSeekHarnessDefaultRoots() []string {
-	return []string{"~/.dsh/storages/session_projcache/sessions"}
+	base := "~/.dsh"
+	if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+		base = expandHome(v)
+	}
+	return []string{
+		filepath.Join(base, "sessions"),
+		filepath.Join(base, "storages", "session_projcache", "sessions"),
+	}
+}
+
+func parseDSHSessionFileVersion(name string) (version int, isZstd bool, ok bool) {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".zstd") {
+		isZstd = true
+		lower = strings.TrimSuffix(lower, ".zstd")
+	}
+	if !strings.HasSuffix(lower, ".jsonl") {
+		return 0, false, false
+	}
+	stem := strings.TrimSuffix(lower, ".jsonl")
+	if stem == "session" {
+		return 1, isZstd, true
+	}
+	if strings.HasPrefix(stem, "session.v") {
+		vStr := strings.TrimPrefix(stem, "session.v")
+		if v, err := strconv.Atoi(vStr); err == nil && v >= 1 {
+			return v, isZstd, true
+		}
+	}
+	return 0, false, false
 }
 
 func isDeepSeekHarnessFile(_ string, d fs.DirEntry) bool {
-	return !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".json")
+	if d.IsDir() {
+		return false
+	}
+	name := d.Name()
+	if _, _, ok := parseDSHSessionFileVersion(name); ok {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(name), ".json")
 }
 
 func (a *DeepSeekHarnessAdapter) Detect(roots []string) DetectResult {
@@ -47,11 +91,66 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
-	active := make(map[string]struct{}, len(files))
+
+	// Pick only the highest-version session*.jsonl[.zstd] per session directory.
+	type bestSessionFile struct {
+		path    string
+		version int
+		isZstd  bool
+	}
+	bySessionDir := make(map[string]bestSessionFile)
+	var sessionDirs []string
+	var projcacheFiles []string
 
 	for _, path := range files {
+		ver, isZstd, ok := parseDSHSessionFileVersion(filepath.Base(path))
+		if ok {
+			dir := filepath.Dir(path)
+			prev, exists := bySessionDir[dir]
+			if !exists {
+				sessionDirs = append(sessionDirs, dir)
+			}
+			if !exists || ver > prev.version || (ver == prev.version && isZstd && !prev.isZstd) {
+				bySessionDir[dir] = bestSessionFile{path: path, version: ver, isZstd: isZstd}
+			}
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(path), ".json") {
+			projcacheFiles = append(projcacheFiles, path)
+		}
+	}
+
+	coveredSessions := make(map[string]struct{})
+	for _, dir := range sessionDirs {
 		if ctx.Err() != nil {
 			break
+		}
+		best := bySessionDir[dir]
+		recs, sid, covered := a.collectDSHSessionStream(ctx, best.path, best.isZstd, deviceID, state)
+		if covered {
+			if sid != "" {
+				coveredSessions[sid] = struct{}{}
+			}
+			dirName := filepath.Base(dir)
+			if dirName != "" && dirName != "." {
+				coveredSessions[dirName] = struct{}{}
+				coveredSessions[strings.TrimPrefix(dirName, "session-")] = struct{}{}
+			}
+		}
+		records = append(records, recs...)
+	}
+
+	active := make(map[string]struct{}, len(projcacheFiles))
+	for _, path := range projcacheFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		sid := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		if _, ok := coveredSessions[sid]; ok {
+			continue
+		}
+		if _, ok := coveredSessions[strings.TrimPrefix(sid, "session-")]; ok {
+			continue
 		}
 		active[path] = struct{}{}
 		if rec, ok := a.collectSessionFile(path, deviceID); ok {
@@ -75,6 +174,157 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 	}
 
 	return records, nil
+}
+
+func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
+	ctx context.Context,
+	path string,
+	isZstd bool,
+	deviceID string,
+	state OffsetStore,
+) ([]protocol.UsageRecordDTO, string, bool) {
+	dirSession := filepath.Base(filepath.Dir(path))
+	sessionID := dirSession
+	var cwd string
+	var headVer int
+	var isSeeded bool
+	var seedLength int
+	var seenEndSeed bool
+	var lineIdx int
+	var fileRecs []protocol.UsageRecordDTO
+	var hasAssistantUsage bool
+
+	handleLine := func(line []byte, lineOffset int64) error {
+		curIdx := lineIdx
+		lineIdx++
+
+		var ev struct {
+			Type string `json:"type"`
+			Seq  int64  `json:"seq"`
+			Time any    `json:"time"`
+			// Header fields (when type == "session")
+			ID         string `json:"id"`
+			CWD        string `json:"cwd"`
+			Version    int    `json:"version"`
+			IsSeeded   bool   `json:"isSeeded"`
+			SeedLength int    `json:"seedLength"`
+			// Event payload
+			Data *struct {
+				Inherited bool   `json:"inherited"`
+				Model     string `json:"model"`
+				Usage     *struct {
+					InputTokens      int64 `json:"inputTokens"`
+					OutputTokens     int64 `json:"outputTokens"`
+					CacheReadTokens  int64 `json:"cacheReadTokens"`
+					CacheWriteTokens int64 `json:"cacheWriteTokens"`
+					ReasoningTokens  int64 `json:"reasoningTokens"`
+				} `json:"usage"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			return nil
+		}
+
+		switch ev.Type {
+		case "session":
+			if strings.TrimSpace(ev.ID) != "" {
+				sessionID = strings.TrimSpace(ev.ID)
+			}
+			if strings.TrimSpace(ev.CWD) != "" {
+				cwd = strings.TrimSpace(ev.CWD)
+			}
+			headVer = ev.Version
+			isSeeded = ev.IsSeeded
+			seedLength = ev.SeedLength
+			return nil
+		case "session/end-seed":
+			if ev.Data != nil && ev.Data.Inherited && isSeeded && headVer >= 2 && !seenEndSeed {
+				seenEndSeed = true
+				fileRecs = fileRecs[:0]
+			}
+			return nil
+		case "assistant/message":
+			if ev.Data == nil || ev.Data.Usage == nil {
+				return nil
+			}
+			if headVer < 2 && seedLength > 0 && curIdx < seedLength {
+				return nil
+			}
+			u := ev.Data.Usage
+			inTok := maxInt64Zero(u.InputTokens)
+			outTok := outputOrReasoning(u.OutputTokens, u.ReasoningTokens)
+			crTok := maxInt64Zero(u.CacheReadTokens)
+			cwTok := maxInt64Zero(u.CacheWriteTokens)
+			if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+				return nil
+			}
+			hasAssistantUsage = true
+			model := firstNonEmpty(ev.Data.Model, "deepseek-chat")
+			msgID := fmt.Sprintf("off-%d", lineOffset)
+			if ev.Seq > 0 {
+				msgID = fmt.Sprintf("seq-%d", ev.Seq)
+			}
+			if rec, ok := buildRecord(deviceID, protocol.ToolDeepSeekHarness, model, sessionID, msgID, cwd, inTok, outTok, crTok, cwTok, parseTimestamp(ev.Time)); ok {
+				fileRecs = append(fileRecs, rec)
+			}
+		}
+		return nil
+	}
+
+	if isZstd {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, sessionID, false
+		}
+		if state != nil && state.GetOffset(path) == info.Size() {
+			return nil, sessionID, true
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, sessionID, false
+		}
+		zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			_ = f.Close()
+			return nil, sessionID, false
+		}
+		reader := bufio.NewReaderSize(io.LimitReader(zr, maxDSHZstdDecompressedBytes), 64*1024)
+		var lineOffset int64
+		for {
+			if ctx.Err() != nil {
+				break
+			}
+			line, n, oversized, _, readErr := readLineBounded(reader, maxJSONLLineBytes)
+			if n > 0 {
+				if !oversized {
+					trimmed := bytes.TrimSpace(line)
+					if len(trimmed) > 0 && (bytes.Contains(trimmed, []byte(`"assistant/message"`)) ||
+						bytes.Contains(trimmed, []byte(`"session"`)) ||
+						bytes.Contains(trimmed, []byte(`"session/end-seed"`))) {
+						_ = handleLine(trimmed, lineOffset)
+					}
+				}
+				lineOffset += n
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		zr.Close()
+		_ = f.Close()
+		if ctx.Err() == nil && state != nil {
+			state.SetOffset(path, info.Size())
+		}
+		return fileRecs, sessionID, hasAssistantUsage || len(fileRecs) > 0
+	}
+
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		return bytes.Contains(line, []byte(`"assistant/message"`)) ||
+			bytes.Contains(line, []byte(`"session"`)) ||
+			bytes.Contains(line, []byte(`"session/end-seed"`))
+	}, handleLine)
+
+	return fileRecs, sessionID, hasAssistantUsage || len(fileRecs) > 0
 }
 
 func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID string) (protocol.UsageRecordDTO, bool) {

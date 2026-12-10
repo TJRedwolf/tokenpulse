@@ -383,7 +383,7 @@ func TestPiAdapterAndPrivacy(t *testing.T) {
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolPi || recs[0].Model != "deepseek-v4.1-flash" ||
-		recs[0].InputTokens != 1314 || recs[0].OutputTokens != 30 || recs[0].CacheReadTokens != 256 || recs[0].CacheWriteTokens != 10 {
+		recs[0].InputTokens != 1314 || recs[0].OutputTokens != 22 || recs[0].CacheReadTokens != 256 || recs[0].CacheWriteTokens != 10 {
 		t.Fatalf("unexpected pi record: %+v", recs[0])
 	}
 	if recs[0].CostUSD == nil || *recs[0].CostUSD <= 0 {
@@ -1401,7 +1401,7 @@ func TestGenericJSONLAdapters(t *testing.T) {
 		},
 		{
 			name:    protocol.ToolDroid,
-			adapter: NewDroidAdapter(),
+			adapter: &DroidAdapter{},
 			relPath: "droid-1.jsonl",
 			line:    `{"id":"d1","model":"claude-opus-4","timestamp":"2026-12-01T10:00:00Z","data":{"usage":{"input_tokens":90,"output_tokens":35}}}` + "\n",
 			wantIn:  90,
@@ -1748,7 +1748,9 @@ func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 	zrecs, err := (&ZCodeAdapter{}).Collect(context.Background(), []string{zcodeDir}, newMemStore())
-	if err != nil || len(zrecs) != 1 || zrecs[0].Model != "glm-5" || zrecs[0].OutputTokens != 30 {
+	if err != nil || len(zrecs) != 1 || zrecs[0].Model != "glm-5" ||
+		zrecs[0].InputTokens != 75 || zrecs[0].OutputTokens != 30 ||
+		zrecs[0].CacheReadTokens != 15 || zrecs[0].CacheWriteTokens != 5 {
 		t.Fatalf("unexpected zcode records: %+v (%v)", zrecs, err)
 	}
 	assertNoSecretLeak(t, zrecs)
@@ -1795,7 +1797,7 @@ func TestQoderCNProjectsJSONLAndPrivacy(t *testing.T) {
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolQoder || recs[0].Model != "qwen3-coder" ||
-		recs[0].InputTokens != 120 || recs[0].OutputTokens != 45 ||
+		recs[0].InputTokens != 40 || recs[0].OutputTokens != 45 ||
 		recs[0].CacheReadTokens != 80 || recs[0].CacheWriteTokens != 15 {
 		t.Fatalf("unexpected qoder-cn record: %+v", recs[0])
 	}
@@ -1886,5 +1888,185 @@ func TestDeepSeekHarnessAdapterAndPrivacy(t *testing.T) {
 	recs3, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 150 || recs3[0].OutputTokens != 30 {
 		t.Fatalf("expected delta record (150 in, 30 out), got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestDroidSettingsAdapterAndDelta(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FACTORY_HOME_OVERRIDE", home)
+	settingsPath := filepath.Join(home, ".factory", "sessions", "proj-a", "sess-droid-1.settings.json")
+	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":200,"outputTokens":50,"cacheReadTokens":120,"cacheCreationTokens":30}}`)
+
+	adapter := &DroidAdapter{}
+	det := adapter.Detect(nil)
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected droid settings.json detected via FACTORY_HOME_OVERRIDE, got %+v", det)
+	}
+
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 droid record, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Tool != protocol.ToolDroid || recs[0].Model != "claude-sonnet-4-5" ||
+		recs[0].InputTokens != 200 || recs[0].OutputTokens != 50 ||
+		recs[0].CacheReadTokens != 120 || recs[0].CacheWriteTokens != 30 {
+		t.Fatalf("unexpected droid record: %+v", recs[0])
+	}
+
+	// Unchanged file yields 0 records.
+	recs2, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on unchanged settings, got %d (err=%v)", len(recs2), err)
+	}
+
+	// Cumulative update yields delta only.
+	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":310,"outputTokens":85,"cacheReadTokens":120,"cacheCreationTokens":30}}`)
+	recs3, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 110 || recs3[0].OutputTokens != 35 {
+		t.Fatalf("expected delta (110 in, 35 out), got %+v (err=%v)", recs3, err)
+	}
+}
+
+func TestPiAdapterForkAndUsageEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "2026-12-10_fork.jsonl")
+	content := strings.Join([]string{
+		`{"type":"session","id":"pi-fork-1","timestamp":"2026-12-10T10:00:00Z"}`,
+		`{"type":"message","id":"old-parent","timestamp":"2026-12-10T09:50:00Z","message":{"role":"assistant","model":"claude-sonnet-4","usage":{"input":999,"output":999}}}`,
+		`{"type":"message","id":"m1","timestamp":"2026-12-10T10:01:00Z","message":{"role":"assistant","model":"deepseek-v4","usage":{"input":120,"output":40,"cacheRead":20,"reasoning":15}}}`,
+		`{"type":"compaction","id":"c1","timestamp":"2026-12-10T10:02:00Z","usage":{"input":30,"output":10}}`,
+		`{"type":"model_usage","id":"u1","timestamp":"2026-12-10T10:03:00Z","model":"gpt-5","usage":{"input":50,"output":0,"reasoning":12}}`,
+	}, "\n") + "\n"
+	writeFixture(t, path, content)
+
+	adapter := &PiAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("expected 3 pi records (fork skipped), got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].OutputTokens != 40 || recs[1].Model != "deepseek-v4" || recs[2].Model != "gpt-5" || recs[2].OutputTokens != 12 {
+		t.Fatalf("unexpected pi records: %+v", recs)
+	}
+}
+
+func TestDeepSeekHarnessZstdSessionAndSeed(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-z1")
+	zstdPath := filepath.Join(sessDir, "session.v4.jsonl.zstd")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rawLines := strings.Join([]string{
+		`{"type":"session","id":"dsh-z1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","version":4,"isSeeded":true}`,
+		`{"type":"assistant/message","seq":1,"time":1764580000000,"data":{"model":"deepseek-chat","usage":{"inputTokens":999,"outputTokens":99,"cacheReadTokens":0}}}`,
+		`{"type":"session/end-seed","seq":2,"time":1764580001000,"data":{"inherited":true}}`,
+		`{"type":"assistant/message","seq":3,"time":1764580005000,"data":{"model":"deepseek-reasoner","usage":{"inputTokens":400,"outputTokens":90,"cacheReadTokens":1200,"reasoningTokens":40}}}`,
+	}, "\n") + "\n"
+
+	f, err := os.Create(zstdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw, err := zstd.NewWriter(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]byte(rawLines)); err != nil {
+		t.Fatal(err)
+	}
+	_ = zw.Close()
+	_ = f.Close()
+
+	// Matching projcache file for the same session must be skipped to prevent double counting.
+	writeFixture(t, filepath.Join(dir, "storages", "session_projcache", "sessions", "session-dsh-z1.json"),
+		`{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":400,"outputTokens":90,"cacheReadTokens":1200}}}}}}`)
+
+	adapter := &DeepSeekHarnessAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{filepath.Join(dir, "sessions"), filepath.Join(dir, "storages", "session_projcache", "sessions")}, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 dsh zstd record (seed skipped, projcache deduplicated), got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Model != "deepseek-reasoner" || recs[0].InputTokens != 400 || recs[0].OutputTokens != 90 || recs[0].CacheReadTokens != 1200 {
+		t.Fatalf("unexpected dsh zstd record: %+v", recs[0])
+	}
+
+	// Second run on unchanged file yields 0.
+	recs2, err := adapter.Collect(context.Background(), []string{filepath.Join(dir, "sessions"), filepath.Join(dir, "storages", "session_projcache", "sessions")}, st)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on second dsh run, got %d (err=%v)", len(recs2), err)
+	}
+}
+
+func TestGeminiCLISessionJSONLAndEnv(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_CLI_HOME", home)
+	chatFile := filepath.Join(home, ".gemini", "tmp", "proj-g", "chats", "session-1.jsonl")
+	writeFixture(t, chatFile,
+		`{"id":"gm1","sessionId":"s-g1","timestamp":"2026-12-10T10:00:00Z","model":"gemini-2.5-pro","tokens":{"input":300,"output":45,"cached":100}}`+"\n")
+
+	adapter := &GeminiCLIAdapter{}
+	det := adapter.Detect(nil)
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected gemini jsonl detected via GEMINI_CLI_HOME, got %+v", det)
+	}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 gemini jsonl record, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].InputTokens != 200 || recs[0].OutputTokens != 45 || recs[0].CacheReadTokens != 100 {
+		t.Fatalf("unexpected gemini jsonl record: %+v", recs[0])
+	}
+}
+
+func TestClineCLI3MessagesAndEnv(t *testing.T) {
+	sessDir := t.TempDir()
+	t.Setenv("CLINE_SESSION_DATA_DIR", sessDir)
+	msgFile := filepath.Join(sessDir, "cli3-sess-1", "cli3-sess-1.messages.json")
+	writeFixture(t, msgFile, `[
+		{"ts":1764580000000,"role":"user","content":"SECRET_PROMPT_DO_NOT_LEAK"},
+		{"ts":1764580005000,"role":"assistant","modelInfo":{"id":"claude-sonnet-4"},"metrics":{"inputTokens":250,"outputTokens":40,"cacheReadTokens":150,"cacheWriteTokens":20}}
+	]`)
+
+	adapter := &ClineAdapter{}
+	det := adapter.Detect(nil)
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected cline CLI 3 messages.json detected, got %+v", det)
+	}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), nil, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 cline CLI 3 record, got %d (err=%v)", len(recs), err)
+	}
+	assertNoSecretLeak(t, recs)
+	if recs[0].Model != "claude-sonnet-4" || recs[0].InputTokens != 100 || recs[0].OutputTokens != 40 ||
+		recs[0].CacheReadTokens != 150 || recs[0].CacheWriteTokens != 20 {
+		t.Fatalf("unexpected cline CLI 3 record: %+v", recs[0])
+	}
+}
+
+func TestQoderEnvRoots(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, "custom-qoder")
+	t.Setenv("QODER_CONFIG_DIR", cfgDir)
+	segFile := filepath.Join(cfgDir, "logs", "sessions", "sess-env-1", "segments", "seg-1.jsonl")
+	writeFixture(t, segFile, `{"type":"model.response.completed","ts":1764580000000,"data":{"model":"qwen3-coder","input_tokens":80,"output_tokens":20}}`+"\n")
+
+	adapter := &QoderAdapter{}
+	det := adapter.Detect(nil)
+	if !det.Detected || !det.Readable || det.FileCount != 1 {
+		t.Fatalf("expected qoder detected via QODER_CONFIG_DIR, got %+v", det)
+	}
+	recs, err := adapter.Collect(context.Background(), nil, newMemStore())
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 80 || recs[0].OutputTokens != 20 {
+		t.Fatalf("unexpected qoder env records: %+v (err=%v)", recs, err)
 	}
 }

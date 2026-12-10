@@ -177,7 +177,15 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, inTok, outTok+reasonTok, crTok, cwTok, ts); ok {
+		uncachedIn := inTok
+		if crTok > 0 {
+			if uncachedIn >= crTok {
+				uncachedIn -= crTok
+			} else {
+				uncachedIn = 0
+			}
+		}
+		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, uncachedIn, outTok+reasonTok, crTok, cwTok, ts); ok {
 			out = append(out, rec)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -20,7 +21,20 @@ func (a *ClaudeCodeAdapter) Name() string {
 }
 
 func claudeDefaultRoots() []string {
-	return []string{"~/.claude/projects"}
+	roots := []string{"~/.claude/projects"}
+	coworkPatterns := []string{
+		expandHome("~/.config/Claude/local-agent-mode-sessions/*/*/local_*/.claude/projects"),
+		expandHome("~/Library/Application Support/Claude/local-agent-mode-sessions/*/*/local_*/.claude/projects"),
+	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		coworkPatterns = append(coworkPatterns, filepath.Join(appData, "Claude", "local-agent-mode-sessions", "*", "*", "local_*", ".claude", "projects"))
+	}
+	for _, pat := range coworkPatterns {
+		if matches, err := filepath.Glob(pat); err == nil {
+			roots = append(roots, matches...)
+		}
+	}
+	return roots
 }
 
 func isJSONLFile(_ string, d fs.DirEntry) bool {

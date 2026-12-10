@@ -29,12 +29,19 @@ func (a *QoderAdapter) Name() string {
 }
 
 func qoderDefaultRoots() []string {
-	roots := []string{
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("QODER_CONFIG_DIR")); v != "" {
+		roots = append(roots, filepath.Join(expandHome(v), "logs", "sessions"), filepath.Join(expandHome(v), "projects"))
+	}
+	if v := strings.TrimSpace(os.Getenv("QODERCN_CONFIG_DIR")); v != "" {
+		roots = append(roots, filepath.Join(expandHome(v), "logs", "sessions"), filepath.Join(expandHome(v), "projects"))
+	}
+	roots = append(roots,
 		"~/.qoder/logs/sessions",
 		"~/.qoder/projects",
 		"~/.qoder-cn/logs/sessions",
 		"~/.qoder-cn/projects",
-	}
+	)
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
 		roots = append(roots,
 			filepath.Join(localAppData, ".qoder", "logs", "sessions"),
@@ -92,6 +99,15 @@ func (a *QoderAdapter) Collect(ctx context.Context, roots []string, state Offset
 				records = append(records, collectQoderSegmentJSONL(ctx, path, deviceID, state)...)
 			} else {
 				if recs, err := collectClaudeStyleJSONLFile(ctx, path, deviceID, protocol.ToolQoder, state); err == nil {
+					for i := range recs {
+						if recs[i].CacheReadTokens > 0 {
+							if recs[i].InputTokens >= recs[i].CacheReadTokens {
+								recs[i].InputTokens -= recs[i].CacheReadTokens
+							} else {
+								recs[i].InputTokens = 0
+							}
+						}
+					}
 					records = append(records, recs...)
 				}
 			}
@@ -159,7 +175,7 @@ func collectQoderSegmentJSONL(ctx context.Context, path, deviceID string, state 
 		}
 		crTok := firstPositiveInt64(d.CacheReadInputTokens, d.CacheReadTokens)
 		cwTok := firstPositiveInt64(d.CacheCreationInputTokens, d.CacheWriteInputTokens, d.CacheWriteTokens)
-		outTok := d.OutputTokens + firstPositiveInt64(d.ThinkingTokens, d.ReasoningTokens, d.ReasoningOutputTokens)
+		outTok := outputOrReasoning(d.OutputTokens, firstPositiveInt64(d.ThinkingTokens, d.ReasoningTokens, d.ReasoningOutputTokens))
 
 		if rec, ok := buildRecord(deviceID, protocol.ToolQoder, model, sessionID, fmt.Sprintf("off-%d", lineOffset), "", d.InputTokens, outTok, crTok, cwTok, parseTimestamp(entry.TS)); ok {
 			out = append(out, rec)

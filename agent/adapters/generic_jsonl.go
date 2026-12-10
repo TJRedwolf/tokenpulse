@@ -242,7 +242,7 @@ func (u *genericUsagePayload) extract() (inTok, outTok, crTok, cwTok int64) {
 	}
 
 	outTok = firstPositiveInt64(u.OutputTokens, u.Output, u.CompletionTokens, u.TokensOut)
-	outTok += firstPositiveInt64(u.ThinkingTokens, u.ReasoningTokens, u.ReasoningOutputTokens)
+	outTok = outputOrReasoning(outTok, firstPositiveInt64(u.ThinkingTokens, u.ReasoningTokens, u.ReasoningOutputTokens))
 	crTok = firstPositiveInt64(u.CacheReadInputTokens, u.CacheReadTokens, u.InputCacheRead, u.CacheReads, u.CacheRead, cachedDetails)
 	cwTok = firstPositiveInt64(u.CacheCreationInputTokens, u.CacheWriteInputTokens, u.CacheWriteTokens, u.InputCacheCreation, u.CacheWrites, u.CacheWrite)
 	return inTok, outTok, crTok, cwTok
@@ -314,17 +314,6 @@ func NewCraftAdapter() AgentAdapter {
 			}
 			roots = append(roots, "~/.craft-agent")
 			return roots
-		},
-		fileMatch: isJSONLFile,
-	}
-}
-
-// NewDroidAdapter returns a read-only adapter for Droid (~/.droid/sessions/**/*.jsonl).
-func NewDroidAdapter() AgentAdapter {
-	return &genericJSONLAdapter{
-		tool: protocol.ToolDroid,
-		defaultRootsFn: func() []string {
-			return []string{"~/.droid/sessions"}
 		},
 		fileMatch: isJSONLFile,
 	}

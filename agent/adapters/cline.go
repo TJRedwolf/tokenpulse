@@ -32,6 +32,14 @@ func clineDefaultRoots() []string {
 	} {
 		roots = append(roots, ideGlobalStorageRoots(extID)...)
 	}
+	if d := strings.TrimSpace(os.Getenv("CLINE_SESSION_DATA_DIR")); d != "" {
+		roots = append(roots, d)
+	} else if d := strings.TrimSpace(os.Getenv("CLINE_DATA_DIR")); d != "" {
+		roots = append(roots, filepath.Join(expandHome(d), "sessions"))
+	} else if d := strings.TrimSpace(os.Getenv("CLINE_DIR")); d != "" {
+		roots = append(roots, filepath.Join(expandHome(d), "data", "sessions"))
+	}
+	roots = append(roots, "~/.cline/data/sessions")
 	return roots
 }
 
@@ -40,7 +48,7 @@ func isClineTaskFile(_ string, d fs.DirEntry) bool {
 		return false
 	}
 	name := strings.ToLower(d.Name())
-	return name == "ui_messages.json" || name == "task_metadata.json"
+	return name == "ui_messages.json" || name == "task_metadata.json" || strings.HasSuffix(name, ".messages.json")
 }
 
 func (a *ClineAdapter) Detect(roots []string) DetectResult {
@@ -111,7 +119,12 @@ func collectClineTaskFiles(
 	}
 	byTask := make(map[string]*taskFiles)
 	var taskDirs []string
+	var cli3MessageFiles []string
 	for _, f := range files {
+		if strings.HasSuffix(strings.ToLower(f), ".messages.json") {
+			cli3MessageFiles = append(cli3MessageFiles, f)
+			continue
+		}
 		dir := filepath.Dir(f)
 		tf, ok := byTask[dir]
 		if !ok {
@@ -128,6 +141,14 @@ func collectClineTaskFiles(
 
 	var records []protocol.UsageRecordDTO
 	activeUI := make(map[string]struct{})
+
+	for _, msgFile := range cli3MessageFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		activeUI[msgFile] = struct{}{}
+		records = append(records, collectClineCLI3MessagesFile(msgFile, deviceID, state, mu, uiStates, forcedTool)...)
+	}
 
 	for _, taskDir := range taskDirs {
 		if ctx.Err() != nil {
@@ -305,4 +326,101 @@ func collectClineTaskFiles(
 	}
 
 	return records
+}
+
+func collectClineCLI3MessagesFile(
+	path, deviceID string,
+	state OffsetStore,
+	mu *sync.Mutex,
+	uiStates *map[string]*fileEmittedIndices,
+	forcedTool string,
+) []protocol.UsageRecordDTO {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	if state != nil && state.GetOffset(path) == info.Size() {
+		return nil
+	}
+	data, err := readFileBounded(path, maxReadFileBytes)
+	if err != nil {
+		return nil
+	}
+	var msgs []struct {
+		TS        any `json:"ts"`
+		ModelInfo *struct {
+			ID string `json:"id"`
+		} `json:"modelInfo"`
+		Metrics *struct {
+			InputTokens      int64 `json:"inputTokens"`
+			OutputTokens     int64 `json:"outputTokens"`
+			CacheReadTokens  int64 `json:"cacheReadTokens"`
+			CacheWriteTokens int64 `json:"cacheWriteTokens"`
+		} `json:"metrics"`
+	}
+	if json.Unmarshal(data, &msgs) != nil {
+		return nil
+	}
+
+	mu.Lock()
+	var prev *fileEmittedIndices
+	if *uiStates != nil {
+		prev = (*uiStates)[path]
+	}
+	emitted := make(map[int]struct{})
+	if prev != nil && len(msgs) >= prev.lastLen {
+		for idx := range prev.emitted {
+			emitted[idx] = struct{}{}
+		}
+	}
+	mu.Unlock()
+
+	tool := forcedTool
+	if tool == "" {
+		tool = protocol.ToolCline
+	}
+	sessionID := filepath.Base(filepath.Dir(path))
+	var out []protocol.UsageRecordDTO
+
+	for i, m := range msgs {
+		if _, already := emitted[i]; already || m.Metrics == nil {
+			continue
+		}
+		model := tool
+		if m.ModelInfo != nil && strings.TrimSpace(m.ModelInfo.ID) != "" {
+			model = strings.TrimSpace(m.ModelInfo.ID)
+		}
+		inTok := subtractCacheRead(m.Metrics.InputTokens, m.Metrics.CacheReadTokens)
+		rec, ok := buildRecord(
+			deviceID,
+			tool,
+			model,
+			sessionID,
+			fmt.Sprintf("cli3-%d", i),
+			"",
+			inTok,
+			m.Metrics.OutputTokens,
+			m.Metrics.CacheReadTokens,
+			m.Metrics.CacheWriteTokens,
+			parseTimestamp(m.TS),
+		)
+		if ok {
+			out = append(out, rec)
+			emitted[i] = struct{}{}
+		}
+	}
+
+	mu.Lock()
+	if *uiStates == nil {
+		*uiStates = make(map[string]*fileEmittedIndices)
+	}
+	(*uiStates)[path] = &fileEmittedIndices{
+		lastLen: len(msgs),
+		emitted: emitted,
+	}
+	mu.Unlock()
+	if state != nil {
+		state.SetOffset(path, int64(len(data)))
+	}
+	return out
 }

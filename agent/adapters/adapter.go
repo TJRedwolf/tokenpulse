@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -71,7 +72,7 @@ func DefaultAdapters() []AgentAdapter {
 		&KiroAdapter{},
 		NewOMPAdapter(),
 		NewCraftAdapter(),
-		NewDroidAdapter(),
+		&DroidAdapter{},
 	}
 }
 
@@ -286,6 +287,115 @@ func resolveRoots(roots []string, defaults []string) []string {
 	return out
 }
 
+func subtractCacheRead(totalInput, cacheRead int64) int64 {
+	if totalInput < 0 {
+		totalInput = 0
+	}
+	if cacheRead <= 0 {
+		return totalInput
+	}
+	if totalInput >= cacheRead {
+		return totalInput - cacheRead
+	}
+	return 0
+}
+
+func outputOrReasoning(output, reasoning int64) int64 {
+	if output > 0 {
+		return output
+	}
+	if reasoning > 0 {
+		return reasoning
+	}
+	return 0
+}
+
+const racyDirectory = 2 * time.Second
+
+type cachedDirEntry struct {
+	modTime  time.Time
+	size     int64
+	listedAt time.Time
+	entries  []fs.DirEntry
+}
+
+var dirListCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedDirEntry
+}{
+	entries: make(map[string]cachedDirEntry),
+}
+
+func readDirCached(dir string) ([]fs.DirEntry, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			dirListCache.mu.Lock()
+			delete(dirListCache.entries, dir)
+			dirListCache.mu.Unlock()
+			return nil, err
+		}
+		dirListCache.mu.Lock()
+		cached, ok := dirListCache.entries[dir]
+		dirListCache.mu.Unlock()
+		if ok {
+			return cached.entries, nil
+		}
+		return nil, err
+	}
+
+	now := time.Now()
+	mod := info.ModTime()
+	sz := info.Size()
+
+	dirListCache.mu.Lock()
+	cached, ok := dirListCache.entries[dir]
+	dirListCache.mu.Unlock()
+	if ok && cached.modTime.Equal(mod) && cached.size == sz &&
+		cached.listedAt.Sub(mod) >= racyDirectory && now.Sub(mod) >= racyDirectory {
+		return cached.entries, nil
+	}
+
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			dirListCache.mu.Lock()
+			delete(dirListCache.entries, dir)
+			dirListCache.mu.Unlock()
+			return nil, readErr
+		}
+		if ok {
+			return cached.entries, nil
+		}
+		return nil, readErr
+	}
+
+	dirListCache.mu.Lock()
+	dirListCache.entries[dir] = cachedDirEntry{
+		modTime:  mod,
+		size:     sz,
+		listedAt: now,
+		entries:  entries,
+	}
+	dirListCache.mu.Unlock()
+	return entries, nil
+}
+
+func walkDirCached(root string, fn func(path string, d fs.DirEntry)) {
+	entries, err := readDirCached(root)
+	if err != nil {
+		return
+	}
+	for _, d := range entries {
+		p := filepath.Join(root, d.Name())
+		if d.IsDir() {
+			walkDirCached(p, fn)
+			continue
+		}
+		fn(p, d)
+	}
+}
+
 func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry) bool) ([]string, bool, error) {
 	seen := make(map[string]struct{})
 	var files []string
@@ -308,16 +418,9 @@ func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry)
 			continue
 		}
 
-		// Directory exists and is stat-able; check readability by walking.
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
+		walkDirCached(root, func(path string, d fs.DirEntry) {
 			if !match(path, d) {
-				return nil
+				return
 			}
 			if !readableAny {
 				if f, err := os.Open(path); err == nil {
@@ -329,7 +432,6 @@ func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry)
 				seen[path] = struct{}{}
 				files = append(files, path)
 			}
-			return nil
 		})
 	}
 

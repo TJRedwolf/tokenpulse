@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,11 +25,20 @@ func (a *GeminiCLIAdapter) Name() string {
 }
 
 func geminiDefaultRoots() []string {
-	return []string{"~/.gemini/tmp"}
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); v != "" {
+		roots = append(roots, filepath.Join(expandHome(v), ".gemini", "tmp"))
+	}
+	roots = append(roots, "~/.gemini/tmp")
+	return roots
 }
 
 func isGeminiChatFile(path string, d fs.DirEntry) bool {
-	if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+	if d.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(d.Name())
+	if !strings.HasSuffix(lower, ".json") && !strings.HasSuffix(lower, ".jsonl") {
 		return false
 	}
 	return filepath.Base(filepath.Dir(path)) == "chats"
@@ -73,6 +83,53 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
+		}
+		if strings.HasSuffix(strings.ToLower(path), ".jsonl") {
+			fileSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+			projectHint := filepath.Base(filepath.Dir(filepath.Dir(path)))
+			_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+				return bytes.Contains(line, []byte(`"tokens"`)) || bytes.Contains(line, []byte(`"usageMetadata"`))
+			}, func(line []byte, lineOffset int64) error {
+				var msg struct {
+					ID          string `json:"id"`
+					SessionID   string `json:"sessionId"`
+					ProjectHash string `json:"projectHash"`
+					Timestamp   any    `json:"timestamp"`
+					Model       string `json:"model"`
+					Tokens      *struct {
+						Input  int64 `json:"input"`
+						Output int64 `json:"output"`
+						Cached int64 `json:"cached"`
+					} `json:"tokens"`
+					UsageMetadata *struct {
+						PromptTokenCount        int64 `json:"promptTokenCount"`
+						CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+						CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+					} `json:"usageMetadata"`
+				}
+				if json.Unmarshal(line, &msg) != nil {
+					return nil
+				}
+				var in, out, cached int64
+				switch {
+				case msg.Tokens != nil:
+					in, out, cached = msg.Tokens.Input, msg.Tokens.Output, msg.Tokens.Cached
+				case msg.UsageMetadata != nil:
+					in, out, cached = msg.UsageMetadata.PromptTokenCount, msg.UsageMetadata.CandidatesTokenCount, msg.UsageMetadata.CachedContentTokenCount
+				default:
+					return nil
+				}
+				in = subtractCacheRead(in, cached)
+				model := firstNonEmpty(msg.Model, "gemini")
+				sid := firstNonEmpty(msg.SessionID, fileSession)
+				proj := firstNonEmpty(msg.ProjectHash, projectHint)
+				msgID := firstNonEmpty(msg.ID, fmt.Sprintf("off-%d", lineOffset))
+				if rec, ok := buildRecord(deviceID, protocol.ToolGeminiCLI, model, sid, msgID, proj, in, out, cached, 0, parseTimestamp(msg.Timestamp)); ok {
+					records = append(records, rec)
+				}
+				return nil
+			})
+			continue
 		}
 		activeFiles[path] = struct{}{}
 		info, err := os.Stat(path)
