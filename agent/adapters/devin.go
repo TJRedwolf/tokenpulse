@@ -1,0 +1,222 @@
+package adapters
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	_ "modernc.org/sqlite"
+)
+
+// DevinAdapter is a read-only adapter for Devin CLI sessions.db and sessions/*/log.jsonl.
+type DevinAdapter struct {
+	mu     sync.Mutex
+	dbSeen map[string]sqliteWatermarkSeen
+	dbSigs map[string]sqliteSigCacheEntry
+}
+
+func (a *DevinAdapter) Name() string {
+	return protocol.ToolDevin
+}
+
+func devinDefaultRoots() []string {
+	var roots []string
+	if v := strings.TrimSpace(os.Getenv("DEVIN_SESSIONS_DIR")); v != "" {
+		roots = append(roots, filepath.Join(expandHome(v), "cli"))
+	}
+	roots = append(roots, xdgDataDir(filepath.Join("devin", "cli")))
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		roots = append(roots, filepath.Join(appData, "devin", "cli"))
+	}
+	return roots
+}
+
+func isDevinFile(_ string, d fs.DirEntry) bool {
+	if d.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(d.Name())
+	return lower == "sessions.db" || lower == "log.jsonl"
+}
+
+func (a *DevinAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.Name(), roots, devinDefaultRoots(), isDevinFile)
+}
+
+func (a *DevinAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, devinDefaultRoots())
+	files, _, err := collectMatchingFiles(resolved, isDevinFile)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceID := deviceIDFromStore(state)
+	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{})
+	seenReq := make(map[string]struct{})
+
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		if strings.EqualFold(filepath.Base(path), "sessions.db") {
+			activeDBs[path] = struct{}{}
+			for _, rec := range a.collectDevinSQLite(ctx, path, deviceID, state, seenReq) {
+				records = append(records, rec)
+			}
+			continue
+		}
+		sessionID := filepath.Base(filepath.Dir(path))
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+			return bytes.Contains(line, []byte(`"metrics"`))
+		}, func(line []byte, lineOffset int64) error {
+			var wrapper struct {
+				Kind string `json:"kind"`
+				Node *struct {
+					Message json.RawMessage `json:"message"`
+				} `json:"node"`
+			}
+			rawMsg := line
+			if json.Unmarshal(line, &wrapper) == nil && wrapper.Node != nil && len(wrapper.Node.Message) > 0 {
+				rawMsg = wrapper.Node.Message
+			}
+			if rec, ok := parseDevinChatMessage(deviceID, sessionID, fmt.Sprintf("off-%d", lineOffset), rawMsg, seenReq); ok {
+				records = append(records, rec)
+			}
+			return nil
+		})
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for p := range a.dbSeen {
+			if _, ok := activeDBs[p]; !ok {
+				delete(a.dbSeen, p)
+			}
+		}
+		for p := range a.dbSigs {
+			if _, ok := activeDBs[p]; !ok {
+				delete(a.dbSigs, p)
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	return records, nil
+}
+
+func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore, seenReq map[string]struct{}) []protocol.UsageRecordDTO {
+	var watermark int64
+	if state != nil {
+		watermark = state.GetOffset(dbPath)
+	}
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
+	}
+
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	var tableName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='message_nodes'").Scan(&tableName); err != nil {
+		return nil
+	}
+
+	rows, err := db.QueryContext(ctx,
+		`SELECT rowid, COALESCE(session_id, ''), CAST(chat_message AS TEXT) FROM message_nodes WHERE rowid > ? ORDER BY rowid ASC`,
+		watermark,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []protocol.UsageRecordDTO
+	maxRowID := watermark
+	for rows.Next() {
+		var rowID int64
+		var sessionID, msgJSON string
+		if err := rows.Scan(&rowID, &sessionID, &msgJSON); err != nil {
+			continue
+		}
+		if rowID > maxRowID {
+			maxRowID = rowID
+		}
+		if rec, ok := parseDevinChatMessage(deviceID, sessionID, fmt.Sprintf("row-%d", rowID), []byte(msgJSON), seenReq); ok {
+			out = append(out, rec)
+		}
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil {
+		if hasSig {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxRowID}
+			a.mu.Unlock()
+		}
+		if state != nil && maxRowID > watermark {
+			state.SetOffset(dbPath, maxRowID)
+		}
+	}
+	return out
+}
+
+func parseDevinChatMessage(deviceID, sessionID, fallbackID string, raw []byte, seenReq map[string]struct{}) (protocol.UsageRecordDTO, bool) {
+	// Strictly parse role and metadata metrics; never inspect content or tool arguments.
+	var msg struct {
+		ID       string `json:"message_id"`
+		Role     string `json:"role"`
+		Metadata *struct {
+			RequestID string `json:"request_id"`
+			CreatedAt any    `json:"created_at"`
+			Model     string `json:"generation_model"`
+			Metrics   *struct {
+				InputTokens         int64 `json:"input_tokens"`
+				OutputTokens        int64 `json:"output_tokens"`
+				CacheReadTokens     int64 `json:"cache_read_tokens"`
+				CacheCreationTokens int64 `json:"cache_creation_tokens"`
+			} `json:"metrics"`
+		} `json:"metadata"`
+	}
+	if json.Unmarshal(raw, &msg) != nil || msg.Metadata == nil || msg.Metadata.Metrics == nil {
+		return protocol.UsageRecordDTO{}, false
+	}
+	if msg.Role != "" && msg.Role != "assistant" {
+		return protocol.UsageRecordDTO{}, false
+	}
+	reqID := strings.TrimSpace(msg.Metadata.RequestID)
+	if reqID != "" {
+		if _, dup := seenReq[reqID]; dup {
+			return protocol.UsageRecordDTO{}, false
+		}
+		seenReq[reqID] = struct{}{}
+	}
+	msgID := firstNonEmpty(reqID, msg.ID, fallbackID)
+	model := firstNonEmpty(msg.Metadata.Model, "devin")
+	m := msg.Metadata.Metrics
+	ts := parseTimestamp(msg.Metadata.CreatedAt)
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	return buildRecord(deviceID, protocol.ToolDevin, model, sessionID, msgID, "", m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheCreationTokens, ts)
+}

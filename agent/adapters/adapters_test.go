@@ -1328,8 +1328,8 @@ func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
 
 func TestDefaultAdaptersUniqueAndComplete(t *testing.T) {
 	all := DefaultAdapters()
-	if len(all) != 26 {
-		t.Fatalf("expected 26 default adapters, got %d", len(all))
+	if len(all) != 36 {
+		t.Fatalf("expected 36 default adapters, got %d", len(all))
 	}
 	seen := make(map[string]struct{}, len(all))
 	for _, a := range all {
@@ -2106,4 +2106,159 @@ func TestDroidWatermarkSurvivesRestart(t *testing.T) {
 		t.Fatalf("expected delta (30,15,0,0) after restart, got (%d,%d,%d,%d)",
 			recs2[0].InputTokens, recs2[0].OutputTokens, recs2[0].CacheReadTokens, recs2[0].CacheWriteTokens)
 	}
+}
+
+func TestPiEcosystemAdaptersRaftCindyStepCode(t *testing.T) {
+	line := `{"type":"message","id":"m1","timestamp":"2026-12-10T10:00:00Z","message":{"role":"assistant","model":"deepseek-v4","content":"SECRET_PROMPT_DO_NOT_LEAK","usage":{"input":100,"output":25,"cacheRead":50,"cacheWrite":5,"reasoning":10}}}` + "\n"
+
+	// Raft
+	raftDir := t.TempDir()
+	writeFixture(t, filepath.Join(raftDir, "agents", "ag1", ".pi-sessions", "s1.jsonl"), line)
+	raftRecs, err := NewRaftAdapter().Collect(context.Background(), []string{filepath.Join(raftDir, "agents")}, newMemStore())
+	if err != nil || len(raftRecs) != 1 || raftRecs[0].Tool != protocol.ToolRaft || raftRecs[0].OutputTokens != 25 {
+		t.Fatalf("unexpected raft records: %+v (%v)", raftRecs, err)
+	}
+	assertNoSecretLeak(t, raftRecs)
+
+	// Cindy
+	cindyDir := t.TempDir()
+	writeFixture(t, filepath.Join(cindyDir, "s1.jsonl"), line)
+	cindyRecs, err := NewCindyAdapter().Collect(context.Background(), []string{cindyDir}, newMemStore())
+	if err != nil || len(cindyRecs) != 1 || cindyRecs[0].Tool != protocol.ToolCindy || cindyRecs[0].InputTokens != 100 {
+		t.Fatalf("unexpected cindy records: %+v (%v)", cindyRecs, err)
+	}
+	assertNoSecretLeak(t, cindyRecs)
+
+	// Step Code
+	stepDir := t.TempDir()
+	writeFixture(t, filepath.Join(stepDir, "--cwd--", "s1.jsonl"), line)
+	stepRecs, err := NewStepCodeAdapter().Collect(context.Background(), []string{stepDir}, newMemStore())
+	if err != nil || len(stepRecs) != 1 || stepRecs[0].Tool != protocol.ToolStepCode || stepRecs[0].CacheReadTokens != 50 {
+		t.Fatalf("unexpected stepcode records: %+v (%v)", stepRecs, err)
+	}
+	assertNoSecretLeak(t, stepRecs)
+}
+
+func TestMiniMaxAndOpenMausBotAndLiveAgentAdapters(t *testing.T) {
+	// MiniMax Code
+	mmDir := t.TempDir()
+	writeFixture(t, filepath.Join(mmDir, "2026", "12", "10", "sess-mm", "messages.jsonl"), strings.Join([]string{
+		`{"message_id":"mm1","message":{"role":"assistant","model":"m2","content":"SECRET_PROMPT_DO_NOT_LEAK","timestamp":1764580000000,"usage":{"input":123,"output":17,"cacheRead":50,"cacheWrite":20,"reasoning":5}}}`,
+		`{"message_id":"mm1","message":{"role":"assistant","model":"m2","timestamp":1764580000000,"usage":{"input":123,"output":17,"cacheRead":50,"cacheWrite":20}}}`,
+	}, "\n")+"\n")
+	mmRecs, err := (&MiniMaxCodeAdapter{}).Collect(context.Background(), []string{mmDir}, newMemStore())
+	if err != nil || len(mmRecs) != 1 || mmRecs[0].Tool != protocol.ToolMiniMaxCode || mmRecs[0].InputTokens != 123 || mmRecs[0].OutputTokens != 17 {
+		t.Fatalf("unexpected minimax records: %+v (%v)", mmRecs, err)
+	}
+	assertNoSecretLeak(t, mmRecs)
+
+	// OpenMausBot
+	ombDir := t.TempDir()
+	writeFixture(t, filepath.Join(ombDir, "2026-12.jsonl"), strings.Join([]string{
+		`{"threadId":"t1","driverKind":"grok","model":"grok-4","input":200,"cachedInput":120,"cacheWrite":10,"output":30,"at":1764580000000}`,
+		`{"threadId":"t2","driverKind":"claude","model":"claude-sonnet-4","input":999,"cachedInput":0,"cacheWrite":0,"output":99,"at":1764580001000}`,
+	}, "\n")+"\n")
+	ombRecs, err := (&OpenMausBotAdapter{}).Collect(context.Background(), []string{ombDir}, newMemStore())
+	if err != nil || len(ombRecs) != 1 || ombRecs[0].Tool != protocol.ToolOpenMausBot || ombRecs[0].InputTokens != 70 || ombRecs[0].OutputTokens != 30 {
+		t.Fatalf("unexpected openmausbot records: %+v (%v)", ombRecs, err)
+	}
+	assertNoSecretLeak(t, ombRecs)
+
+	// LiveAgent
+	laDir := t.TempDir()
+	writeFixture(t, filepath.Join(laDir, "proj", "s1", "session.jsonl"), strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"la-1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","model":"gpt-5 @ openai","fork_seq":2}}`,
+		`{"type":"message","payload":{"seq":2,"message":{"id":"old","role":"assistant","usage":{"input_tokens":999,"output_tokens":99}}}}`,
+		`{"type":"message","payload":{"seq":3,"sent_at":"2026-12-10T10:00:00Z","message":{"id":"m3","role":"assistant","content":"SECRET_RESPONSE_DO_NOT_LEAK","usage":{"input_tokens":150,"output_tokens":40,"cache_read_input_tokens":50}}}}`,
+	}, "\n")+"\n")
+	laRecs, err := (&LiveAgentAdapter{}).Collect(context.Background(), []string{laDir}, newMemStore())
+	if err != nil || len(laRecs) != 1 || laRecs[0].Tool != protocol.ToolLiveAgent || laRecs[0].Model != "gpt-5" || laRecs[0].InputTokens != 150 {
+		t.Fatalf("unexpected liveagent records: %+v (%v)", laRecs, err)
+	}
+	assertNoSecretLeak(t, laRecs)
+}
+
+func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
+	// Devin (SQLite + request_id dedup)
+	devinDir := t.TempDir()
+	ddb, err := sql.Open("sqlite", filepath.Join(devinDir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ddb.Exec(`
+		CREATE TABLE message_nodes (session_id TEXT, chat_message TEXT);
+		INSERT INTO message_nodes VALUES ('dv1', '{"message_id":"m1","role":"assistant","content":"SECRET_PROMPT_DO_NOT_LEAK","metadata":{"request_id":"req-1","generation_model":"swe-2-high","created_at":"2026-12-10T10:00:00Z","metrics":{"input_tokens":180,"output_tokens":45,"cache_read_tokens":60,"cache_creation_tokens":15}}}');
+		INSERT INTO message_nodes VALUES ('dv1', '{"message_id":"m2","role":"assistant","metadata":{"request_id":"req-1","generation_model":"swe-2-high","created_at":"2026-12-10T10:00:00Z","metrics":{"input_tokens":180,"output_tokens":45,"cache_read_tokens":60,"cache_creation_tokens":15}}}');
+	`)
+	_ = ddb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDevin := newMemStore()
+	dRecs, err := (&DevinAdapter{}).Collect(context.Background(), []string{devinDir}, stDevin)
+	if err != nil || len(dRecs) != 1 || dRecs[0].Tool != protocol.ToolDevin || dRecs[0].InputTokens != 180 || dRecs[0].OutputTokens != 45 {
+		t.Fatalf("unexpected devin records: %+v (%v)", dRecs, err)
+	}
+	assertNoSecretLeak(t, dRecs)
+
+	// Alma
+	almaDir := t.TempDir()
+	adb, err := sql.Open("sqlite", filepath.Join(almaDir, "chat_threads.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adb.Exec(`
+		CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
+		INSERT INTO usage_records VALUES ('th1', 'claude-sonnet-4', 300, 60, 150, 50, '2026-12-10T10:00:00Z');
+	`)
+	_ = adb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aRecs, err := (&AlmaAdapter{}).Collect(context.Background(), []string{almaDir}, newMemStore())
+	if err != nil || len(aRecs) != 1 || aRecs[0].Tool != protocol.ToolAlma || aRecs[0].InputTokens != 100 || aRecs[0].CacheReadTokens != 150 || aRecs[0].CacheWriteTokens != 50 {
+		t.Fatalf("unexpected alma records: %+v (%v)", aRecs, err)
+	}
+	assertNoSecretLeak(t, aRecs)
+
+	// CatPaw
+	cpDir := t.TempDir()
+	cdb, err := sql.Open("sqlite", filepath.Join(cpDir, "globalCache.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cdb.Exec(`
+		CREATE TABLE t_ui_messages (message_id TEXT, conversation_id TEXT, create_time INTEGER, content TEXT);
+		INSERT INTO t_ui_messages VALUES ('cm1', 'conv1', 1764580000000, '{"responseId":"r1","actualUseModelName":"deepseek-v4","content":"SECRET_PROMPT_DO_NOT_LEAK","tokenUsage":{"prompt_tokens":200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":120}}}');
+		INSERT INTO t_ui_messages VALUES ('cm2', 'conv1', 1764580001000, '{"responseId":"r1","actualUseModelName":"deepseek-v4","tokenUsage":{"prompt_tokens":200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":120}}}');
+	`)
+	_ = cdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpRecs, err := (&CatPawAdapter{}).Collect(context.Background(), []string{cpDir}, newMemStore())
+	if err != nil || len(cpRecs) != 1 || cpRecs[0].Tool != protocol.ToolCatPaw || cpRecs[0].InputTokens != 80 || cpRecs[0].CacheReadTokens != 120 {
+		t.Fatalf("unexpected catpaw records: %+v (%v)", cpRecs, err)
+	}
+	assertNoSecretLeak(t, cpRecs)
+
+	// Dim
+	dimDir := t.TempDir()
+	dimdb, err := sql.Open("sqlite", filepath.Join(dimDir, "dimcode.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dimdb.Exec(`
+		CREATE TABLE timeline_events (branch_id TEXT, kind TEXT, body TEXT);
+		INSERT INTO timeline_events VALUES ('b1', 'model/usage', '{"encoding":"event","record":{"event":{"id":"e1","create_at":1764580000000,"data":{"request_id":"dr1","model":"glm-5","usage":{"promptTokens":250,"completionTokens":55,"cacheReadTokens":100,"cacheWriteTokens":20}}}}}');
+	`)
+	_ = dimdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dimRecs, err := (&DimAdapter{}).Collect(context.Background(), []string{dimDir}, newMemStore())
+	if err != nil || len(dimRecs) != 1 || dimRecs[0].Tool != protocol.ToolDim || dimRecs[0].InputTokens != 130 || dimRecs[0].OutputTokens != 55 {
+		t.Fatalf("unexpected dim records: %+v (%v)", dimRecs, err)
+	}
+	assertNoSecretLeak(t, dimRecs)
 }

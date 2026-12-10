@@ -132,6 +132,16 @@ func DefaultAdapters() []AgentAdapter {
 		NewOMPAdapter(),
 		NewCraftAdapter(),
 		&DroidAdapter{},
+		&DevinAdapter{},
+		&MiniMaxCodeAdapter{},
+		NewRaftAdapter(),
+		NewCindyAdapter(),
+		NewStepCodeAdapter(),
+		&AlmaAdapter{},
+		&CatPawAdapter{},
+		&DimAdapter{},
+		&LiveAgentAdapter{},
+		&OpenMausBotAdapter{},
 	}
 }
 

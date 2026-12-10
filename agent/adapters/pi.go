@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,8 +34,92 @@ func (a *PiAdapter) Detect(roots []string) DetectResult {
 }
 
 func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
-	resolved := resolveRoots(roots, piDefaultRoots())
-	files, _, err := collectMatchingFiles(resolved, isPiFile)
+	return collectPiJSONLFiles(ctx, protocol.ToolPi, roots, piDefaultRoots(), isPiFile, state)
+}
+
+type piStyleAdapter struct {
+	tool           string
+	defaultRootsFn func() []string
+	fileMatch      func(string, fs.DirEntry) bool
+}
+
+func (a *piStyleAdapter) Name() string {
+	return a.tool
+}
+
+func (a *piStyleAdapter) Detect(roots []string) DetectResult {
+	return detectWithRoots(a.tool, roots, a.defaultRootsFn(), a.fileMatch)
+}
+
+func (a *piStyleAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
+	return collectPiJSONLFiles(ctx, a.tool, roots, a.defaultRootsFn(), a.fileMatch, state)
+}
+
+// NewRaftAdapter returns a read-only adapter for Raft (.pi-sessions / .builtin-sessions).
+func NewRaftAdapter() AgentAdapter {
+	return &piStyleAdapter{
+		tool: protocol.ToolRaft,
+		defaultRootsFn: func() []string {
+			base := "~/.slock"
+			if v := strings.TrimSpace(os.Getenv("SLOCK_HOME")); v != "" {
+				base = expandHome(v)
+			}
+			return []string{filepath.Join(base, "agents")}
+		},
+		fileMatch: func(path string, d fs.DirEntry) bool {
+			if !isPiFile(path, d) {
+				return false
+			}
+			slash := filepath.ToSlash(path)
+			return strings.Contains(slash, "/.pi-sessions/") || strings.Contains(slash, "/.builtin-sessions/")
+		},
+	}
+}
+
+// NewCindyAdapter returns a read-only adapter for Cindy (pi-agent-home/sessions).
+func NewCindyAdapter() AgentAdapter {
+	return &piStyleAdapter{
+		tool: protocol.ToolCindy,
+		defaultRootsFn: func() []string {
+			return ideAppGlobalStorageFile([]string{"Cindy", "CindyGlobal"}, "pi-agent-home", "sessions")
+		},
+		fileMatch: isPiFile,
+	}
+}
+
+// NewStepCodeAdapter returns a read-only adapter for Step Code (~/.stepcode/agent/sessions).
+func NewStepCodeAdapter() AgentAdapter {
+	return &piStyleAdapter{
+		tool: protocol.ToolStepCode,
+		defaultRootsFn: func() []string {
+			var roots []string
+			if v := strings.TrimSpace(os.Getenv("STEP_CODING_AGENT_SESSION_DIR")); v != "" {
+				roots = append(roots, expandHome(v))
+			}
+			if v := strings.TrimSpace(os.Getenv("STEP_CODING_AGENT_DIR")); v != "" {
+				roots = append(roots, filepath.Join(expandHome(v), "sessions"))
+			}
+			cfgDir := strings.TrimSpace(os.Getenv("STEPCODE_CONFIG_DIR"))
+			if cfgDir == "" {
+				cfgDir = ".stepcode"
+			}
+			roots = append(roots, filepath.Join("~", cfgDir, "agent", "sessions"))
+			return roots
+		},
+		fileMatch: isPiFile,
+	}
+}
+
+func collectPiJSONLFiles(
+	ctx context.Context,
+	tool string,
+	roots []string,
+	defaults []string,
+	match func(string, fs.DirEntry) bool,
+	state OffsetStore,
+) ([]protocol.UsageRecordDTO, error) {
+	resolved := resolveRoots(roots, defaults)
+	files, _, err := collectMatchingFiles(resolved, match)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +232,7 @@ func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetSto
 
 			rec, ok := buildRecord(
 				deviceID,
-				protocol.ToolPi,
+				tool,
 				model,
 				sessionID,
 				msgID,
