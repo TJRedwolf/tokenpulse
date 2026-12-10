@@ -101,9 +101,12 @@ func NewStepCodeAdapter() AgentAdapter {
 			}
 			cfgDir := strings.TrimSpace(os.Getenv("STEPCODE_CONFIG_DIR"))
 			if cfgDir == "" {
-				cfgDir = ".stepcode"
+				roots = append(roots, filepath.Join("~/.stepcode", "agent", "sessions"))
+			} else if filepath.IsAbs(cfgDir) || strings.HasPrefix(cfgDir, "~") {
+				roots = append(roots, filepath.Join(expandHome(cfgDir), "agent", "sessions"))
+			} else {
+				roots = append(roots, filepath.Join("~", cfgDir, "agent", "sessions"))
 			}
-			roots = append(roots, filepath.Join("~", cfgDir, "agent", "sessions"))
 			return roots
 		},
 		fileMatch: isPiFile,

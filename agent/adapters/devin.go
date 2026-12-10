@@ -3,7 +3,6 @@ package adapters
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -20,7 +19,6 @@ import (
 // DevinAdapter is a read-only adapter for Devin CLI sessions.db and sessions/*/log.jsonl.
 type DevinAdapter struct {
 	mu     sync.Mutex
-	dbSeen map[string]sqliteWatermarkSeen
 	dbSigs map[string]sqliteSigCacheEntry
 }
 
@@ -98,11 +96,6 @@ func (a *DevinAdapter) Collect(ctx context.Context, roots []string, state Offset
 
 	if ctx.Err() == nil {
 		a.mu.Lock()
-		for p := range a.dbSeen {
-			if _, ok := activeDBs[p]; !ok {
-				delete(a.dbSeen, p)
-			}
-		}
 		for p := range a.dbSigs {
 			if _, ok := activeDBs[p]; !ok {
 				delete(a.dbSigs, p)
@@ -129,7 +122,7 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 		}
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}

@@ -1,20 +1,33 @@
 package adapters
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
+type liveAgentSessionMeta struct {
+	sessionID    string
+	cwd          string
+	defaultModel string
+	forkSeq      int64
+}
+
 // LiveAgentAdapter is a read-only adapter for LiveAgent / K-brain session.jsonl logs.
-type LiveAgentAdapter struct{}
+type LiveAgentAdapter struct {
+	mu   sync.Mutex
+	meta map[string]liveAgentSessionMeta
+}
 
 func (a *LiveAgentAdapter) Name() string {
 	return protocol.ToolLiveAgent
@@ -48,22 +61,81 @@ func (a *LiveAgentAdapter) Collect(ctx context.Context, roots []string, state Of
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activePaths := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
 		}
-		records = append(records, collectLiveAgentFile(ctx, path, deviceID, state)...)
+		activePaths[path] = struct{}{}
+		records = append(records, a.collectLiveAgentFile(ctx, path, deviceID, state)...)
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for p := range a.meta {
+			if _, ok := activePaths[p]; !ok {
+				delete(a.meta, p)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil
 }
 
-func collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+func readLiveAgentHeaderMeta(path string, meta *liveAgentSessionMeta) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64*1024)
+	for i := 0; i < 4; i++ {
+		line, _, oversized, _, err := readLineBounded(r, maxJSONLLineBytes)
+		if len(line) > 0 && !oversized && bytes.Contains(line, []byte(`"session_meta"`)) {
+			var row struct {
+				Type    string `json:"type"`
+				Payload *struct {
+					ID      string `json:"id"`
+					CWD     string `json:"cwd"`
+					Model   string `json:"model"`
+					ForkSeq int64  `json:"fork_seq"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &row) == nil && row.Type == "session_meta" && row.Payload != nil {
+				if row.Payload.ID != "" {
+					meta.sessionID = row.Payload.ID
+				}
+				if row.Payload.CWD != "" {
+					meta.cwd = row.Payload.CWD
+				}
+				if row.Payload.Model != "" {
+					meta.defaultModel = row.Payload.Model
+				}
+				if row.Payload.ForkSeq > 0 {
+					meta.forkSeq = row.Payload.ForkSeq
+				}
+				return
+			}
+		}
+		if err == io.EOF || err != nil {
+			return
+		}
+	}
+}
+
+func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var out []protocol.UsageRecordDTO
-	sessionID := filepath.Base(filepath.Dir(path))
-	var cwd, defaultModel string
-	var forkSeq int64
+	a.mu.Lock()
+	meta, hasMeta := a.meta[path]
+	a.mu.Unlock()
+	if !hasMeta {
+		meta = liveAgentSessionMeta{sessionID: filepath.Base(filepath.Dir(path))}
+		if state != nil && state.GetOffset(path) > 0 {
+			readLiveAgentHeaderMeta(path, &meta)
+		}
+	}
 
 	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"session_meta"`)) || bytes.Contains(line, []byte(`"usage"`))
@@ -94,23 +166,23 @@ func collectLiveAgentFile(ctx context.Context, path, deviceID string, state Offs
 		p := row.Payload
 		if row.Type == "session_meta" {
 			if p.ID != "" {
-				sessionID = p.ID
+				meta.sessionID = p.ID
 			}
 			if p.CWD != "" {
-				cwd = p.CWD
+				meta.cwd = p.CWD
 			}
 			if p.Model != "" {
-				defaultModel = p.Model
+				meta.defaultModel = p.Model
 			}
 			if p.ForkSeq > 0 {
-				forkSeq = p.ForkSeq
+				meta.forkSeq = p.ForkSeq
 			}
 			return nil
 		}
 		if row.Type != "message" || p.Message == nil || p.Message.Usage == nil {
 			return nil
 		}
-		if forkSeq > 0 && p.Seq > 0 && p.Seq <= forkSeq {
+		if meta.forkSeq > 0 && p.Seq > 0 && p.Seq <= meta.forkSeq {
 			return nil
 		}
 		if p.Message.Role != "" && p.Message.Role != "assistant" {
@@ -118,16 +190,27 @@ func collectLiveAgentFile(ctx context.Context, path, deviceID string, state Offs
 		}
 
 		inTok, outTok, crTok, cwTok := p.Message.Usage.extract()
-		model := firstNonEmpty(p.Message.Model, p.Model, defaultModel, "liveagent")
+		model := firstNonEmpty(p.Message.Model, p.Model, meta.defaultModel, "liveagent")
 		if idx := strings.Index(model, " @ "); idx > 0 {
 			model = strings.TrimSpace(model[:idx])
 		}
-		msgID := firstNonEmpty(p.Message.ID, fmt.Sprintf("seq-%d", p.Seq), fmt.Sprintf("off-%d", lineOffset))
+		seqID := ""
+		if p.Seq > 0 {
+			seqID = fmt.Sprintf("seq-%d", p.Seq)
+		}
+		msgID := firstNonEmpty(p.Message.ID, seqID, fmt.Sprintf("off-%d", lineOffset))
 		ts := firstValidTime(p.Message.SentAt, p.SentAt)
-		if rec, ok := buildRecord(deviceID, protocol.ToolLiveAgent, model, sessionID, msgID, cwd, inTok, outTok, crTok, cwTok, ts); ok {
+		if rec, ok := buildRecord(deviceID, protocol.ToolLiveAgent, model, meta.sessionID, msgID, meta.cwd, inTok, outTok, crTok, cwTok, ts); ok {
 			out = append(out, rec)
 		}
 		return nil
 	})
+
+	a.mu.Lock()
+	if a.meta == nil {
+		a.meta = make(map[string]liveAgentSessionMeta)
+	}
+	a.meta[path] = meta
+	a.mu.Unlock()
 	return out
 }

@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	_ "modernc.org/sqlite"
@@ -88,7 +86,7 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 		}
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
@@ -158,10 +156,7 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 			model := firstNonEmpty(ev.Data.Model, "dim")
 			sessionID := firstNonEmpty(branchID, "dim")
 			msgID := firstNonEmpty(ev.Data.RequestID, ev.ID, fmt.Sprintf("row-%d-%d", rowID, idx))
-			ts := parseTimestamp(ev.CreatedAt)
-			if ts.IsZero() {
-				ts = time.Now().UTC()
-			}
+			ts := firstValidTime(ev.CreatedAt, ev.CreatedAtAlt)
 			if rec, ok := buildRecord(deviceID, protocol.ToolDim, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts); ok {
 				out = append(out, rec)
 			}
@@ -185,9 +180,10 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 }
 
 type dimUsageEvent struct {
-	ID        string `json:"id"`
-	CreatedAt any    `json:"create_at"`
-	Data      *struct {
+	ID           string `json:"id"`
+	CreatedAt    any    `json:"create_at"`
+	CreatedAtAlt any    `json:"created_at"`
+	Data         *struct {
 		RequestID string `json:"request_id"`
 		Model     string `json:"model"`
 		Usage     *struct {

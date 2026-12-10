@@ -2262,3 +2262,80 @@ func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
 	}
 	assertNoSecretLeak(t, dimRecs)
 }
+
+func TestNewAdaptersRegressions(t *testing.T) {
+	// 1. AlmaAdapter preserves dbSigs across Collect calls.
+	almaDir := t.TempDir()
+	almaDBPath := filepath.Join(almaDir, "chat_threads.db")
+	adb, err := sql.Open("sqlite", almaDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adb.Exec(`
+		CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
+		CREATE TABLE aux_usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
+		INSERT INTO usage_records VALUES ('t1', 'claude-sonnet-4', 100, 20, 40, 0, '2026-12-10T10:00:00Z');
+	`)
+	_ = adb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	alma := &AlmaAdapter{}
+	almaState := newMemStore()
+	r1, err := alma.Collect(context.Background(), []string{almaDir}, almaState)
+	if err != nil || len(r1) != 1 {
+		t.Fatalf("alma first collect failed: %+v (%v)", r1, err)
+	}
+	alma.mu.Lock()
+	sigCount := len(alma.dbSigs)
+	alma.mu.Unlock()
+	if sigCount != 2 {
+		t.Fatalf("expected 2 preserved dbSigs entries for Alma, got %d", sigCount)
+	}
+
+	// 2. LiveAgentAdapter handles seq=0 without dedup collision and preserves session_meta on incremental append across restarts.
+	laDir := t.TempDir()
+	laFile := filepath.Join(laDir, "dir-fallback", "session.jsonl")
+	writeFixture(t, laFile, strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"meta-sess-1","cwd":"/repo/proj","model":"kimi-k2","fork_seq":0}}`,
+		`{"type":"message","payload":{"seq":0,"sent_at":1764580000000,"message":{"role":"assistant","usage":{"input_tokens":10,"output_tokens":5}}}}`,
+		`{"type":"message","payload":{"seq":0,"sent_at":1764580001000,"message":{"role":"assistant","usage":{"input_tokens":20,"output_tokens":8}}}}`,
+	}, "\n")+"\n")
+
+	laState := newMemStore()
+	la1 := &LiveAgentAdapter{}
+	laRecs1, err := la1.Collect(context.Background(), []string{laDir}, laState)
+	if err != nil || len(laRecs1) != 2 {
+		t.Fatalf("expected 2 liveagent records (no seq=0 collision), got %d (%v)", len(laRecs1), err)
+	}
+	if laRecs1[0].DedupKey == laRecs1[1].DedupKey {
+		t.Fatal("expected distinct DedupKeys for seq=0 messages at different offsets")
+	}
+
+	// Append a new message and collect with a fresh LiveAgentAdapter instance (simulating restart).
+	f, err := os.OpenFile(laFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"message","payload":{"seq":1,"sent_at":1764580002000,"message":{"role":"assistant","usage":{"input_tokens":30,"output_tokens":12}}}}` + "\n")
+	_ = f.Close()
+
+	la2 := &LiveAgentAdapter{}
+	laRecs2, err := la2.Collect(context.Background(), []string{laDir}, laState)
+	if err != nil || len(laRecs2) != 1 {
+		t.Fatalf("expected 1 liveagent record on incremental append, got %d (%v)", len(laRecs2), err)
+	}
+	if laRecs2[0].Model != "kimi-k2" || laRecs2[0].SessionHash != laRecs1[0].SessionHash || laRecs2[0].ProjectHash != laRecs1[0].ProjectHash {
+		t.Fatalf("expected session_meta preserved on incremental append, got %+v vs %+v", laRecs2[0], laRecs1[0])
+	}
+
+	// 3. NewStepCodeAdapter respects absolute STEPCODE_CONFIG_DIR.
+	scCfg := t.TempDir()
+	t.Setenv("STEPCODE_CONFIG_DIR", scCfg)
+	scFile := filepath.Join(scCfg, "agent", "sessions", "s1.jsonl")
+	writeFixture(t, scFile, `{"type":"message","timestamp":"2026-12-10T10:00:00Z","message":{"role":"assistant","model":"step-3.5","usage":{"input":50,"output":10}}}`+"\n")
+	scRecs, err := NewStepCodeAdapter().Collect(context.Background(), nil, newMemStore())
+	if err != nil || len(scRecs) != 1 || scRecs[0].Tool != protocol.ToolStepCode || scRecs[0].InputTokens != 50 {
+		t.Fatalf("expected stepcode record via absolute STEPCODE_CONFIG_DIR, got %+v (%v)", scRecs, err)
+	}
+}

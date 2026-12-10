@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -57,7 +56,11 @@ func (a *AlmaAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 	if ctx.Err() == nil {
 		a.mu.Lock()
 		for p := range a.dbSigs {
-			if _, ok := activeDBs[p]; !ok {
+			dbPath := p
+			if idx := strings.LastIndexByte(p, '#'); idx > 0 {
+				dbPath = p[:idx]
+			}
+			if _, ok := activeDBs[dbPath]; !ok {
 				delete(a.dbSigs, p)
 			}
 		}
@@ -91,7 +94,7 @@ func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, dbPath, tableName, d
 		}
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}
