@@ -954,6 +954,62 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	return rateToDTO(rate), nil
 }
 
+// ResetManualOverride deletes a manual price override (restoring the built-in fallback rate if one exists)
+// and recalculates stored costs for the affected model.
+func (s *Service) ResetManualOverride(model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("model must not be empty")
+	}
+
+	rec, err := s.app.FindFirstRecordByData("model_prices", "model", model)
+	if err != nil || rec == nil {
+		return fmt.Errorf("model price not found")
+	}
+
+	var fallback *ModelRate
+	for _, fr := range FallbackRates() {
+		if fr.Model == model {
+			cp := fr
+			fallback = &cp
+			break
+		}
+	}
+
+	if fallback != nil {
+		now := time.Now().UTC()
+		rec.Set("input_cost_per_token", fallback.InputCostPerToken)
+		rec.Set("output_cost_per_token", fallback.OutputCostPerToken)
+		rec.Set("cache_read_cost_per_token", fallback.CacheReadCostPerToken)
+		rec.Set("cache_read_price_set", fallback.CacheReadPriceSet)
+		rec.Set("cache_write_cost_per_token", fallback.CacheWriteCostPerToken)
+		rec.Set("source", "litellm")
+		rec.Set("is_override", false)
+		rec.Set("updated_at", now)
+		if err := s.app.Save(rec); err != nil {
+			return fmt.Errorf("restore fallback price: %w", err)
+		}
+		rate := recordToRate(rec)
+		s.mu.Lock()
+		s.rates[model] = rate
+		s.rebuildIndexLocked()
+		s.mu.Unlock()
+	} else {
+		if err := s.app.Delete(rec); err != nil {
+			return fmt.Errorf("delete manual price: %w", err)
+		}
+		s.mu.Lock()
+		delete(s.rates, model)
+		s.rebuildIndexLocked()
+		s.mu.Unlock()
+	}
+
+	if _, err := s.RecalculateModelCosts(model); err != nil {
+		log.Printf("[pricing] recalculate costs after reset for %s failed: %v", model, err)
+	}
+	return nil
+}
+
 // ListPrices returns all stored model prices sorted alphabetically by model name.
 func (s *Service) ListPrices() ([]protocol.ModelPriceDTO, error) {
 	records, err := s.app.FindAllRecords("model_prices")

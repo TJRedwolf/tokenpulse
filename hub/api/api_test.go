@@ -1944,3 +1944,139 @@ func TestGzipIngestUpdatesHourlyRollupsAndHeatmap(t *testing.T) {
 		t.Fatalf("expected heatmap from rollups with 1200 tokens, got %+v", an.Heatmap)
 	}
 }
+
+func TestPhase3RotateTokenDisableTagExportResetPricingAndProfile(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "p3admin@example.com", "admin", "core", false)
+	_, memberTok := env.createUser(t, "p3member@example.com", "member", "core", false)
+
+	// 1. Create two devices with distinct tags.
+	c1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{
+		Name: "=calc-dev",
+		Tags: []string{"prod", "gpu"},
+	})
+	if c1.Code != http.StatusCreated {
+		t.Fatalf("create dev1 status=%d", c1.Code)
+	}
+	var dev1 protocol.CreateDeviceResponse
+	_ = json.Unmarshal(c1.Body.Bytes(), &dev1)
+
+	c2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{
+		Name: "dev-staging",
+		Tags: []string{"staging"},
+	})
+	var dev2 protocol.CreateDeviceResponse
+	_ = json.Unmarshal(c2.Body.Bytes(), &dev2)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ingestOne := func(devTok, devID, key, proj string, in int64) int {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devTok, protocol.IngestBatchRequest{
+			DeviceID: devID,
+			Records: []protocol.UsageRecordDTO{
+				{
+					DedupKey:    protocol.MakeDedupKey(devID, "claude-code", "s1", key),
+					Tool:        "claude-code",
+					Model:       "claude-sonnet-4",
+					InputTokens: in,
+					ProjectHash: protocol.HashOneWay(proj),
+					RecordedAt:  now,
+				},
+			},
+		})
+		return rec.Code
+	}
+
+	if code := ingestOne(dev1.DeviceToken, dev1.DeviceID, "m1", "/repo/alpha", 100); code != http.StatusOK {
+		t.Fatalf("initial ingest dev1=%d", code)
+	}
+	if code := ingestOne(dev2.DeviceToken, dev2.DeviceID, "m2", "/repo/beta", 200); code != http.StatusOK {
+		t.Fatalf("initial ingest dev2=%d", code)
+	}
+
+	// 2. Rotate dev1 token: old token rejected (401), new token works (200), history preserved.
+	rotRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+dev1.DeviceID+"/rotate-token", memberTok, nil)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("rotate token status=%d body=%s", rotRec.Code, rotRec.Body.String())
+	}
+	var rotated protocol.RotateDeviceTokenResponse
+	_ = json.Unmarshal(rotRec.Body.Bytes(), &rotated)
+	if rotated.DeviceToken == "" || rotated.DeviceToken == dev1.DeviceToken {
+		t.Fatalf("expected new distinct token, got %+v", rotated)
+	}
+	if code := ingestOne(dev1.DeviceToken, dev1.DeviceID, "m3", "/repo/alpha", 50); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with old token after rotation, got %d", code)
+	}
+	if code := ingestOne(rotated.DeviceToken, dev1.DeviceID, "m3", "/repo/alpha", 50); code != http.StatusOK {
+		t.Fatalf("expected 200 with rotated token, got %d", code)
+	}
+
+	// 3. Disable dev1: ingest rejected with 403; re-enable restores 200.
+	disabledTrue, disabledFalse := true, false
+	if rec := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev1.DeviceID, memberTok, protocol.UpdateDeviceRequest{Disabled: &disabledTrue}); rec.Code != http.StatusOK {
+		t.Fatalf("disable device status=%d", rec.Code)
+	}
+	if code := ingestOne(rotated.DeviceToken, dev1.DeviceID, "m4", "/repo/alpha", 25); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disabled device, got %d", code)
+	}
+	if rec := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev1.DeviceID, memberTok, protocol.UpdateDeviceRequest{Disabled: &disabledFalse}); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable device status=%d", rec.Code)
+	}
+	if code := ingestOne(rotated.DeviceToken, dev1.DeviceID, "m4", "/repo/alpha", 25); code != http.StatusOK {
+		t.Fatalf("expected 200 after re-enabling device, got %d", code)
+	}
+
+	// 4. Tag filter, by_project, tz_offset, and CSV/JSON export (with CSV formula injection protection).
+	anTagRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h&tag=prod&tz_offset=480", memberTok, nil)
+	if anTagRec.Code != http.StatusOK {
+		t.Fatalf("analytics tag status=%d", anTagRec.Code)
+	}
+	var anTag protocol.AnalyticsResponse
+	_ = json.Unmarshal(anTagRec.Body.Bytes(), &anTag)
+	if anTag.KPI.TotalTokens != 175 || len(anTag.ByDevice) != 1 || len(anTag.ByProject) != 1 || len(anTag.Filters.Tags) != 3 {
+		t.Fatalf("unexpected tag analytics: KPI=%+v ByDevice=%d ByProject=%+v Tags=%v", anTag.KPI, len(anTag.ByDevice), anTag.ByProject, anTag.Filters.Tags)
+	}
+
+	csvRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&tag=prod&format=csv", memberTok, nil)
+	if csvRec.Code != http.StatusOK || !strings.Contains(csvRec.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("csv export status=%d ct=%q", csvRec.Code, csvRec.Header().Get("Content-Type"))
+	}
+	csvBody := csvRec.Body.String()
+	if !strings.HasPrefix(csvBody, "\xef\xbb\xbfsection,key,") || !strings.Contains(csvBody, "'=calc-dev") {
+		t.Fatalf("expected UTF-8 BOM and formula-escaped device name in CSV, got %q", csvBody)
+	}
+
+	jsonRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=json", memberTok, nil)
+	if jsonRec.Code != http.StatusOK || !strings.Contains(jsonRec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("json export status=%d ct=%q", jsonRec.Code, jsonRec.Header().Get("Content-Type"))
+	}
+
+	// 5. Custom pricing add + reset (admin-only).
+	if rec := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/pricing?model=custom-test-m", memberTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member reset pricing, got %d", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", adminTok, protocol.UpdateModelPriceRequest{
+		Model:              "custom-test-m",
+		InputCostPerToken:  0.00001,
+		OutputCostPerToken: 0.00002,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("upsert custom model status=%d", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/pricing?model=custom-test-m", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("reset custom model status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Profile self-service share_team_view toggle.
+	shareTrue := true
+	profRec := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", memberTok, protocol.UpdateProfileRequest{
+		ShareTeamView: &shareTrue,
+	})
+	if profRec.Code != http.StatusOK {
+		t.Fatalf("patch /me status=%d body=%s", profRec.Code, profRec.Body.String())
+	}
+	var prof protocol.UserProfileDTO
+	_ = json.Unmarshal(profRec.Body.Bytes(), &prof)
+	if !prof.ShareTeamView || prof.TeamGroup != "core" {
+		t.Fatalf("unexpected profile after update: %+v", prof)
+	}
+}

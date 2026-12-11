@@ -164,7 +164,7 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError("Invalid device update payload.", err)
 	}
 
-	setClauses := make([]string, 0, 3)
+	setClauses := make([]string, 0, 4)
 	params := dbx.Params{"id": device.Id}
 
 	if req.Name != nil {
@@ -197,6 +197,14 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		}
 		setClauses = append(setClauses, "tags = {:tags}")
 		params["tags"] = string(tagsJSON)
+	}
+	if req.Disabled != nil {
+		setClauses = append(setClauses, "disabled = {:disabled}")
+		params["disabled"] = *req.Disabled
+		if *req.Disabled {
+			setClauses = append(setClauses, "offline = {:offline}")
+			params["offline"] = true
+		}
 	}
 
 	// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
@@ -278,6 +286,34 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 	return e.NoContent(http.StatusNoContent)
 }
 
+func handleRotateDeviceToken(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	device, err := e.App.FindRecordById("devices", id)
+	if err != nil || device == nil {
+		return e.NotFoundError("Device not found.", err)
+	}
+	if !auth.CanModifyDevice(e, device) {
+		return e.ForbiddenError("You do not have permission to rotate this device token.", nil)
+	}
+
+	plaintext, tokenHash, err := auth.GenerateDeviceToken()
+	if err != nil {
+		return e.InternalServerError("Failed to generate device token.", err)
+	}
+
+	if _, err := e.App.DB().
+		NewQuery("UPDATE devices SET token_hash = {:token_hash} WHERE id = {:id}").
+		Bind(dbx.Params{"token_hash": tokenHash, "id": device.Id}).
+		Execute(); err != nil {
+		return e.InternalServerError("Failed to rotate device token.", err)
+	}
+
+	return e.JSON(http.StatusOK, protocol.RotateDeviceTokenResponse{
+		DeviceID:    device.Id,
+		DeviceToken: plaintext,
+	})
+}
+
 func handleListPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		prices, err := pricingSvc.ListPrices()
@@ -323,6 +359,49 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 	}
 }
 
+func handleSyncPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to sync pricing.", nil)
+		}
+		synced, err := pricingSvc.SyncFromLiteLLM(e.Request.Context())
+		if err != nil {
+			return e.InternalServerError("Failed to sync LiteLLM pricing.", err)
+		}
+		backfilled, err := pricingSvc.BackfillZeroCosts()
+		if err != nil {
+			return e.InternalServerError("Failed to backfill usage costs.", err)
+		}
+		return e.JSON(http.StatusOK, protocol.SyncPricingResponse{
+			OK:         true,
+			Synced:     synced,
+			Backfilled: backfilled,
+		})
+	}
+}
+
+func handleResetPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to reset pricing.", nil)
+		}
+		model := strings.TrimSpace(e.Request.PathValue("model"))
+		if model == "" {
+			model = strings.TrimSpace(e.Request.URL.Query().Get("model"))
+		}
+		if model == "" {
+			return e.BadRequestError("Model name is required.", nil)
+		}
+		if err := pricingSvc.ResetManualOverride(model); err != nil {
+			if strings.Contains(err.Error(), "not found") {
+				return e.NotFoundError("Model price not found.", err)
+			}
+			return e.InternalServerError("Failed to reset model price.", err)
+		}
+		return e.NoContent(http.StatusNoContent)
+	}
+}
+
 func findVisibleDevices(e *core.RequestEvent) ([]*core.Record, error) {
 	ownerIDs, isAll, err := auth.VisibleOwnerIDs(e.App, e)
 	if err != nil {
@@ -342,7 +421,7 @@ func findDevicesByOwners(app core.App, ownerIDs []string, isAll bool) ([]*core.R
 }
 
 func isDeviceOnline(rec *core.Record, now time.Time) bool {
-	if rec == nil || rec.GetBool("offline") {
+	if rec == nil || rec.GetBool("offline") || rec.GetBool("disabled") {
 		return false
 	}
 	lastSeen := rec.GetDateTime("last_seen").Time().UTC()
@@ -368,6 +447,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),
 		LastSeen:       lastSeenPtr,
 		Online:         isDeviceOnline(rec, now),
+		Disabled:       rec.GetBool("disabled"),
 		DeployMode:     rec.GetString("deploy_mode"),
 		CanSelfUpdate:  rec.GetBool("can_self_update"),
 		DesiredVersion: rec.GetString("desired_version"),

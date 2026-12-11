@@ -55,6 +55,9 @@ func RequireDeviceToken() *hook.Handler[*core.RequestEvent] {
 			if err != nil || device == nil {
 				return e.UnauthorizedError("Invalid device token.", nil)
 			}
+			if device.GetBool("disabled") {
+				return e.ForbiddenError("Device is disabled.", nil)
+			}
 
 			e.Set(deviceContextKey, device)
 			return e.Next()
