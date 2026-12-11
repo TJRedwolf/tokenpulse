@@ -1091,6 +1091,42 @@ func TestIngestBatchCapAndTargetedDeviceUpdate(t *testing.T) {
 	}
 }
 
+func TestIngestRollsBackStorageFailures(t *testing.T) {
+	env := newTestEnv(t)
+	_, token := env.createUser(t, "rollback@example.invalid", "member", "", false)
+	created := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: "fixture"})
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(created.Body.Bytes(), &dev); err != nil || created.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %v", created.Code, err)
+	}
+	zero, one := 0., 1.
+	records := []protocol.UsageRecordDTO{}
+	for _, tc := range []struct {
+		tool string
+		cost *float64
+	}{{"paid", &one}, {"legacy", nil}, {"free", &zero}} {
+		records = append(records, protocol.UsageRecordDTO{DedupKey: tc.tool, Tool: tc.tool, Model: "gpt-4o", InputTokens: 1_000_000, CostUSD: tc.cost, RecordedAt: time.Now().UTC().Truncate(24 * time.Hour)})
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := env.app.DB().NewQuery(query).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON usage_records WHEN NEW.dedup_key='legacy' BEGIN SELECT RAISE(ABORT,'fixture storage fault'); END`)
+	ingest := func() *httptest.ResponseRecorder {
+		return env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{Records: records})
+	}
+	if r := ingest(); r.Code != http.StatusInternalServerError {
+		t.Fatalf("storage failure returned %d", r.Code)
+	}
+	exec(`DROP TRIGGER fail_insert`)
+	var ack protocol.IngestBatchResponse
+	if r := ingest(); r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &ack) != nil || ack.Accepted != 3 {
+		t.Fatalf("retry after rollback: %d %+v", r.Code, ack)
+	}
+}
+
 func TestUpdatesValidationAndGuestCheckError(t *testing.T) {
 	env := newTestEnv(t)
 	_, adminTok := env.createUser(t, "upd-admin@example.com", "admin", "core", true)

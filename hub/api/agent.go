@@ -284,9 +284,10 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			return e.InternalServerError("usage_records collection not found.", err)
 		}
 
-		const insertSQL = `INSERT OR IGNORE INTO usage_records
+		const insertSQL = `INSERT INTO usage_records
 			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, recorded_at)
-			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:recorded_at})`
+			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:recorded_at})
+			ON CONFLICT(device, dedup_key) DO NOTHING`
 
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			for i, item := range req.Records {
@@ -328,13 +329,12 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					"recorded_at":        item.RecordedAt.UTC().Format(sqliteTimeLayout),
 				}).Execute()
 				if err != nil {
-					resp.Rejected++
-					if len(resp.Errors) < 20 {
-						resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: save failed: %v", i, err))
-					}
-					continue
+					return fmt.Errorf("insert usage record %d: %w", i, err)
 				}
-				rowsAffected, _ := res.RowsAffected()
+				rowsAffected, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
 				if rowsAffected == 0 {
 					resp.Duplicates++
 					continue
