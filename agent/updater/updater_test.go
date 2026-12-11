@@ -141,6 +141,19 @@ func TestCanSelfUpdateForPath(t *testing.T) {
 }
 
 func TestValidateDownloadURL(t *testing.T) {
+	for _, tc := range []struct {
+		hub string
+		ok  bool
+	}{
+		{"http://example.invalid", false}, {"https://example.invalid", true}, {"http://127.0.0.1:8090", true}, {"http://[::1]:8090", true},
+	} {
+		if TrustedUpdateHub(tc.hub) != tc.ok {
+			t.Errorf("unexpected update capability for %s", tc.hub)
+		}
+		if err := ValidateDownloadURL(tc.hub+"/downloads/package", tc.hub); (err == nil) != tc.ok {
+			t.Errorf("download origin %s: %v", tc.hub, err)
+		}
+	}
 	hub := "https://hub.example.com:8443"
 
 	allowed := []string{

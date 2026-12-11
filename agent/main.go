@@ -170,7 +170,7 @@ func statusCmd(args []string) error {
 	if cfg.HubURL != "" {
 		cli := client.New(cfg.HubURL, cfg.Token)
 		deployMode := updater.DetectDeployMode()
-		canSelfUpdate := updater.CanSelfUpdate(deployMode)
+		canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
@@ -246,7 +246,7 @@ func runCmd(args []string) error {
 
 	updater.CleanupOldBinary()
 	deployMode := updater.DetectDeployMode()
-	canSelfUpdate := updater.CanSelfUpdate(deployMode)
+	canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

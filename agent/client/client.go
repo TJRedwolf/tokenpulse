@@ -51,9 +51,15 @@ type Client struct {
 // New creates a new Hub API client.
 func New(baseURL, token string) *Client {
 	return &Client{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		token:      strings.TrimSpace(token),
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		token:   strings.TrimSpace(token),
+		httpClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			origin := via[0].URL
+			if len(via) >= 10 || req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}},
 		batchSize:  defaultBatchSize,
 		maxRetries: defaultMaxRetries,
 		baseDelay:  500 * time.Millisecond,

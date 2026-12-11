@@ -85,10 +85,12 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.sh | bash -s -- \
-  --url http://your-hub:8090 \
+  --url https://your-hub.example \
   --token <DEVICE_TOKEN> \
   --name my-macbook
 ```
+
+Agent 自更新要求 Hub 使用 HTTPS 或本机回环 HTTP 地址。使用远程 HTTP Hub 时仍可正常上报用量。
 
 Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1)。
 

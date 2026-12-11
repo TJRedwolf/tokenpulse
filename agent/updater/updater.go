@@ -114,6 +114,9 @@ func ValidateDownloadURL(rawURL, hubBaseURL string) error {
 	if u.Scheme == "" || u.Host == "" {
 		return errors.New("download url must include scheme and host")
 	}
+	if !trustedUpdateURL(u) {
+		return errors.New("agent updates require HTTPS or loopback HTTP")
+	}
 	if hasDotDotSegment(u.Path) {
 		return errors.New("download url path must not contain '..'")
 	}
@@ -144,7 +147,7 @@ func ValidateDownloadURL(rawURL, hubBaseURL string) error {
 }
 
 func validateRedirectURL(u *url.URL, hubBaseURL string) error {
-	if u == nil || u.Scheme == "" || u.Host == "" {
+	if !trustedUpdateURL(u) {
 		return errors.New("invalid redirect url")
 	}
 	if hubBaseURL != "" {
@@ -161,6 +164,16 @@ func validateRedirectURL(u *url.URL, hubBaseURL string) error {
 		return fmt.Errorf("redirect to untrusted host %q rejected", u.Host)
 	}
 	return nil
+}
+
+func trustedUpdateURL(u *url.URL) bool {
+	return u != nil && u.Hostname() != "" && (u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Hostname())))
+}
+
+// TrustedUpdateHub checks the origin supplying update commands and expected checksums.
+func TrustedUpdateHub(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && trustedUpdateURL(u)
 }
 
 func isLoopbackHost(host string) bool {
@@ -183,6 +196,9 @@ func hasDotDotSegment(p string) bool {
 // Prepare downloads the update archive, verifies its SHA-256 checksum, and extracts the binary
 // into a temporary file in the executable's directory.
 func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) (*StagedUpdate, error) {
+	if !TrustedUpdateHub(u.hubBaseURL) {
+		return nil, errors.New("update commands require an HTTPS or loopback Hub")
+	}
 	if err := ValidateDownloadURL(cmd.DownloadURL, u.hubBaseURL); err != nil {
 		return nil, err
 	}
@@ -199,9 +215,6 @@ func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) 
 	dlURL, err := url.Parse(strings.TrimSpace(cmd.DownloadURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse download url: %w", err)
-	}
-	if strings.EqualFold(dlURL.Scheme, "http") && !isLoopbackHost(dlURL.Hostname()) {
-		log.Printf("WARNING: downloading agent update over insecure HTTP (%s); use HTTPS in production", dlURL.Host)
 	}
 	archiveName := path.Base(dlURL.Path)
 

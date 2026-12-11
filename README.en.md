@@ -85,10 +85,12 @@ The Hub listens on `http://localhost:8090` by default with data persisted in `pb
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.sh | bash -s -- \
-  --url http://your-hub:8090 \
+  --url https://your-hub.example \
   --token <DEVICE_TOKEN> \
   --name my-macbook
 ```
+
+Agent self-updates require an HTTPS Hub or a loopback HTTP address. Remote HTTP Hubs still receive usage reports.
 
 For Windows PowerShell, use [scripts/install.ps1](./scripts/install.ps1).
 
