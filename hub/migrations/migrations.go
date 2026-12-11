@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -95,6 +96,11 @@ func EnsureSchema(app core.App) error {
 	return nil
 }
 
+func isSignupAllowed() bool {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("TOKENPULSE_ALLOW_SIGNUP")))
+	return raw == "true" || raw == "1" || raw == "yes"
+}
+
 func ensureUsersFields(app core.App) (*core.Collection, error) {
 	col, err := app.FindCollectionByNameOrId("users")
 	if err != nil {
@@ -120,6 +126,18 @@ func ensureUsersFields(app core.App) (*core.Collection, error) {
 		col.Fields.Add(&core.BoolField{
 			Name: "share_team_view",
 		})
+		changed = true
+	}
+
+	// Lock public self-registration by default unless TOKENPULSE_ALLOW_SIGNUP=true is explicitly set.
+	if isSignupAllowed() {
+		emptyRule := ""
+		if col.CreateRule == nil || *col.CreateRule != emptyRule {
+			col.CreateRule = &emptyRule
+			changed = true
+		}
+	} else if col.CreateRule != nil {
+		col.CreateRule = nil
 		changed = true
 	}
 

@@ -157,4 +157,19 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 		}
 		assertNoCacheHeaders(t, recScript.Header())
 	}
+
+	// Symlinks escaping the downloads root must be rejected (404).
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(downloadsDir, "escape.txt")
+	if err := os.Symlink(outsideFile, linkPath); err == nil {
+		reqEsc := httptest.NewRequest(http.MethodGet, "/downloads/escape.txt", nil)
+		recEsc := httptest.NewRecorder()
+		mux.ServeHTTP(recEsc, reqEsc)
+		if recEsc.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for symlink escaping downloads root, got %d body=%q", recEsc.Code, recEsc.Body.String())
+		}
+	}
 }

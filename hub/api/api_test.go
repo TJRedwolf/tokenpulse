@@ -906,7 +906,7 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 		t.Fatalf("unexpected device DTO after failure: %+v", binDTO)
 	}
 
-	// 8. Guest access in public_readonly mode hides update_error and webhook_enabled.
+	// 8. Guest access in public_readonly mode hides operational host/update details.
 	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
 	env.updatesSvc.SetDeployInfo(protocol.DeployModeDocker, false)
 	env.updatesSvc.SetWebhook("https://updater.example.com/hook", "tok")
@@ -917,19 +917,19 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 	}
 	var guestUpdResp protocol.UpdatesResponse
 	_ = json.Unmarshal(guestUpd.Body.Bytes(), &guestUpdResp)
-	if guestUpdResp.Hub.WebhookEnabled || guestUpdResp.Hub.UpdateError != "" {
-		t.Fatalf("expected guest updates to hide webhook_enabled and update_error, got %+v", guestUpdResp.Hub)
+	if guestUpdResp.Hub.WebhookEnabled || guestUpdResp.Hub.UpdateError != "" || guestUpdResp.Hub.DeployMode != "" || guestUpdResp.Hub.CanSelfUpdate || guestUpdResp.Hub.UpdateStatus != "" {
+		t.Fatalf("expected guest updates to hide hub operational details, got %+v", guestUpdResp.Hub)
 	}
-	if guestUpdResp.OutdatedDevices != 2 {
-		t.Fatalf("expected 2 outdated devices, got %d", guestUpdResp.OutdatedDevices)
+	if guestUpdResp.OutdatedDevices != 0 {
+		t.Fatalf("expected guest updates to hide outdated device count, got %d", guestUpdResp.OutdatedDevices)
 	}
 
 	guestAn := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", "", nil)
 	var guestAnResp protocol.AnalyticsResponse
 	_ = json.Unmarshal(guestAn.Body.Bytes(), &guestAnResp)
 	for _, d := range guestAnResp.ByDevice {
-		if d.UpdateError != "" {
-			t.Fatalf("expected guest analytics to hide UpdateError, got %q", d.UpdateError)
+		if d.UpdateError != "" || d.OS != "" || d.Arch != "" || d.AgentVersion != "" || d.Owner != "" || d.DeployMode != "" || d.CanSelfUpdate || d.DesiredVersion != "" || d.UpdateStatus != "" {
+			t.Fatalf("expected guest analytics to hide operational host details, got %+v", d)
 		}
 	}
 
@@ -1803,5 +1803,87 @@ func TestAnalyticsMergedModelDisplayAndFiltering(t *testing.T) {
 	_ = json.Unmarshal(respNone.Body.Bytes(), &anNone)
 	if anNone.KPI.RecordCount != 0 || anNone.KPI.TotalTokens != 0 || len(anNone.ByModel) != 0 || len(anNone.Filters.Models) != len(wantFilterModels) {
 		t.Fatalf("nonexistent filter mismatch: KPI=%+v ByModel=%+v Filters=%+v", anNone.KPI, anNone.ByModel, anNone.Filters)
+	}
+}
+
+func TestSecurityHardeningQuotasPartialUpdateAndRateLimit(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "admin@example.com", "admin", "", false)
+	_, memberTok := env.createUser(t, "member@example.com", "member", "", false)
+
+	createDev := func(tok, name string) protocol.CreateDeviceResponse {
+		t.Helper()
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device %s status=%d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+
+	// 1. Per-user device quota enforced for non-admins.
+	t.Setenv("TOKENPULSE_MAX_DEVICES_PER_USER", "1")
+	dev1 := createDev(memberTok, "m-dev-1")
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{Name: "m-dev-2"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-admin exceeds device quota, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	// Admin is not blocked by non-admin quota.
+	_ = createDev(adminTok, "a-dev-1")
+	_ = createDev(adminTok, "a-dev-2")
+
+	// 2. Targeted PATCH /devices/{id} preserves concurrent heartbeat fields.
+	hbRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev1.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev1.DeviceID,
+		OS:           "linux",
+		Arch:         "amd64",
+		AgentVersion: "0.3.3",
+		Timestamp:    time.Now().UTC(),
+	})
+	if hbRec.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d", hbRec.Code)
+	}
+	newName := "m-dev-1-renamed"
+	patchRec := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev1.DeviceID, memberTok, protocol.UpdateDeviceRequest{
+		Name: &newName,
+	})
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("patch device status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	var patched protocol.DeviceDTO
+	_ = json.Unmarshal(patchRec.Body.Bytes(), &patched)
+	if patched.Name != newName || patched.AgentVersion != "0.3.3" || patched.OS != "linux" || patched.LastSeen == nil {
+		t.Fatalf("expected targeted PATCH to preserve heartbeat fields, got %+v", patched)
+	}
+
+	// 3. Pricing update rejects overly long model names.
+	tooLongModel := strings.Repeat("m", protocol.MaxModelLen+1)
+	if rec := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", adminTok, protocol.UpdateModelPriceRequest{
+		Model:              tooLongModel,
+		InputCostPerToken:  0.001,
+		OutputCostPerToken: 0.002,
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for overly long model name, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Guest public_readonly analytics endpoint enforces rate limiting with 429 + Retry-After.
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	got429 := false
+	for i := 0; i < 30; i++ {
+		rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", "", nil)
+		if rec.Code == http.StatusTooManyRequests {
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429 response")
+			}
+			got429 = true
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unexpected status %d before rate limit", rec.Code)
+		}
+	}
+	if !got429 {
+		t.Fatalf("expected guest endpoint to enforce 429 rate limit after exceeding burst")
 	}
 }

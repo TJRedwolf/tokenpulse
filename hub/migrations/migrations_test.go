@@ -234,3 +234,35 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 			teamUser.GetString("team_group"), teamUser.GetBool("share_team_view"))
 	}
 }
+
+func TestEnsureSchemaLocksSignupByDefaultAndHonorsEnv(t *testing.T) {
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	t.Setenv("TOKENPULSE_ALLOW_SIGNUP", "")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema default: %v", err)
+	}
+	usersCol, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users: %v", err)
+	}
+	if usersCol.CreateRule != nil {
+		t.Fatalf("expected users.CreateRule to be nil (locked) by default, got %q", *usersCol.CreateRule)
+	}
+
+	t.Setenv("TOKENPULSE_ALLOW_SIGNUP", "true")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema allow signup: %v", err)
+	}
+	usersCol, err = app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users after enable: %v", err)
+	}
+	if usersCol.CreateRule == nil || *usersCol.CreateRule != "" {
+		t.Fatalf("expected users.CreateRule to be empty string when TOKENPULSE_ALLOW_SIGNUP=true, got %v", usersCol.CreateRule)
+	}
+}

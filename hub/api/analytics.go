@@ -295,10 +295,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		lastSeenPtr = &lastSeen
 	}
 	updateError := d.GetString("update_error")
-	if isGuest {
-		updateError = ""
-	}
-	return protocol.DeviceSummary{
+	summary := protocol.DeviceSummary{
 		DeviceID:       d.Id,
 		DeviceName:     d.GetString("name"),
 		OS:             d.GetString("os"),
@@ -321,6 +318,18 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		UpdateStatus:   d.GetString("update_status"),
 		UpdateError:    updateError,
 	}
+	if isGuest {
+		summary.OS = ""
+		summary.Arch = ""
+		summary.AgentVersion = ""
+		summary.Owner = ""
+		summary.DeployMode = ""
+		summary.CanSelfUpdate = false
+		summary.DesiredVersion = ""
+		summary.UpdateStatus = ""
+		summary.UpdateError = ""
+	}
+	return summary
 }
 
 func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.OwnerFilterOption {

@@ -23,15 +23,24 @@ func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) erro
 			return e.JSON(http.StatusOK, protocol.UpdatesResponse{})
 		}
 
-		outdated, err := countOutdatedVisibleDevices(e, updatesSvc.LatestVersion())
-		if err != nil {
-			return e.InternalServerError("Failed to inspect devices.", err)
+		isGuest := auth.IsGuest(e)
+		outdated := 0
+		if !isGuest {
+			var err error
+			outdated, err = countOutdatedVisibleDevices(e, updatesSvc.LatestVersion())
+			if err != nil {
+				return e.InternalServerError("Failed to inspect devices.", err)
+			}
 		}
 
 		resp := updatesSvc.GetUpdates(outdated)
-		if auth.IsGuest(e) {
+		if isGuest {
+			resp.Hub.DeployMode = ""
+			resp.Hub.CanSelfUpdate = false
+			resp.Hub.UpdateStatus = ""
 			resp.Hub.UpdateError = ""
 			resp.Hub.WebhookEnabled = false
+			resp.OutdatedDevices = 0
 			resp.CheckError = ""
 		}
 		return e.JSON(http.StatusOK, resp)
@@ -224,17 +233,35 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			return e.BadRequestError("Device is already at or ahead of target version.", nil)
 		}
 
-		if _, err := e.App.DB().
-			NewQuery("UPDATE devices SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at} WHERE id = {:id}").
+		timeoutCutoff := now.Add(-deviceUpdateTimeout).Format(sqliteTimeLayout)
+		res, err := e.App.DB().
+			NewQuery(`UPDATE devices
+				SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at}
+				WHERE id = {:id}
+				  AND NOT (
+					TRIM(COALESCE(desired_version, '')) != ''
+					AND update_status IN ({:st_dl}, {:st_app})
+					AND (COALESCE(update_started_at, '') = '' OR update_started_at >= {:cutoff})
+				  )`).
 			Bind(dbx.Params{
 				"desired":    normTarget,
 				"status":     protocol.UpdateStatusPending,
 				"err":        "",
 				"started_at": now.Format(sqliteTimeLayout),
 				"id":         device.Id,
+				"st_dl":      protocol.UpdateStatusDownloading,
+				"st_app":     protocol.UpdateStatusApplying,
+				"cutoff":     timeoutCutoff,
 			}).
-			Execute(); err != nil {
+			Execute()
+		if err != nil {
 			return e.InternalServerError("Failed to schedule device update.", err)
+		}
+		if affected, affErr := res.RowsAffected(); affErr == nil && affected == 0 {
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": "Device update is already in progress.",
+			})
 		}
 
 		return e.JSON(http.StatusOK, protocol.TriggerUpdateResponse{

@@ -146,7 +146,11 @@ func (s *Service) triggerWebhookUpdate(ctx context.Context, targetVersion string
 		req.Header.Set("Authorization", "Bearer "+webhookToken)
 	}
 
-	resp, err := s.httpClient.Do(req)
+	client := s.webhookClient
+	if client == nil {
+		client = s.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("webhook request failed: %w", err)
 	}

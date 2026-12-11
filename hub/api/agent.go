@@ -246,10 +246,13 @@ func resolveRequestBaseURL(e *core.RequestEvent) string {
 	if e.Request.TLS != nil {
 		scheme = "https"
 	}
-	if proto := strings.TrimSpace(e.Request.Header.Get("X-Forwarded-Proto")); proto != "" {
-		first := strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
-		if first == "http" || first == "https" {
-			scheme = first
+	// Only trust X-Forwarded-Proto when PocketBase TrustedProxy is enabled.
+	if e.App != nil && e.App.Settings() != nil && len(e.App.Settings().TrustedProxy.Headers) > 0 {
+		if proto := strings.TrimSpace(e.Request.Header.Get("X-Forwarded-Proto")); proto != "" {
+			first := strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
+			if first == "http" || first == "https" {
+				scheme = first
+			}
 		}
 	}
 	host := strings.TrimSpace(e.Request.Host)
@@ -361,12 +364,4 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 
 		return e.JSON(http.StatusOK, resp)
 	}
-}
-
-func isUniqueConstraintErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique")
 }

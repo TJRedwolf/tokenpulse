@@ -651,3 +651,46 @@ func TestSecurity_RedirectWhitelistAndURLAndChecksumValidation(t *testing.T) {
 		t.Fatalf("expected versioned DownloadURL without ?sha= when checksum rejected, got %s", cmd.DownloadURL)
 	}
 }
+
+func TestWebhookClientAllowsNonGitHubRedirectsAndStripsCrossOriginAuth(t *testing.T) {
+	var targetAuth string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	var sameHostAuth string
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same-origin":
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+		case "/final":
+			sameHostAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+		case "/cross-origin":
+			http.Redirect(w, r, targetSrv.URL+"/hook", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer redirectSrv.Close()
+
+	// Use updates.NewService directly (without overriding webhookClient) so default checkWebhookRedirect runs.
+	svc := updates.NewService("0.3.3")
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+
+	svc.SetWebhook(redirectSrv.URL+"/same-origin", "secret-token")
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.4"); err != nil {
+		t.Fatalf("same-origin webhook redirect should succeed, got: %v", err)
+	}
+	if sameHostAuth != "Bearer secret-token" {
+		t.Fatalf("expected same-origin redirect to preserve Authorization, got %q", sameHostAuth)
+	}
+
+	svc.SetWebhook(redirectSrv.URL+"/cross-origin", "secret-token")
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.4"); err != nil {
+		t.Fatalf("cross-origin webhook redirect should succeed, got: %v", err)
+	}
+	if targetAuth != "" {
+		t.Fatalf("expected cross-origin redirect to strip Authorization, got %q", targetAuth)
+	}
+}

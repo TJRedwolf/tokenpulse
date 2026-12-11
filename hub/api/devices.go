@@ -3,8 +3,11 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,11 +38,23 @@ func handleListDevices(e *core.RequestEvent) error {
 }
 
 const (
-	maxDeviceNameLen  = 128
-	maxDeviceGroupLen = 64
-	maxDeviceTags     = 32
-	maxDeviceTagLen   = 64
+	maxDeviceNameLen        = 128
+	maxDeviceGroupLen       = 64
+	maxDeviceTags           = 32
+	maxDeviceTagLen         = 64
+	defaultMaxDevicesPerUsr = 100
 )
+
+func maxDevicesPerUser() int {
+	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_MAX_DEVICES_PER_USER"))
+	if raw == "" {
+		return defaultMaxDevicesPerUsr
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return defaultMaxDevicesPerUsr
+}
 
 func sanitizeDeviceTags(tags []string) ([]string, error) {
 	if len(tags) > maxDeviceTags {
@@ -88,6 +103,21 @@ func handleCreateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError(err.Error(), nil)
 	}
 
+	if !auth.IsAdmin(e) {
+		var countRow struct {
+			Cnt int `db:"cnt"`
+		}
+		if err := e.App.DB().
+			NewQuery("SELECT COUNT(*) AS cnt FROM devices WHERE owner = {:owner}").
+			Bind(dbx.Params{"owner": e.Auth.Id}).
+			One(&countRow); err != nil {
+			return e.InternalServerError("Failed to check device quota.", err)
+		}
+		if limit := maxDevicesPerUser(); countRow.Cnt >= limit {
+			return e.ForbiddenError(fmt.Sprintf("Device quota exceeded (max %d devices per user).", limit), nil)
+		}
+	}
+
 	col, err := e.App.FindCollectionByNameOrId("devices")
 	if err != nil {
 		return e.InternalServerError("devices collection not found.", err)
@@ -134,6 +164,9 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError("Invalid device update payload.", err)
 	}
 
+	setClauses := make([]string, 0, 3)
+	params := dbx.Params{"id": device.Id}
+
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
 		if trimmed == "" {
@@ -142,25 +175,40 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		if len(trimmed) > maxDeviceNameLen {
 			return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
 		}
-		device.Set("name", trimmed)
+		setClauses = append(setClauses, "name = {:name}")
+		params["name"] = trimmed
 	}
 	if req.GroupName != nil {
 		groupName := strings.TrimSpace(*req.GroupName)
 		if len(groupName) > maxDeviceGroupLen {
 			return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
 		}
-		device.Set("group_name", groupName)
+		setClauses = append(setClauses, "group_name = {:group_name}")
+		params["group_name"] = groupName
 	}
 	if req.Tags != nil {
 		tags, err := sanitizeDeviceTags(req.Tags)
 		if err != nil {
 			return e.BadRequestError(err.Error(), nil)
 		}
-		device.Set("tags", tags)
+		tagsJSON, err := json.Marshal(tags)
+		if err != nil {
+			return e.BadRequestError("Invalid tags payload.", err)
+		}
+		setClauses = append(setClauses, "tags = {:tags}")
+		params["tags"] = string(tagsJSON)
 	}
 
-	if err := e.App.Save(device); err != nil {
-		return e.InternalServerError("Failed to update device.", err)
+	// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
+	if len(setClauses) > 0 {
+		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
+			return e.InternalServerError("Failed to update device.", err)
+		}
+		refreshed, err := e.App.FindRecordById("devices", device.Id)
+		if err == nil && refreshed != nil {
+			device = refreshed
+		}
 	}
 
 	return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC()))
@@ -211,11 +259,22 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 		if err := e.BindBody(&req); err != nil {
 			return e.BadRequestError("Invalid pricing payload.", err)
 		}
-		if strings.TrimSpace(req.Model) == "" {
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
 			return e.BadRequestError("Model name is required.", nil)
 		}
-		if req.InputCostPerToken < 0 || req.OutputCostPerToken < 0 || req.CacheReadCostPerToken < 0 || req.CacheWriteCostPerToken < 0 {
-			return e.BadRequestError("Token costs must be non-negative.", nil)
+		if len(model) > protocol.MaxModelLen {
+			return e.BadRequestError(fmt.Sprintf("Model name exceeds max length %d.", protocol.MaxModelLen), nil)
+		}
+		for _, v := range []float64{
+			req.InputCostPerToken,
+			req.OutputCostPerToken,
+			req.CacheReadCostPerToken,
+			req.CacheWriteCostPerToken,
+		} {
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return e.BadRequestError("Token costs must be finite and non-negative.", nil)
+			}
 		}
 
 		updated, err := pricingSvc.UpsertManualPrice(req)
