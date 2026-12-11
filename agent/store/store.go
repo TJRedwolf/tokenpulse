@@ -34,12 +34,13 @@ type FileOffset struct {
 
 // TokenWatermark stores cumulative token watermarks across agent restarts.
 type TokenWatermark struct {
-	Input      int64     `json:"in,omitempty"`
-	Output     int64     `json:"out,omitempty"`
-	CacheRead  int64     `json:"cr,omitempty"`
-	CacheWrite int64     `json:"cw,omitempty"`
-	Total      int64     `json:"total,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	SampleUnixNano int64     `json:"sample_unix_nano,omitempty"`
+	Input          int64     `json:"in,omitempty"`
+	Output         int64     `json:"out,omitempty"`
+	CacheRead      int64     `json:"cr,omitempty"`
+	CacheWrite     int64     `json:"cw,omitempty"`
+	Total          int64     `json:"total,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 type persistedState struct {

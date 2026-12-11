@@ -541,10 +541,7 @@ func runCmd(args []string) error {
 
 	// Optional passive HTTP receiver: enqueue and signal non-blocking flush immediately.
 	if cfg.Receiver.Listen != "" {
-		recv := receiver.New(cfg.Receiver.Listen, st.DeviceID(), func(recs []protocol.UsageRecordDTO) {
-			st.Enqueue(recs)
-			triggerFlush()
-		})
+		recv := receiver.NewPersistent(cfg.Receiver.Listen, st, triggerFlush)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

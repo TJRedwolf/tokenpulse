@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -51,6 +55,38 @@ func TestHookEndpointAndPrivacy(t *testing.T) {
 	}
 	if err := protocol.ValidateUsageRecord(got[0]); err != nil {
 		t.Fatalf("ValidateUsageRecord failed: %v", err)
+	}
+}
+
+func TestCumulativeWatermarkSurvivesRestartAndExporterReset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	for _, sample := range []struct{ start, end, count int64 }{{1, 2, 100}, {1, 3, 130}, {1, 3, 130}, {1, 2, 100}, {4, 5, 140}} {
+		st, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"fixture.token.usage","sum":{"aggregationTemporality":2,"dataPoints":[{"startTimeUnixNano":"%d","timeUnixNano":"%d","asInt":"%d","attributes":[{"key":"session.id","value":{"stringValue":"private-session-fixture"}},{"key":"model","value":{"stringValue":"fixture"}}]}]}}]}]}]}`, sample.start, sample.end, sample.count)
+		r := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		NewPersistent("", st, nil).Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code)
+		}
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := st.PeekBatch(10)
+	if len(batch) != 3 || batch[0].InputTokens != 100 || batch[1].InputTokens != 30 || batch[2].InputTokens != 140 {
+		t.Fatalf("persisted deltas: %+v", batch)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("private-session-fixture")) {
+		t.Fatal("raw stream identity in state")
 	}
 }
 

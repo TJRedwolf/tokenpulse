@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -28,14 +29,6 @@ const (
 	otlpTempCumulative   = 2
 )
 
-type cumulativeKey struct {
-	tool      string
-	model     string
-	sessionID string
-	project   string
-	tokenType string
-}
-
 // Receiver is an optional local passive HTTP server for OTLP metrics and webhook hooks.
 type Receiver struct {
 	listenAddr string
@@ -44,7 +37,9 @@ type Receiver struct {
 	seq        atomic.Uint64
 
 	cumMu    sync.Mutex
-	cumState map[cumulativeKey]int64
+	cumState map[string]store.TokenWatermark
+	store    *store.Store
+	onQueued func()
 }
 
 // New creates a new passive HTTP Receiver.
@@ -56,8 +51,37 @@ func New(listenAddr, deviceID string, onRecords func([]protocol.UsageRecordDTO))
 		listenAddr: listenAddr,
 		deviceID:   deviceID,
 		onRecords:  onRecords,
-		cumState:   make(map[cumulativeKey]int64),
+		cumState:   make(map[string]store.TokenWatermark),
 	}
+}
+
+// NewPersistent commits incoming records and cumulative watermarks together before acknowledging them.
+func NewPersistent(listenAddr string, st *store.Store, onQueued func()) *Receiver {
+	r := New(listenAddr, st.DeviceID(), nil)
+	r.store, r.onQueued = st, onQueued
+	return r
+}
+
+func (r *Receiver) accept(w http.ResponseWriter, checkpoint *store.Checkpoint, records []protocol.UsageRecordDTO) {
+	if r.store != nil {
+		if checkpoint != nil {
+			checkpoint.Commit(records)
+		} else {
+			r.store.Enqueue(records)
+		}
+		if r.store.Dirty() {
+			if err := r.store.Save(); err != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "unable to save received usage")
+				return
+			}
+		}
+		if r.onQueued != nil && r.store.QueueLen() > 0 {
+			r.onQueued()
+		}
+	} else if len(records) > 0 && r.onRecords != nil {
+		r.onRecords(records)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(records)})
 }
 
 // Handler returns the HTTP handler for /v1/metrics and /hook.
@@ -181,10 +205,7 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if r.onRecords != nil {
-		r.onRecords([]protocol.UsageRecordDTO{rec})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": 1})
+	r.accept(w, nil, []protocol.UsageRecordDTO{rec})
 }
 
 type otlpExportRequest struct {
@@ -208,10 +229,11 @@ type otlpMetricData struct {
 }
 
 type otlpDataPoint struct {
-	TimeUnixNano any             `json:"timeUnixNano"`
-	AsInt        any             `json:"asInt"`
-	AsDouble     *float64        `json:"asDouble"`
-	Attributes   []otlpAttribute `json:"attributes"`
+	StartTimeUnixNano any             `json:"startTimeUnixNano"`
+	TimeUnixNano      any             `json:"timeUnixNano"`
+	AsInt             any             `json:"asInt"`
+	AsDouble          *float64        `json:"asDouble"`
+	Attributes        []otlpAttribute `json:"attributes"`
 }
 
 type otlpAttribute struct {
@@ -242,6 +264,14 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	if err := dec.Decode(&payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid otlp json")
 		return
+	}
+
+	// Serialize the read/compute/commit cycle across concurrent OTLP requests.
+	r.cumMu.Lock()
+	defer r.cumMu.Unlock()
+	var checkpoint *store.Checkpoint
+	if r.store != nil {
+		checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
 	}
 
 	type aggKey struct {
@@ -287,7 +317,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 				for _, series := range seriesList {
 					for _, dp := range series.dps {
 						val := extractDataPointInt64(dp)
-						if val <= 0 {
+						if val < 0 || (val == 0 && series.temporality != otlpTempCumulative) {
 							continue
 						}
 						attrs := attrsToMap(dp.Attributes)
@@ -304,13 +334,9 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 						bucket := normalizeTokenBucket(tokenType)
 
 						if series.temporality == otlpTempCumulative {
-							val = r.applyCumulativeDelta(cumulativeKey{
-								tool:      tool,
-								model:     model,
-								sessionID: sessionID,
-								project:   projectPath,
-								tokenType: bucket,
-							}, val)
+							stream, _ := json.Marshal([]string{resAttrs["service.instance.id"], m.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(dp.StartTimeUnixNano), 10)})
+							key := "otlp:" + protocol.HashOneWay(string(stream))
+							val = r.applyCumulativeDelta(checkpoint, key, val, tsNano)
 							if val <= 0 {
 								continue
 							}
@@ -376,38 +402,33 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		records = append(records, rec)
 	}
 
-	if len(records) > 0 && r.onRecords != nil {
-		r.onRecords(records)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(records)})
+	r.accept(w, checkpoint, records)
 }
 
-func (r *Receiver) applyCumulativeDelta(key cumulativeKey, val int64) int64 {
-	r.cumMu.Lock()
-	defer r.cumMu.Unlock()
-
-	if r.cumState == nil {
-		r.cumState = make(map[cumulativeKey]int64)
-	}
+func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) int64 {
 	prev, exists := r.cumState[key]
-	if !exists {
-		if len(r.cumState) >= maxCumulativeEntries {
+	if checkpoint != nil {
+		prev, exists = checkpoint.GetWatermark(key)
+	}
+	if exists && ts > 0 && ts <= prev.SampleUnixNano {
+		return 0
+	}
+	wm := store.TokenWatermark{Total: val, SampleUnixNano: ts}
+	if checkpoint != nil {
+		checkpoint.SetWatermark(key, wm)
+	} else {
+		if !exists && len(r.cumState) >= maxCumulativeEntries {
 			for k := range r.cumState {
 				delete(r.cumState, k)
 				break
 			}
 		}
-		r.cumState[key] = val
+		r.cumState[key] = wm
+	}
+	if !exists || val < prev.Total {
 		return val
 	}
-	if val < prev {
-		// Counter reset detected; treat new value as the delta from 0.
-		r.cumState[key] = val
-		return val
-	}
-	delta := val - prev
-	r.cumState[key] = val
-	return delta
+	return val - prev.Total
 }
 
 func normalizeTokenBucket(tokenType string) string {
