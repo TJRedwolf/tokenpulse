@@ -1,0 +1,126 @@
+package migrations
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
+)
+
+const (
+	retentionBatchSize     = 5000
+	retentionCheckInterval = 6 * time.Hour
+	retentionTimeLayout    = "2006-01-02 15:04:05.000Z"
+)
+
+// RetentionDays returns the configured raw usage_records retention window in days (0 disables pruning).
+func RetentionDays() int {
+	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_RETENTION_DAYS"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// StartRetentionLoop launches a background job that prunes expired raw usage_records
+// while preserving usage_hourly_rollups summaries whenever TOKENPULSE_RETENTION_DAYS > 0.
+func StartRetentionLoop(ctx context.Context, app core.App) {
+	days := RetentionDays()
+	if days <= 0 || app == nil {
+		return
+	}
+	go func() {
+		runOnce := func() {
+			pruned, err := PruneExpiredUsageRecords(ctx, app, days)
+			if err != nil && ctx.Err() == nil {
+				app.Logger().Warn("retention prune failed", "error", err)
+				return
+			}
+			if pruned > 0 {
+				app.Logger().Info("pruned expired raw usage records", "deleted", pruned, "retention_days", days)
+			}
+		}
+		// Delay initial prune briefly after startup.
+		initTimer := time.NewTimer(1 * time.Minute)
+		select {
+		case <-ctx.Done():
+			initTimer.Stop()
+			return
+		case <-initTimer.C:
+			runOnce()
+		}
+
+		ticker := time.NewTicker(retentionCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
+}
+
+// PruneExpiredUsageRecords deletes raw usage_records older than retentionDays in bounded batches
+// so SQLite write locks remain short. Pre-aggregated usage_hourly_rollups rows are kept intact.
+func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays int) (int64, error) {
+	if retentionDays <= 0 || app == nil {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(retentionTimeLayout)
+
+	var totalDeleted int64
+	for {
+		if ctx.Err() != nil {
+			return totalDeleted, ctx.Err()
+		}
+		var ids []string
+		if err := app.DB().
+			NewQuery("SELECT id FROM usage_records WHERE recorded_at < {:cutoff} LIMIT {:limit}").
+			WithContext(ctx).
+			Bind(dbx.Params{"cutoff": cutoff, "limit": retentionBatchSize}).
+			Column(&ids); err != nil {
+			return totalDeleted, fmt.Errorf("select expired usage_records: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+
+		placeholders := make([]string, len(ids))
+		params := make(dbx.Params, len(ids))
+		for i, id := range ids {
+			key := fmt.Sprintf("id_%d", i)
+			placeholders[i] = "{:" + key + "}"
+			params[key] = id
+		}
+		res, err := app.DB().
+			NewQuery("DELETE FROM usage_records WHERE id IN (" + strings.Join(placeholders, ", ") + ")").
+			WithContext(ctx).
+			Bind(params).
+			Execute()
+		if err != nil {
+			return totalDeleted, fmt.Errorf("delete expired usage_records batch: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		totalDeleted += affected
+		if len(ids) < retentionBatchSize {
+			break
+		}
+	}
+
+	if totalDeleted > 0 {
+		_, _ = app.DB().NewQuery("PRAGMA optimize;").WithContext(ctx).Execute()
+	}
+	return totalDeleted, nil
+}

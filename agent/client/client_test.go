@@ -1,11 +1,14 @@
 package client
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,5 +212,64 @@ func TestParseRetryAfterCapped(t *testing.T) {
 		if got := parseRetryAfter(tc.raw); got != tc.want {
 			t.Errorf("parseRetryAfter(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
+	}
+
+	// HTTP-Date Retry-After format.
+	future := time.Now().UTC().Add(45 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(future); got < 30*time.Second || got > 60*time.Second {
+		t.Errorf("parseRetryAfter(HTTP-Date %q) = %v, want ~45s", future, got)
+	}
+}
+
+func TestClientGzipIngestAndUserAgent(t *testing.T) {
+	var sawGzip bool
+	var sawUA string
+	var decodedCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawUA = r.Header.Get("User-Agent")
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			sawGzip = true
+			gr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("gzip reader: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer gr.Close()
+			reader = gr
+		}
+		var req protocol.IngestBatchRequest
+		if err := json.NewDecoder(reader).Decode(&req); err != nil {
+			t.Errorf("decode ingest: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		decodedCount = len(req.Records)
+		_ = json.NewEncoder(w).Encode(protocol.IngestBatchResponse{Accepted: decodedCount})
+	}))
+	defer srv.Close()
+
+	cli, err := NewWithOptions(srv.URL, "tp_dev_test", Options{UserAgent: "tokenpulse-agent/test", EnableGzip: true})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	recs := make([]protocol.UsageRecordDTO, 25)
+	now := time.Now().UTC()
+	for i := range recs {
+		recs[i] = protocol.UsageRecordDTO{
+			DedupKey:    protocol.MakeDedupKey("dev-1", "claude-code", "sess", strings.Repeat("a", 8)+string(rune('a'+i))),
+			Tool:        "claude-code",
+			Model:       "claude-sonnet-4",
+			InputTokens: 100,
+			RecordedAt:  now,
+		}
+	}
+	resp, err := cli.Ingest(context.Background(), "dev-1", recs)
+	if err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+	if !sawGzip || sawUA != "tokenpulse-agent/test" || decodedCount != 25 || resp.Accepted != 25 {
+		t.Fatalf("unexpected gzip ingest outcome: gzip=%v ua=%q count=%d resp=%+v", sawGzip, sawUA, decodedCount, resp)
 	}
 }

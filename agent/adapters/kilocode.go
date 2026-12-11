@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"io/fs"
 	"math"
@@ -117,7 +116,7 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 		}
 	}
 
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+	db, err := openSQLiteReadOnly(dbPath)
 	if err != nil {
 		return nil
 	}

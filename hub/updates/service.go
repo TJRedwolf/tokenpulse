@@ -71,6 +71,7 @@ type Service struct {
 	canSelfUpdate  bool
 
 	httpClient             *http.Client
+	webhookClient          *http.Client
 	apiBaseURL             string
 	releaseDownloadBaseURL string
 	downloadsDirs          []string
@@ -139,13 +140,18 @@ func NewService(currentVersion string) *Service {
 	svc.httpClient = &http.Client{
 		CheckRedirect: svc.checkRedirect,
 	}
+	svc.webhookClient = &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: checkWebhookRedirect,
+	}
 	return svc
 }
 
-// SetHTTPClient overrides the HTTP client used for GitHub API and artifact downloads (for tests).
+// SetHTTPClient overrides the HTTP client used for GitHub API, artifact downloads, and webhooks (for tests).
 func (s *Service) SetHTTPClient(c *http.Client) {
 	if c != nil {
 		s.httpClient = c
+		s.webhookClient = c
 	}
 }
 
@@ -630,6 +636,25 @@ func isHTTPURL(raw string) bool {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
+func checkWebhookRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("stopped after 5 redirects")
+	}
+	if req == nil || req.URL == nil || !isHTTPURL(req.URL.String()) {
+		return errors.New("redirect to non-HTTP URL blocked")
+	}
+	if len(via) > 0 && via[0].URL != nil {
+		prev := via[len(via)-1].URL
+		if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errors.New("HTTPS downgrade redirect blocked")
+		}
+		if !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+	}
+	return nil
 }
 
 func (s *Service) checkRedirect(req *http.Request, via []*http.Request) error {

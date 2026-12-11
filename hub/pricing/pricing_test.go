@@ -670,3 +670,58 @@ func TestNormalizeDisplayModel(t *testing.T) {
 		t.Fatalf("LookupRate(gemini-2.5-pro-preview) = ok:%v rate:%+v, want gemini-2.5-pro fallback 1.25e-6", ok, previewRate)
 	}
 }
+
+func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("If-None-Match") == `"etag-v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"etag-v1"`)
+		_, _ = w.Write([]byte(`{
+			"acme-model-7-32k": {"input_cost_per_token": 0.00006, "output_cost_per_token": 0.00012, "mode": "chat"},
+			"acme-model-7-base": {"input_cost_per_token": 0.00003, "output_cost_per_token": 0.00006, "mode": "chat"},
+			"acme-model-7-turbo-preview": {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.00003, "mode": "chat"},
+			"acme-model-7x": {"input_cost_per_token": 0.00002, "output_cost_per_token": 0.00004, "mode": "chat"}
+		}`))
+	}))
+	defer srv.Close()
+
+	svc := pricing.NewService(app)
+	svc.SetSourceURL(srv.URL)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	// SeedDefaults must mark cache_read_price_set=true.
+	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
+	if err != nil || !rec.GetBool("cache_read_price_set") {
+		t.Fatalf("expected seeded gpt-4o to have cache_read_price_set=true")
+	}
+
+	// First sync fetches 200; second sync sends If-None-Match and receives 304.
+	n1, err := svc.SyncFromLiteLLM(context.Background())
+	if err != nil || n1 != 4 {
+		t.Fatalf("first sync = %d, err=%v", n1, err)
+	}
+	n2, err := svc.SyncFromLiteLLM(context.Background())
+	if err != nil || n2 != 0 || calls != 2 {
+		t.Fatalf("second sync (304) = %d, err=%v, calls=%d", n2, err, calls)
+	}
+
+	// Shortest prefix match: "acme-model-7" should pick shortest key "acme-model-7x", not "acme-model-7-32k".
+	rate, ok := svc.LookupRate("acme-model-7")
+	if !ok || rate.Model != "acme-model-7x" {
+		t.Fatalf("LookupRate(acme-model-7) = ok:%v model:%q, want shortest match acme-model-7x", ok, rate.Model)
+	}
+}

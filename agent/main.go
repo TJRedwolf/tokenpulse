@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -50,6 +52,10 @@ func main() {
 		if err := detectCmd(args); err != nil {
 			log.Fatalf("tokenpulse-agent detect: %v", err)
 		}
+	case "diagnose":
+		if err := diagnoseCmd(args); err != nil {
+			log.Fatalf("tokenpulse-agent diagnose: %v", err)
+		}
 	case "status":
 		if err := statusCmd(args); err != nil {
 			log.Fatalf("tokenpulse-agent status: %v", err)
@@ -73,7 +79,8 @@ Usage:
 
 Commands:
   run       Start watcher, periodic log scanner, heartbeat, and optional receiver
-  detect    Scan local paths and report detected AI tools and readable log files
+  detect    Scan local paths and report detected AI tools and readable log files (--verbose, --json, --tool)
+  diagnose  Read-only dry-run collection or strictly redacted log schema sampler (--dry-run, --sample)
   status    Show configuration, Hub connectivity, today's uploads, and offline queue
   version   Print agent version
 
@@ -101,10 +108,50 @@ func parseCommonFlags(name string, args []string) (config.LoadOptions, error) {
 	return opts, nil
 }
 
+func configureLogger(levelStr string) {
+	var level slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
+
+func newHubClient(cfg *config.Config) (*client.Client, error) {
+	return client.NewWithOptions(cfg.HubURL, cfg.Token, client.Options{
+		UserAgent:  "tokenpulse-agent/" + version,
+		TLSCAFile:  cfg.TLSCAFile,
+		ProxyURL:   cfg.ProxyURL,
+		EnableGzip: true,
+	})
+}
+
 func buildAdapters(cfg *config.Config) []adapters.AgentAdapter {
-	list := adapters.DefaultAdapters()
+	disabled := make(map[string]struct{}, len(cfg.DisabledTools))
+	for _, name := range cfg.DisabledTools {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			disabled[norm] = struct{}{}
+		}
+	}
+	raw := adapters.DefaultAdapters()
 	if len(cfg.CustomRules) > 0 {
-		list = append(list, adapters.NewCustomRulesAdapter(cfg.CustomRules))
+		raw = append(raw, adapters.NewCustomRulesAdapter(cfg.CustomRules))
+	}
+	if len(disabled) == 0 {
+		return raw
+	}
+	list := make([]adapters.AgentAdapter, 0, len(raw))
+	for _, a := range raw {
+		if _, skip := disabled[strings.ToLower(a.Name())]; skip {
+			continue
+		}
+		list = append(list, a)
 	}
 	return list
 }
@@ -123,8 +170,21 @@ func detectActiveTools(cfg *config.Config, list []adapters.AgentAdapter) ([]adap
 }
 
 func detectCmd(args []string) error {
-	opts, err := parseCommonFlags("detect", args)
-	if err != nil {
+	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
+	var opts config.LoadOptions
+	var asJSON bool
+	var verbose bool
+	var toolFilter string
+	fs.StringVar(&opts.ConfigPath, "config", "", "path to YAML config")
+	fs.StringVar(&opts.Name, "name", "", "device name")
+	fs.StringVar(&opts.URL, "url", "", "hub URL")
+	fs.StringVar(&opts.Token, "token", "", "device token")
+	fs.DurationVar(&opts.Interval, "interval", 0, "scan/heartbeat interval")
+	fs.StringVar(&opts.Listen, "listen", "", "optional passive HTTP receiver listen address")
+	fs.BoolVar(&asJSON, "json", false, "output detection results as JSON")
+	fs.BoolVar(&verbose, "verbose", false, "show configured scan roots and disabled tools")
+	fs.StringVar(&toolFilter, "tool", "", "filter output to a single tool name")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, err := config.Load(opts)
@@ -132,14 +192,42 @@ func detectCmd(args []string) error {
 		return err
 	}
 
-	results, _ := detectActiveTools(cfg, buildAdapters(cfg))
-	fmt.Printf("%-14s %-10s %-10s %-10s %s\n", "TOOL", "DETECTED", "READABLE", "FILES", "PATHS")
+	adapterList := buildAdapters(cfg)
+	if tf := strings.ToLower(strings.TrimSpace(toolFilter)); tf != "" {
+		var filtered []adapters.AgentAdapter
+		for _, a := range adapterList {
+			if strings.EqualFold(a.Name(), tf) {
+				filtered = append(filtered, a)
+			}
+		}
+		adapterList = filtered
+	}
+
+	results, _ := detectActiveTools(cfg, adapterList)
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(results)
+	}
+	if verbose {
+		if len(cfg.DisabledTools) > 0 {
+			fmt.Printf("Disabled tools: %s\n", strings.Join(cfg.DisabledTools, ", "))
+		}
+		if len(cfg.ScanRoots.Global) > 0 {
+			fmt.Printf("Global scan roots: %s\n", strings.Join(cfg.ScanRoots.Global, ", "))
+		}
+	}
+	fmt.Printf("%-14s %-10s %-10s %-10s %-40s %s\n", "TOOL", "DETECTED", "READABLE", "FILES", "PATHS", "ERROR")
 	for _, r := range results {
 		paths := "-"
 		if len(r.Paths) > 0 {
 			paths = strings.Join(r.Paths, ", ")
 		}
-		fmt.Printf("%-14s %-10v %-10v %-10d %s\n", r.Tool, r.Detected, r.Readable, r.FileCount, paths)
+		errMsg := "-"
+		if strings.TrimSpace(r.Error) != "" {
+			errMsg = strings.TrimSpace(r.Error)
+		}
+		fmt.Printf("%-14s %-10v %-10v %-10d %-40s %s\n", r.Tool, r.Detected, r.Readable, r.FileCount, paths, errMsg)
 	}
 	return nil
 }
@@ -168,26 +256,30 @@ func statusCmd(args []string) error {
 
 	hubStatus := "unconfigured"
 	if cfg.HubURL != "" {
-		cli := client.New(cfg.HubURL, cfg.Token)
-		deployMode := updater.DetectDeployMode()
-		canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
-			DeviceID:      st.DeviceID(),
-			DeviceName:    cfg.DeviceName,
-			OS:            runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			AgentVersion:  version,
-			ActiveTools:   activeTools,
-			Timestamp:     time.Now().UTC(),
-			DeployMode:    deployMode,
-			CanSelfUpdate: &canSelfUpdate,
-		})
-		if err != nil {
-			hubStatus = fmt.Sprintf("unreachable (%v)", err)
+		cli, cliErr := newHubClient(cfg)
+		if cliErr != nil {
+			hubStatus = fmt.Sprintf("invalid client config (%v)", cliErr)
 		} else {
-			hubStatus = "connected"
+			deployMode := updater.DetectDeployMode()
+			canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
+				DeviceID:      st.DeviceID(),
+				DeviceName:    cfg.DeviceName,
+				OS:            runtime.GOOS,
+				Arch:          runtime.GOARCH,
+				AgentVersion:  version,
+				ActiveTools:   activeTools,
+				Timestamp:     time.Now().UTC(),
+				DeployMode:    deployMode,
+				CanSelfUpdate: &canSelfUpdate,
+			})
+			if err != nil {
+				hubStatus = fmt.Sprintf("unreachable (%v)", err)
+			} else {
+				hubStatus = "connected"
+			}
 		}
 	}
 
@@ -204,7 +296,26 @@ func statusCmd(args []string) error {
 func runCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Release signal interception on first shutdown signal so a second Ctrl-C terminates immediately.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	return runAgent(ctx, args)
+}
+
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 func runAgent(parent context.Context, args []string) error {
@@ -216,6 +327,7 @@ func runAgent(parent context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	configureLogger(cfg.LogLevel)
 	rawReleaseLock, alreadyRunning, lockErr := acquireInstanceLock(cfg.StatePath, 3*time.Second)
 	if lockErr != nil {
 		log.Printf("instance lock unavailable, continuing anyway: %v", lockErr)
@@ -258,7 +370,10 @@ func runAgent(parent context.Context, args []string) error {
 	defer stop()
 
 	adapterList := buildAdapters(cfg)
-	cli := client.New(cfg.HubURL, cfg.Token)
+	cli, err := newHubClient(cfg)
+	if err != nil {
+		return err
+	}
 
 	// File watcher for near-real-time log tailing.
 	dw, err := newDirWatcher(maxWatchedDirs)
@@ -556,6 +671,9 @@ func runAgent(parent context.Context, args []string) error {
 	// Optional passive HTTP receiver: enqueue and signal non-blocking flush immediately.
 	if cfg.Receiver.Listen != "" {
 		recv := receiver.NewPersistent(cfg.Receiver.Listen, st, triggerFlush)
+		if cfg.Receiver.Token != "" {
+			recv.SetAuthToken(cfg.Receiver.Token)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -590,9 +708,42 @@ func runAgent(parent context.Context, args []string) error {
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	defer pruneTicker.Stop()
 
+	const (
+		watchDebounceDelay = 2 * time.Second
+		watchMaxWaitDelay  = 10 * time.Second
+		shutdownWaitLimit  = 5 * time.Second
+	)
+
 	var debounceTimer *time.Timer
 	var debounceCh <-chan time.Time
+	var maxWaitTimer *time.Timer
+	var maxWaitCh <-chan time.Time
 	debouncedPaths := make(map[string]struct{})
+
+	stopDebounceTimers := func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+			debounceTimer = nil
+		}
+		debounceCh = nil
+		if maxWaitTimer != nil {
+			maxWaitTimer.Stop()
+			maxWaitTimer = nil
+		}
+		maxWaitCh = nil
+	}
+
+	flushDebounced := func() {
+		stopDebounceTimers()
+		if len(debouncedPaths) > 0 {
+			paths := make([]string, 0, len(debouncedPaths))
+			for p := range debouncedPaths {
+				paths = append(paths, p)
+			}
+			clear(debouncedPaths)
+			scheduleScan(false, paths)
+		}
+	}
 
 	for {
 		var watchEvents <-chan fsnotify.Event
@@ -604,17 +755,26 @@ func runAgent(parent context.Context, args []string) error {
 
 		select {
 		case upd := <-applyUpdateCh:
-			if debounceTimer != nil {
-				debounceTimer.Stop()
+			if err := st.Save(); err != nil {
+				upd.staged.Cleanup()
+				log.Printf("self-update to %s aborted before stop: save state failed: %v", upd.cmd.TargetVersion, err)
+				reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, fmt.Sprintf("save state before update: %v", err), upd.cmd.TargetVersion)
+				continue
 			}
+			stopDebounceTimers()
 			if dw != nil {
 				_ = dw.close()
 			}
 			stop()
-			wg.Wait()
+			if !waitGroupWithTimeout(&wg, shutdownWaitLimit) {
+				log.Printf("timed out waiting for workers before self-update to %s", upd.cmd.TargetVersion)
+			}
+			if !waitGroupWithTimeout(&updateWg, shutdownWaitLimit) {
+				log.Printf("timed out waiting for update workers before self-update to %s", upd.cmd.TargetVersion)
+			}
 			if err := st.Save(); err != nil {
 				upd.staged.Cleanup()
-				log.Printf("self-update to %s failed: save state before update: %v", upd.cmd.TargetVersion, err)
+				log.Printf("self-update to %s failed: final state save error: %v", upd.cmd.TargetVersion, err)
 				reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, fmt.Sprintf("save state before update: %v", err), upd.cmd.TargetVersion)
 				return err
 			}
@@ -631,11 +791,13 @@ func runAgent(parent context.Context, args []string) error {
 			}
 			return nil
 		case <-ctx.Done():
-			if debounceTimer != nil {
-				debounceTimer.Stop()
+			stopDebounceTimers()
+			if !waitGroupWithTimeout(&wg, shutdownWaitLimit) {
+				log.Printf("timed out waiting for workers during shutdown")
 			}
-			wg.Wait()
-			updateWg.Wait()
+			if !waitGroupWithTimeout(&updateWg, shutdownWaitLimit) {
+				log.Printf("timed out waiting for update workers during shutdown")
+			}
 			if cfg.HubURL != "" {
 				offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_, _ = cli.Heartbeat(offCtx, buildHeartbeatReq(true, cachedActiveTools))
@@ -670,10 +832,12 @@ func runAgent(parent context.Context, args []string) error {
 			}
 			debouncedPaths[ev.Name] = struct{}{}
 			if debounceTimer == nil {
-				debounceTimer = time.NewTimer(2 * time.Second)
+				debounceTimer = time.NewTimer(watchDebounceDelay)
 				debounceCh = debounceTimer.C
+				maxWaitTimer = time.NewTimer(watchMaxWaitDelay)
+				maxWaitCh = maxWaitTimer.C
 			} else {
-				debounceTimer.Reset(2 * time.Second)
+				debounceTimer.Reset(watchDebounceDelay)
 			}
 		case err, ok := <-watchErrors:
 			if !ok {
@@ -686,16 +850,9 @@ func runAgent(parent context.Context, args []string) error {
 				log.Printf("fsnotify error: %v", err)
 			}
 		case <-debounceCh:
-			debounceCh = nil
-			debounceTimer = nil
-			if len(debouncedPaths) > 0 {
-				paths := make([]string, 0, len(debouncedPaths))
-				for p := range debouncedPaths {
-					paths = append(paths, p)
-				}
-				clear(debouncedPaths)
-				scheduleScan(false, paths)
-			}
+			flushDebounced()
+		case <-maxWaitCh:
+			flushDebounced()
 		}
 	}
 }
@@ -838,11 +995,13 @@ var skipWatchDirs = map[string]struct{}{
 }
 
 type dirWatcher struct {
-	mu        sync.Mutex
-	watcher   *fsnotify.Watcher
-	watched   map[string]struct{}
-	toolRoots map[string][]string
-	cap       int
+	mu           sync.Mutex
+	watcher      *fsnotify.Watcher
+	watched      map[string]struct{}
+	toolRoots    map[string][]string
+	cap          int
+	capWarned    bool
+	addErrWarned bool
 }
 
 func newDirWatcher(cap int) (*dirWatcher, error) {
@@ -942,8 +1101,44 @@ func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
 	}
 }
 
+func (dw *dirWatcher) addDir(dir string) bool {
+	cleanPath := filepath.Clean(dir)
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return false
+	}
+	if _, ok := dw.watched[cleanPath]; ok {
+		return true
+	}
+	if len(dw.watched) >= dw.cap {
+		if !dw.capWarned {
+			dw.capWarned = true
+			log.Printf("fsnotify watch cap reached (%d dirs); remaining directories will rely on periodic polling", dw.cap)
+		}
+		return false
+	}
+	if addErr := dw.watcher.Add(cleanPath); addErr != nil {
+		if !dw.addErrWarned {
+			dw.addErrWarned = true
+			log.Printf("fsnotify watch add failed for %s (further add errors suppressed; polling remains active): %v", cleanPath, addErr)
+		}
+		return true
+	}
+	dw.watched[cleanPath] = struct{}{}
+	return true
+}
+
 func (dw *dirWatcher) watchTree(root string) {
 	cleanRoot := filepath.Clean(root)
+	if info, err := os.Stat(cleanRoot); err == nil && !info.IsDir() {
+		// File-level roots (e.g. Cursor state.vscdb, Alma chat_threads.db): watch the parent directory only.
+		parent := filepath.Dir(cleanRoot)
+		if parent != "" && parent != cleanRoot {
+			dw.addDir(parent)
+		}
+		return
+	}
 	_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
@@ -951,20 +1146,8 @@ func (dw *dirWatcher) watchTree(root string) {
 		if _, skip := skipWatchDirs[d.Name()]; skip {
 			return filepath.SkipDir
 		}
-
-		dw.mu.Lock()
-		defer dw.mu.Unlock()
-		if dw.watcher == nil {
+		if !dw.addDir(path) {
 			return filepath.SkipAll
-		}
-		if len(dw.watched) >= dw.cap {
-			return filepath.SkipAll
-		}
-		cleanPath := filepath.Clean(path)
-		if _, ok := dw.watched[cleanPath]; !ok {
-			if addErr := dw.watcher.Add(cleanPath); addErr == nil {
-				dw.watched[cleanPath] = struct{}{}
-			}
 		}
 		return nil
 	})
@@ -986,7 +1169,7 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 		found := false
 		for _, p := range paths {
 			for _, root := range roots {
-				if isPathUnder(p, root) {
+				if isPathUnder(p, root) || isSQLiteSidecarOf(p, root) {
 					found = true
 					break
 				}
@@ -1000,6 +1183,14 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 		}
 	}
 	return matched
+}
+
+func isSQLiteSidecarOf(path, root string) bool {
+	cleanPath := filepath.Clean(path)
+	cleanRoot := filepath.Clean(root)
+	return cleanPath == cleanRoot+"-wal" ||
+		cleanPath == cleanRoot+"-journal" ||
+		cleanPath == cleanRoot+"-shm"
 }
 
 func isPathUnder(path, root string) bool {

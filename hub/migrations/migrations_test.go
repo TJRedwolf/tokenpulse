@@ -2,10 +2,12 @@ package migrations_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/pocketbase/pocketbase/apis"
@@ -232,5 +234,113 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 	if teamUser.GetString("team_group") != "alpha" || !teamUser.GetBool("share_team_view") {
 		t.Fatalf("expected admin create to persist team_group=alpha share_team_view=true, got team_group=%q share_team_view=%v",
 			teamUser.GetString("team_group"), teamUser.GetBool("share_team_view"))
+	}
+}
+
+func TestEnsureSchemaLocksSignupByDefaultAndHonorsEnv(t *testing.T) {
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	t.Setenv("TOKENPULSE_ALLOW_SIGNUP", "")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema default: %v", err)
+	}
+	usersCol, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users: %v", err)
+	}
+	if usersCol.CreateRule != nil {
+		t.Fatalf("expected users.CreateRule to be nil (locked) by default, got %q", *usersCol.CreateRule)
+	}
+
+	t.Setenv("TOKENPULSE_ALLOW_SIGNUP", "true")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema allow signup: %v", err)
+	}
+	usersCol, err = app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users after enable: %v", err)
+	}
+	if usersCol.CreateRule == nil || *usersCol.CreateRule != "" {
+		t.Fatalf("expected users.CreateRule to be empty string when TOKENPULSE_ALLOW_SIGNUP=true, got %v", usersCol.CreateRule)
+	}
+}
+
+func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	// Verify usage_hourly_rollups table exists.
+	var tbl string
+	if err := app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_hourly_rollups'").Row(&tbl); err != nil || tbl != "usage_hourly_rollups" {
+		t.Fatalf("expected usage_hourly_rollups table, got %q (err=%v)", tbl, err)
+	}
+
+	usersCol, _ := app.FindCollectionByNameOrId("users")
+	u := core.NewRecord(usersCol)
+	u.SetEmail("ret@example.com")
+	u.SetPassword("password12345")
+	if err := app.Save(u); err != nil {
+		t.Fatal(err)
+	}
+	devCol, _ := app.FindCollectionByNameOrId("devices")
+	d := core.NewRecord(devCol)
+	d.Set("name", "ret-dev")
+	d.Set("owner", u.Id)
+	if err := app.Save(d); err != nil {
+		t.Fatal(err)
+	}
+
+	urCol, _ := app.FindCollectionByNameOrId("usage_records")
+	oldTime := time.Now().UTC().AddDate(0, 0, -45)
+	newTime := time.Now().UTC().Add(-1 * time.Hour)
+	for i, ts := range []time.Time{oldTime, newTime} {
+		rec := core.NewRecord(urCol)
+		rec.Set("dedup_key", "k-"+string(rune('a'+i)))
+		rec.Set("device", d.Id)
+		rec.Set("owner", u.Id)
+		rec.Set("tool", "claude-code")
+		rec.Set("model", "claude-sonnet-4")
+		rec.Set("input_tokens", 100)
+		rec.Set("output_tokens", 50)
+		rec.Set("cost_usd", 0.01)
+		rec.Set("recorded_at", ts)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Re-running EnsureSchema backfills rollups when rollups table is empty.
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema backfill: %v", err)
+	}
+	var rollupRows int
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups").Row(&rollupRows); err != nil || rollupRows != 2 {
+		t.Fatalf("expected 2 backfilled rollup rows, got %d (err=%v)", rollupRows, err)
+	}
+
+	// Retention prune deletes only the 45-day-old raw record, keeping both rollups intact.
+	deleted, err := migrations.PruneExpiredUsageRecords(context.Background(), app, 30)
+	if err != nil {
+		t.Fatalf("PruneExpiredUsageRecords: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 expired raw record deleted, got %d", deleted)
+	}
+	var remRaw, remRollup int
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&remRaw)
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups").Row(&remRollup)
+	if remRaw != 1 || remRollup != 2 {
+		t.Fatalf("expected remRaw=1 remRollup=2, got %d / %d", remRaw, remRollup)
 	}
 }

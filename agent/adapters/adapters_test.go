@@ -2764,3 +2764,88 @@ func TestAntigravityConversationDBAndTranscriptDedup(t *testing.T) {
 		t.Fatalf("expected 1 incremental DB record, got %+v (err=%v)", recs3, err)
 	}
 }
+
+func TestAlmaOffsetSurvivesPruneAndLegacyMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "chat_threads.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
+		INSERT INTO usage_records VALUES ('t1', 'claude-sonnet-4', 100, 20, 0, 0, '2026-12-10T10:00:00Z');
+	`)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetDeviceID("dev-alma")
+
+	alma := &AlmaAdapter{}
+	recs, err := alma.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("alma collect failed: %+v (%v)", recs, err)
+	}
+
+	// PruneMissingOffsets must NOT remove the existing DB offset.
+	if pruned := st.PruneMissingOffsets(); pruned != 0 {
+		t.Fatalf("expected 0 pruned offsets for existing alma.db, got %d", pruned)
+	}
+	if off := st.GetOffset("usage_records\x00" + dbPath); off != 1 {
+		t.Fatalf("expected offset 1 preserved under \\x00 key, got %d", off)
+	}
+
+	// Verify legacy "<dbPath>#<tableName>" key migrates seamlessly without re-emitting row 1.
+	legacyStore := newMemStore()
+	legacyStore.SetOffset(dbPath+"#usage_records", 1)
+	alma2 := &AlmaAdapter{}
+	recs2, err := alma2.Collect(context.Background(), []string{dir}, legacyStore)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records after migrating legacy alma offset, got %+v (%v)", recs2, err)
+	}
+	if off := legacyStore.GetOffset("usage_records\x00" + dbPath); off != 1 {
+		t.Fatalf("expected migrated offset=1, got %d", off)
+	}
+}
+
+func TestZedAndKiroPruneStaleCacheEntries(t *testing.T) {
+	// Zed: deleted threads.db should clear both seen and lastUpdated.
+	zedDir := t.TempDir()
+	zedDB := filepath.Join(zedDir, "threads.db")
+	zed := &ZedAdapter{
+		seen:        map[string]map[string]sessionTokenWatermark{zedDB: {}},
+		lastUpdated: map[string]string{zedDB: "2026-12-10T00:00:00Z"},
+	}
+	if _, err := zed.Collect(context.Background(), []string{zedDir}, newMemStore()); err != nil {
+		t.Fatalf("zed collect: %v", err)
+	}
+	zed.mu.Lock()
+	zedSeenLen := len(zed.seen)
+	zedLastLen := len(zed.lastUpdated)
+	zed.mu.Unlock()
+	if zedSeenLen != 0 || zedLastLen != 0 {
+		t.Fatalf("expected zed caches pruned, got seen=%d lastUpdated=%d", zedSeenLen, zedLastLen)
+	}
+
+	// Kiro: deleted devdata.sqlite should clear dbSigs.
+	kiroDir := t.TempDir()
+	kiroDB := filepath.Join(kiroDir, "devdata.sqlite")
+	kiro := &KiroAdapter{
+		dbSigs: map[string]int64{kiroDB: 12345},
+	}
+	if _, err := kiro.Collect(context.Background(), []string{kiroDir}, newMemStore()); err != nil {
+		t.Fatalf("kiro collect: %v", err)
+	}
+	kiro.mu.Lock()
+	kiroSigsLen := len(kiro.dbSigs)
+	kiro.mu.Unlock()
+	if kiroSigsLen != 0 {
+		t.Fatalf("expected kiro dbSigs pruned, got %d", kiroSigsLen)
+	}
+}

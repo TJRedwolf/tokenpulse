@@ -2,7 +2,9 @@ package receiver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -506,5 +509,142 @@ func TestIsLoopbackListenAddr(t *testing.T) {
 		if isLoopbackListenAddr(addr) {
 			t.Errorf("expected %q to be non-loopback", addr)
 		}
+	}
+}
+
+func appendProtoVarint(dst []byte, v uint64) []byte {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], v)
+	return append(dst, buf[:n]...)
+}
+
+func appendProtoBytes(dst []byte, fieldNum uint32, b []byte) []byte {
+	dst = appendProtoVarint(dst, uint64(fieldNum<<3|wireBytes))
+	dst = appendProtoVarint(dst, uint64(len(b)))
+	return append(dst, b...)
+}
+
+func appendProtoFixed64(dst []byte, fieldNum uint32, v uint64) []byte {
+	dst = appendProtoVarint(dst, uint64(fieldNum<<3|wireFixed64))
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v)
+	return append(dst, buf[:]...)
+}
+
+func encodeProtoKV(k, v string) []byte {
+	anyVal := appendProtoBytes(nil, 1, []byte(v))
+	kv := appendProtoBytes(nil, 1, []byte(k))
+	return appendProtoBytes(kv, 2, anyVal)
+}
+
+func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
+	var mu sync.Mutex
+	var got []protocol.UsageRecordDTO
+	r := New("127.0.0.1:0", "dev-otlp", func(recs []protocol.UsageRecordDTO) {
+		mu.Lock()
+		got = append(got, recs...)
+		mu.Unlock()
+	})
+	r.SetAuthToken("secret-recv-tok")
+	h := r.Handler()
+
+	// 1. /healthz works without auth.
+	hz := httptest.NewRecorder()
+	h.ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hz.Code != http.StatusOK {
+		t.Fatalf("/healthz status=%d", hz.Code)
+	}
+
+	// 2. Missing auth returns 401.
+	unauth := httptest.NewRecorder()
+	h.ServeHTTP(unauth, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(`{"model":"gpt-4o","input_tokens":10}`)))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauth.Code)
+	}
+
+	// 3. Batch /hook array with gzip + cost_usd + Unix timestamp.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(`[{"tool":"custom","model":"gpt-4o","input_tokens":100,"output_tokens":50,"cost_usd":0.12,"recorded_at":1765000000},{"model":"gpt-4o","input_tokens":20,"output_tokens":10}]`))
+	_ = gw.Close()
+	hookReq := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(gzBuf.Bytes()))
+	hookReq.Header.Set("Authorization", "Bearer secret-recv-tok")
+	hookReq.Header.Set("Content-Encoding", "gzip")
+	hookRec := httptest.NewRecorder()
+	h.ServeHTTP(hookRec, hookReq)
+	if hookRec.Code != http.StatusOK {
+		t.Fatalf("batch gzip hook status=%d body=%s", hookRec.Code, hookRec.Body.String())
+	}
+
+	// 4. OTLP JSON with Proto3 string enum aggregationTemporality.
+	strEnumJSON := `{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeMetrics":[{"metrics":[{"name":"gen_ai.client.token.usage","sum":{"aggregationTemporality":"AGGREGATION_TEMPORALITY_DELTA","dataPoints":[{"asInt":"250","timeUnixNano":"1765000001000000000","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"claude-sonnet-4"}},{"key":"gen_ai.token.type","value":{"stringValue":"input"}}]}]}}]}]}]}`
+	enumReq := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(strEnumJSON))
+	enumReq.Header.Set("X-TokenPulse-Token", "secret-recv-tok")
+	enumRec := httptest.NewRecorder()
+	h.ServeHTTP(enumRec, enumReq)
+	if enumRec.Code != http.StatusOK {
+		t.Fatalf("otlp string enum status=%d body=%s", enumRec.Code, enumRec.Body.String())
+	}
+
+	// 5. OTLP Protobuf binary payload on /v1/metrics.
+	dp := appendProtoFixed64(nil, 3, 1765000002000000000)
+	dp = appendProtoFixed64(dp, 6, 333)
+	dp = appendProtoBytes(dp, 7, encodeProtoKV("gen_ai.response.model", "gemini-2.5-pro"))
+	dp = appendProtoBytes(dp, 7, encodeProtoKV("gen_ai.token.type", "output"))
+	sumMsg := appendProtoBytes(nil, 1, dp)
+	sumMsg = appendProtoVarint(sumMsg, uint64(2<<3|wireVarint))
+	sumMsg = appendProtoVarint(sumMsg, 1) // DELTA
+	metricMsg := appendProtoBytes(nil, 1, []byte("gen_ai.client.token.usage"))
+	metricMsg = appendProtoBytes(metricMsg, 7, sumMsg)
+	smMsg := appendProtoBytes(nil, 2, metricMsg)
+	resMsg := appendProtoBytes(nil, 1, encodeProtoKV("service.name", "codex"))
+	rmMsg := appendProtoBytes(nil, 1, resMsg)
+	rmMsg = appendProtoBytes(rmMsg, 2, smMsg)
+	pbPayload := appendProtoBytes(nil, 1, rmMsg)
+
+	pbReq := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(pbPayload))
+	pbReq.Header.Set("Authorization", "Bearer secret-recv-tok")
+	pbReq.Header.Set("Content-Type", "application/x-protobuf")
+	pbRec := httptest.NewRecorder()
+	h.ServeHTTP(pbRec, pbReq)
+	if pbRec.Code != http.StatusOK {
+		t.Fatalf("otlp protobuf status=%d body=%s", pbRec.Code, pbRec.Body.String())
+	}
+
+	// 6. /v1/traces and /v1/logs with GenAI semantic attributes.
+	tracesJSON := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"copilot"}}]},"scopeSpans":[{"spans":[{"spanId":"sp-1","endTimeUnixNano":"1765000003000000000","attributes":[{"key":"gen_ai.response.model","value":{"stringValue":"gpt-4.1"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":400}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":80}}]}]}]}]}`
+	trReq := httptest.NewRequest(http.MethodPost, "/v1/traces", strings.NewReader(tracesJSON))
+	trReq.Header.Set("Authorization", "Bearer secret-recv-tok")
+	trRec := httptest.NewRecorder()
+	h.ServeHTTP(trRec, trReq)
+	if trRec.Code != http.StatusOK {
+		t.Fatalf("otlp traces status=%d body=%s", trRec.Code, trRec.Body.String())
+	}
+
+	logsJSON := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1765000004000000000","attributes":[{"key":"model","value":{"stringValue":"claude-sonnet-4"}},{"key":"input_tokens","value":{"intValue":500}},{"key":"output_tokens","value":{"intValue":100}},{"key":"cache_read_tokens","value":{"intValue":200}}]}]}]}]}`
+	lgReq := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader(logsJSON))
+	lgReq.Header.Set("Authorization", "Bearer secret-recv-tok")
+	lgRec := httptest.NewRecorder()
+	h.ServeHTTP(lgRec, lgReq)
+	if lgRec.Code != http.StatusOK {
+		t.Fatalf("otlp logs status=%d body=%s", lgRec.Code, lgRec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("expected 6 total records across hook/json/proto/traces/logs, got %d: %+v", len(got), got)
+	}
+	if got[0].CostUSD == nil || *got[0].CostUSD != 0.12 || got[0].RecordedAt.Unix() != 1765000000 {
+		t.Fatalf("unexpected hook[0]: %+v", got[0])
+	}
+	if got[3].Tool != "codex" || got[3].Model != "gemini-2.5-pro" || got[3].OutputTokens != 333 {
+		t.Fatalf("unexpected protobuf record: %+v", got[3])
+	}
+	if got[4].Tool != "copilot" || got[4].InputTokens != 400 || got[4].OutputTokens != 80 {
+		t.Fatalf("unexpected trace record: %+v", got[4])
+	}
+	if got[5].InputTokens != 500 || got[5].CacheReadTokens != 200 {
+		t.Fatalf("unexpected log record: %+v", got[5])
 	}
 }

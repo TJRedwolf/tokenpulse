@@ -11,6 +11,11 @@ import (
 	"github.com/pocketbase/pocketbase/tools/router"
 )
 
+const (
+	bodyLimitSmall  int64 = 64 << 10 // 64 KiB
+	bodyLimitIngest int64 = 4 << 20  // 4 MiB
+)
+
 // Register mounts all TokenPulse agent and web API endpoints on the PocketBase router.
 func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service, updatesSvc *updates.Service) {
 	// Public runtime capability flags for the Web UI.
@@ -25,30 +30,43 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 			"hub_version":         hubVersion,
 			"versioned_downloads": true,
 		})
-	})
+	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
 
 	// Agent endpoints authenticated via per-device Bearer token.
 	agentGroup := r.Group("/api/tokenpulse")
 	agentGroup.Bind(auth.RequireDeviceToken())
-	agentGroup.POST("/heartbeat", handleHeartbeat(updatesSvc))
-	agentGroup.POST("/ingest", handleIngest(pricingSvc))
+	agentGroup.POST("/heartbeat", handleHeartbeat(updatesSvc)).
+		Bind(apis.BodyLimit(bodyLimitSmall)).
+		Bind(rateLimitByDevice("tp_rl_heartbeat", 2, 30))
+	agentGroup.POST("/ingest", handleIngest(pricingSvc)).
+		Bind(apis.BodyLimit(bodyLimitIngest)).
+		Bind(rateLimitByDevice("tp_rl_ingest", 10, 60))
 
 	// Read-only dashboard endpoints (authenticated users, or guests when TOKENPULSE_PUBLIC_READONLY=true).
 	readGroup := r.Group("/api/tokenpulse")
 	readGroup.Bind(auth.RequireAuthOrPublicReadOnly())
+	readGroup.Bind(rateLimitGuestByIP("tp_rl_guest_read", 2, 20))
 	readGroup.GET("/analytics", handleAnalytics(pricingSvc))
+	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc))
 	readGroup.GET("/pricing", handleListPricing(pricingSvc))
 	readGroup.GET("/updates", handleGetUpdates(updatesSvc))
 
 	// Authenticated management endpoints (always require PocketBase user auth).
 	webGroup := r.Group("/api/tokenpulse")
 	webGroup.Bind(apis.RequireAuth())
+	webGroup.Bind(apis.BodyLimit(bodyLimitSmall))
+	webGroup.GET("/me", handleGetProfile)
+	webGroup.PATCH("/me", handleUpdateProfile)
 	webGroup.GET("/devices", handleListDevices)
 	webGroup.POST("/devices", handleCreateDevice)
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice)
 	webGroup.DELETE("/devices/{id}", handleDeleteDevice)
+	webGroup.POST("/devices/{id}/rotate-token", handleRotateDeviceToken)
 	webGroup.POST("/devices/{id}/update", handleTriggerDeviceUpdate(updatesSvc))
 	webGroup.PUT("/pricing", handleUpdatePricing(pricingSvc))
+	webGroup.POST("/pricing/sync", handleSyncPricing(pricingSvc))
+	webGroup.DELETE("/pricing", handleResetPricing(pricingSvc))
+	webGroup.DELETE("/pricing/{model}", handleResetPricing(pricingSvc))
 	webGroup.POST("/updates/check", handleCheckUpdates(updatesSvc))
 	webGroup.POST("/updates/hub", handleTriggerHubUpdate(updatesSvc))
 	webGroup.POST("/updates/agents", handleTriggerAgentsUpdate(updatesSvc))

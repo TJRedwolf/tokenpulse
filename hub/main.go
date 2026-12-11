@@ -52,6 +52,7 @@ func setupApp(app core.App) error {
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
+		migrations.StartRetentionLoop(ctx, app)
 
 		api.Register(se.Router, pricingSvc, updatesSvc)
 
@@ -85,6 +86,8 @@ func registerDownloadAndScriptRoutes(
 	scriptsDirs []string,
 	downloadsDirs []string,
 ) {
+	dlLimit := api.RateLimitByIP("tp_rl_downloads", 5, 30)
+
 	r.GET("/install.sh", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
 		paths := make([]string, 0, len(scriptsDirs))
@@ -96,7 +99,7 @@ func registerDownloadAndScriptRoutes(
 			return e.NotFoundError("install.sh not found.", nil)
 		}
 		return e.Blob(http.StatusOK, "text/x-shellscript; charset=utf-8", data)
-	})
+	}).Bind(dlLimit)
 
 	r.GET("/install.ps1", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
@@ -109,11 +112,11 @@ func registerDownloadAndScriptRoutes(
 			return e.NotFoundError("install.ps1 not found.", nil)
 		}
 		return e.Blob(http.StatusOK, "text/plain; charset=utf-8", data)
-	})
+	}).Bind(dlLimit)
 
 	r.GET("/downloads/{file}", func(e *core.RequestEvent) error {
 		return serveDownloadFile(e, e.Request.PathValue("file"), downloadsDirs)
-	})
+	}).Bind(dlLimit)
 
 	r.GET("/downloads/{version}/{file}", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
@@ -126,7 +129,7 @@ func registerDownloadAndScriptRoutes(
 			return e.NotFoundError("file not found.", nil)
 		}
 		return serveDownloadFile(e, e.Request.PathValue("file"), downloadsDirs)
-	})
+	}).Bind(dlLimit)
 
 	r.GET("/downloads/{path...}", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
@@ -139,15 +142,7 @@ func serveDownloadFile(e *core.RequestEvent, name string, dirs []string) error {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
 		return e.NotFoundError("file not found.", nil)
 	}
-	candidates := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		candidates = append(candidates, filepath.Join(dir, name))
-	}
-	filePath, ok := findFirstExistingFile(candidates...)
-	if !ok {
-		return e.NotFoundError("file not found.", nil)
-	}
-	f, err := os.Open(filePath)
+	f, err := openFirstFileInRoots(name, dirs)
 	if err != nil {
 		return e.NotFoundError("file not found.", nil)
 	}
@@ -171,14 +166,29 @@ func serveDownloadFile(e *core.RequestEvent, name string, dirs []string) error {
 	return nil
 }
 
-func findFirstExistingFile(paths ...string) (string, bool) {
-	for _, p := range paths {
-		info, err := os.Stat(p)
-		if err == nil && !info.IsDir() {
-			return p, true
+func openFirstFileInRoots(name string, dirs []string) (*os.File, error) {
+	var lastErr error = os.ErrNotExist
+	for _, dir := range dirs {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			lastErr = err
+			continue
 		}
+		f, err := root.Open(name)
+		_ = root.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		info, statErr := f.Stat()
+		if statErr != nil || info.IsDir() {
+			_ = f.Close()
+			lastErr = os.ErrNotExist
+			continue
+		}
+		return f, nil
 	}
-	return "", false
+	return nil, lastErr
 }
 
 func readFirstExisting(paths ...string) ([]byte, error) {

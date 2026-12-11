@@ -131,6 +131,7 @@ type AnalyticsResponse struct {
 	Timeseries []TimeseriesPoint `json:"timeseries"`
 	ByTool     []BreakdownItem   `json:"by_tool"`
 	ByModel    []BreakdownItem   `json:"by_model"`
+	ByProject  []BreakdownItem   `json:"by_project,omitempty"`
 	ByDevice   []DeviceSummary   `json:"by_device"`
 	Heatmap    []HeatmapDay      `json:"heatmap"`
 	Filters    FilterOptions     `json:"filters"`
@@ -184,6 +185,7 @@ type DeviceSummary struct {
 	AgentVersion   string     `json:"agent_version,omitempty"`
 	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
 	Online         bool       `json:"online"`
+	Disabled       bool       `json:"disabled,omitempty"`
 	TotalTokens    int64      `json:"total_tokens"`
 	CostUSD        float64    `json:"cost_usd"`
 	TodayTokens    int64      `json:"today_tokens"`
@@ -222,6 +224,7 @@ type FilterOptions struct {
 	Models  []string            `json:"models"`
 	Devices []DeviceSummary     `json:"devices"`
 	Groups  []string            `json:"groups,omitempty"`
+	Tags    []string            `json:"tags,omitempty"`
 	Owners  []OwnerFilterOption `json:"owners,omitempty"`
 }
 
@@ -238,6 +241,7 @@ type DeviceDTO struct {
 	ActiveTools    []string   `json:"active_tools,omitempty"`
 	LastSeen       *time.Time `json:"last_seen,omitempty"`
 	Online         bool       `json:"online"`
+	Disabled       bool       `json:"disabled,omitempty"`
 	DeployMode     string     `json:"deploy_mode,omitempty"`
 	CanSelfUpdate  bool       `json:"can_self_update,omitempty"`
 	DesiredVersion string     `json:"desired_version,omitempty"`
@@ -261,11 +265,41 @@ type CreateDeviceResponse struct {
 	Tags        []string `json:"tags,omitempty"`
 }
 
-// UpdateDeviceRequest updates editable device metadata.
+// UpdateDeviceRequest updates editable device metadata or enabled state.
 type UpdateDeviceRequest struct {
 	Name      *string  `json:"name,omitempty"`
 	GroupName *string  `json:"group_name,omitempty"`
 	Tags      []string `json:"tags,omitempty"`
+	Disabled  *bool    `json:"disabled,omitempty"`
+}
+
+// RotateDeviceTokenResponse returns the newly issued one-time Bearer token for an existing device.
+type RotateDeviceTokenResponse struct {
+	DeviceID    string `json:"device_id"`
+	DeviceToken string `json:"device_token"`
+}
+
+// UserProfileDTO represents the authenticated user's profile and team sharing settings.
+type UserProfileDTO struct {
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	Name          string `json:"name,omitempty"`
+	Role          string `json:"role"`
+	TeamGroup     string `json:"team_group,omitempty"`
+	ShareTeamView bool   `json:"share_team_view"`
+}
+
+// UpdateProfileRequest updates editable fields on the current authenticated user.
+type UpdateProfileRequest struct {
+	Name          *string `json:"name,omitempty"`
+	ShareTeamView *bool   `json:"share_team_view,omitempty"`
+}
+
+// SyncPricingResponse reports the outcome of a manual LiteLLM pricing sync.
+type SyncPricingResponse struct {
+	OK         bool `json:"ok"`
+	Synced     int  `json:"synced"`
+	Backfilled int  `json:"backfilled"`
 }
 
 // ModelPriceDTO represents a model's per-token pricing configuration.

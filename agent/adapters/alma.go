@@ -57,7 +57,9 @@ func (a *AlmaAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		a.mu.Lock()
 		for p := range a.dbSigs {
 			dbPath := p
-			if idx := strings.LastIndexByte(p, '#'); idx > 0 {
+			if idx := strings.LastIndexByte(p, '\x00'); idx >= 0 {
+				dbPath = p[idx+1:]
+			} else if idx := strings.LastIndexByte(p, '#'); idx > 0 {
 				dbPath = p[:idx]
 			}
 			if _, ok := activeDBs[dbPath]; !ok {
@@ -79,10 +81,17 @@ func (a *AlmaAdapter) collectAlmaDB(ctx context.Context, dbPath, deviceID string
 }
 
 func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, dbPath, tableName, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	offsetKey := dbPath + "#" + tableName
+	offsetKey := tableName + "\x00" + dbPath
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(offsetKey)
+		if watermark == 0 {
+			// Migrate legacy "<dbPath>#<tableName>" key format that failed path-based offset pruning.
+			if legacy := state.GetOffset(dbPath + "#" + tableName); legacy > 0 {
+				watermark = legacy
+				state.SetOffset(offsetKey, watermark)
+			}
+		}
 	}
 	sig, hasSig := statSQLiteSig(dbPath)
 	if hasSig {

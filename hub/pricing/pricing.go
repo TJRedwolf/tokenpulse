@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -55,9 +56,11 @@ type Service struct {
 	app          core.App
 	httpClient   *http.Client
 	sourceURL    string
+	syncEnabled  bool
 	maxBodyBytes int64
 
 	mu            sync.RWMutex
+	etag          string
 	rates         map[string]ModelRate
 	normIndex     map[string]ModelRate
 	strippedIndex map[string]ModelRate
@@ -66,10 +69,20 @@ type Service struct {
 
 // NewService constructs a pricing Service pre-populated with built-in fallback rates.
 func NewService(app core.App) *Service {
+	srcURL := strings.TrimSpace(os.Getenv("TOKENPULSE_PRICING_URL"))
+	if srcURL == "" {
+		srcURL = DefaultLiteLLMURL
+	}
+	syncEnabled := true
+	if raw := strings.TrimSpace(strings.ToLower(os.Getenv("TOKENPULSE_PRICING_SYNC"))); raw == "false" || raw == "0" || raw == "no" {
+		syncEnabled = false
+	}
+
 	s := &Service{
 		app:          app,
 		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		sourceURL:    DefaultLiteLLMURL,
+		sourceURL:    srcURL,
+		syncEnabled:  syncEnabled,
 		maxBodyBytes: maxLiteLLMBodyBytes,
 		rates:        make(map[string]ModelRate),
 	}
@@ -82,7 +95,10 @@ func NewService(app core.App) *Service {
 
 // SetSourceURL overrides the LiteLLM JSON URL (useful for testing).
 func (s *Service) SetSourceURL(url string) {
+	s.mu.Lock()
 	s.sourceURL = url
+	s.etag = ""
+	s.mu.Unlock()
 }
 
 // SetMaxBodyBytes overrides the LiteLLM response size cap when positive (useful for testing).
@@ -97,24 +113,32 @@ func FallbackRates() []ModelRate {
 	const perM = 1e-6
 	return []ModelRate{
 		// Anthropic Claude
-		{Model: "claude-sonnet-4-20250514", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
-		{Model: "claude-3-7-sonnet-20250219", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
-		{Model: "claude-3-5-sonnet-20241022", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
-		{Model: "claude-opus-4-20250514", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 75.0 * perM, CacheReadCostPerToken: 1.50 * perM, CacheWriteCostPerToken: 18.75 * perM, Source: "litellm"},
-		{Model: "claude-3-opus-20240229", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 75.0 * perM, CacheReadCostPerToken: 1.50 * perM, CacheWriteCostPerToken: 18.75 * perM, Source: "litellm"},
-		{Model: "claude-3-5-haiku-20241022", InputCostPerToken: 0.80 * perM, OutputCostPerToken: 4.0 * perM, CacheReadCostPerToken: 0.08 * perM, CacheWriteCostPerToken: 1.00 * perM, Source: "litellm"},
+		{Model: "claude-sonnet-4-5-20250929", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
+		{Model: "claude-opus-4-5-20251101", InputCostPerToken: 5.0 * perM, OutputCostPerToken: 25.0 * perM, CacheReadCostPerToken: 0.50 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 6.25 * perM, Source: "litellm"},
+		{Model: "claude-sonnet-4-20250514", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
+		{Model: "claude-3-7-sonnet-20250219", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
+		{Model: "claude-3-5-sonnet-20241022", InputCostPerToken: 3.0 * perM, OutputCostPerToken: 15.0 * perM, CacheReadCostPerToken: 0.30 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 3.75 * perM, Source: "litellm"},
+		{Model: "claude-opus-4-20250514", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 75.0 * perM, CacheReadCostPerToken: 1.50 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 18.75 * perM, Source: "litellm"},
+		{Model: "claude-3-opus-20240229", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 75.0 * perM, CacheReadCostPerToken: 1.50 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 18.75 * perM, Source: "litellm"},
+		{Model: "claude-3-5-haiku-20241022", InputCostPerToken: 0.80 * perM, OutputCostPerToken: 4.0 * perM, CacheReadCostPerToken: 0.08 * perM, CacheReadPriceSet: true, CacheWriteCostPerToken: 1.00 * perM, Source: "litellm"},
 		// OpenAI GPT & o-series
-		{Model: "gpt-4o", InputCostPerToken: 2.50 * perM, OutputCostPerToken: 10.0 * perM, CacheReadCostPerToken: 1.25 * perM, Source: "litellm"},
-		{Model: "gpt-4o-mini", InputCostPerToken: 0.15 * perM, OutputCostPerToken: 0.60 * perM, CacheReadCostPerToken: 0.075 * perM, Source: "litellm"},
-		{Model: "gpt-4.1", InputCostPerToken: 2.00 * perM, OutputCostPerToken: 8.00 * perM, CacheReadCostPerToken: 0.50 * perM, Source: "litellm"},
-		{Model: "gpt-4.1-mini", InputCostPerToken: 0.40 * perM, OutputCostPerToken: 1.60 * perM, CacheReadCostPerToken: 0.10 * perM, Source: "litellm"},
-		{Model: "o3", InputCostPerToken: 2.00 * perM, OutputCostPerToken: 8.00 * perM, CacheReadCostPerToken: 0.50 * perM, Source: "litellm"},
-		{Model: "o3-mini", InputCostPerToken: 1.10 * perM, OutputCostPerToken: 4.40 * perM, CacheReadCostPerToken: 0.55 * perM, Source: "litellm"},
-		{Model: "o1", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 60.0 * perM, CacheReadCostPerToken: 7.50 * perM, Source: "litellm"},
+		{Model: "gpt-4o", InputCostPerToken: 2.50 * perM, OutputCostPerToken: 10.0 * perM, CacheReadCostPerToken: 1.25 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gpt-4o-mini", InputCostPerToken: 0.15 * perM, OutputCostPerToken: 0.60 * perM, CacheReadCostPerToken: 0.075 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gpt-4.1", InputCostPerToken: 2.00 * perM, OutputCostPerToken: 8.00 * perM, CacheReadCostPerToken: 0.50 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gpt-4.1-mini", InputCostPerToken: 0.40 * perM, OutputCostPerToken: 1.60 * perM, CacheReadCostPerToken: 0.10 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "o3", InputCostPerToken: 2.00 * perM, OutputCostPerToken: 8.00 * perM, CacheReadCostPerToken: 0.50 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "o3-mini", InputCostPerToken: 1.10 * perM, OutputCostPerToken: 4.40 * perM, CacheReadCostPerToken: 0.55 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "o1", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 60.0 * perM, CacheReadCostPerToken: 7.50 * perM, CacheReadPriceSet: true, Source: "litellm"},
 		// Google Gemini
-		{Model: "gemini-2.5-pro", InputCostPerToken: 1.25 * perM, OutputCostPerToken: 10.0 * perM, CacheReadCostPerToken: 0.3125 * perM, Source: "litellm"},
-		{Model: "gemini-2.5-flash", InputCostPerToken: 0.15 * perM, OutputCostPerToken: 0.60 * perM, CacheReadCostPerToken: 0.0375 * perM, Source: "litellm"},
-		{Model: "gemini-2.0-flash", InputCostPerToken: 0.10 * perM, OutputCostPerToken: 0.40 * perM, CacheReadCostPerToken: 0.025 * perM, Source: "litellm"},
+		{Model: "gemini-2.5-pro", InputCostPerToken: 1.25 * perM, OutputCostPerToken: 10.0 * perM, CacheReadCostPerToken: 0.3125 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gemini-2.5-flash", InputCostPerToken: 0.15 * perM, OutputCostPerToken: 0.60 * perM, CacheReadCostPerToken: 0.0375 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gemini-2.0-flash", InputCostPerToken: 0.10 * perM, OutputCostPerToken: 0.40 * perM, CacheReadCostPerToken: 0.025 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		// DeepSeek / Kimi / Qwen / GLM
+		{Model: "deepseek-chat", InputCostPerToken: 0.27 * perM, OutputCostPerToken: 1.10 * perM, CacheReadCostPerToken: 0.07 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "deepseek-reasoner", InputCostPerToken: 0.55 * perM, OutputCostPerToken: 2.19 * perM, CacheReadCostPerToken: 0.14 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "kimi-k2", InputCostPerToken: 0.60 * perM, OutputCostPerToken: 2.50 * perM, CacheReadCostPerToken: 0.15 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "qwen3-coder", InputCostPerToken: 0.30 * perM, OutputCostPerToken: 1.20 * perM, CacheReadCostPerToken: 0.075 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "glm-4.5", InputCostPerToken: 0.60 * perM, OutputCostPerToken: 2.20 * perM, CacheReadCostPerToken: 0.11 * perM, CacheReadPriceSet: true, Source: "litellm"},
 	}
 }
 
@@ -136,6 +160,7 @@ func (s *Service) SeedDefaults() error {
 		rec.Set("input_cost_per_token", r.InputCostPerToken)
 		rec.Set("output_cost_per_token", r.OutputCostPerToken)
 		rec.Set("cache_read_cost_per_token", r.CacheReadCostPerToken)
+		rec.Set("cache_read_price_set", r.CacheReadPriceSet)
 		rec.Set("cache_write_cost_per_token", r.CacheWriteCostPerToken)
 		rec.Set("source", "litellm")
 		rec.Set("is_override", false)
@@ -169,9 +194,17 @@ func (s *Service) LoadFromDB() error {
 
 // SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
 func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.sourceURL, nil)
+	s.mu.RLock()
+	sourceURL := s.sourceURL
+	etag := s.etag
+	s.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("build litellm request: %w", err)
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
 	}
 
 	resp, err := s.httpClient.Do(req)
@@ -180,9 +213,13 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotModified {
+		return 0, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("litellm returned status %d", resp.StatusCode)
 	}
+	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
 
 	limit := s.maxBodyBytes
 	if limit <= 0 {
@@ -283,6 +320,9 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	}
 
 	s.mu.Lock()
+	if respETag != "" {
+		s.etag = respETag
+	}
 	for k, v := range syncedRates {
 		if cur, ok := s.rates[k]; ok && cur.IsOverride {
 			continue
@@ -314,14 +354,15 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 			log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
 		}
 
-		syncOnce := func() {
+		syncOnce := func() bool {
 			if ctx.Err() != nil {
-				return
+				return false
 			}
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			if count, err := s.SyncFromLiteLLM(syncCtx); err != nil {
 				log.Printf("[pricing] litellm sync skipped/offline: %v", err)
+				return false
 			} else {
 				log.Printf("[pricing] synced %d model prices from LiteLLM", count)
 				if filled, err := s.BackfillZeroCosts(); err != nil {
@@ -329,19 +370,31 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 				} else if filled > 0 {
 					log.Printf("[pricing] post-sync backfilled cost_usd for %d usage records", filled)
 				}
+				return true
 			}
 		}
 
-		syncOnce()
+		if !s.syncEnabled {
+			return
+		}
 
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
+		nextInterval := 24 * time.Hour
+		if !syncOnce() {
+			nextInterval = 30 * time.Minute
+		}
+
+		timer := time.NewTimer(nextInterval)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				syncOnce()
+			case <-timer.C:
+				if syncOnce() {
+					timer.Reset(24 * time.Hour)
+				} else {
+					timer.Reset(30 * time.Minute)
+				}
 			}
 		}
 	}()
@@ -559,21 +612,22 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 
 	// 4. Longest prefix match against known rates (minimum length 5 to avoid accidental short matches).
 	if len(stripped) >= 5 {
-		// 4a. Known rate key has stripped as a prefix: matchLen == len(stripped), which is maximal.
+		// 4a. Known rate key has stripped as a prefix: prefer manual overrides, then the shortest
+		// matching key (closest to the base model name rather than lexicographically earlier variants like -32k).
 		idx := sort.Search(len(s.prefixEntries), func(i int) bool {
 			return s.prefixEntries[i].key >= stripped
 		})
 		if idx < len(s.prefixEntries) && strings.HasPrefix(s.prefixEntries[idx].key, stripped) {
-			bestRate := s.prefixEntries[idx].rate
-			if !bestRate.IsOverride {
-				for j := idx + 1; j < len(s.prefixEntries) && strings.HasPrefix(s.prefixEntries[j].key, stripped); j++ {
-					if s.prefixEntries[j].rate.IsOverride {
-						bestRate = s.prefixEntries[j].rate
-						break
-					}
+			bestEntry := s.prefixEntries[idx]
+			for j := idx + 1; j < len(s.prefixEntries) && strings.HasPrefix(s.prefixEntries[j].key, stripped); j++ {
+				cand := s.prefixEntries[j]
+				if cand.rate.IsOverride && !bestEntry.rate.IsOverride {
+					bestEntry = cand
+				} else if cand.rate.IsOverride == bestEntry.rate.IsOverride && len(cand.key) < len(bestEntry.key) {
+					bestEntry = cand
 				}
 			}
-			return bestRate, true
+			return bestEntry.rate, true
 		}
 
 		// 4b. stripped has a known rate key as a prefix: check from longest prefix down to length 5.
@@ -638,6 +692,125 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 	return float64(cacheReadTokens) * diff
 }
 
+const costUpdateBatchSize = 2000
+
+func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheReadRate, cacheWriteRate float64, onlyZeroCost bool) (int, error) {
+	whereClause := "model = {:model} AND cost_reported = FALSE"
+	if onlyZeroCost {
+		whereClause += ` AND cost_usd <= 0 AND (
+			CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+			CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+			CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+			CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
+		) > 0`
+	}
+
+	var totalAffected int
+	lastID := ""
+	for {
+		var ids []string
+		selSQL := "SELECT id FROM usage_records WHERE " + whereClause
+		selParams := dbx.Params{
+			"model":          model,
+			"inRate":         inRate,
+			"outRate":        outRate,
+			"cacheReadRate":  cacheReadRate,
+			"cacheWriteRate": cacheWriteRate,
+			"limit":          costUpdateBatchSize,
+		}
+		if lastID != "" {
+			selSQL += " AND id > {:last_id}"
+			selParams["last_id"] = lastID
+		}
+		selSQL += " ORDER BY id ASC LIMIT {:limit}"
+
+		if err := s.app.DB().NewQuery(selSQL).Bind(selParams).Column(&ids); err != nil {
+			return totalAffected, fmt.Errorf("select batch for model %s: %w", model, err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		lastID = ids[len(ids)-1]
+
+		placeholders := make([]string, len(ids))
+		updParams := dbx.Params{
+			"inRate":         inRate,
+			"outRate":        outRate,
+			"cacheReadRate":  cacheReadRate,
+			"cacheWriteRate": cacheWriteRate,
+		}
+		for i, id := range ids {
+			k := fmt.Sprintf("id_%d", i)
+			placeholders[i] = "{:" + k + "}"
+			updParams[k] = id
+		}
+
+		res, err := s.app.DB().NewQuery(`
+			UPDATE usage_records
+			SET cost_usd = MAX(0.0,
+				CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
+				CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
+				CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
+				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
+			)
+			WHERE id IN (` + strings.Join(placeholders, ", ") + `)
+		`).Bind(updParams).Execute()
+		if err != nil {
+			return totalAffected, fmt.Errorf("update cost batch for model %s: %w", model, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return totalAffected, fmt.Errorf("rows affected for model %s: %w", model, err)
+		}
+		totalAffected += int(affected)
+
+		if len(ids) < costUpdateBatchSize {
+			break
+		}
+	}
+
+	if totalAffected > 0 {
+		s.refreshRollupsForModel(model)
+	}
+	return totalAffected, nil
+}
+
+func (s *Service) refreshRollupsForModel(model string) {
+	if s.app == nil || model == "" {
+		return
+	}
+	// Best-effort sync of pre-aggregated rollups when the table exists.
+	var tbl string
+	if err := s.app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_hourly_rollups'").Row(&tbl); err != nil || tbl == "" {
+		return
+	}
+	_ = s.app.RunInTransaction(func(txApp core.App) error {
+		if _, err := txApp.DB().NewQuery("DELETE FROM usage_hourly_rollups WHERE model = {:model}").Bind(dbx.Params{"model": model}).Execute(); err != nil {
+			return err
+		}
+		_, err := txApp.DB().NewQuery(`
+			INSERT OR REPLACE INTO usage_hourly_rollups
+				(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
+			SELECT
+				substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour,
+				device,
+				owner,
+				tool,
+				model,
+				COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
+				COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
+				COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+				COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
+				COALESCE(SUM(COALESCE(cost_usd, 0)), 0),
+				COUNT(*)
+			FROM usage_records
+			WHERE model = {:model} AND recorded_at != ''
+			GROUP BY substr(recorded_at, 1, 13), device, owner, tool, model
+		`).Bind(dbx.Params{"model": model}).Execute()
+		return err
+	})
+}
+
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
 func (s *Service) BackfillZeroCosts() (int, error) {
 	var models []string
@@ -651,58 +824,24 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 	}
 
 	updated := 0
-	err := s.app.RunInTransaction(func(txApp core.App) error {
-		for _, model := range models {
-			rate, ok := s.LookupRate(model)
-			if !ok {
-				continue
-			}
-			cacheReadRate := effectiveCacheReadRate(rate)
-			if rate.InputCostPerToken <= 0 &&
-				rate.OutputCostPerToken <= 0 &&
-				cacheReadRate <= 0 &&
-				rate.CacheWriteCostPerToken <= 0 {
-				continue
-			}
-
-			res, err := txApp.DB().NewQuery(`
-				UPDATE usage_records
-				SET cost_usd = MAX(0.0,
-					CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
-					CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
-					CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
-					CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
-				)
-				WHERE model = {:model}
-				  AND cost_usd <= 0 AND cost_reported = FALSE
-				  AND (
-					CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
-					CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
-					CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
-					CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
-				  ) > 0
-			`).Bind(dbx.Params{
-				"model":          model,
-				"inRate":         rate.InputCostPerToken,
-				"outRate":        rate.OutputCostPerToken,
-				"cacheReadRate":  cacheReadRate,
-				"cacheWriteRate": rate.CacheWriteCostPerToken,
-			}).Execute()
-			if err != nil {
-				log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
-				return fmt.Errorf("backfill cost_usd for model %s: %w", model, err)
-			}
-			affected, err := res.RowsAffected()
-			if err != nil {
-				log.Printf("[pricing] backfill rows affected for model %s failed: %v", model, err)
-				return fmt.Errorf("backfill rows affected for model %s: %w", model, err)
-			}
-			updated += int(affected)
+	for _, model := range models {
+		rate, ok := s.LookupRate(model)
+		if !ok {
+			continue
 		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+		cacheReadRate := effectiveCacheReadRate(rate)
+		if rate.InputCostPerToken <= 0 &&
+			rate.OutputCostPerToken <= 0 &&
+			cacheReadRate <= 0 &&
+			rate.CacheWriteCostPerToken <= 0 {
+			continue
+		}
+		affected, err := s.updateModelCostsBatched(model, rate.InputCostPerToken, rate.OutputCostPerToken, cacheReadRate, rate.CacheWriteCostPerToken, true)
+		if err != nil {
+			log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
+			return updated, err
+		}
+		updated += affected
 	}
 	return updated, nil
 }
@@ -752,30 +891,11 @@ func (s *Service) RecalculateModelCosts(model string) (int, error) {
 			cacheWriteRate = rate.CacheWriteCostPerToken
 		}
 
-		res, err := s.app.DB().NewQuery(`
-			UPDATE usage_records
-			SET cost_usd = MAX(0.0,
-				CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
-				CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
-				CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
-				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
-			)
-			WHERE model = {:model} AND cost_reported = FALSE
-		`).Bind(dbx.Params{
-			"model":          targetModel,
-			"inRate":         inRate,
-			"outRate":        outRate,
-			"cacheReadRate":  cacheReadRate,
-			"cacheWriteRate": cacheWriteRate,
-		}).Execute()
+		affected, err := s.updateModelCostsBatched(targetModel, inRate, outRate, cacheReadRate, cacheWriteRate, false)
 		if err != nil {
 			return totalAffected, fmt.Errorf("recalculate usage_records for model %s: %w", targetModel, err)
 		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return totalAffected, fmt.Errorf("recalculate rows affected for model %s: %w", targetModel, err)
-		}
-		totalAffected += int(affected)
+		totalAffected += affected
 	}
 	return totalAffected, nil
 }
@@ -832,6 +952,62 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	}
 
 	return rateToDTO(rate), nil
+}
+
+// ResetManualOverride deletes a manual price override (restoring the built-in fallback rate if one exists)
+// and recalculates stored costs for the affected model.
+func (s *Service) ResetManualOverride(model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("model must not be empty")
+	}
+
+	rec, err := s.app.FindFirstRecordByData("model_prices", "model", model)
+	if err != nil || rec == nil {
+		return fmt.Errorf("model price not found")
+	}
+
+	var fallback *ModelRate
+	for _, fr := range FallbackRates() {
+		if fr.Model == model {
+			cp := fr
+			fallback = &cp
+			break
+		}
+	}
+
+	if fallback != nil {
+		now := time.Now().UTC()
+		rec.Set("input_cost_per_token", fallback.InputCostPerToken)
+		rec.Set("output_cost_per_token", fallback.OutputCostPerToken)
+		rec.Set("cache_read_cost_per_token", fallback.CacheReadCostPerToken)
+		rec.Set("cache_read_price_set", fallback.CacheReadPriceSet)
+		rec.Set("cache_write_cost_per_token", fallback.CacheWriteCostPerToken)
+		rec.Set("source", "litellm")
+		rec.Set("is_override", false)
+		rec.Set("updated_at", now)
+		if err := s.app.Save(rec); err != nil {
+			return fmt.Errorf("restore fallback price: %w", err)
+		}
+		rate := recordToRate(rec)
+		s.mu.Lock()
+		s.rates[model] = rate
+		s.rebuildIndexLocked()
+		s.mu.Unlock()
+	} else {
+		if err := s.app.Delete(rec); err != nil {
+			return fmt.Errorf("delete manual price: %w", err)
+		}
+		s.mu.Lock()
+		delete(s.rates, model)
+		s.rebuildIndexLocked()
+		s.mu.Unlock()
+	}
+
+	if _, err := s.RecalculateModelCosts(model); err != nil {
+		log.Printf("[pricing] recalculate costs after reset for %s failed: %v", model, err)
+	}
+	return nil
 }
 
 // ListPrices returns all stored model prices sorted alphabetically by model name.

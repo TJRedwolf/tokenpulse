@@ -3,8 +3,11 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,11 +38,23 @@ func handleListDevices(e *core.RequestEvent) error {
 }
 
 const (
-	maxDeviceNameLen  = 128
-	maxDeviceGroupLen = 64
-	maxDeviceTags     = 32
-	maxDeviceTagLen   = 64
+	maxDeviceNameLen        = 128
+	maxDeviceGroupLen       = 64
+	maxDeviceTags           = 32
+	maxDeviceTagLen         = 64
+	defaultMaxDevicesPerUsr = 100
 )
+
+func maxDevicesPerUser() int {
+	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_MAX_DEVICES_PER_USER"))
+	if raw == "" {
+		return defaultMaxDevicesPerUsr
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return defaultMaxDevicesPerUsr
+}
 
 func sanitizeDeviceTags(tags []string) ([]string, error) {
 	if len(tags) > maxDeviceTags {
@@ -88,6 +103,21 @@ func handleCreateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError(err.Error(), nil)
 	}
 
+	if !auth.IsAdmin(e) {
+		var countRow struct {
+			Cnt int `db:"cnt"`
+		}
+		if err := e.App.DB().
+			NewQuery("SELECT COUNT(*) AS cnt FROM devices WHERE owner = {:owner}").
+			Bind(dbx.Params{"owner": e.Auth.Id}).
+			One(&countRow); err != nil {
+			return e.InternalServerError("Failed to check device quota.", err)
+		}
+		if limit := maxDevicesPerUser(); countRow.Cnt >= limit {
+			return e.ForbiddenError(fmt.Sprintf("Device quota exceeded (max %d devices per user).", limit), nil)
+		}
+	}
+
 	col, err := e.App.FindCollectionByNameOrId("devices")
 	if err != nil {
 		return e.InternalServerError("devices collection not found.", err)
@@ -134,6 +164,9 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError("Invalid device update payload.", err)
 	}
 
+	setClauses := make([]string, 0, 4)
+	params := dbx.Params{"id": device.Id}
+
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
 		if trimmed == "" {
@@ -142,25 +175,48 @@ func handleUpdateDevice(e *core.RequestEvent) error {
 		if len(trimmed) > maxDeviceNameLen {
 			return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
 		}
-		device.Set("name", trimmed)
+		setClauses = append(setClauses, "name = {:name}")
+		params["name"] = trimmed
 	}
 	if req.GroupName != nil {
 		groupName := strings.TrimSpace(*req.GroupName)
 		if len(groupName) > maxDeviceGroupLen {
 			return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
 		}
-		device.Set("group_name", groupName)
+		setClauses = append(setClauses, "group_name = {:group_name}")
+		params["group_name"] = groupName
 	}
 	if req.Tags != nil {
 		tags, err := sanitizeDeviceTags(req.Tags)
 		if err != nil {
 			return e.BadRequestError(err.Error(), nil)
 		}
-		device.Set("tags", tags)
+		tagsJSON, err := json.Marshal(tags)
+		if err != nil {
+			return e.BadRequestError("Invalid tags payload.", err)
+		}
+		setClauses = append(setClauses, "tags = {:tags}")
+		params["tags"] = string(tagsJSON)
+	}
+	if req.Disabled != nil {
+		setClauses = append(setClauses, "disabled = {:disabled}")
+		params["disabled"] = *req.Disabled
+		if *req.Disabled {
+			setClauses = append(setClauses, "offline = {:offline}")
+			params["offline"] = true
+		}
 	}
 
-	if err := e.App.Save(device); err != nil {
-		return e.InternalServerError("Failed to update device.", err)
+	// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
+	if len(setClauses) > 0 {
+		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
+			return e.InternalServerError("Failed to update device.", err)
+		}
+		refreshed, err := e.App.FindRecordById("devices", device.Id)
+		if err == nil && refreshed != nil {
+			device = refreshed
+		}
 	}
 
 	return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC()))
@@ -176,6 +232,40 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 		return e.ForbiddenError("You do not have permission to delete this device.", nil)
 	}
 
+	// Delete usage_records in bounded batches outside the final transaction to avoid long SQLite write locks.
+	const deleteBatchSize = 5000
+	ctx := e.Request.Context()
+	for {
+		var ids []string
+		if err := e.App.DB().
+			NewQuery("SELECT id FROM usage_records WHERE device = {:device} LIMIT {:limit}").
+			WithContext(ctx).
+			Bind(dbx.Params{"device": device.Id, "limit": deleteBatchSize}).
+			Column(&ids); err != nil {
+			return e.InternalServerError("Failed to delete device usage records.", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		placeholders := make([]string, len(ids))
+		params := make(dbx.Params, len(ids))
+		for i, recID := range ids {
+			key := fmt.Sprintf("id_%d", i)
+			placeholders[i] = "{:" + key + "}"
+			params[key] = recID
+		}
+		if _, err := e.App.DB().
+			NewQuery("DELETE FROM usage_records WHERE id IN (" + strings.Join(placeholders, ", ") + ")").
+			WithContext(ctx).
+			Bind(params).
+			Execute(); err != nil {
+			return e.InternalServerError("Failed to delete device usage records.", err)
+		}
+		if len(ids) < deleteBatchSize {
+			break
+		}
+	}
+
 	err = e.App.RunInTransaction(func(txApp core.App) error {
 		if _, err := txApp.DB().
 			NewQuery("DELETE FROM usage_records WHERE device = {:device}").
@@ -183,6 +273,10 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 			Execute(); err != nil {
 			return err
 		}
+		_, _ = txApp.DB().
+			NewQuery("DELETE FROM usage_hourly_rollups WHERE device = {:device}").
+			Bind(dbx.Params{"device": device.Id}).
+			Execute()
 		return txApp.Delete(device)
 	})
 	if err != nil {
@@ -190,6 +284,34 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 	}
 
 	return e.NoContent(http.StatusNoContent)
+}
+
+func handleRotateDeviceToken(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	device, err := e.App.FindRecordById("devices", id)
+	if err != nil || device == nil {
+		return e.NotFoundError("Device not found.", err)
+	}
+	if !auth.CanModifyDevice(e, device) {
+		return e.ForbiddenError("You do not have permission to rotate this device token.", nil)
+	}
+
+	plaintext, tokenHash, err := auth.GenerateDeviceToken()
+	if err != nil {
+		return e.InternalServerError("Failed to generate device token.", err)
+	}
+
+	if _, err := e.App.DB().
+		NewQuery("UPDATE devices SET token_hash = {:token_hash} WHERE id = {:id}").
+		Bind(dbx.Params{"token_hash": tokenHash, "id": device.Id}).
+		Execute(); err != nil {
+		return e.InternalServerError("Failed to rotate device token.", err)
+	}
+
+	return e.JSON(http.StatusOK, protocol.RotateDeviceTokenResponse{
+		DeviceID:    device.Id,
+		DeviceToken: plaintext,
+	})
 }
 
 func handleListPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
@@ -211,11 +333,22 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 		if err := e.BindBody(&req); err != nil {
 			return e.BadRequestError("Invalid pricing payload.", err)
 		}
-		if strings.TrimSpace(req.Model) == "" {
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
 			return e.BadRequestError("Model name is required.", nil)
 		}
-		if req.InputCostPerToken < 0 || req.OutputCostPerToken < 0 || req.CacheReadCostPerToken < 0 || req.CacheWriteCostPerToken < 0 {
-			return e.BadRequestError("Token costs must be non-negative.", nil)
+		if len(model) > protocol.MaxModelLen {
+			return e.BadRequestError(fmt.Sprintf("Model name exceeds max length %d.", protocol.MaxModelLen), nil)
+		}
+		for _, v := range []float64{
+			req.InputCostPerToken,
+			req.OutputCostPerToken,
+			req.CacheReadCostPerToken,
+			req.CacheWriteCostPerToken,
+		} {
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return e.BadRequestError("Token costs must be finite and non-negative.", nil)
+			}
 		}
 
 		updated, err := pricingSvc.UpsertManualPrice(req)
@@ -223,6 +356,49 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 			return e.InternalServerError("Failed to update model price.", err)
 		}
 		return e.JSON(http.StatusOK, updated)
+	}
+}
+
+func handleSyncPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to sync pricing.", nil)
+		}
+		synced, err := pricingSvc.SyncFromLiteLLM(e.Request.Context())
+		if err != nil {
+			return e.InternalServerError("Failed to sync LiteLLM pricing.", err)
+		}
+		backfilled, err := pricingSvc.BackfillZeroCosts()
+		if err != nil {
+			return e.InternalServerError("Failed to backfill usage costs.", err)
+		}
+		return e.JSON(http.StatusOK, protocol.SyncPricingResponse{
+			OK:         true,
+			Synced:     synced,
+			Backfilled: backfilled,
+		})
+	}
+}
+
+func handleResetPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if !auth.IsAdmin(e) {
+			return e.ForbiddenError("Admin permission required to reset pricing.", nil)
+		}
+		model := strings.TrimSpace(e.Request.PathValue("model"))
+		if model == "" {
+			model = strings.TrimSpace(e.Request.URL.Query().Get("model"))
+		}
+		if model == "" {
+			return e.BadRequestError("Model name is required.", nil)
+		}
+		if err := pricingSvc.ResetManualOverride(model); err != nil {
+			if strings.Contains(err.Error(), "not found") {
+				return e.NotFoundError("Model price not found.", err)
+			}
+			return e.InternalServerError("Failed to reset model price.", err)
+		}
+		return e.NoContent(http.StatusNoContent)
 	}
 }
 
@@ -245,7 +421,7 @@ func findDevicesByOwners(app core.App, ownerIDs []string, isAll bool) ([]*core.R
 }
 
 func isDeviceOnline(rec *core.Record, now time.Time) bool {
-	if rec == nil || rec.GetBool("offline") {
+	if rec == nil || rec.GetBool("offline") || rec.GetBool("disabled") {
 		return false
 	}
 	lastSeen := rec.GetDateTime("last_seen").Time().UTC()
@@ -271,6 +447,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),
 		LastSeen:       lastSeenPtr,
 		Online:         isDeviceOnline(rec, now),
+		Disabled:       rec.GetBool("disabled"),
 		DeployMode:     rec.GetString("deploy_mode"),
 		CanSelfUpdate:  rec.GetBool("can_self_update"),
 		DesiredVersion: rec.GetString("desired_version"),

@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,270 +18,357 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
+func parseTZOffsetMinutes(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	mins, err := strconv.Atoi(raw)
+	if err != nil || mins < -720 || mins > 840 {
+		return 0
+	}
+	return mins
+}
+
+func sqliteTimeShiftExpr(col string, tzOffsetMin int) string {
+	if tzOffsetMin == 0 {
+		return col
+	}
+	return fmt.Sprintf("datetime(%s, '%+d minutes')", col, tzOffsetMin)
+}
+
 func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
-		q := e.Request.URL.Query()
-		rangeParam := strings.TrimSpace(q.Get("range"))
-		fromParam := strings.TrimSpace(q.Get("from"))
-		toParam := strings.TrimSpace(q.Get("to"))
-		groupFilter := strings.TrimSpace(q.Get("group"))
-		ownerFilter := strings.TrimSpace(q.Get("owner"))
-		deviceFilter := strings.TrimSpace(q.Get("device"))
-		toolFilter := strings.TrimSpace(q.Get("tool"))
-		modelFilter := strings.TrimSpace(q.Get("model"))
-
-		now := time.Now().UTC()
-		fromTime, toTime, err := resolveTimeWindow(rangeParam, fromParam, toParam, now)
+		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc)
 		if err != nil {
-			return e.BadRequestError("Invalid time range parameters.", err)
-		}
-
-		visibleOwners, isAll, err := auth.VisibleOwnerIDs(e.App, e)
-		if err != nil {
-			return e.UnauthorizedError("Authentication required.", err)
-		}
-		isGuest := auth.IsGuest(e)
-
-		// Load visible users for owner metadata & group matching.
-		var users []*core.Record
-		if isAll {
-			users, err = e.App.FindAllRecords("users")
-		} else if len(visibleOwners) > 0 {
-			users, err = e.App.FindAllRecords("users", dbx.In("id", toAnySlice(visibleOwners)...))
-		}
-		if err != nil {
-			return e.InternalServerError("Failed to load users.", err)
-		}
-		userByID := make(map[string]*core.Record, len(users))
-		for _, u := range users {
-			userByID[u.Id] = u
-		}
-
-		// Load visible devices (reusing already-computed visibleOwners/isAll).
-		devices, err := findDevicesByOwners(e.App, visibleOwners, isAll)
-		if err != nil {
-			return e.InternalServerError("Failed to load devices.", err)
-		}
-
-		if !isAll && len(visibleOwners) == 0 {
-			return e.JSON(http.StatusOK, emptyAnalyticsResponse())
-		}
-
-		// Build visibility WHERE clause (shared by FilterOptions and dimension queries).
-		visWhere, visParams := buildVisibilityWhere(isAll, visibleOwners)
-
-		// Precompute FilterOptions across all visible data via SQL DISTINCT.
-		tools, err := queryDistinctField(e.App, "tool", visWhere, visParams)
-		if err != nil {
-			return e.InternalServerError("Failed to query distinct tools.", err)
-		}
-		rawModels, err := queryDistinctField(e.App, "model", visWhere, visParams)
-		if err != nil {
-			return e.InternalServerError("Failed to query distinct models.", err)
-		}
-		canonicalToRaw := make(map[string][]string, len(rawModels))
-		canonicalSet := make(map[string]struct{}, len(rawModels))
-		for _, raw := range rawModels {
-			canon := canonicalModelName(raw)
-			if canon == "" {
-				continue
-			}
-			canonicalSet[canon] = struct{}{}
-			canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
-		}
-		models := sortedKeys(canonicalSet)
-
-		var modelFilters []string
-		if modelFilter != "" {
-			canonFilter := canonicalModelName(modelFilter)
-			if rawList, ok := canonicalToRaw[canonFilter]; ok && len(rawList) > 0 {
-				modelFilters = rawList
-			} else {
-				modelFilters = []string{modelFilter}
+			switch statusCode {
+			case http.StatusBadRequest:
+				return e.BadRequestError(errMsg, err)
+			case http.StatusUnauthorized:
+				return e.UnauthorizedError(errMsg, err)
+			default:
+				return e.InternalServerError(errMsg, err)
 			}
 		}
+		return e.JSON(http.StatusOK, resp)
+	}
+}
 
-		groupSet := make(map[string]struct{})
-		for _, d := range devices {
-			if g := strings.TrimSpace(d.GetString("group_name")); g != "" {
-				groupSet[g] = struct{}{}
+func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protocol.AnalyticsResponse, int, string, error) {
+	q := e.Request.URL.Query()
+	rangeParam := strings.TrimSpace(q.Get("range"))
+	fromParam := strings.TrimSpace(q.Get("from"))
+	toParam := strings.TrimSpace(q.Get("to"))
+	groupFilter := strings.TrimSpace(q.Get("group"))
+	tagFilter := strings.TrimSpace(q.Get("tag"))
+	ownerFilter := strings.TrimSpace(q.Get("owner"))
+	deviceFilter := strings.TrimSpace(q.Get("device"))
+	toolFilter := strings.TrimSpace(q.Get("tool"))
+	modelFilter := strings.TrimSpace(q.Get("model"))
+	tzOffsetMin := parseTZOffsetMinutes(q.Get("tz_offset"))
+
+	now := time.Now().UTC()
+	fromTime, toTime, err := resolveTimeWindow(rangeParam, fromParam, toParam, now)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusBadRequest, "Invalid time range parameters.", err
+	}
+
+	visibleOwners, isAll, err := auth.VisibleOwnerIDs(e.App, e)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusUnauthorized, "Authentication required.", err
+	}
+	isGuest := auth.IsGuest(e)
+
+	// Load visible users for owner metadata & group matching.
+	var users []*core.Record
+	if isAll {
+		users, err = e.App.FindAllRecords("users")
+	} else if len(visibleOwners) > 0 {
+		users, err = e.App.FindAllRecords("users", dbx.In("id", toAnySlice(visibleOwners)...))
+	}
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to load users.", err
+	}
+	userByID := make(map[string]*core.Record, len(users))
+	for _, u := range users {
+		userByID[u.Id] = u
+	}
+
+	// Load visible devices (reusing already-computed visibleOwners/isAll).
+	devices, err := findDevicesByOwners(e.App, visibleOwners, isAll)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to load devices.", err
+	}
+
+	if !isAll && len(visibleOwners) == 0 {
+		return emptyAnalyticsResponse(), http.StatusOK, "", nil
+	}
+
+	ctx := e.Request.Context()
+
+	// Build visibility WHERE clause (shared by FilterOptions and dimension queries).
+	visWhere, visParams := buildVisibilityWhere(isAll, visibleOwners)
+
+	// Precompute FilterOptions across all visible data via SQL DISTINCT.
+	tools, err := queryDistinctField(ctx, e.App, "tool", visWhere, visParams)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query distinct tools.", err
+	}
+	rawModels, err := queryDistinctField(ctx, e.App, "model", visWhere, visParams)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query distinct models.", err
+	}
+	canonicalToRaw := make(map[string][]string, len(rawModels))
+	canonicalSet := make(map[string]struct{}, len(rawModels))
+	for _, raw := range rawModels {
+		canon := canonicalModelName(raw)
+		if canon == "" {
+			continue
+		}
+		canonicalSet[canon] = struct{}{}
+		canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
+	}
+	models := sortedKeys(canonicalSet)
+
+	var modelFilters []string
+	if modelFilter != "" {
+		canonFilter := canonicalModelName(modelFilter)
+		if rawList, ok := canonicalToRaw[canonFilter]; ok && len(rawList) > 0 {
+			modelFilters = rawList
+		} else {
+			modelFilters = []string{modelFilter}
+		}
+	}
+
+	groupSet := make(map[string]struct{})
+	tagSet := make(map[string]struct{})
+	for _, d := range devices {
+		if g := strings.TrimSpace(d.GetString("group_name")); g != "" {
+			groupSet[g] = struct{}{}
+		}
+		for _, tag := range decodeStringSlice(d.Get("tags")) {
+			if t := strings.TrimSpace(tag); t != "" {
+				tagSet[t] = struct{}{}
 			}
 		}
-		for _, u := range users {
-			if g := strings.TrimSpace(u.GetString("team_group")); g != "" {
-				groupSet[g] = struct{}{}
-			}
+	}
+	for _, u := range users {
+		if g := strings.TrimSpace(u.GetString("team_group")); g != "" {
+			groupSet[g] = struct{}{}
 		}
+	}
 
-		// Resolve groupFilter against loaded devices and users (case-insensitive).
-		var groupDeviceIDs, groupOwnerIDs []string
-		if groupFilter != "" {
-			for _, d := range devices {
-				if strings.EqualFold(strings.TrimSpace(d.GetString("group_name")), groupFilter) {
-					groupDeviceIDs = append(groupDeviceIDs, d.Id)
-				}
-			}
-			for _, u := range users {
-				if strings.EqualFold(strings.TrimSpace(u.GetString("team_group")), groupFilter) {
-					groupOwnerIDs = append(groupOwnerIDs, u.Id)
-				}
-			}
-			if len(groupDeviceIDs) == 0 && len(groupOwnerIDs) == 0 {
-				allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
-				for _, d := range devices {
-					allFilterDevices = append(allFilterDevices, buildDeviceSummary(d, userByID[d.GetString("owner")], now, isGuest, deviceAggRow{}, deviceAggRow{}))
-				}
-				sort.Slice(allFilterDevices, func(i, j int) bool {
-					return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
-				})
-				resp := emptyAnalyticsResponse()
-				resp.Filters = protocol.FilterOptions{
-					Tools:   tools,
-					Models:  models,
-					Devices: allFilterDevices,
-					Groups:  sortedKeys(groupSet),
-					Owners:  buildOwnerFilterOptions(users, isGuest),
-				}
-				return e.JSON(http.StatusOK, resp)
-			}
-		}
-
-		// Build dimension WHERE clause (visibility + owner/device/tool/model/group filters).
-		dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilters, groupDeviceIDs, groupOwnerIDs)
-
-		// 1. 365-day heatmap SQL aggregation.
-		heatmapStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -364)
-		heatmap, err := queryHeatmap(e.App, dimWhere, dimParams, heatmapStart, now)
-		if err != nil {
-			return e.InternalServerError("Failed to query heatmap.", err)
-		}
-
-		// 2. Today's per-device stats SQL aggregation.
-		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-		todayByDev, err := queryDeviceAgg(e.App, dimWhere, dimParams, todayStart, time.Time{})
-		if err != nil {
-			return e.InternalServerError("Failed to query today device stats.", err)
-		}
-
-		// Build range WHERE clause (dimension filters + fromTime/toTime).
-		rangeWhere, rangeParams := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
-
-		// 3. Range stats: by_model, by_tool, by_device, timeseries, and MIN(recorded_at).
-		rawByModel, err := queryBreakdown(e.App, "model", rangeWhere, rangeParams)
-		if err != nil {
-			return e.InternalServerError("Failed to query model breakdown.", err)
-		}
-
-		var kpi protocol.KPISummary
-		for i := range rawByModel {
-			m := &rawByModel[i]
-			if pricingSvc != nil && m.CacheReadTokens > 0 {
-				kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(m.Key, m.CacheReadTokens)
-			}
-			kpi.InputTokens += m.InputTokens
-			kpi.OutputTokens += m.OutputTokens
-			kpi.CacheReadTokens += m.CacheReadTokens
-			kpi.CacheWriteTokens += m.CacheWriteTokens
-			kpi.TotalTokens += m.TotalTokens
-			kpi.TotalCostUSD += m.CostUSD
-			kpi.RecordCount += m.RecordCount
-		}
-
-		byTool, err := queryBreakdown(e.App, "tool", rangeWhere, rangeParams)
-		if err != nil {
-			return e.InternalServerError("Failed to query tool breakdown.", err)
-		}
-
-		rangeByDev, err := queryDeviceAgg(e.App, dimWhere, dimParams, fromTime, toTime)
-		if err != nil {
-			return e.InternalServerError("Failed to query range device stats.", err)
-		}
-
-		useHourly := !fromTime.IsZero() && toTime.Sub(fromTime) <= 48*time.Hour
-		timeseries, err := queryTimeseries(e.App, rangeWhere, rangeParams, useHourly)
-		if err != nil {
-			return e.InternalServerError("Failed to query timeseries.", err)
-		}
-
-		if pricingSvc != nil {
-			window, params := buildRangeWhere("1=1", dimParams, fromTime, toTime)
-			params["heat_start"] = heatmapStart.Format(sqliteTimeLayout)
-			params["today_start"] = todayStart.Format(sqliteTimeLayout)
-			params["now"] = now.Format(sqliteTimeLayout)
-			if err := applyZeroCostFallback(e.App, pricingSvc, dimWhere, window, params, useHourly, &kpi, rawByModel, byTool, rangeByDev, timeseries, heatmap, todayByDev); err != nil {
-				return e.InternalServerError("Failed to compute fallback pricing.", err)
-			}
-		}
-		byModel := mergeModelBreakdown(rawByModel)
-
-		var earliestInRange time.Time
-		if fromTime.IsZero() {
-			earliestInRange, err = queryEarliestRecordedAt(e.App, rangeWhere, rangeParams)
-			if err != nil {
-				return e.InternalServerError("Failed to query earliest record time.", err)
-			}
-		}
-
-		// Cache hit rate & burn rate.
-		if denom := kpi.InputTokens + kpi.CacheReadTokens + kpi.CacheWriteTokens; denom > 0 {
-			kpi.CacheHitRate = float64(kpi.CacheReadTokens) / float64(denom)
-		}
-		windowHours := computeWindowHours(fromTime, toTime, earliestInRange, now)
-		if windowHours > 0 {
-			kpi.BurnRateTokensPerHour = float64(kpi.TotalTokens) / windowHours
-		}
-
-		// Build device summaries (both filtered ByDevice and FilterOptions.Devices).
-		byDevice := make([]protocol.DeviceSummary, 0, len(devices))
+	emptyWithFilters := func() protocol.AnalyticsResponse {
 		allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
 		for _, d := range devices {
-			ownerRec := userByID[d.GetString("owner")]
-			summary := buildDeviceSummary(d, ownerRec, now, isGuest, rangeByDev[d.Id], todayByDev[d.Id])
-			allFilterDevices = append(allFilterDevices, summary)
-
-			if ownerFilter != "" && d.GetString("owner") != ownerFilter {
-				continue
-			}
-			if deviceFilter != "" && d.Id != deviceFilter {
-				continue
-			}
-			if groupFilter != "" && !matchesGroup(d, ownerRec, groupFilter) {
-				continue
-			}
-			if summary.Online {
-				kpi.ActiveDevices++
-			}
-			byDevice = append(byDevice, summary)
+			allFilterDevices = append(allFilterDevices, buildDeviceSummary(d, userByID[d.GetString("owner")], now, isGuest, deviceAggRow{}, deviceAggRow{}))
 		}
-
-		sort.Slice(byDevice, func(i, j int) bool {
-			if byDevice[i].TotalTokens != byDevice[j].TotalTokens {
-				return byDevice[i].TotalTokens > byDevice[j].TotalTokens
-			}
-			return byDevice[i].DeviceName < byDevice[j].DeviceName
-		})
 		sort.Slice(allFilterDevices, func(i, j int) bool {
 			return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
 		})
-
-		ownerOptions := buildOwnerFilterOptions(users, isGuest)
-
-		return e.JSON(http.StatusOK, protocol.AnalyticsResponse{
-			KPI:        kpi,
-			Timeseries: timeseries,
-			ByTool:     byTool,
-			ByModel:    byModel,
-			ByDevice:   byDevice,
-			Heatmap:    heatmap,
-			Filters: protocol.FilterOptions{
-				Tools:   tools,
-				Models:  models,
-				Devices: allFilterDevices,
-				Groups:  sortedKeys(groupSet),
-				Owners:  ownerOptions,
-			},
-		})
+		resp := emptyAnalyticsResponse()
+		resp.Filters = protocol.FilterOptions{
+			Tools:   tools,
+			Models:  models,
+			Devices: allFilterDevices,
+			Groups:  sortedKeys(groupSet),
+			Tags:    sortedKeys(tagSet),
+			Owners:  buildOwnerFilterOptions(users, isGuest),
+		}
+		return resp
 	}
+
+	// Resolve groupFilter against loaded devices and users (case-insensitive).
+	var groupDeviceIDs, groupOwnerIDs []string
+	if groupFilter != "" {
+		for _, d := range devices {
+			if strings.EqualFold(strings.TrimSpace(d.GetString("group_name")), groupFilter) {
+				groupDeviceIDs = append(groupDeviceIDs, d.Id)
+			}
+		}
+		for _, u := range users {
+			if strings.EqualFold(strings.TrimSpace(u.GetString("team_group")), groupFilter) {
+				groupOwnerIDs = append(groupOwnerIDs, u.Id)
+			}
+		}
+		if len(groupDeviceIDs) == 0 && len(groupOwnerIDs) == 0 {
+			return emptyWithFilters(), http.StatusOK, "", nil
+		}
+	}
+
+	// Resolve tagFilter against loaded devices (case-insensitive).
+	var tagDeviceIDs []string
+	if tagFilter != "" {
+		for _, d := range devices {
+			if matchesTag(d, tagFilter) {
+				tagDeviceIDs = append(tagDeviceIDs, d.Id)
+			}
+		}
+		if len(tagDeviceIDs) == 0 {
+			return emptyWithFilters(), http.StatusOK, "", nil
+		}
+	}
+
+	// Build dimension WHERE clause (visibility + owner/device/tool/model/group/tag filters).
+	dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilters, groupDeviceIDs, groupOwnerIDs, tagDeviceIDs)
+
+	tzDelta := time.Duration(tzOffsetMin) * time.Minute
+	localNow := now.Add(tzDelta)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.UTC).Add(-tzDelta)
+	heatmapStart := todayStart.AddDate(0, 0, -364)
+
+	// 1. 365-day heatmap SQL aggregation (uses pre-aggregated usage_hourly_rollups when in sync).
+	heatmap, err := queryHeatmap(ctx, e.App, dimWhere, dimParams, heatmapStart, now, tzOffsetMin)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query heatmap.", err
+	}
+
+	// 2. Today's per-device stats SQL aggregation.
+	todayByDev, err := queryDeviceAgg(ctx, e.App, dimWhere, dimParams, todayStart, time.Time{})
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query today device stats.", err
+	}
+
+	// Build range WHERE clause (dimension filters + fromTime/toTime).
+	rangeWhere, rangeParams := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
+
+	// 3. Range stats: by_model, by_tool, by_project, by_device, timeseries, and MIN(recorded_at).
+	rawByModel, err := queryBreakdown(ctx, e.App, "model", rangeWhere, rangeParams)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query model breakdown.", err
+	}
+
+	var kpi protocol.KPISummary
+	for i := range rawByModel {
+		m := &rawByModel[i]
+		if pricingSvc != nil && m.CacheReadTokens > 0 {
+			kpi.CacheSavingsUSD += pricingSvc.CalculateCacheSavings(m.Key, m.CacheReadTokens)
+		}
+		kpi.InputTokens += m.InputTokens
+		kpi.OutputTokens += m.OutputTokens
+		kpi.CacheReadTokens += m.CacheReadTokens
+		kpi.CacheWriteTokens += m.CacheWriteTokens
+		kpi.TotalTokens += m.TotalTokens
+		kpi.TotalCostUSD += m.CostUSD
+		kpi.RecordCount += m.RecordCount
+	}
+
+	byTool, err := queryBreakdown(ctx, e.App, "tool", rangeWhere, rangeParams)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query tool breakdown.", err
+	}
+
+	byProject, err := queryTopProjects(ctx, e.App, rangeWhere, rangeParams, 10)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query project breakdown.", err
+	}
+
+	rangeByDev, err := queryDeviceAgg(ctx, e.App, dimWhere, dimParams, fromTime, toTime)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query range device stats.", err
+	}
+
+	useHourly := !fromTime.IsZero() && toTime.Sub(fromTime) <= 48*time.Hour
+	timeseries, err := queryTimeseries(ctx, e.App, rangeWhere, rangeParams, useHourly, tzOffsetMin)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query timeseries.", err
+	}
+
+	if pricingSvc != nil {
+		window, params := buildRangeWhere("1=1", dimParams, fromTime, toTime)
+		params["heat_start"] = heatmapStart.Format(sqliteTimeLayout)
+		params["today_start"] = todayStart.Format(sqliteTimeLayout)
+		params["now"] = now.Format(sqliteTimeLayout)
+		if err := applyZeroCostFallback(ctx, e.App, pricingSvc, dimWhere, window, params, useHourly, tzOffsetMin, &kpi, rawByModel, byTool, rangeByDev, timeseries, heatmap, todayByDev); err != nil {
+			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to compute fallback pricing.", err
+		}
+	}
+	byModel := mergeModelBreakdown(rawByModel)
+
+	var earliestInRange time.Time
+	if fromTime.IsZero() {
+		earliestInRange, err = queryEarliestRecordedAt(ctx, e.App, rangeWhere, rangeParams)
+		if err != nil {
+			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query earliest record time.", err
+		}
+	}
+
+	// Cache hit rate & burn rate.
+	if denom := kpi.InputTokens + kpi.CacheReadTokens + kpi.CacheWriteTokens; denom > 0 {
+		kpi.CacheHitRate = float64(kpi.CacheReadTokens) / float64(denom)
+	}
+	windowHours := computeWindowHours(fromTime, toTime, earliestInRange, now)
+	if windowHours > 0 {
+		kpi.BurnRateTokensPerHour = float64(kpi.TotalTokens) / windowHours
+	}
+
+	// Build device summaries (both filtered ByDevice and FilterOptions.Devices).
+	byDevice := make([]protocol.DeviceSummary, 0, len(devices))
+	allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
+	for _, d := range devices {
+		ownerRec := userByID[d.GetString("owner")]
+		summary := buildDeviceSummary(d, ownerRec, now, isGuest, rangeByDev[d.Id], todayByDev[d.Id])
+		allFilterDevices = append(allFilterDevices, summary)
+
+		if ownerFilter != "" && d.GetString("owner") != ownerFilter {
+			continue
+		}
+		if deviceFilter != "" && d.Id != deviceFilter {
+			continue
+		}
+		if groupFilter != "" && !matchesGroup(d, ownerRec, groupFilter) {
+			continue
+		}
+		if tagFilter != "" && !matchesTag(d, tagFilter) {
+			continue
+		}
+		if summary.Online {
+			kpi.ActiveDevices++
+		}
+		byDevice = append(byDevice, summary)
+	}
+
+	sort.Slice(byDevice, func(i, j int) bool {
+		if byDevice[i].TotalTokens != byDevice[j].TotalTokens {
+			return byDevice[i].TotalTokens > byDevice[j].TotalTokens
+		}
+		return byDevice[i].DeviceName < byDevice[j].DeviceName
+	})
+	sort.Slice(allFilterDevices, func(i, j int) bool {
+		return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
+	})
+
+	ownerOptions := buildOwnerFilterOptions(users, isGuest)
+
+	return protocol.AnalyticsResponse{
+		KPI:        kpi,
+		Timeseries: timeseries,
+		ByTool:     byTool,
+		ByModel:    byModel,
+		ByProject:  byProject,
+		ByDevice:   byDevice,
+		Heatmap:    heatmap,
+		Filters: protocol.FilterOptions{
+			Tools:   tools,
+			Models:  models,
+			Devices: allFilterDevices,
+			Groups:  sortedKeys(groupSet),
+			Tags:    sortedKeys(tagSet),
+			Owners:  ownerOptions,
+		},
+	}, http.StatusOK, "", nil
+}
+
+func matchesTag(d *core.Record, tagFilter string) bool {
+	if d == nil || tagFilter == "" {
+		return false
+	}
+	for _, t := range decodeStringSlice(d.Get("tags")) {
+		if strings.EqualFold(strings.TrimSpace(t), tagFilter) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, rangeAgg, todayAgg deviceAggRow) protocol.DeviceSummary {
@@ -295,10 +385,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		lastSeenPtr = &lastSeen
 	}
 	updateError := d.GetString("update_error")
-	if isGuest {
-		updateError = ""
-	}
-	return protocol.DeviceSummary{
+	summary := protocol.DeviceSummary{
 		DeviceID:       d.Id,
 		DeviceName:     d.GetString("name"),
 		OS:             d.GetString("os"),
@@ -306,6 +393,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		AgentVersion:   d.GetString("agent_version"),
 		LastSeenAt:     lastSeenPtr,
 		Online:         isDeviceOnline(d, now),
+		Disabled:       d.GetBool("disabled"),
 		TotalTokens:    rangeAgg.TotalTokens,
 		CostUSD:        rangeAgg.CostUSD,
 		TodayTokens:    todayAgg.TotalTokens,
@@ -321,6 +409,18 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		UpdateStatus:   d.GetString("update_status"),
 		UpdateError:    updateError,
 	}
+	if isGuest {
+		summary.OS = ""
+		summary.Arch = ""
+		summary.AgentVersion = ""
+		summary.Owner = ""
+		summary.DeployMode = ""
+		summary.CanSelfUpdate = false
+		summary.DesiredVersion = ""
+		summary.UpdateStatus = ""
+		summary.UpdateError = ""
+	}
+	return summary
 }
 
 func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.OwnerFilterOption {
@@ -493,7 +593,7 @@ func buildVisibilityWhere(isAll bool, visibleOwners []string) (string, dbx.Param
 	return buildInClause("owner", visibleOwners, "vis_owner", params), params
 }
 
-func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, deviceFilter, toolFilter string, modelFilters, groupDeviceIDs, groupOwnerIDs []string) (string, dbx.Params) {
+func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, deviceFilter, toolFilter string, modelFilters, groupDeviceIDs, groupOwnerIDs, tagDeviceIDs []string) (string, dbx.Params) {
 	params := cloneParams(visParams)
 	clauses := []string{visWhere}
 	if ownerFilter != "" {
@@ -523,6 +623,9 @@ func buildDimensionWhere(visWhere string, visParams dbx.Params, ownerFilter, dev
 	} else if len(groupOwnerIDs) > 0 {
 		clauses = append(clauses, buildInClause("owner", groupOwnerIDs, "grp_own", params))
 	}
+	if len(tagDeviceIDs) > 0 {
+		clauses = append(clauses, buildInClause("device", tagDeviceIDs, "tag_dev", params))
+	}
 	return strings.Join(clauses, " AND "), params
 }
 
@@ -542,7 +645,7 @@ func buildRangeWhere(dimWhere string, dimParams dbx.Params, fromTime, toTime tim
 	return strings.Join(clauses, " AND "), params
 }
 
-func queryDistinctField(app core.App, field, where string, params dbx.Params) ([]string, error) {
+func queryDistinctField(ctx context.Context, app core.App, field, where string, params dbx.Params) ([]string, error) {
 	switch field {
 	case "tool", "model":
 	default:
@@ -553,7 +656,7 @@ func queryDistinctField(app core.App, field, where string, params dbx.Params) ([
 	}
 	var rows []row
 	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM usage_records WHERE %s AND %s != '' ORDER BY %s ASC", field, where, field, field)
-	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(rows))
@@ -565,8 +668,35 @@ func queryDistinctField(app core.App, field, where string, params dbx.Params) ([
 	return out, nil
 }
 
-func queryHeatmap(app core.App, dimWhere string, dimParams dbx.Params, start, end time.Time) ([]protocol.HeatmapDay, error) {
-	where, params := buildRangeWhere(dimWhere, dimParams, start, end)
+func canUseHourlyRollups(ctx context.Context, app core.App) bool {
+	var rollupRow struct {
+		Total int64   `db:"total"`
+		Cost  float64 `db:"cost"`
+	}
+	if err := app.DB().NewQuery("SELECT COALESCE(SUM(record_count), 0) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_hourly_rollups").WithContext(ctx).One(&rollupRow); err != nil {
+		return false
+	}
+	if rollupRow.Total <= 0 {
+		return false
+	}
+	var rawRow struct {
+		Total int64   `db:"total"`
+		Cost  float64 `db:"cost"`
+	}
+	if err := app.DB().NewQuery("SELECT COUNT(*) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_records").WithContext(ctx).One(&rawRow); err != nil {
+		return false
+	}
+	if rollupRow.Total > rawRow.Total {
+		// Retention pruning has removed older raw records while rollups preserve historical totals.
+		return true
+	}
+	if rollupRow.Total < rawRow.Total {
+		return false
+	}
+	return math.Abs(rollupRow.Cost-rawRow.Cost) < 1e-6
+}
+
+func queryHeatmap(ctx context.Context, app core.App, dimWhere string, dimParams dbx.Params, start, end time.Time, tzOffsetMin int) ([]protocol.HeatmapDay, error) {
 	type row struct {
 		Date        string  `db:"date"`
 		TotalTokens int64   `db:"total_tokens"`
@@ -574,16 +704,54 @@ func queryHeatmap(app core.App, dimWhere string, dimParams dbx.Params, start, en
 		RecordCount int64   `db:"record_count"`
 	}
 	var rows []row
+
+	if tzOffsetMin%60 == 0 && canUseHourlyRollups(ctx, app) {
+		params := cloneParams(dimParams)
+		clauses := []string{dimWhere}
+		if !start.IsZero() {
+			clauses = append(clauses, "bucket_hour >= {:from_hour}")
+			params["from_hour"] = start.UTC().Format("2006-01-02 15") + ":00:00Z"
+		}
+		if !end.IsZero() {
+			clauses = append(clauses, "bucket_hour <= {:to_hour}")
+			params["to_hour"] = end.UTC().Format("2006-01-02 15") + ":00:00Z"
+		}
+		dateExpr := fmt.Sprintf("substr(%s, 1, 10)", sqliteTimeShiftExpr("bucket_hour", tzOffsetMin))
+		q := fmt.Sprintf(`SELECT
+			%s AS date,
+			COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd,
+			COALESCE(SUM(record_count), 0) AS record_count
+		FROM usage_hourly_rollups
+		WHERE %s
+		GROUP BY %s
+		ORDER BY date ASC`, dateExpr, strings.Join(clauses, " AND "), dateExpr)
+		if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err == nil {
+			out := make([]protocol.HeatmapDay, 0, len(rows))
+			for _, r := range rows {
+				out = append(out, protocol.HeatmapDay{
+					Date:        r.Date,
+					TotalTokens: r.TotalTokens,
+					CostUSD:     r.CostUSD,
+					RecordCount: r.RecordCount,
+				})
+			}
+			return out, nil
+		}
+	}
+
+	where, params := buildRangeWhere(dimWhere, dimParams, start, end)
+	dateExpr := fmt.Sprintf("substr(%s, 1, 10)", sqliteTimeShiftExpr("recorded_at", tzOffsetMin))
 	q := fmt.Sprintf(`SELECT
-		substr(recorded_at, 1, 10) AS date,
+		%s AS date,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd,
 		COUNT(*) AS record_count
 	FROM usage_records
 	WHERE %s
-	GROUP BY substr(recorded_at, 1, 10)
-	ORDER BY date ASC`, where)
-	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+	GROUP BY %s
+	ORDER BY date ASC`, dateExpr, where, dateExpr)
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make([]protocol.HeatmapDay, 0, len(rows))
@@ -598,7 +766,7 @@ func queryHeatmap(app core.App, dimWhere string, dimParams dbx.Params, start, en
 	return out, nil
 }
 
-func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (map[string]deviceAggRow, error) {
+func queryDeviceAgg(ctx context.Context, app core.App, dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (map[string]deviceAggRow, error) {
 	where, params := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
 	var rows []deviceAggRow
 	q := fmt.Sprintf(`SELECT
@@ -608,7 +776,7 @@ func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTim
 	FROM usage_records
 	WHERE %s
 	GROUP BY device`, where)
-	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make(map[string]deviceAggRow, len(rows))
@@ -618,7 +786,7 @@ func queryDeviceAgg(app core.App, dimWhere string, dimParams dbx.Params, fromTim
 	return out, nil
 }
 
-func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
+func queryBreakdown(ctx context.Context, app core.App, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
 	switch field {
 	case "tool", "model":
 	default:
@@ -648,7 +816,7 @@ func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Para
 	WHERE %s
 	GROUP BY key
 	ORDER BY total_tokens DESC, key ASC`, field, field, rangeWhere)
-	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make([]protocol.BreakdownItem, 0, len(rows))
@@ -668,8 +836,64 @@ func queryBreakdown(app core.App, field, rangeWhere string, rangeParams dbx.Para
 	return out, nil
 }
 
-func queryTimeseries(app core.App, rangeWhere string, rangeParams dbx.Params, useHourly bool) ([]protocol.TimeseriesPoint, error) {
-	bucketExpr := "substr(recorded_at, 1, 10)"
+func queryTopProjects(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params, limit int) ([]protocol.BreakdownItem, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	type row struct {
+		Key              string  `db:"key"`
+		InputTokens      int64   `db:"input_tokens"`
+		OutputTokens     int64   `db:"output_tokens"`
+		CacheReadTokens  int64   `db:"cache_read_tokens"`
+		CacheWriteTokens int64   `db:"cache_write_tokens"`
+		TotalTokens      int64   `db:"total_tokens"`
+		CostUSD          float64 `db:"cost_usd"`
+		RecordCount      int64   `db:"record_count"`
+	}
+	var rows []row
+	params := cloneParams(rangeParams)
+	params["proj_limit"] = limit
+	q := fmt.Sprintf(`SELECT
+		project_hash AS key,
+		COALESCE(SUM(input_tokens), 0) AS input_tokens,
+		COALESCE(SUM(output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd,
+		COUNT(*) AS record_count
+	FROM usage_records
+	WHERE %s AND COALESCE(project_hash, '') != ''
+	GROUP BY project_hash
+	ORDER BY total_tokens DESC, key ASC
+	LIMIT {:proj_limit}`, rangeWhere)
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.BreakdownItem, 0, len(rows))
+	for _, r := range rows {
+		label := r.Key
+		if len(label) > 8 {
+			label = label[:8]
+		}
+		out = append(out, protocol.BreakdownItem{
+			Key:              r.Key,
+			Label:            "proj:" + label,
+			InputTokens:      r.InputTokens,
+			OutputTokens:     r.OutputTokens,
+			CacheReadTokens:  r.CacheReadTokens,
+			CacheWriteTokens: r.CacheWriteTokens,
+			TotalTokens:      r.TotalTokens,
+			CostUSD:          r.CostUSD,
+			RecordCount:      r.RecordCount,
+		})
+	}
+	return out, nil
+}
+
+func queryTimeseries(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params, useHourly bool, tzOffsetMin int) ([]protocol.TimeseriesPoint, error) {
+	shifted := sqliteTimeShiftExpr("recorded_at", tzOffsetMin)
+	bucketExpr := fmt.Sprintf("substr(%s, 1, 10)", shifted)
 	if useHourly {
 		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
 	}
@@ -695,7 +919,7 @@ func queryTimeseries(app core.App, rangeWhere string, rangeParams dbx.Params, us
 	WHERE %s
 	GROUP BY timestamp
 	ORDER BY timestamp ASC`, bucketExpr, rangeWhere)
-	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make([]protocol.TimeseriesPoint, 0, len(rows))
@@ -713,12 +937,12 @@ func queryTimeseries(app core.App, rangeWhere string, rangeParams dbx.Params, us
 	return out, nil
 }
 
-func queryEarliestRecordedAt(app core.App, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
+func queryEarliestRecordedAt(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
 	var row struct {
 		MinAt sql.NullString `db:"min_at"`
 	}
 	q := fmt.Sprintf("SELECT MIN(recorded_at) AS min_at FROM usage_records WHERE %s", rangeWhere)
-	if err := app.DB().NewQuery(q).Bind(rangeParams).One(&row); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).One(&row); err != nil {
 		return time.Time{}, err
 	}
 	if !row.MinAt.Valid || row.MinAt.String == "" {
@@ -797,11 +1021,13 @@ func sortedKeys(m map[string]struct{}) []string {
 }
 
 func applyZeroCostFallback(
+	ctx context.Context,
 	app core.App,
 	pricingSvc *pricing.Service,
 	dimWhere, window string,
 	params dbx.Params,
 	useHourly bool,
+	tzOffsetMin int,
 	kpi *protocol.KPISummary,
 	byModel []protocol.BreakdownItem,
 	byTool []protocol.BreakdownItem,
@@ -810,7 +1036,8 @@ func applyZeroCostFallback(
 	heatmap []protocol.HeatmapDay,
 	todayByDev map[string]deviceAggRow,
 ) error {
-	bucketExpr := "substr(recorded_at, 1, 10)"
+	shifted := sqliteTimeShiftExpr("recorded_at", tzOffsetMin)
+	bucketExpr := fmt.Sprintf("substr(%s, 1, 10)", shifted)
 	if useHourly {
 		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
 	}
@@ -842,9 +1069,10 @@ func applyZeroCostFallback(
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
 	WHERE (%s) AND cost_usd <= 0 AND cost_reported = FALSE
+	  AND recorded_at <= {:now}
 	  AND ((%s) OR recorded_at >= {:heat_start})
 	GROUP BY model, tool, device_id, bucket, in_range, in_heatmap, is_today`, bucketExpr, window, dimWhere, window)
-	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return err
 	}
 	if len(rows) == 0 {

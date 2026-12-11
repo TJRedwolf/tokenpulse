@@ -19,6 +19,7 @@ const (
 // ReceiverConfig configures the optional local passive HTTP receiver.
 type ReceiverConfig struct {
 	Listen string `yaml:"listen,omitempty"`
+	Token  string `yaml:"token,omitempty"`
 }
 
 // CustomRuleFields maps log JSON fields to anonymized usage record attributes.
@@ -91,15 +92,19 @@ func (s ScanRootsConfig) AllRoots() []string {
 
 // Config holds the agent runtime configuration.
 type Config struct {
-	DeviceID    string          `yaml:"device_id,omitempty"`
-	DeviceName  string          `yaml:"name"`
-	HubURL      string          `yaml:"url"`
-	Token       string          `yaml:"token"`
-	Interval    time.Duration   `yaml:"interval"`
-	StatePath   string          `yaml:"state_path,omitempty"`
-	ScanRoots   ScanRootsConfig `yaml:"scan_roots,omitempty"`
-	Receiver    ReceiverConfig  `yaml:"receiver,omitempty"`
-	CustomRules []CustomRule    `yaml:"custom_rules,omitempty"`
+	DeviceID      string          `yaml:"device_id,omitempty"`
+	DeviceName    string          `yaml:"name"`
+	HubURL        string          `yaml:"url"`
+	Token         string          `yaml:"token"`
+	Interval      time.Duration   `yaml:"interval"`
+	StatePath     string          `yaml:"state_path,omitempty"`
+	ScanRoots     ScanRootsConfig `yaml:"scan_roots,omitempty"`
+	Receiver      ReceiverConfig  `yaml:"receiver,omitempty"`
+	CustomRules   []CustomRule    `yaml:"custom_rules,omitempty"`
+	DisabledTools []string        `yaml:"disabled_tools,omitempty"`
+	TLSCAFile     string          `yaml:"tls_ca_file,omitempty"`
+	ProxyURL      string          `yaml:"proxy_url,omitempty"`
+	LogLevel      string          `yaml:"log_level,omitempty"`
 }
 
 // LoadOptions specifies CLI flag overrides and config file path.
@@ -168,6 +173,9 @@ func Load(opts LoadOptions) (*Config, error) {
 
 	cfgPath := opts.ConfigPath
 	if cfgPath == "" {
+		cfgPath = strings.TrimSpace(os.Getenv("TOKENPULSE_CONFIG"))
+	}
+	if cfgPath == "" {
 		cfgPath = DefaultConfigPath()
 	}
 
@@ -218,8 +226,29 @@ func Load(opts LoadOptions) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_LISTEN")); v != "" {
 		cfg.Receiver.Listen = v
 	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_RECEIVER_TOKEN")); v != "" {
+		cfg.Receiver.Token = v
+	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_STATE_PATH")); v != "" {
 		cfg.StatePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_DISABLED_TOOLS")); v != "" {
+		var disabled []string
+		for _, part := range strings.Split(v, ",") {
+			if name := strings.ToLower(strings.TrimSpace(part)); name != "" {
+				disabled = append(disabled, name)
+			}
+		}
+		cfg.DisabledTools = disabled
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TLS_CA_FILE")); v != "" {
+		cfg.TLSCAFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_PROXY_URL")); v != "" {
+		cfg.ProxyURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_LOG_LEVEL")); v != "" {
+		cfg.LogLevel = v
 	}
 	if v := strings.TrimSpace(os.Getenv("AGENT_SCAN_ROOTS")); v != "" {
 		parsed := ParseScanRoots(v)

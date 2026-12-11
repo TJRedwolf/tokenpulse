@@ -62,6 +62,7 @@ func (a *KiroAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeDBs := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
 		if ctx.Err() != nil {
@@ -69,10 +70,21 @@ func (a *KiroAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		}
 		switch strings.ToLower(filepath.Base(path)) {
 		case "devdata.sqlite":
+			activeDBs[path] = struct{}{}
 			records = append(records, a.collectKiroSQLite(ctx, path, deviceID, state)...)
 		case "tokens_generated.jsonl":
 			records = append(records, collectKiroJSONL(ctx, path, deviceID, state)...)
 		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for dbPath := range a.dbSigs {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.dbSigs, dbPath)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil

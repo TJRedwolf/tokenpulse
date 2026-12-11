@@ -2,13 +2,18 @@ package client
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -17,10 +22,19 @@ import (
 )
 
 const (
-	defaultBatchSize  = 500
-	defaultMaxRetries = 3
-	maxRetryAfter     = 5 * time.Minute
+	defaultBatchSize    = 500
+	defaultMaxRetries   = 3
+	maxRetryAfter       = 5 * time.Minute
+	gzipCompressMinSize = 2048
 )
+
+// Options configures optional HTTP transport features for the Hub API client.
+type Options struct {
+	UserAgent  string
+	TLSCAFile  string
+	ProxyURL   string
+	EnableGzip bool
+}
 
 // HTTPStatusError represents a non-2xx HTTP response from the TokenPulse Hub.
 type HTTPStatusError struct {
@@ -42,28 +56,73 @@ func (e *HTTPStatusError) Retryable() bool {
 type Client struct {
 	baseURL    string
 	token      string
+	userAgent  string
+	enableGzip bool
 	httpClient *http.Client
 	batchSize  int
 	maxRetries int
 	baseDelay  time.Duration
 }
 
-// New creates a new Hub API client.
+// New creates a new Hub API client with default transport settings.
 func New(baseURL, token string) *Client {
+	c, _ := NewWithOptions(baseURL, token, Options{EnableGzip: true})
+	return c
+}
+
+// NewWithOptions creates a Hub API client with optional custom CA, proxy, User-Agent, and gzip settings.
+func NewWithOptions(baseURL, token string, opts Options) (*Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
+		proxyURL, err := url.Parse(proxyRaw)
+		if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
+			return nil, fmt.Errorf("invalid proxy_url %q", proxyRaw)
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	if caFile := strings.TrimSpace(opts.TLSCAFile); caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read tls_ca_file %q: %w", caFile, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("no valid PEM certificates found in tls_ca_file %q", caFile)
+		}
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    pool,
+		}
+	}
+
+	ua := strings.TrimSpace(opts.UserAgent)
+	if ua == "" {
+		ua = "tokenpulse-agent"
+	}
+
 	return &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		token:   strings.TrimSpace(token),
-		httpClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			origin := via[0].URL
-			if len(via) >= 10 || req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		}},
+		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		token:      strings.TrimSpace(token),
+		userAgent:  ua,
+		enableGzip: opts.EnableGzip,
+		httpClient: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				origin := via[0].URL
+				if len(via) >= 10 || req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
+		},
 		batchSize:  defaultBatchSize,
 		maxRetries: defaultMaxRetries,
 		baseDelay:  500 * time.Millisecond,
-	}
+	}, nil
 }
 
 // BaseURL returns the normalized Hub base URL.
@@ -178,11 +237,28 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 }
 
 func (c *Client) doPost(ctx context.Context, path string, body []byte, out any) (bool, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	payload := body
+	compressed := false
+	if c.enableGzip && path == "/api/tokenpulse/ingest" && len(body) >= gzipCompressMinSize {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		if _, err := gw.Write(body); err == nil && gw.Close() == nil && buf.Len() < len(body) {
+			payload = buf.Bytes()
+			compressed = true
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return false, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if compressed {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
+	if c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -225,18 +301,26 @@ func parseRetryAfter(raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	secs, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > int64(maxRetryAfter/time.Second) {
 			return maxRetryAfter
 		}
-		return 0
-	}
-	if secs <= 0 {
-		return 0
-	}
-	if secs > int64(maxRetryAfter/time.Second) {
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
 		return maxRetryAfter
 	}
-	return time.Duration(secs) * time.Second
+	if targetTime, err := http.ParseTime(raw); err == nil {
+		wait := time.Until(targetTime)
+		if wait <= 0 {
+			return 0
+		}
+		if wait > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return wait
+	}
+	return 0
 }

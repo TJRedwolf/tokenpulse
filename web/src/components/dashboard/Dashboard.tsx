@@ -15,6 +15,7 @@ import {
   Sun,
   Terminal,
   User,
+  Users,
 } from 'lucide-react';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
@@ -39,10 +40,13 @@ import { useTheme } from '@/contexts/ThemeContext';
 import { usePolling } from '@/hooks/usePolling';
 import {
   ApiError,
-  RequestTimeoutError,
   deleteDevice,
+  downloadAnalyticsExport,
   fetchAnalytics,
   fetchUpdates,
+  rotateDeviceToken,
+  updateDevice,
+  updateProfile,
 } from '@/lib/api';
 import type {
   AnalyticsQuery,
@@ -93,11 +97,13 @@ function parseQueryFromUrl(): AnalyticsQuery {
   const range: TimeRange = rawRange && VALID_RANGES.has(rawRange) ? rawRange : '30d';
   const q: AnalyticsQuery = { range };
   const group = params.get('group');
+  const tag = params.get('tag');
   const owner = params.get('owner');
   const device = params.get('device');
   const tool = params.get('tool');
   const model = params.get('model');
   if (group) q.group = group;
+  if (tag) q.tag = tag;
   if (owner) q.owner = owner;
   if (device) q.device = device;
   if (tool) q.tool = tool;
@@ -110,6 +116,7 @@ function syncQueryToUrl(q: AnalyticsQuery) {
   const params = new URLSearchParams();
   if (q.range && q.range !== '30d') params.set('range', q.range);
   if (q.group) params.set('group', q.group);
+  if (q.tag) params.set('tag', q.tag);
   if (q.owner) params.set('owner', q.owner);
   if (q.device) params.set('device', q.device);
   if (q.tool) params.set('tool', q.tool);
@@ -123,7 +130,7 @@ function syncQueryToUrl(q: AnalyticsQuery) {
 }
 
 export function Dashboard() {
-  const { user, logout, isAuthenticated, isGuest, hubVersion } = useAuth();
+  const { user, logout, patchUser, isAuthenticated, isGuest, hubVersion } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale, t } = useI18n();
 
@@ -144,6 +151,12 @@ export function Dashboard() {
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
   const [updatesOpen, setUpdatesOpen] = React.useState(false);
+  const [exporting, setExporting] = React.useState(false);
+  const [rotatedTokenInfo, setRotatedTokenInfo] = React.useState<{
+    deviceName: string;
+    token: string;
+  } | null>(null);
+  const [togglingTeamShare, setTogglingTeamShare] = React.useState(false);
   const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
@@ -181,7 +194,8 @@ export function Dashboard() {
     loginModalOpen ||
     Boolean(editingDevice) ||
     Boolean(deletingDevice) ||
-    Boolean(deletedDeviceName);
+    Boolean(deletedDeviceName) ||
+    Boolean(rotatedTokenInfo);
 
   const abortRef = React.useRef<AbortController | null>(null);
   const updatesAbortRef = React.useRef<AbortController | null>(null);
@@ -246,14 +260,13 @@ export function Dashboard() {
           return;
         }
         if (
-          !(err instanceof RequestTimeoutError) &&
-          ((err instanceof DOMException && err.name === 'AbortError') ||
-            (err instanceof Error && err.name === 'AbortError'))
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
         ) {
           return;
         }
         const msg =
-          err instanceof RequestTimeoutError
+          err instanceof ApiError && err.status === 408
             ? tRef.current('app.requestTimeout')
             : err instanceof Error
             ? err.message
@@ -529,6 +542,38 @@ export function Dashboard() {
                   </span>
                 </button>
 
+                {isAuthenticated && user?.team_group && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={togglingTeamShare}
+                    onClick={async () => {
+                      if (togglingTeamShare) return;
+                      setTogglingTeamShare(true);
+                      try {
+                        const updated = await updateProfile({
+                          share_team_view: !user.share_team_view,
+                        });
+                        patchUser({ share_team_view: updated.share_team_view });
+                        loadAnalytics();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : t('app.loadFailed'));
+                      } finally {
+                        setTogglingTeamShare(false);
+                      }
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Users className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>{t('profile.shareTeamView')}</span>
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {user.share_team_view ? t('profile.shareOn') : t('profile.shareOff')}
+                    </span>
+                  </button>
+                )}
+
                 <div className="my-1 border-t border-border" />
 
                 {isGuest ? (
@@ -567,7 +612,23 @@ export function Dashboard() {
       {/* Main Content */}
       <main className="mx-auto max-w-7xl space-y-4 px-4 pb-8 pt-3 sm:px-6">
         <ErrorBoundary onReset={() => loadAnalytics()}>
-          <FilterBar query={query} filters={data?.filters} onChange={setQuery} />
+          <FilterBar
+            query={query}
+            filters={data?.filters}
+            onChange={setQuery}
+            exporting={exporting}
+            onExport={async (format) => {
+              if (exporting) return;
+              setExporting(true);
+              try {
+                await downloadAnalyticsExport(query, format);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : t('export.failed'));
+              } finally {
+                setExporting(false);
+              }
+            }}
+          />
 
           {error && (
             <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
@@ -619,7 +680,7 @@ export function Dashboard() {
               <ActivityHeatmap
                 data={data?.heatmap ?? []}
                 hasActiveFilters={Boolean(
-                  query.group || query.owner || query.device || query.tool || query.model
+                  query.group || query.tag || query.owner || query.device || query.tool || query.model
                 )}
               />
 
@@ -646,6 +707,27 @@ export function Dashboard() {
                   if (isAuthenticated) {
                     setDeleteError(null);
                     setDeletingDevice(d);
+                  }
+                }}
+                onRotateToken={async (d) => {
+                  if (!isAuthenticated) return;
+                  try {
+                    const res = await rotateDeviceToken(d.device_id);
+                    setRotatedTokenInfo({
+                      deviceName: d.device_name || d.device_id,
+                      token: res.device_token,
+                    });
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : t('device.rotateFailed'));
+                  }
+                }}
+                onToggleDisabled={async (d) => {
+                  if (!isAuthenticated) return;
+                  try {
+                    await updateDevice(d.device_id, { disabled: !d.disabled });
+                    loadAnalytics();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : t('device.toggleFailed'));
                   }
                 }}
               />
@@ -853,12 +935,12 @@ export function Dashboard() {
                 {
                   key: 'unix',
                   label: t('addDevice.linuxMac'),
-                  cmd: 'command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; command -v launchctl >/dev/null 2>&1 && launchctl unload ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
+                  cmd: 'command -v systemctl >/dev/null 2>&1 && { systemctl --user disable --now tokenpulse-agent 2>/dev/null || true; [ -f /etc/systemd/system/tokenpulse-agent.service ] && (sudo systemctl disable --now tokenpulse-agent 2>/dev/null || systemctl disable --now tokenpulse-agent 2>/dev/null || true); }; command -v launchctl >/dev/null 2>&1 && { launchctl bootout "gui/$(id -u)/com.tjredwolf.tokenpulse-agent" 2>/dev/null || true; launchctl unload ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist 2>/dev/null || true; }; rm -f ~/.config/systemd/user/tokenpulse-agent.service ~/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist ~/Library/LaunchAgents/com.tokenpulse.agent.plist ~/.local/bin/tokenpulse-agent; [ -f /etc/systemd/system/tokenpulse-agent.service ] && (sudo rm -f /etc/systemd/system/tokenpulse-agent.service && sudo systemctl daemon-reload 2>/dev/null || true); [ -f /usr/local/bin/tokenpulse-agent ] && (rm -f /usr/local/bin/tokenpulse-agent 2>/dev/null || sudo rm -f /usr/local/bin/tokenpulse-agent || true); rm -rf ~/.config/tokenpulse ~/.local/state/tokenpulse',
                 },
                 {
                   key: 'win',
                   label: t('addDevice.windows'),
-                  cmd: 'Stop-ScheduledTask -TaskName "TokenPulseAgent" -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\Programs\\tokenpulse", "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse", "$env:USERPROFILE\\.local\\state\\tokenpulse" -ErrorAction SilentlyContinue',
+                  cmd: 'Stop-ScheduledTask -TaskName "TokenPulseAgent" -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; [Environment]::SetEnvironmentVariable("TOKENPULSE_WINDOWS_TASK_NAME", $null, "User"); Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\Programs\\tokenpulse", "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse", "$env:USERPROFILE\\.local\\state\\tokenpulse" -ErrorAction SilentlyContinue',
                 },
               ].map((item) => (
                 <div key={item.key}>
@@ -892,6 +974,55 @@ export function Dashboard() {
           </Tabs>
           <DialogFooter>
             <Button onClick={() => setDeletedDeviceName(null)}>{t('common.done')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rotated Device Token One-Time Display Dialog */}
+      <Dialog
+        open={Boolean(rotatedTokenInfo)}
+        onOpenChange={(open) => {
+          if (!open) setRotatedTokenInfo(null);
+        }}
+      >
+        <DialogContent
+          className="max-w-lg"
+          onClose={() => setRotatedTokenInfo(null)}
+        >
+          <DialogHeader>
+            <DialogTitle>{t('device.rotateConfirmTitle')}</DialogTitle>
+            <DialogDescription>
+              {rotatedTokenInfo?.deviceName ? `${rotatedTokenInfo.deviceName} — ` : ''}
+              {t('device.rotateConfirmDesc')}
+            </DialogDescription>
+          </DialogHeader>
+          {rotatedTokenInfo && (
+            <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => copyUninstallCmd('rotated-token', rotatedTokenInfo.token)}
+                className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+              >
+                {copiedKey === 'rotated-token' ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-500" />
+                    {t('common.copied')}
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    {t('common.copy')}
+                  </>
+                )}
+              </Button>
+              <pre className="overflow-x-auto pr-16 text-xs leading-relaxed font-mono text-foreground">
+                {rotatedTokenInfo.token}
+              </pre>
+            </div>
+          )}
+          <DialogFooter>
+            <Button onClick={() => setRotatedTokenInfo(null)}>{t('common.done')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
