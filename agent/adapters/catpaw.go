@@ -2,7 +2,7 @@ package adapters
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -100,10 +100,21 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 	}
 
 	rows, err := db.QueryContext(ctx,
-		`SELECT COALESCE(message_id, ''), COALESCE(conversation_id, ''), COALESCE(create_time, 0), CAST(content AS TEXT)
-		FROM t_ui_messages
-		WHERE COALESCE(create_time, 0) >= ?
-		ORDER BY COALESCE(create_time, 0) ASC, message_id ASC`,
+		`WITH messages AS (
+			SELECT COALESCE(message_id, '') AS id, COALESCE(conversation_id, '') AS conversation,
+			       COALESCE(create_time, 0) AS created,
+			       CASE WHEN json_valid(CAST(content AS TEXT)) THEN CAST(content AS TEXT) ELSE '{}' END AS data
+			FROM t_ui_messages WHERE COALESCE(create_time, 0) >= ?
+		)
+		SELECT id, conversation, created, COALESCE(json_extract(data, '$.responseId'), ''),
+		       COALESCE(json_extract(data, '$.actualUseModelName'), ''),
+		       COALESCE(json_extract(data, '$.tokenUsage.prompt_tokens'), 0),
+		       COALESCE(json_extract(data, '$.tokenUsage.completion_tokens'), 0),
+		       COALESCE(json_extract(data, '$.tokenUsage.cache_read_tokens'), json_extract(data, '$.tokenUsage.cacheReadTokens')),
+		       COALESCE(json_extract(data, '$.tokenUsage.cache_write_tokens'), json_extract(data, '$.tokenUsage.cacheWriteTokens'), 0),
+		       COALESCE(json_extract(data, '$.tokenUsage.prompt_tokens_details.cached_tokens'), 0)
+		FROM messages WHERE json_type(data, '$.tokenUsage') = 'object'
+		ORDER BY created ASC, id ASC`,
 		watermark,
 	)
 	if err != nil {
@@ -127,9 +138,10 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 	seenResp := make(map[string]struct{})
 
 	for rows.Next() {
-		var msgID, convID, contentRaw string
-		var createdAt int64
-		if err := rows.Scan(&msgID, &convID, &createdAt, &contentRaw); err != nil {
+		var msgID, convID, respID, model string
+		var createdAt, input, output, cacheWrite, cached int64
+		var cacheRead sql.NullInt64
+		if err := rows.Scan(&msgID, &convID, &createdAt, &respID, &model, &input, &output, &cacheRead, &cacheWrite, &cached); err != nil {
 			continue
 		}
 		if createdAt == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
@@ -145,26 +157,7 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 			atMaxIDs[msgID] = struct{}{}
 		}
 
-		// Parse strictly metadata/tokenUsage; ignore prompt/response text.
-		var msgObj struct {
-			ResponseID string `json:"responseId"`
-			Model      string `json:"actualUseModelName"`
-			Usage      *struct {
-				Prompt      int64  `json:"prompt_tokens"`
-				Completion  int64  `json:"completion_tokens"`
-				CacheRead   *int64 `json:"cache_read_tokens"`
-				CacheReadC  *int64 `json:"cacheReadTokens"`
-				CacheWrite  *int64 `json:"cache_write_tokens"`
-				CacheWriteC *int64 `json:"cacheWriteTokens"`
-				Details     *struct {
-					Cached int64 `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"tokenUsage"`
-		}
-		if json.Unmarshal([]byte(contentRaw), &msgObj) != nil || msgObj.Usage == nil {
-			continue
-		}
-		respID := strings.TrimSpace(msgObj.ResponseID)
+		respID = strings.TrimSpace(respID)
 		if respID != "" {
 			if _, dup := seenResp[respID]; dup {
 				continue
@@ -172,34 +165,19 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 			seenResp[respID] = struct{}{}
 		}
 
-		u := msgObj.Usage
-		var crTok, cwTok, inTok int64
-		if u.CacheRead != nil {
-			crTok = maxInt64Zero(*u.CacheRead)
-			inTok = maxInt64Zero(u.Prompt)
-		} else if u.CacheReadC != nil {
-			crTok = maxInt64Zero(*u.CacheReadC)
-			inTok = maxInt64Zero(u.Prompt)
-		} else if u.Details != nil && u.Details.Cached > 0 {
-			crTok = maxInt64Zero(u.Details.Cached)
-			inTok = subtractCacheRead(u.Prompt, crTok)
-		} else {
-			inTok = maxInt64Zero(u.Prompt)
+		crTok := maxInt64Zero(cacheRead.Int64)
+		if !cacheRead.Valid {
+			crTok = maxInt64Zero(cached)
+			input = subtractCacheRead(input, crTok)
 		}
-		if u.CacheWrite != nil {
-			cwTok = maxInt64Zero(*u.CacheWrite)
-		} else if u.CacheWriteC != nil {
-			cwTok = maxInt64Zero(*u.CacheWriteC)
-		}
-
-		model := firstNonEmpty(msgObj.Model, "catpaw")
+		model = firstNonEmpty(model, "catpaw")
 		sessionID := firstNonEmpty(convID, msgID)
 		dedupMsgID := firstNonEmpty(respID, msgID, fmt.Sprintf("ts-%d", createdAt))
 		ts := parseTimestamp(createdAt)
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolCatPaw, model, sessionID, dedupMsgID, "", inTok, maxInt64Zero(u.Completion), crTok, cwTok, ts); ok {
+		if rec, ok := buildRecord(deviceID, protocol.ToolCatPaw, model, sessionID, dedupMsgID, "", input, output, crTok, cacheWrite, ts); ok {
 			out = append(out, rec)
 		}
 	}
