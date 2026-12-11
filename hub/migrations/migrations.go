@@ -226,6 +226,7 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	addFieldIfMissing(&core.TextField{Name: "project_hash"})
 	addFieldIfMissing(&core.TextField{Name: "session_hash"})
 	addFieldIfMissing(&core.NumberField{Name: "cost_usd"})
+	addFieldIfMissing(&core.BoolField{Name: "cost_reported"})
 	addFieldIfMissing(&core.DateField{Name: "recorded_at", Required: true})
 
 	if col.GetIndex("idx_usage_records_dedup_key") != "" {

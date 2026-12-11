@@ -1091,7 +1091,7 @@ func TestIngestBatchCapAndTargetedDeviceUpdate(t *testing.T) {
 	}
 }
 
-func TestIngestRollsBackStorageFailures(t *testing.T) {
+func TestIngestRollsBackStorageFailuresAndPreservesReportedZero(t *testing.T) {
 	env := newTestEnv(t)
 	_, token := env.createUser(t, "rollback@example.invalid", "member", "", false)
 	created := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: "fixture"})
@@ -1124,6 +1124,25 @@ func TestIngestRollsBackStorageFailures(t *testing.T) {
 	var ack protocol.IngestBatchResponse
 	if r := ingest(); r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &ack) != nil || ack.Accepted != 3 {
 		t.Fatalf("retry after rollback: %d %+v", r.Code, ack)
+	}
+	exec(`UPDATE usage_records SET cost_usd=0 WHERE tool='legacy'`)
+	for _, tc := range []struct {
+		query string
+		cost  float64
+	}{{"", 3.5}, {"&tool=paid", 1}, {"&tool=legacy", 2.5}, {"&tool=free", 0}} {
+		r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h"+tc.query, token, nil)
+		var res protocol.AnalyticsResponse
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &res) != nil || len(res.ByDevice) != 1 || len(res.Heatmap) != 1 || len(res.Timeseries) != 1 || len(res.ByModel) != 1 {
+			t.Fatalf("invalid analytics %s: %d", tc.query, r.Code)
+		}
+		for _, got := range []float64{res.KPI.TotalCostUSD, res.ByModel[0].CostUSD, res.ByDevice[0].CostUSD, res.ByDevice[0].TodayCostUSD, res.Heatmap[0].CostUSD, res.Timeseries[0].CostUSD} {
+			if math.Abs(got-tc.cost) > 1e-8 {
+				t.Fatalf("%s cost %v want %v", tc.query, got, tc.cost)
+			}
+		}
+	}
+	if count, err := env.pricingSvc.BackfillZeroCosts(); err != nil || count != 1 {
+		t.Fatalf("backfilled %d: %v", count, err)
 	}
 }
 

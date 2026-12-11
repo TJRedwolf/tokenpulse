@@ -200,17 +200,12 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 			return e.InternalServerError("Failed to query timeseries.", err)
 		}
 
-		// Ensure fallback pricing for any zero-cost records is applied consistently across KPI,
-		// rawByModel, byTool, rangeByDev, and timeseries before merging model variants.
-		hasZeroCostModel := false
-		for i := range rawByModel {
-			if rawByModel[i].CostUSD <= 0 && rawByModel[i].TotalTokens > 0 {
-				hasZeroCostModel = true
-				break
-			}
-		}
-		if hasZeroCostModel && pricingSvc != nil {
-			if err := applyRangeZeroCostFallback(e.App, pricingSvc, rangeWhere, rangeParams, useHourly, &kpi, rawByModel, byTool, rangeByDev, timeseries); err != nil {
+		if pricingSvc != nil {
+			window, params := buildRangeWhere("1=1", dimParams, fromTime, toTime)
+			params["heat_start"] = heatmapStart.Format(sqliteTimeLayout)
+			params["today_start"] = todayStart.Format(sqliteTimeLayout)
+			params["now"] = now.Format(sqliteTimeLayout)
+			if err := applyZeroCostFallback(e.App, pricingSvc, dimWhere, window, params, useHourly, &kpi, rawByModel, byTool, rangeByDev, timeseries, heatmap, todayByDev); err != nil {
 				return e.InternalServerError("Failed to compute fallback pricing.", err)
 			}
 		}
@@ -801,23 +796,28 @@ func sortedKeys(m map[string]struct{}) []string {
 	return out
 }
 
-func applyRangeZeroCostFallback(
+func applyZeroCostFallback(
 	app core.App,
 	pricingSvc *pricing.Service,
-	rangeWhere string,
-	rangeParams dbx.Params,
+	dimWhere, window string,
+	params dbx.Params,
 	useHourly bool,
 	kpi *protocol.KPISummary,
 	byModel []protocol.BreakdownItem,
 	byTool []protocol.BreakdownItem,
 	rangeByDev map[string]deviceAggRow,
 	timeseries []protocol.TimeseriesPoint,
+	heatmap []protocol.HeatmapDay,
+	todayByDev map[string]deviceAggRow,
 ) error {
 	bucketExpr := "substr(recorded_at, 1, 10)"
 	if useHourly {
 		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
 	}
 	type zeroRow struct {
+		InRange          bool   `db:"in_range"`
+		InHeatmap        bool   `db:"in_heatmap"`
+		IsToday          bool   `db:"is_today"`
 		Model            string `db:"model"`
 		Tool             string `db:"tool"`
 		DeviceID         string `db:"device_id"`
@@ -833,14 +833,18 @@ func applyRangeZeroCostFallback(
 		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
 		device AS device_id,
 		%s AS bucket,
+		(%s) AS in_range,
+		recorded_at BETWEEN {:heat_start} AND {:now} AS in_heatmap,
+		recorded_at >= {:today_start} AS is_today,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
-	WHERE (%s) AND COALESCE(cost_usd, 0) <= 0
-	GROUP BY model, tool, device_id, bucket`, bucketExpr, rangeWhere)
-	if err := app.DB().NewQuery(q).Bind(rangeParams).All(&rows); err != nil {
+	WHERE (%s) AND cost_usd <= 0 AND cost_reported = FALSE
+	  AND ((%s) OR recorded_at >= {:heat_start})
+	GROUP BY model, tool, device_id, bucket, in_range, in_heatmap, is_today`, bucketExpr, window, dimWhere, window)
+	if err := app.DB().NewQuery(q).Bind(params).All(&rows); err != nil {
 		return err
 	}
 	if len(rows) == 0 {
@@ -860,9 +864,28 @@ func applyRangeZeroCostFallback(
 		tsIdx[timeseries[i].Timestamp] = i
 	}
 
+	heatIdx := make(map[string]int, len(heatmap))
+	for i := range heatmap {
+		heatIdx[heatmap[i].Date] = i
+	}
+
 	for _, r := range rows {
 		cost := pricingSvc.CalculateCost(r.Model, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens)
 		if cost <= 0 {
+			continue
+		}
+		if r.InHeatmap {
+			day, _, _ := strings.Cut(r.Bucket, "T")
+			if i, ok := heatIdx[day]; ok {
+				heatmap[i].CostUSD += cost
+			}
+		}
+		if r.IsToday {
+			dev := todayByDev[r.DeviceID]
+			dev.CostUSD += cost
+			todayByDev[r.DeviceID] = dev
+		}
+		if !r.InRange {
 			continue
 		}
 		kpi.TotalCostUSD += cost

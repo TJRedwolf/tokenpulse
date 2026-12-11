@@ -642,7 +642,7 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 func (s *Service) BackfillZeroCosts() (int, error) {
 	var models []string
 	if err := s.app.DB().
-		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
+		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0 AND cost_reported = FALSE").
 		Column(&models); err != nil {
 		return 0, fmt.Errorf("query zero-cost models: %w", err)
 	}
@@ -674,7 +674,7 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 					CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
 				)
 				WHERE model = {:model}
-				  AND cost_usd <= 0
+				  AND cost_usd <= 0 AND cost_reported = FALSE
 				  AND (
 					CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
 					CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
@@ -760,7 +760,7 @@ func (s *Service) RecalculateModelCosts(model string) (int, error) {
 				CAST(COALESCE(cache_read_tokens, 0) AS REAL) * {:cacheReadRate} +
 				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
 			)
-			WHERE model = {:model}
+			WHERE model = {:model} AND cost_reported = FALSE
 		`).Bind(dbx.Params{
 			"model":          targetModel,
 			"inRate":         inRate,

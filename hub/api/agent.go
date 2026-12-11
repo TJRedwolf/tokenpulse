@@ -285,8 +285,8 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		const insertSQL = `INSERT INTO usage_records
-			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, recorded_at)
-			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:recorded_at})
+			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, cost_reported, recorded_at)
+			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:cost_reported}, {:recorded_at})
 			ON CONFLICT(device, dedup_key) DO NOTHING`
 
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
@@ -326,6 +326,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					"project_hash":       item.ProjectHash,
 					"session_hash":       item.SessionHash,
 					"cost_usd":           costUSD,
+					"cost_reported":      item.CostUSD != nil,
 					"recorded_at":        item.RecordedAt.UTC().Format(sqliteTimeLayout),
 				}).Execute()
 				if err != nil {
