@@ -20,20 +20,24 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./hub/dist
 
 # Build multi-platform agent archives once (shared across target platforms)
-RUN apk add --no-cache zip && \
-    mkdir -p /out/pb_data /out/downloads && \
+RUN set -eu; \
+    apk add --no-cache zip; \
+    mkdir -p /out/pb_data /out/downloads; \
     for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
       os="${target%/*}"; arch="${target#*/}"; \
-      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent ./agent && \
-      tar -czf "/out/downloads/tokenpulse-agent_${os}_${arch}.tar.gz" -C /tmp tokenpulse-agent && \
+      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent ./agent; \
+      tar -czf "/out/downloads/tokenpulse-agent_${os}_${arch}.tar.gz" -C /tmp tokenpulse-agent; \
       rm -f /tmp/tokenpulse-agent; \
-    done && \
+    done; \
     for arch in amd64 arm64; do \
-      CGO_ENABLED=0 GOOS="windows" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent.exe ./agent && \
-      (cd /tmp && zip -q "/out/downloads/tokenpulse-agent_windows_${arch}.zip" tokenpulse-agent.exe) && \
+      CGO_ENABLED=0 GOOS="windows" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /tmp/tokenpulse-agent.exe ./agent; \
+      (cd /tmp && zip -q "/out/downloads/tokenpulse-agent_windows_${arch}.zip" tokenpulse-agent.exe); \
       rm -f /tmp/tokenpulse-agent.exe; \
-    done && \
-    (cd /out/downloads && sha256sum *.tar.gz *.zip > checksums.txt)
+    done; \
+    cd /out/downloads; \
+    set -- *.tar.gz *.zip; \
+    test "$#" -eq 6; \
+    sha256sum "$@" > checksums.txt
 
 ARG TARGETOS
 ARG TARGETARCH
