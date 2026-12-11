@@ -44,7 +44,11 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
   }
 
   const timeoutCtrl = new AbortController();
-  const timerId = window.setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+  let timedOut = false;
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    timeoutCtrl.abort();
+  }, timeoutMs);
   const onCallerAbort = () => timeoutCtrl.abort();
   if (callerSignal) {
     if (callerSignal.aborted) {
@@ -74,6 +78,11 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
     } catch {
       throw new ApiError(res.status, 'Invalid JSON response');
     }
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new ApiError(408, 'Request timed out');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timerId);
     if (callerSignal) {

@@ -9,10 +9,12 @@ DEVICE_TOKEN=""
 DEVICE_NAME=""
 VERSION="latest"
 SKIP_CHECKSUM="false"
+UNINSTALL="false"
 
 usage() {
   cat <<EOF
 Usage: install.sh --url <hub_url> --token <device_token> [--name <device_name>] [--version <tag>] [--skip-checksum]
+       install.sh --uninstall
 
 Options:
   --url            TokenPulse Hub URL (required, e.g. https://tokens.example.com)
@@ -20,6 +22,7 @@ Options:
   --name           Display name for this device (default: hostname)
   --version        Release tag to install (default: latest)
   --skip-checksum  Skip SHA-256 verification (not recommended)
+  --uninstall      Stop and remove TokenPulse Agent, service files, and local state
   -h, --help       Show this help message
 EOF
 }
@@ -79,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_CHECKSUM="true"
       shift
       ;;
+    --uninstall)
+      UNINSTALL="true"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -91,15 +98,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$HUB_URL" || -z "$DEVICE_TOKEN" ]]; then
-  echo "Error: --url and --token are required." >&2
-  usage >&2
-  exit 1
-fi
-
-if [[ -z "$DEVICE_NAME" ]]; then
-  DEVICE_NAME="$(hostname 2>/dev/null || echo 'tokenpulse-device')"
-fi
+resolve_user_home() {
+  local user="$1"
+  local resolved=""
+  if command -v getent >/dev/null 2>&1; then
+    resolved="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+  elif command -v dscl >/dev/null 2>&1; then
+    resolved="$(dscl . -read "/Users/${user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  fi
+  if [[ -n "$resolved" ]] && [[ -d "$resolved" ]]; then
+    printf '%s' "$resolved"
+  fi
+}
 
 detect_os() {
   local uname_s
@@ -127,6 +137,73 @@ detect_arch() {
   esac
 }
 
+uninstall_agent() {
+  local os target_home
+  os="$(detect_os)"
+  target_home="$HOME"
+  if [[ "$(id -u)" -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]] && [[ "${SUDO_USER}" != "root" ]]; then
+    local sudo_home
+    sudo_home="$(resolve_user_home "$SUDO_USER")"
+    if [[ -n "$sudo_home" ]]; then
+      target_home="$sudo_home"
+    fi
+  fi
+
+  if [[ "$os" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now tokenpulse-agent.service >/dev/null 2>&1 || true
+    if [[ "$(id -u)" -eq 0 ]]; then
+      systemctl disable --now tokenpulse-agent.service >/dev/null 2>&1 || true
+    elif [[ -f "/etc/systemd/system/tokenpulse-agent.service" ]]; then
+      echo "Note: system service /etc/systemd/system/tokenpulse-agent.service detected; re-run with sudo to remove it." >&2
+    fi
+  elif [[ "$os" == "darwin" ]] && command -v launchctl >/dev/null 2>&1; then
+    local uid
+    uid="$(id -u)"
+    launchctl bootout "gui/${uid}/com.tjredwolf.tokenpulse-agent" >/dev/null 2>&1 || true
+    launchctl bootout "gui/${uid}/com.tokenpulse.agent" >/dev/null 2>&1 || true
+    launchctl unload "${target_home}/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist" >/dev/null 2>&1 || true
+    launchctl unload "${target_home}/Library/LaunchAgents/com.tokenpulse.agent.plist" >/dev/null 2>&1 || true
+  fi
+
+  rm -f "${target_home}/.config/systemd/user/tokenpulse-agent.service"
+  rm -f "${target_home}/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist"
+  rm -f "${target_home}/Library/LaunchAgents/com.tokenpulse.agent.plist"
+  rm -f "${target_home}/.local/bin/${BINARY_NAME}" "${target_home}/.local/bin/${BINARY_NAME}.old"
+  if [[ "$(id -u)" -eq 0 ]] || [[ -w "/etc/systemd/system" ]]; then
+    if [[ -f "/etc/systemd/system/tokenpulse-agent.service" ]]; then
+      rm -f "/etc/systemd/system/tokenpulse-agent.service"
+      command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "$(id -u)" -eq 0 ]] || [[ -w "/usr/local/bin" ]]; then
+    rm -f "/usr/local/bin/${BINARY_NAME}" "/usr/local/bin/${BINARY_NAME}.old"
+  fi
+  rm -rf "${target_home}/.config/tokenpulse" "${target_home}/.local/state/tokenpulse"
+  echo "TokenPulse Agent uninstalled."
+}
+
+if [[ "$UNINSTALL" == "true" ]]; then
+  uninstall_agent
+  exit 0
+fi
+
+for cmd in curl tar; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: required command '$cmd' is not installed." >&2
+    exit 1
+  fi
+done
+
+if [[ -z "$HUB_URL" || -z "$DEVICE_TOKEN" ]]; then
+  echo "Error: --url and --token are required." >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ -z "$DEVICE_NAME" ]]; then
+  DEVICE_NAME="$(hostname 2>/dev/null || echo 'tokenpulse-device')"
+fi
+
 HUB_URL="${HUB_URL%/}"
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
@@ -144,11 +221,56 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+cache_bust_token() {
+  printf '%s-%s' "$(date +%s)" "$$"
+}
+
+download_hub_file() {
+  local base="$1"
+  local file="$2"
+  local dest="$3"
+  local bust="$4"
+  curl -fsSL \
+    -H "Cache-Control: no-cache" \
+    -H "Pragma: no-cache" \
+    "${base}/${file}?_cb=${bust}" \
+    -o "$dest"
+}
+
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print tolower($1)}'
+  else
+    return 1
+  fi
+}
+
 echo "Downloading ${BINARY_NAME} (${OS}/${ARCH}, version: ${VERSION})..."
 DOWNLOAD_BASE=""
-if [[ "$VERSION" == "latest" ]] && curl -fsSL "${HUB_URL}/downloads/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}" 2>/dev/null; then
-  DOWNLOAD_BASE="${HUB_URL}/downloads"
-else
+FROM_HUB="false"
+CACHE_BUST="$(cache_bust_token)"
+if [[ "$VERSION" == "latest" ]]; then
+  HUB_DOWNLOAD_BASE="${HUB_URL}/downloads"
+  PUB_CFG="$(curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" "${HUB_URL}/api/tokenpulse/public-config?_cb=${CACHE_BUST}" 2>/dev/null || true)"
+  if [[ -n "$PUB_CFG" ]] && [[ "$PUB_CFG" == *'"versioned_downloads":true'* ]]; then
+    RAW_HUB_VER="$(printf '%s' "$PUB_CFG" | sed -n 's/.*"hub_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ "$RAW_HUB_VER" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+      if [[ "$RAW_HUB_VER" != v* ]]; then
+        RAW_HUB_VER="v${RAW_HUB_VER}"
+      fi
+      HUB_DOWNLOAD_BASE="${HUB_URL}/downloads/${RAW_HUB_VER}"
+    fi
+  fi
+  if download_hub_file "$HUB_DOWNLOAD_BASE" "$ARCHIVE" "${TMP_DIR}/${ARCHIVE}" "$CACHE_BUST" 2>/dev/null; then
+    DOWNLOAD_BASE="$HUB_DOWNLOAD_BASE"
+    FROM_HUB="true"
+  fi
+fi
+
+if [[ -z "$DOWNLOAD_BASE" ]]; then
   curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
   DOWNLOAD_BASE="${BASE_URL}"
 fi
@@ -157,25 +279,43 @@ fi
 if [[ "$SKIP_CHECKSUM" == "true" ]]; then
   echo "Warning: skipping SHA-256 checksum verification (--skip-checksum)." >&2
 else
-  if ! curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
-    echo "Error: failed to download checksums.txt from ${DOWNLOAD_BASE}. Pass --skip-checksum only in trusted offline environments." >&2
-    exit 1
-  fi
-  EXPECTED_HASH="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == "*" f { print tolower($1); exit }' "${TMP_DIR}/checksums.txt")"
-  if [[ -z "$EXPECTED_HASH" ]] || ! [[ "$EXPECTED_HASH" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "Error: valid SHA-256 checksum entry for ${ARCHIVE} not found in checksums.txt." >&2
-    exit 1
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-  else
-    echo "Error: neither sha256sum nor shasum is installed to verify ${ARCHIVE}. Pass --skip-checksum to bypass." >&2
-    exit 1
-  fi
+  verify_checksum() {
+    local bust="$1"
+    if [[ "$FROM_HUB" == "true" ]]; then
+      if ! download_hub_file "$DOWNLOAD_BASE" "checksums.txt" "${TMP_DIR}/checksums.txt" "$bust"; then
+        echo "Error: failed to download checksums.txt from ${DOWNLOAD_BASE}. Pass --skip-checksum only in trusted offline environments." >&2
+        return 2
+      fi
+    else
+      if ! curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
+        echo "Error: failed to download checksums.txt from ${DOWNLOAD_BASE}. Pass --skip-checksum only in trusted offline environments." >&2
+        return 2
+      fi
+    fi
+    EXPECTED_HASH="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == "*" f { print tolower($1); exit }' "${TMP_DIR}/checksums.txt")"
+    if [[ -z "$EXPECTED_HASH" ]] || ! [[ "$EXPECTED_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Error: valid SHA-256 checksum entry for ${ARCHIVE} not found in checksums.txt." >&2
+      return 2
+    fi
+    if ! ACTUAL_HASH="$(compute_sha256 "${TMP_DIR}/${ARCHIVE}")"; then
+      echo "Error: neither sha256sum nor shasum is installed to verify ${ARCHIVE}. Pass --skip-checksum to bypass." >&2
+      return 2
+    fi
+    [[ "$ACTUAL_HASH" == "$EXPECTED_HASH" ]]
+  }
 
-  if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
+  verify_rc=0
+  verify_checksum "$CACHE_BUST" || verify_rc=$?
+  if [[ "$verify_rc" -eq 1 ]] && [[ "$FROM_HUB" == "true" ]]; then
+    echo "Warning: checksum mismatch on first download of ${ARCHIVE}; retrying with cache bypass..." >&2
+    RETRY_BUST="$(cache_bust_token)-retry"
+    download_hub_file "$DOWNLOAD_BASE" "$ARCHIVE" "${TMP_DIR}/${ARCHIVE}" "$RETRY_BUST"
+    verify_rc=0
+    verify_checksum "$RETRY_BUST" || verify_rc=$?
+  fi
+  if [[ "$verify_rc" -eq 2 ]]; then
+    exit 1
+  elif [[ "$verify_rc" -ne 0 ]]; then
     echo "Error: checksum mismatch for ${ARCHIVE}" >&2
     echo "  expected: ${EXPECTED_HASH}" >&2
     echo "  actual:   ${ACTUAL_HASH}" >&2
@@ -216,8 +356,8 @@ TARGET_HOME="$HOME"
 if [[ "$(id -u)" -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]] && [[ "${SUDO_USER}" != "root" ]]; then
   TARGET_USER="$SUDO_USER"
   TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
-  SUDO_HOME="$(eval echo "~${TARGET_USER}" 2>/dev/null || true)"
-  if [[ -n "$SUDO_HOME" ]] && [[ -d "$SUDO_HOME" ]]; then
+  SUDO_HOME="$(resolve_user_home "$TARGET_USER")"
+  if [[ -n "$SUDO_HOME" ]]; then
     TARGET_HOME="$SUDO_HOME"
   fi
 fi
@@ -310,6 +450,12 @@ EOF
     systemctl --user enable tokenpulse-agent.service
     systemctl --user restart tokenpulse-agent.service
     echo "Registered and started user service: tokenpulse-agent.service"
+    if command -v loginctl >/dev/null 2>&1; then
+      LINGER_STATE="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
+      if [[ "$LINGER_STATE" != "yes" ]]; then
+        echo "Tip: on headless Linux servers, run 'sudo loginctl enable-linger $(id -un)' so the user service keeps running after logout."
+      fi
+    fi
   else
     echo "Warning: systemd not available; run manually with: \"${BIN_PATH}\" run --config \"${CONFIG_FILE}\""
   fi
@@ -349,8 +495,11 @@ elif [[ "$OS" == "darwin" ]]; then
 </plist>
 EOF
 
-  launchctl unload "$PLIST_FILE" >/dev/null 2>&1 || true
-  launchctl load -w "$PLIST_FILE"
+  MAC_UID="$(id -u)"
+  launchctl bootout "gui/${MAC_UID}/com.tjredwolf.tokenpulse-agent" >/dev/null 2>&1 || launchctl unload "$PLIST_FILE" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap "gui/${MAC_UID}" "$PLIST_FILE" >/dev/null 2>&1; then
+    launchctl load -w "$PLIST_FILE"
+  fi
   echo "Registered and started launchd agent: ${PLIST_FILE}"
 fi
 

@@ -13,8 +13,39 @@ param(
     [string]$Version = "latest",
 
     [Parameter(Mandatory = $false)]
-    [switch]$SkipChecksum
+    [switch]$SkipChecksum,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Uninstall
 )
+
+function Uninstall-TokenPulseAgent {
+    [CmdletBinding()]
+    param()
+
+    $TaskName = "TokenPulseAgent"
+    try {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    } catch {
+        # Ignore if the task does not exist.
+    }
+    Get-Process -Name "tokenpulse-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+    [Environment]::SetEnvironmentVariable("TOKENPULSE_WINDOWS_TASK_NAME", $null, "User")
+    $paths = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\tokenpulse"),
+        (Join-Path $env:LOCALAPPDATA "tokenpulse"),
+        (Join-Path $HOME ".config\tokenpulse"),
+        (Join-Path $HOME ".local\state\tokenpulse")
+    )
+    foreach ($p in $paths) {
+        if (Test-Path $p) {
+            Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "TokenPulse Agent uninstalled."
+}
 
 function Get-TokenPulseArch {
     $raw = $env:PROCESSOR_ARCHITEW6432
@@ -257,6 +288,7 @@ name: "$YamlName"
 
         # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript)
         # with both logon and 5-minute keep-alive triggers.
+        [Environment]::SetEnvironmentVariable("TOKENPULSE_WINDOWS_TASK_NAME", $TaskName, "User")
         $ConhostExe = Join-Path $env:SystemRoot "System32\conhost.exe"
         $Action = New-ScheduledTaskAction -Execute $ConhostExe -Argument "--headless `"$TargetExe`" run --config `"$ConfigFile`""
         $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
@@ -275,6 +307,8 @@ name: "$YamlName"
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Url) -and -not [string]::IsNullOrWhiteSpace($Token)) {
+if ($Uninstall) {
+    Uninstall-TokenPulseAgent
+} elseif (-not [string]::IsNullOrWhiteSpace($Url) -and -not [string]::IsNullOrWhiteSpace($Token)) {
     Install-TokenPulseAgent -Url $Url -Token $Token -Name $Name -Version $Version -SkipChecksum:$SkipChecksum
 }
