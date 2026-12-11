@@ -50,8 +50,11 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
 
   return (
     <div className="grid grid-cols-2 gap-px rounded-lg border border-border bg-border shadow-xs dark:shadow-none md:grid-cols-4">
-      {/* Card 1: Total Tokens with 4-item breakdown tooltip */}
-      <div className="group relative rounded-tl-lg bg-card p-3.5 sm:p-4 md:rounded-bl-lg">
+      {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
+      <div
+        tabIndex={0}
+        className="group relative rounded-tl-lg bg-card p-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring sm:p-4 md:rounded-bl-lg"
+      >
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.totalTokens')}
         </div>
@@ -65,7 +68,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
           })}
         </div>
 
-        <div className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100">
+        <div className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
           <div className="mb-1.5 border-b border-border pb-1 text-[11px] font-medium text-muted-foreground">
             {t('kpi.tokenBreakdown')}
           </div>

@@ -185,9 +185,18 @@ export function DeviceGrid({
               return (
                 <div
                   key={d.device_id}
+                  role={onSelectDevice ? 'button' : undefined}
+                  tabIndex={onSelectDevice ? 0 : undefined}
                   onClick={() => onSelectDevice?.(d.device_id)}
+                  onKeyDown={(e) => {
+                    if (!onSelectDevice) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectDevice(d.device_id);
+                    }
+                  }}
                   className={cn(
-                    'group relative flex h-full flex-col justify-between rounded-lg border p-4 transition-all',
+                    'group relative flex h-full flex-col justify-between rounded-lg border p-4 outline-none transition-all focus-visible:ring-2 focus-visible:ring-ring',
                     onSelectDevice && 'cursor-pointer',
                     d.online
                       ? 'border-border bg-card hover:bg-muted/40 dark:bg-background/40 dark:hover:bg-muted/30'

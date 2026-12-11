@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'); try { cp.execSync('npx tsc --ignoreConfig --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --outDir .tmp-test src/lib/shellEscape.ts src/lib/utils.ts', {stdio:'inherit'}); cp.execSync('node --test tests/utils.test.mjs', {stdio:'inherit'}); } finally { fs.rmSync('.tmp-test', {recursive:true, force:true}); }\""
   },
   "keywords": [],
   "author": "",

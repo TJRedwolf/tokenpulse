@@ -111,6 +111,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [logout]);
 
+  // Synchronize sign-in / sign-out across browser tabs via storage events.
+  React.useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === TOKEN_KEY) {
+        sessionGeneration.current++;
+        setToken(e.newValue);
+        if (!e.newValue) {
+          setUser(null);
+        }
+      } else if (e.key === USER_KEY) {
+        if (!e.newValue) {
+          setUser(null);
+        } else {
+          try {
+            setUser(JSON.parse(e.newValue) as UserRecord);
+          } catch {
+            setUser(null);
+          }
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
   const isAuthenticated = Boolean(token);
   const isGuest = !isAuthenticated && publicReadOnly;
 

@@ -298,7 +298,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
         },
       },
       legend: { show: false },
-      grid: { left: 48, right: 54, top: 26, bottom: 24 },
+      grid: { left: 16, right: 16, top: 26, bottom: 24, containLabel: true },
       xAxis: {
         type: 'category',
         data: labels,

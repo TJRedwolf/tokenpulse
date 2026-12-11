@@ -13,6 +13,8 @@ import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n } from '@/contexts/I18nContext';
 import { createDevice } from '@/lib/api';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '@/lib/shellEscape';
 import type { CreateDeviceResponse } from '@/types/api';
 
 interface AddDeviceModalProps {
@@ -30,39 +32,14 @@ function generateWebhookToken(): string {
   return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
 }
 
-function escapeYamlDoubleQuoted(value: string): string {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\$/g, () => '$$')
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n');
-}
-
-function quoteBashSingle(value: string): string {
-  const sanitized = value.replace(/[\r\n\0]+/g, ' ');
-  return `'${sanitized.replace(/'/g, `'\\''`)}'`;
-}
-
-function quotePowerShellSingle(value: string): string {
-  const sanitized = value
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/[\u0000-\u001f\u007f]/g, '');
-  const escaped = sanitized.replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => ch + ch);
-  return `'${escaped}'`;
-}
-
 function CopyBlock({ code }: { code: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = React.useState(false);
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(code);
+    if (await copyTextToClipboard(code)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore clipboard errors in restricted contexts
     }
   }
 

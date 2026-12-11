@@ -3,7 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TokenPulse — AI 用量监控平台</title>
+    <title>TokenPulse</title>
+    <script>
+      (function () {
+        try {
+          var theme = localStorage.getItem('tokenpulse_theme');
+          var isLight =
+            theme === 'light' ||
+            (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+          var root = document.documentElement;
+          root.classList.remove('light', 'dark');
+          root.classList.add(isLight ? 'light' : 'dark');
+          var locale = localStorage.getItem('tokenpulse_locale');
+          if (locale === 'en') {
+            root.lang = 'en';
+          }
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body class="bg-background text-foreground antialiased selection:bg-primary/20">
     <div id="root"></div>

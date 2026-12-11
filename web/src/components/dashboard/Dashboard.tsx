@@ -47,6 +47,7 @@ import {
   updateDevice,
   updateProfile,
 } from '@/lib/api';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
@@ -322,12 +323,9 @@ export function Dashboard() {
   }
 
   async function copyUninstallCmd(key: string, cmd: string) {
-    try {
-      await navigator.clipboard.writeText(cmd);
+    if (await copyTextToClipboard(cmd)) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      // ignore clipboard errors in restricted contexts
     }
   }
 
