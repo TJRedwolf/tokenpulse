@@ -7,10 +7,14 @@ import type {
   DeviceRecord,
   ModelPrice,
   PublicConfigResponse,
+  RotateDeviceTokenResponse,
+  SyncPricingResponse,
   TriggerUpdateResponse,
   UpdateDeviceRequest,
   UpdatePriceRequest,
+  UpdateProfileRequest,
   UpdatesResponse,
+  UserProfileResponse,
 } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -115,20 +119,57 @@ export async function refreshAuth(): Promise<AuthResponse> {
   });
 }
 
-export async function fetchAnalytics(
-  query: AnalyticsQuery,
-  signal?: AbortSignal
-): Promise<AnalyticsResponse> {
+function buildAnalyticsParams(query: AnalyticsQuery): URLSearchParams {
   const params = new URLSearchParams();
   params.set('range', query.range);
   if (query.group) params.set('group', query.group);
+  if (query.tag) params.set('tag', query.tag);
   if (query.owner) params.set('owner', query.owner);
   if (query.device) params.set('device', query.device);
   if (query.tool) params.set('tool', query.tool);
   if (query.model) params.set('model', query.model);
+  const tzOffsetMin = -new Date().getTimezoneOffset();
+  if (Number.isFinite(tzOffsetMin) && tzOffsetMin !== 0) {
+    params.set('tz_offset', String(tzOffsetMin));
+  }
+  return params;
+}
+
+export async function fetchAnalytics(
+  query: AnalyticsQuery,
+  signal?: AbortSignal
+): Promise<AnalyticsResponse> {
+  const params = buildAnalyticsParams(query);
   return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`, {
     signal,
   });
+}
+
+export async function downloadAnalyticsExport(
+  query: AnalyticsQuery,
+  format: 'csv' | 'json'
+): Promise<void> {
+  const params = buildAnalyticsParams(query);
+  params.set('format', format);
+  const headers = new Headers();
+  const token = getStoredToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(`/api/tokenpulse/analytics/export?${params.toString()}`, { headers });
+  if (!res.ok) {
+    throw new ApiError(res.status, `Export failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const stamp = new Date().toISOString().slice(0, 10);
+  a.href = url;
+  a.download = `tokenpulse-report-${stamp}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export async function fetchDevices(): Promise<DeviceRecord[]> {
@@ -159,6 +200,20 @@ export async function deleteDevice(id: string): Promise<void> {
   });
 }
 
+export async function rotateDeviceToken(id: string): Promise<RotateDeviceTokenResponse> {
+  return request<RotateDeviceTokenResponse>(
+    `/api/tokenpulse/devices/${encodeURIComponent(id)}/rotate-token`,
+    { method: 'POST' }
+  );
+}
+
+export async function updateProfile(payload: UpdateProfileRequest): Promise<UserProfileResponse> {
+  return request<UserProfileResponse>('/api/tokenpulse/me', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchPricing(): Promise<ModelPrice[]> {
   const data = await request<ModelPrice[] | { prices?: ModelPrice[]; items?: ModelPrice[] }>(
     '/api/tokenpulse/pricing'
@@ -171,6 +226,20 @@ export async function updatePricing(payload: UpdatePriceRequest): Promise<ModelP
   return request<ModelPrice>('/api/tokenpulse/pricing', {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function syncPricing(): Promise<SyncPricingResponse> {
+  return request<SyncPricingResponse>('/api/tokenpulse/pricing/sync', {
+    method: 'POST',
+    timeoutMs: 30000,
+  });
+}
+
+export async function resetPricing(model: string): Promise<void> {
+  const params = new URLSearchParams({ model });
+  await request<void>(`/api/tokenpulse/pricing?${params.toString()}`, {
+    method: 'DELETE',
   });
 }
 

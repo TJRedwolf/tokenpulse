@@ -65,6 +65,7 @@ export interface DeviceSummary {
   agent_version?: string;
   last_seen_at?: string;
   online: boolean;
+  disabled?: boolean;
   total_tokens: number;
   cost_usd: number;
   today_tokens?: number;
@@ -101,6 +102,7 @@ export interface FilterOptions {
   models: string[];
   devices: DeviceSummary[];
   groups?: string[];
+  tags?: string[];
   owners?: Array<string | OwnerOption>;
 }
 
@@ -109,6 +111,7 @@ export interface AnalyticsResponse {
   timeseries: TimeseriesPoint[];
   by_tool: BreakdownItem[];
   by_model: BreakdownItem[];
+  by_project?: BreakdownItem[];
   by_device: DeviceSummary[];
   heatmap: HeatmapDay[];
   filters: FilterOptions;
@@ -117,6 +120,7 @@ export interface AnalyticsResponse {
 export interface AnalyticsQuery {
   range: TimeRange;
   group?: string;
+  tag?: string;
   owner?: string;
   device?: string;
   tool?: string;
@@ -135,6 +139,7 @@ export interface DeviceRecord {
   active_tools?: string[];
   last_seen?: string;
   online?: boolean;
+  disabled?: boolean;
   deploy_mode?: 'docker' | 'binary' | 'unknown' | string;
   can_self_update?: boolean;
   desired_version?: string;
@@ -160,6 +165,32 @@ export interface UpdateDeviceRequest {
   name?: string;
   group_name?: string;
   tags?: string[];
+  disabled?: boolean;
+}
+
+export interface RotateDeviceTokenResponse {
+  device_id: string;
+  device_token: string;
+}
+
+export interface SyncPricingResponse {
+  ok: boolean;
+  synced: number;
+  backfilled: number;
+}
+
+export interface UserProfileResponse {
+  id: string;
+  email: string;
+  name?: string;
+  role: string;
+  team_group?: string;
+  share_team_view: boolean;
+}
+
+export interface UpdateProfileRequest {
+  name?: string;
+  share_team_view?: boolean;
 }
 
 export interface ModelPrice {

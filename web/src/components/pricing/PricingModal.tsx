@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Pencil, Search, Check, X } from 'lucide-react';
+import { Pencil, Search, Check, X, RefreshCw, Plus, RotateCcw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { useI18n } from '@/contexts/I18nContext';
-import { fetchPricing, updatePricing } from '@/lib/api';
+import { fetchPricing, resetPricing, syncPricing, updatePricing } from '@/lib/api';
 import type { ModelPrice } from '@/types/api';
 
 interface PricingModalProps {
@@ -50,6 +50,15 @@ export function PricingModal({
   const [cacheReadPerM, setCacheReadPerM] = React.useState('');
   const [cacheWritePerM, setCacheWritePerM] = React.useState('');
   const [saving, setSaving] = React.useState(false);
+
+  const [syncing, setSyncing] = React.useState(false);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [addingNew, setAddingNew] = React.useState(false);
+  const [newModelName, setNewModelName] = React.useState('');
+  const [newInPerM, setNewInPerM] = React.useState('');
+  const [newOutPerM, setNewOutPerM] = React.useState('');
+  const [newCacheReadPerM, setNewCacheReadPerM] = React.useState('');
+  const [newCacheWritePerM, setNewCacheWritePerM] = React.useState('0');
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -126,6 +135,87 @@ export function PricingModal({
     }
   }
 
+  async function handleSyncLiteLLM() {
+    if (!canEdit || syncing) return;
+    setSyncing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await syncPricing();
+      setNotice(t('pricing.syncSuccess', { synced: res.synced, backfilled: res.backfilled }));
+      await load();
+      onUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('pricing.loadFailed'));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleResetOverride(model: string) {
+    if (!canEdit || saving) return;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await resetPricing(model);
+      await load();
+      onUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('pricing.resetFailed'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleAddCustomModel(e: React.FormEvent) {
+    e.preventDefault();
+    const model = newModelName.trim();
+    if (!model) {
+      setError(t('pricing.invalidPrice'));
+      return;
+    }
+    const parsedIn = Number(newInPerM.trim());
+    const parsedOut = Number(newOutPerM.trim());
+    const hasCachePrice = newCacheReadPerM.trim() !== '';
+    const parsedCacheRead = hasCachePrice ? Number(newCacheReadPerM.trim()) : 0;
+    const parsedCacheWrite = newCacheWritePerM.trim() === '' ? 0 : Number(newCacheWritePerM.trim());
+    if (
+      ![parsedIn, parsedOut, parsedCacheRead, parsedCacheWrite].every(
+        (v) => Number.isFinite(v) && v >= 0
+      )
+    ) {
+      setError(t('pricing.invalidPrice'));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await updatePricing({
+        model,
+        input_cost_per_token: parsedIn / 1_000_000,
+        output_cost_per_token: parsedOut / 1_000_000,
+        cache_read_cost_per_token: parsedCacheRead / 1_000_000,
+        cache_read_price_set: hasCachePrice,
+        cache_write_cost_per_token: parsedCacheWrite / 1_000_000,
+        is_override: true,
+      });
+      setAddingNew(false);
+      setNewModelName('');
+      setNewInPerM('');
+      setNewOutPerM('');
+      setNewCacheReadPerM('');
+      setNewCacheWritePerM('0');
+      await load();
+      onUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('pricing.saveFailed'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const filtered = React.useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return prices;
@@ -144,8 +234,8 @@ export function PricingModal({
           <DialogDescription>{t('pricing.desc')}</DialogDescription>
         </DialogHeader>
 
-        <div className="mb-3 flex items-center gap-2">
-          <div className="relative flex-1">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1">
             <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
             <Input
               value={search}
@@ -154,10 +244,81 @@ export function PricingModal({
               className="pl-8"
             />
           </div>
+          {canEdit && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setAddingNew((prev) => !prev)}
+                disabled={saving}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {t('pricing.addCustom')}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleSyncLiteLLM}
+                disabled={syncing || loading}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? t('pricing.syncing') : t('pricing.syncLitellm')}
+              </Button>
+            </>
+          )}
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
             {t('common.refresh')}
           </Button>
         </div>
+
+        {canEdit && addingNew && (
+          <form
+            onSubmit={handleAddCustomModel}
+            className="mb-3 grid grid-cols-2 gap-2 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-6"
+          >
+            <Input
+              value={newModelName}
+              onChange={(e) => setNewModelName(e.target.value)}
+              placeholder={t('pricing.addModelPlaceholder')}
+              className="col-span-2 h-8 text-xs font-mono"
+              required
+            />
+            <Input
+              value={newInPerM}
+              onChange={(e) => setNewInPerM(e.target.value)}
+              placeholder={t('pricing.colInput')}
+              className="h-8 text-xs"
+              required
+            />
+            <Input
+              value={newOutPerM}
+              onChange={(e) => setNewOutPerM(e.target.value)}
+              placeholder={t('pricing.colOutput')}
+              className="h-8 text-xs"
+              required
+            />
+            <Input
+              value={newCacheReadPerM}
+              onChange={(e) => setNewCacheReadPerM(e.target.value)}
+              placeholder={t('pricing.colCacheRead')}
+              className="h-8 text-xs"
+            />
+            <div className="flex items-center gap-1">
+              <Button type="submit" size="sm" className="h-8 flex-1 text-xs" disabled={saving}>
+                {t('common.save')}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8"
+                onClick={() => setAddingNew(false)}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </form>
+        )}
 
         <p className="mb-3 text-xs text-muted-foreground">
           {locale === 'zh'
@@ -165,6 +326,7 @@ export function PricingModal({
             : 'Note: Manual price overrides apply only to future records and currently unpriced records.'}
         </p>
 
+        {notice && <p className="mb-2 text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>}
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
         <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
@@ -282,16 +444,31 @@ export function PricingModal({
                               </Button>
                             </div>
                           ) : (
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7"
-                              onClick={() => startEdit(p)}
-                              title={t('pricing.overrideRate')}
-                              aria-label={t('pricing.overrideRate')}
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </Button>
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                onClick={() => startEdit(p)}
+                                title={t('pricing.overrideRate')}
+                                aria-label={t('pricing.overrideRate')}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                              {p.is_override && (
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                                  disabled={saving}
+                                  onClick={() => handleResetOverride(p.model)}
+                                  title={t('pricing.resetOverride')}
+                                  aria-label={t('pricing.resetOverride')}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
                           )}
                         </td>
                       )}

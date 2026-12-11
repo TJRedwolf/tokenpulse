@@ -15,6 +15,7 @@ interface AuthContextValue {
   hubVersion?: string;
   login: (identity: string, password: string) => Promise<void>;
   logout: () => void;
+  patchUser: (patch: Partial<UserRecord>) => void;
 }
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
@@ -51,6 +52,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem(USER_KEY);
     setToken(null);
     setUser(null);
+  }, []);
+
+  const patchUser = React.useCallback((patch: Partial<UserRecord>) => {
+    setUser((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      localStorage.setItem(USER_KEY, JSON.stringify(next));
+      return next;
+    });
   }, []);
 
   React.useEffect(() => {
@@ -116,6 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         hubVersion,
         login,
         logout,
+        patchUser,
       }}
     >
       {children}

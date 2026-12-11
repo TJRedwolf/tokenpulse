@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Filter, RotateCcw, X } from 'lucide-react';
+import { Download, Filter, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
@@ -9,6 +9,8 @@ interface FilterBarProps {
   query: AnalyticsQuery;
   filters?: FilterOptions;
   onChange: (next: AnalyticsQuery) => void;
+  onExport?: (format: 'csv' | 'json') => void;
+  exporting?: boolean;
 }
 
 const TIME_RANGES: Array<{ value: TimeRange; labelKey: TranslationKey }> = [
@@ -20,7 +22,7 @@ const TIME_RANGES: Array<{ value: TimeRange; labelKey: TranslationKey }> = [
   { value: 'all', labelKey: 'filter.range.all' },
 ];
 
-export function FilterBar({ query, filters, onChange }: FilterBarProps) {
+export function FilterBar({ query, filters, onChange, onExport, exporting }: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [popoverOpen, setPopoverOpen] = React.useState(false);
@@ -34,6 +36,13 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
     new Set([
       ...(filters?.groups ?? []),
       ...devices.map((d) => d.group_name).filter((g): g is string => Boolean(g)),
+    ])
+  ).sort();
+
+  const tags = Array.from(
+    new Set([
+      ...(filters?.tags ?? []),
+      ...devices.flatMap((d) => d.tags ?? []).filter((tag): tag is string => Boolean(tag)),
     ])
   ).sort();
 
@@ -52,10 +61,12 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
   }
 
   const showGroup = groups.length > 0 || Boolean(query.group);
+  const showTag = tags.length > 0 || Boolean(query.tag);
   const showOwner = ownerMap.size > 1 || Boolean(query.owner);
 
   const activeSubFilterCount = [
     query.group,
+    query.tag,
     query.owner,
     query.device,
     query.tool,
@@ -106,6 +117,10 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
   const groupOptions = withSelected(
     [{ value: '', label: t('filter.allGroups') }, ...groups.map((g) => ({ value: g, label: g }))],
     query.group
+  );
+  const tagOptions = withSelected(
+    [{ value: '', label: t('filter.allTags') }, ...tags.map((tag) => ({ value: tag, label: `#${tag}` }))],
+    query.tag
   );
   const memberOptions = withSelected(
     [
@@ -174,6 +189,16 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
         />
       )}
 
+      {showTag && (
+        <Select
+          aria-label={t('filter.tagAria')}
+          value={query.tag ?? ''}
+          onValueChange={(val) => onChange({ ...query, tag: val || undefined })}
+          options={tagOptions}
+          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[140px]'}
+        />
+      )}
+
       {showOwner && (
         <Select
           aria-label={t('filter.memberAria')}
@@ -230,6 +255,32 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
               {t('filter.reset')}
             </Button>
           )}
+
+          {onExport && (
+            <div className="inline-flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={exporting}
+                onClick={() => onExport('csv')}
+                className="h-8 bg-card px-2 text-xs"
+                title={t('export.csv')}
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>CSV</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={exporting}
+                onClick={() => onExport('json')}
+                className="h-8 bg-card px-2 text-xs"
+                title={t('export.json')}
+              >
+                <span>JSON</span>
+              </Button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -248,6 +299,32 @@ export function FilterBar({ query, filters, onChange }: FilterBarProps) {
               <RotateCcw className="h-3.5 w-3.5" />
               {t('filter.reset')}
             </Button>
+          )}
+
+          {onExport && (
+            <div className="inline-flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={exporting}
+                onClick={() => onExport('csv')}
+                className="h-8 bg-card px-2 text-xs"
+                title={t('export.csv')}
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>CSV</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={exporting}
+                onClick={() => onExport('json')}
+                className="h-8 bg-card px-2 text-xs"
+                title={t('export.json')}
+              >
+                <span>JSON</span>
+              </Button>
+            </div>
           )}
 
           <Button

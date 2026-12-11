@@ -1,6 +1,9 @@
 import * as React from 'react';
 import {
+  Ban,
+  CheckCircle2,
   Container,
+  KeyRound,
   Laptop,
   Monitor,
   MoreHorizontal,
@@ -23,6 +26,8 @@ interface DeviceGridProps {
   onAddDevice: () => void;
   onEditDevice: (device: DeviceSummary) => void;
   onDeleteDevice: (device: DeviceSummary) => void;
+  onRotateToken?: (device: DeviceSummary) => void;
+  onToggleDisabled?: (device: DeviceSummary) => void;
   currentUserId?: string;
   isAdmin?: boolean;
   canAdd?: boolean;
@@ -55,6 +60,8 @@ export function DeviceGrid({
   onAddDevice,
   onEditDevice,
   onDeleteDevice,
+  onRotateToken,
+  onToggleDisabled,
   currentUserId,
   isAdmin,
   canAdd = true,
@@ -232,7 +239,7 @@ export function DeviceGrid({
                           {openMenuId === d.device_id && (
                             <div
                               role="menu"
-                              className="absolute right-0 top-full z-30 mt-1 w-36 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
+                              className="absolute right-0 top-full z-30 mt-1 w-40 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
                             >
                               <button
                                 type="button"
@@ -246,6 +253,40 @@ export function DeviceGrid({
                                 <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                                 <span>{t('device.edit')}</span>
                               </button>
+                              {onRotateToken && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    onRotateToken(d);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                >
+                                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
+                                  <span>{t('device.rotateToken')}</span>
+                                </button>
+                              )}
+                              {onToggleDisabled && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    onToggleDisabled(d);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                >
+                                  {d.disabled ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Ban className="h-3.5 w-3.5 text-amber-500" />
+                                  )}
+                                  <span>
+                                    {d.disabled ? t('device.enable') : t('device.disable')}
+                                  </span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 role="menuitem"
@@ -265,7 +306,8 @@ export function DeviceGrid({
                     </div>
 
                     {/* Group, Tags & Update Status (no deploy mode badge here) */}
-                    {(d.group_name ||
+                    {(d.disabled ||
+                      d.group_name ||
                       (d.tags && d.tags.length > 0) ||
                       d.update_status === 'pending' ||
                       d.update_status === 'downloading' ||
@@ -273,6 +315,9 @@ export function DeviceGrid({
                       d.update_status === 'restarting' ||
                       d.update_status === 'failed') && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {d.disabled && (
+                          <Badge variant="destructive">{t('device.disabledBadge')}</Badge>
+                        )}
                         {d.update_status === 'downloading' && (
                           <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>
                         )}

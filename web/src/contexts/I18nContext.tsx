@@ -262,6 +262,31 @@ const zh = {
   // Footer
   'footer.autoRefresh': '自动刷新 30s',
   'footer.lastSync': '最后同步 {time}',
+
+  // Phase 3 additions
+  'filter.allTags': '全部标签',
+  'filter.tagAria': '按标签筛选',
+  'export.csv': '导出 CSV',
+  'export.json': '导出 JSON',
+  'export.failed': '导出报表失败',
+  'device.rotateToken': '轮换 Token',
+  'device.rotateConfirmTitle': '新设备 Token 已生成',
+  'device.rotateConfirmDesc': '旧 Token 已立即失效，请更新设备上的配置。历史用量数据完整保留，Token 仅显示一次。',
+  'device.rotateFailed': '轮换设备 Token 失败',
+  'device.disable': '停用设备',
+  'device.enable': '启用设备',
+  'device.disabledBadge': '已停用',
+  'device.toggleFailed': '更新设备状态失败',
+  'pricing.syncLitellm': '同步 LiteLLM',
+  'pricing.syncing': '同步中...',
+  'pricing.syncSuccess': '已同步 {synced} 条定价，回填 {backfilled} 条历史记录',
+  'pricing.addCustom': '新增模型',
+  'pricing.addModelPlaceholder': '模型名称（如 deepseek-v4）',
+  'pricing.resetOverride': '恢复默认/删除',
+  'pricing.resetFailed': '重置模型定价失败',
+  'profile.shareTeamView': '共享团队视图',
+  'profile.shareOn': '已开启',
+  'profile.shareOff': '已关闭',
 } as const;
 
 export type TranslationKey = keyof typeof zh;
@@ -508,6 +533,30 @@ const en: Record<TranslationKey, string> = {
 
   'footer.autoRefresh': 'Auto-refresh 30s',
   'footer.lastSync': 'Last synced {time}',
+
+  'filter.allTags': 'All Tags',
+  'filter.tagAria': 'Filter by tag',
+  'export.csv': 'Export CSV',
+  'export.json': 'Export JSON',
+  'export.failed': 'Failed to export report',
+  'device.rotateToken': 'Rotate Token',
+  'device.rotateConfirmTitle': 'New Device Token Issued',
+  'device.rotateConfirmDesc': 'The previous token has been revoked immediately while preserving all historical usage. Save this token now—it will not be shown again.',
+  'device.rotateFailed': 'Failed to rotate device token',
+  'device.disable': 'Disable Device',
+  'device.enable': 'Enable Device',
+  'device.disabledBadge': 'Disabled',
+  'device.toggleFailed': 'Failed to update device state',
+  'pricing.syncLitellm': 'Sync LiteLLM',
+  'pricing.syncing': 'Syncing...',
+  'pricing.syncSuccess': 'Synced {synced} rate(s), backfilled {backfilled} record(s)',
+  'pricing.addCustom': 'Add Model',
+  'pricing.addModelPlaceholder': 'Model name (e.g. deepseek-v4)',
+  'pricing.resetOverride': 'Reset / Delete override',
+  'pricing.resetFailed': 'Failed to reset model price',
+  'profile.shareTeamView': 'Share Team View',
+  'profile.shareOn': 'On',
+  'profile.shareOff': 'Off',
 };
 
 const DICTS: Record<Locale, Record<TranslationKey, string>> = { zh, en };
