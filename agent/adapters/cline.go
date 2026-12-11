@@ -4,19 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 // ClineAdapter reads anonymized token usage from Cline and Roo Code VS Code extension storage.
 type ClineAdapter struct {
 	mu       sync.Mutex
-	uiStates map[string]*fileEmittedIndices
+	uiStates map[string]*clineFileState
 }
 
 func (a *ClineAdapter) Name() string {
@@ -55,11 +57,66 @@ func (a *ClineAdapter) Detect(roots []string) DetectResult {
 	return detectWithRoots(a.Name(), roots, clineDefaultRoots(), isClineTaskFile)
 }
 
+type clineFileState struct {
+	lastLen int
+	emitted map[int]struct{}
+	totals  map[string]sessionTokenWatermark
+}
+
 type clineUIMessage struct {
-	TS   any    `json:"ts"`
-	Type string `json:"type"`
-	Say  string `json:"say"`
-	Text string `json:"text"`
+	TS    any
+	Usage *clineAPIReqPayload
+}
+
+// Inspect the event kind before decoding the string payload of a usage event.
+func (m *clineUIMessage) UnmarshalJSON(data []byte) error {
+	var header struct {
+		Say string `json:"say"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil || header.Say != "api_req_started" {
+		return err
+	}
+	var event struct {
+		TS   any    `json:"ts"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(data, &event); err != nil {
+		return err
+	}
+	var usage clineAPIReqPayload
+	if json.Unmarshal([]byte(event.Text), &usage) == nil {
+		m.TS, m.Usage = event.TS, &usage
+	}
+	return nil
+}
+
+func readClineUIMessages(path string) ([]clineUIMessage, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	r := &io.LimitedReader{R: f, N: maxReadFileBytes + 1}
+	d := json.NewDecoder(r)
+	open, err := d.Token()
+	if err != nil || open != json.Delim('[') {
+		return nil, 0, fmt.Errorf("invalid Cline message array")
+	}
+	var msgs []clineUIMessage
+	for d.More() {
+		var m clineUIMessage
+		if err := d.Decode(&m); err != nil {
+			return nil, 0, err
+		}
+		msgs = append(msgs, m)
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, 0, err
+	}
+	if _, err := d.Token(); err != io.EOF || r.N == 0 {
+		return nil, 0, fmt.Errorf("invalid or oversized Cline message array")
+	}
+	return msgs, maxReadFileBytes + 1 - r.N, nil
 }
 
 type clineAPIReqPayload struct {
@@ -107,7 +164,7 @@ func collectClineTaskFiles(
 	deviceID string,
 	state OffsetStore,
 	mu *sync.Mutex,
-	uiStates *map[string]*fileEmittedIndices,
+	uiStates *map[string]*clineFileState,
 	forcedTool string,
 ) []protocol.UsageRecordDTO {
 
@@ -155,6 +212,12 @@ func collectClineTaskFiles(
 			break
 		}
 		tf := byTask[taskDir]
+		path := firstNonEmpty(tf.uiMessages, tf.taskMetadata)
+		source, tracked := state.(*store.Checkpoint)
+		if tracked && !source.CanReadFile(path) {
+			continue
+		}
+		before := len(records)
 		taskID := filepath.Base(taskDir)
 		tool := forcedTool
 		if tool == "" {
@@ -171,12 +234,8 @@ func collectClineTaskFiles(
 				continue
 			}
 
-			data, err := readFileBounded(tf.uiMessages, maxReadFileBytes)
+			msgs, size, err := readClineUIMessages(tf.uiMessages)
 			if err != nil {
-				continue
-			}
-			var msgs []clineUIMessage
-			if json.Unmarshal(data, &msgs) != nil {
 				continue
 			}
 
@@ -200,7 +259,7 @@ func collectClineTaskFiles(
 			}
 
 			mu.Lock()
-			var prev *fileEmittedIndices
+			var prev *clineFileState
 			if *uiStates != nil {
 				prev = (*uiStates)[tf.uiMessages]
 			}
@@ -219,11 +278,8 @@ func collectClineTaskFiles(
 				if _, already := emitted[i]; already {
 					continue
 				}
-				if m.Say != "api_req_started" || m.Text == "" {
-					continue
-				}
-				var payload clineAPIReqPayload
-				if json.Unmarshal([]byte(m.Text), &payload) != nil {
+				payload := m.Usage
+				if payload == nil {
 					continue
 				}
 				model := payload.Model
@@ -254,26 +310,19 @@ func collectClineTaskFiles(
 
 			mu.Lock()
 			if *uiStates == nil {
-				*uiStates = make(map[string]*fileEmittedIndices)
+				*uiStates = make(map[string]*clineFileState)
 			}
-			(*uiStates)[tf.uiMessages] = &fileEmittedIndices{
+			(*uiStates)[tf.uiMessages] = &clineFileState{
 				lastLen: len(msgs),
 				emitted: emitted,
 			}
 			mu.Unlock()
 			if state != nil {
-				state.SetOffset(tf.uiMessages, int64(len(data)))
+				state.SetOffset(tf.uiMessages, size)
 			}
-			continue
-		}
-
-		// Only fall back to task_metadata.json when ui_messages.json does not exist.
-		if tf.taskMetadata != "" {
+		} else if tf.taskMetadata != "" {
 			metaInfo, metaStatErr := os.Stat(tf.taskMetadata)
 			if metaStatErr != nil {
-				continue
-			}
-			if state != nil && state.GetOffset(tf.taskMetadata) == metaInfo.Size() {
 				continue
 			}
 			data, err := readFileBounded(tf.taskMetadata, maxReadFileBytes)
@@ -284,34 +333,61 @@ func collectClineTaskFiles(
 			if json.Unmarshal(data, &meta) != nil {
 				continue
 			}
-			for i, mu := range meta.ModelUsage {
-				model := mu.ModelID
-				if model == "" {
-					model = mu.Model
+			activeUI[tf.taskMetadata] = struct{}{}
+			mu.Lock()
+			previous := (*uiStates)[tf.taskMetadata]
+			mu.Unlock()
+			totals := make(map[string]sessionTokenWatermark)
+			var models []string
+			for _, usage := range meta.ModelUsage {
+				model := firstNonEmpty(usage.ModelID, usage.Model, tool)
+				cur, seen := totals[model]
+				if !seen {
+					models = append(models, model)
 				}
-				if model == "" {
-					model = tool
+				cur.input += maxInt64Zero(usage.TotalTokensIn)
+				cur.output += maxInt64Zero(usage.TotalTokensOut)
+				cur.cacheRead += maxInt64Zero(usage.TotalCacheReads)
+				cur.cacheWrite += maxInt64Zero(usage.TotalCacheWrites)
+				totals[model] = cur
+			}
+			legacyIDs := previous == nil && (state == nil || state.GetOffset("cline-totals\x00"+tf.taskMetadata) == 0)
+			for i, model := range models {
+				cur := totals[model]
+				key := "cline-meta:" + protocol.MakeDedupKey(deviceID, tool, taskDir, model)
+				prev, found := loadSessionWatermark(state, key)
+				if !found && previous != nil {
+					prev, found = previous.totals[model]
 				}
-				rec, ok := buildRecord(
-					deviceID,
-					tool,
-					model,
-					taskID,
-					fmt.Sprintf("meta-%d", i),
-					"",
-					mu.TotalTokensIn,
-					mu.TotalTokensOut,
-					mu.TotalCacheReads,
-					mu.TotalCacheWrites,
-					metaInfo.ModTime(),
-				)
-				if ok {
+				cur.input, cur.output = max(cur.input, prev.input), max(cur.output, prev.output)
+				cur.cacheRead, cur.cacheWrite = max(cur.cacheRead, prev.cacheRead), max(cur.cacheWrite, prev.cacheWrite)
+				totals[model] = cur
+				in, out, cr, cw, changed := cur.delta(prev, found)
+				if !changed {
+					continue
+				}
+				msgID := fmt.Sprintf("meta-%s-%d-%d-%d-%d", model, cur.input, cur.output, cur.cacheRead, cur.cacheWrite)
+				// Reuse the pre-watermark identity once so upgrades can replay old files safely.
+				if legacyIDs && !found {
+					msgID = fmt.Sprintf("meta-%d", i)
+				}
+				if rec, ok := buildRecord(deviceID, tool, model, taskID, msgID, "", in, out, cr, cw, metaInfo.ModTime()); ok {
+					saveSessionWatermark(state, key, cur)
 					records = append(records, rec)
 				}
 			}
-			if state != nil {
-				state.SetOffset(tf.taskMetadata, int64(len(data)))
+			mu.Lock()
+			if *uiStates == nil {
+				*uiStates = make(map[string]*clineFileState)
 			}
+			(*uiStates)[tf.taskMetadata] = &clineFileState{totals: totals}
+			mu.Unlock()
+			if state != nil {
+				state.SetOffset("cline-totals\x00"+tf.taskMetadata, 1)
+			}
+		}
+		if tracked && len(records) > before {
+			source.ClaimFile(path)
 		}
 	}
 
@@ -332,7 +408,7 @@ func collectClineCLI3MessagesFile(
 	path, deviceID string,
 	state OffsetStore,
 	mu *sync.Mutex,
-	uiStates *map[string]*fileEmittedIndices,
+	uiStates *map[string]*clineFileState,
 	forcedTool string,
 ) []protocol.UsageRecordDTO {
 	info, err := os.Stat(path)
@@ -363,7 +439,7 @@ func collectClineCLI3MessagesFile(
 	}
 
 	mu.Lock()
-	var prev *fileEmittedIndices
+	var prev *clineFileState
 	if *uiStates != nil {
 		prev = (*uiStates)[path]
 	}
@@ -412,9 +488,9 @@ func collectClineCLI3MessagesFile(
 
 	mu.Lock()
 	if *uiStates == nil {
-		*uiStates = make(map[string]*fileEmittedIndices)
+		*uiStates = make(map[string]*clineFileState)
 	}
-	(*uiStates)[path] = &fileEmittedIndices{
+	(*uiStates)[path] = &clineFileState{
 		lastLen: len(msgs),
 		emitted: emitted,
 	}

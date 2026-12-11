@@ -19,7 +19,7 @@ import (
 // KiloCodeAdapter is a read-only adapter for Kilo Code VS Code extension tasks and Kilo CLI SQLite DB (kilo.db).
 type KiloCodeAdapter struct {
 	mu       sync.Mutex
-	uiStates map[string]*fileEmittedIndices
+	uiStates map[string]*clineFileState
 	dbSeen   map[string]sqliteWatermarkSeen
 	dbSigs   map[string]sqliteSigCacheEntry
 }

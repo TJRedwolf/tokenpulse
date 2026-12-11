@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,6 +256,44 @@ func TestClineAndRooCodeAdapter(t *testing.T) {
 	}
 	if !foundCline || !foundRoo {
 		t.Fatalf("missing expected cline or roo-code record: %+v", recs)
+	}
+}
+
+func TestClineMetadataInPlaceAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "task", "task_metadata.json")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	var keys []string
+	for _, step := range []struct{ total, want int64 }{{10, 10}, {15, 5}, {100, 85}, {100, 0}} {
+		writeFixture(t, path, fmt.Sprintf(`{"model_usage":[{"model_id":"fixture","total_tokens_in":%d}]}`, step.total))
+		st, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := st.BeginCollection("cline", store.ToolRoots)
+		recs, err := (&ClineAdapter{}).Collect(context.Background(), []string{dir}, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step.want == 0 {
+			if len(recs) != 0 {
+				t.Fatal("unchanged totals emitted twice")
+			}
+		} else {
+			if len(recs) != 1 || recs[0].InputTokens != step.want {
+				t.Fatalf("total %d: %+v", step.total, recs)
+			}
+			for _, key := range keys {
+				if recs[0].DedupKey == key {
+					t.Fatal("delta reused previous identity")
+				}
+			}
+			keys = append(keys, recs[0].DedupKey)
+		}
+		c.Commit(recs)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
