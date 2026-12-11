@@ -287,6 +287,7 @@ func ensureModelPricesCollection(app core.App) error {
 	addFieldIfMissing(&core.NumberField{Name: "input_cost_per_token"})
 	addFieldIfMissing(&core.NumberField{Name: "output_cost_per_token"})
 	addFieldIfMissing(&core.NumberField{Name: "cache_read_cost_per_token"})
+	addFieldIfMissing(&core.BoolField{Name: "cache_read_price_set"})
 	addFieldIfMissing(&core.NumberField{Name: "cache_write_cost_per_token"})
 	addFieldIfMissing(&core.SelectField{
 		Name:      "source",

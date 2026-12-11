@@ -168,6 +168,7 @@ export interface ModelPrice {
   input_cost_per_token: number;
   output_cost_per_token: number;
   cache_read_cost_per_token: number;
+  cache_read_price_set?: boolean;
   cache_write_cost_per_token: number;
   source: 'litellm' | 'manual' | string;
   is_override: boolean;
@@ -179,6 +180,7 @@ export interface UpdatePriceRequest {
   input_cost_per_token: number;
   output_cost_per_token: number;
   cache_read_cost_per_token: number;
+  cache_read_price_set?: boolean;
   cache_write_cost_per_token: number;
   is_override: boolean;
 }

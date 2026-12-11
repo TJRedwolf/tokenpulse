@@ -68,6 +68,7 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 				"cache_read_input_token_cost": 0.00000125,
 				"mode": "chat"
 			},
+			"explicit-free-cache": {"input_cost_per_token":0.000001, "cache_read_input_token_cost":0},
 			"custom-synced-model": {
 				"input_cost_per_token": 0.000001,
 				"output_cost_per_token": 0.000002,
@@ -96,6 +97,14 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 	}
 
 	// New model from LiteLLM must be synced.
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatal(err)
+	}
+	for model, want := range map[string]float64{"explicit-free-cache": 0, "custom-synced-model": 0.25} {
+		if got := svc.CalculateCost(model, 0, 0, 1_000_000, 0); math.Abs(got-want) > 1e-12 {
+			t.Errorf("%s cache cost %g, want %g", model, got, want)
+		}
+	}
 	customRate, ok := svc.LookupRate("custom-synced-model")
 	if !ok || math.Abs(customRate.InputCostPerToken-0.000001) > 1e-12 {
 		t.Fatalf("expected custom-synced-model rate, got ok=%v rate=%+v", ok, customRate)

@@ -27,6 +27,10 @@ function perMillion(perToken: number): string {
   return (perToken * 1_000_000).toFixed(4).replace(/\.?0+$/, '');
 }
 
+function hasCacheReadPrice(p: ModelPrice): boolean {
+  return Boolean(p.cache_read_price_set || p.cache_read_cost_per_token > 0);
+}
+
 export function PricingModal({
   open,
   onOpenChange,
@@ -75,7 +79,7 @@ export function PricingModal({
     setEditingModel(p.model);
     setInPerM(perMillion(p.input_cost_per_token));
     setOutPerM(perMillion(p.output_cost_per_token));
-    setCacheReadPerM(perMillion(p.cache_read_cost_per_token));
+    setCacheReadPerM(hasCacheReadPrice(p) ? perMillion(p.cache_read_cost_per_token) : '');
     setCacheWritePerM(perMillion(p.cache_write_cost_per_token));
   }
 
@@ -87,7 +91,8 @@ export function PricingModal({
     };
     const parsedIn = parseNonNegative(inPerM);
     const parsedOut = parseNonNegative(outPerM);
-    const parsedCacheRead = parseNonNegative(cacheReadPerM);
+    const hasCachePrice = cacheReadPerM.trim() !== '';
+    const parsedCacheRead = hasCachePrice ? parseNonNegative(cacheReadPerM) : 0;
     const parsedCacheWrite = parseNonNegative(cacheWritePerM);
 
     if (
@@ -107,6 +112,7 @@ export function PricingModal({
         input_cost_per_token: parsedIn / 1_000_000,
         output_cost_per_token: parsedOut / 1_000_000,
         cache_read_cost_per_token: parsedCacheRead / 1_000_000,
+        cache_read_price_set: hasCachePrice,
         cache_write_cost_per_token: parsedCacheWrite / 1_000_000,
         is_override: true,
       });
@@ -221,11 +227,14 @@ export function PricingModal({
                         {isEditing ? (
                           <Input
                             value={cacheReadPerM}
+                            placeholder={t('pricing.cacheEstimate')}
                             onChange={(e) => setCacheReadPerM(e.target.value)}
                             className="h-7 w-20 text-xs"
                           />
                         ) : (
-                          `$${perMillion(p.cache_read_cost_per_token)}`
+                          hasCacheReadPrice(p) ? `$${perMillion(p.cache_read_cost_per_token)}` : (
+                            <span title={t('pricing.cacheEstimate')}>≈${perMillion(p.input_cost_per_token * 0.25)}</span>
+                          )
                         )}
                       </td>
                       <td className="px-3 py-2 tabular-nums">

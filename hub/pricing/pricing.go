@@ -30,6 +30,7 @@ type ModelRate struct {
 	InputCostPerToken      float64
 	OutputCostPerToken     float64
 	CacheReadCostPerToken  float64
+	CacheReadPriceSet      bool
 	CacheWriteCostPerToken float64
 	Source                 string
 	IsOverride             bool
@@ -37,11 +38,11 @@ type ModelRate struct {
 }
 
 type litellmEntry struct {
-	InputCostPerToken           float64 `json:"input_cost_per_token"`
-	OutputCostPerToken          float64 `json:"output_cost_per_token"`
-	CacheReadInputTokenCost     float64 `json:"cache_read_input_token_cost"`
-	CacheCreationInputTokenCost float64 `json:"cache_creation_input_token_cost"`
-	Mode                        string  `json:"mode"`
+	InputCostPerToken           float64  `json:"input_cost_per_token"`
+	OutputCostPerToken          float64  `json:"output_cost_per_token"`
+	CacheReadInputTokenCost     *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost float64  `json:"cache_creation_input_token_cost"`
+	Mode                        string   `json:"mode"`
 }
 
 type prefixEntry struct {
@@ -226,9 +227,13 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 			if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {
 				continue
 			}
+			var cacheRead float64
+			if entry.CacheReadInputTokenCost != nil {
+				cacheRead = *entry.CacheReadInputTokenCost
+			}
 			if !isValidCost(entry.InputCostPerToken) ||
 				!isValidCost(entry.OutputCostPerToken) ||
-				!isValidCost(entry.CacheReadInputTokenCost) ||
+				!isValidCost(cacheRead) ||
 				!isValidCost(entry.CacheCreationInputTokenCost) {
 				continue
 			}
@@ -244,7 +249,8 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 				rec.GetString("source") == "litellm" &&
 				rec.GetFloat("input_cost_per_token") == entry.InputCostPerToken &&
 				rec.GetFloat("output_cost_per_token") == entry.OutputCostPerToken &&
-				rec.GetFloat("cache_read_cost_per_token") == entry.CacheReadInputTokenCost &&
+				rec.GetFloat("cache_read_cost_per_token") == cacheRead &&
+				rec.GetBool("cache_read_price_set") == (entry.CacheReadInputTokenCost != nil) &&
 				rec.GetFloat("cache_write_cost_per_token") == entry.CacheCreationInputTokenCost {
 				syncedRates[modelName] = recordToRate(rec)
 				continue
@@ -256,7 +262,8 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 
 			rec.Set("input_cost_per_token", entry.InputCostPerToken)
 			rec.Set("output_cost_per_token", entry.OutputCostPerToken)
-			rec.Set("cache_read_cost_per_token", entry.CacheReadInputTokenCost)
+			rec.Set("cache_read_cost_per_token", cacheRead)
+			rec.Set("cache_read_price_set", entry.CacheReadInputTokenCost != nil)
 			rec.Set("cache_write_cost_per_token", entry.CacheCreationInputTokenCost)
 			rec.Set("source", "litellm")
 			rec.Set("is_override", false)
@@ -589,7 +596,7 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 }
 
 func effectiveCacheReadRate(rate ModelRate) float64 {
-	if rate.CacheReadCostPerToken > 0 {
+	if rate.CacheReadPriceSet || rate.CacheReadCostPerToken > 0 {
 		return rate.CacheReadCostPerToken
 	}
 	if rate.InputCostPerToken > 0 {
@@ -804,6 +811,7 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	rec.Set("input_cost_per_token", req.InputCostPerToken)
 	rec.Set("output_cost_per_token", req.OutputCostPerToken)
 	rec.Set("cache_read_cost_per_token", req.CacheReadCostPerToken)
+	rec.Set("cache_read_price_set", req.CacheReadPriceSet || req.CacheReadCostPerToken > 0)
 	rec.Set("cache_write_cost_per_token", req.CacheWriteCostPerToken)
 	rec.Set("source", "manual")
 	rec.Set("is_override", isOverride)
@@ -848,6 +856,7 @@ func recordToRate(rec *core.Record) ModelRate {
 		Model:                  rec.GetString("model"),
 		InputCostPerToken:      rec.GetFloat("input_cost_per_token"),
 		OutputCostPerToken:     rec.GetFloat("output_cost_per_token"),
+		CacheReadPriceSet:      rec.GetBool("cache_read_price_set"),
 		CacheReadCostPerToken:  rec.GetFloat("cache_read_cost_per_token"),
 		CacheWriteCostPerToken: rec.GetFloat("cache_write_cost_per_token"),
 		Source:                 rec.GetString("source"),
@@ -862,6 +871,7 @@ func rateToDTO(r ModelRate) protocol.ModelPriceDTO {
 		InputCostPerToken:      r.InputCostPerToken,
 		OutputCostPerToken:     r.OutputCostPerToken,
 		CacheReadCostPerToken:  r.CacheReadCostPerToken,
+		CacheReadPriceSet:      r.CacheReadPriceSet || r.CacheReadCostPerToken > 0,
 		CacheWriteCostPerToken: r.CacheWriteCostPerToken,
 		Source:                 r.Source,
 		IsOverride:             r.IsOverride,

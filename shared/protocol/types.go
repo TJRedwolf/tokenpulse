@@ -274,6 +274,7 @@ type ModelPriceDTO struct {
 	InputCostPerToken      float64   `json:"input_cost_per_token"`
 	OutputCostPerToken     float64   `json:"output_cost_per_token"`
 	CacheReadCostPerToken  float64   `json:"cache_read_cost_per_token"`
+	CacheReadPriceSet      bool      `json:"cache_read_price_set"`
 	CacheWriteCostPerToken float64   `json:"cache_write_cost_per_token"`
 	Source                 string    `json:"source"`
 	IsOverride             bool      `json:"is_override"`
@@ -286,6 +287,7 @@ type UpdateModelPriceRequest struct {
 	InputCostPerToken      float64 `json:"input_cost_per_token"`
 	OutputCostPerToken     float64 `json:"output_cost_per_token"`
 	CacheReadCostPerToken  float64 `json:"cache_read_cost_per_token"`
+	CacheReadPriceSet      bool    `json:"cache_read_price_set,omitempty"`
 	CacheWriteCostPerToken float64 `json:"cache_write_cost_per_token"`
 	IsOverride             *bool   `json:"is_override,omitempty"`
 }
