@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/adapters"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -139,5 +141,45 @@ func TestEnqueueCollectedStopsFlushingWhenHubUnreachable(t *testing.T) {
 	rem := st.PeekBatch(10)
 	if len(rem) != 10 || rem[0].InputTokens != 26 || rem[9].InputTokens != 35 {
 		t.Fatalf("expected last 10 records [26..35], got first=%d last=%d len=%d", rem[0].InputTokens, rem[len(rem)-1].InputTokens, len(rem))
+	}
+}
+
+func TestDirWatcherHandlesFileRootsAndSQLiteSidecars(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "state.vscdb")
+	if err := os.WriteFile(dbFile, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dw, err := newDirWatcher(16)
+	if err != nil {
+		t.Fatalf("newDirWatcher: %v", err)
+	}
+	defer dw.close()
+
+	dw.refresh([]adapters.DetectResult{
+		{
+			Tool:     protocol.ToolCursor,
+			Detected: true,
+			Readable: true,
+			Paths:    []string{dbFile},
+		},
+	})
+
+	dw.mu.Lock()
+	_, watchingParent := dw.watched[filepath.Clean(dir)]
+	dw.mu.Unlock()
+	if !watchingParent {
+		t.Fatalf("expected parent dir %s to be watched for file-level root %s", dir, dbFile)
+	}
+
+	all := []adapters.AgentAdapter{&adapters.CursorAdapter{}, &adapters.ClaudeCodeAdapter{}}
+	matchedDirect := dw.matchingAdapters([]string{dbFile}, all)
+	if len(matchedDirect) != 1 || matchedDirect[0].Name() != protocol.ToolCursor {
+		t.Fatalf("expected cursor adapter matched on direct file event, got %+v", matchedDirect)
+	}
+	matchedWal := dw.matchingAdapters([]string{dbFile + "-wal"}, all)
+	if len(matchedWal) != 1 || matchedWal[0].Name() != protocol.ToolCursor {
+		t.Fatalf("expected cursor adapter matched on -wal sidecar event, got %+v", matchedWal)
 	}
 }

@@ -75,6 +75,11 @@ func (a *ZedAdapter) Collect(ctx context.Context, roots []string, state OffsetSt
 				delete(a.seen, dbPath)
 			}
 		}
+		for dbPath := range a.lastUpdated {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.lastUpdated, dbPath)
+			}
+		}
 		a.mu.Unlock()
 	}
 

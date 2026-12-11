@@ -5,6 +5,7 @@ package updater
 import (
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -22,6 +23,36 @@ func buildRestartSysProcAttr() *syscall.SysProcAttr {
 	}
 }
 
+func scheduledTaskName() string {
+	name := strings.TrimSpace(os.Getenv("TOKENPULSE_WINDOWS_TASK_NAME"))
+	if name == "" || strings.ContainsAny(name, "\r\n\x00") {
+		return ""
+	}
+	return name
+}
+
+func buildRestartCommand(exePath string) *exec.Cmd {
+	if taskName := scheduledTaskName(); taskName != "" {
+		// Re-launch via Windows Task Scheduler after a brief delay so the current task exits cleanly
+		// and remains managed by Task Scheduler (avoiding orphaned processes and KeepAlive lock contention).
+		cmd := exec.Command(
+			"powershell.exe",
+			"-NoProfile",
+			"-NonInteractive",
+			"-WindowStyle", "Hidden",
+			"-Command",
+			"Start-Sleep -Seconds 2; Start-ScheduledTask -TaskName $env:TOKENPULSE_WINDOWS_TASK_NAME",
+		)
+		cmd.Env = append(os.Environ(), "TOKENPULSE_WINDOWS_TASK_NAME="+taskName)
+		cmd.SysProcAttr = buildRestartSysProcAttr()
+		return cmd
+	}
+
+	cmd := exec.Command(exePath, os.Args[1:]...)
+	cmd.SysProcAttr = buildRestartSysProcAttr()
+	return cmd
+}
+
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	oldPath := exePath + ".old"
 	_ = os.Remove(oldPath)
@@ -34,8 +65,7 @@ func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 		return ApplyResult{}, err
 	}
 
-	cmd := exec.Command(exePath, os.Args[1:]...)
-	cmd.SysProcAttr = buildRestartSysProcAttr()
+	cmd := buildRestartCommand(exePath)
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(exePath)
 		_ = os.Rename(oldPath, exePath)
