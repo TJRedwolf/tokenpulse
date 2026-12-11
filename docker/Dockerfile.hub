@@ -46,6 +46,10 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -
 # Stage 3: Minimal runtime image
 FROM gcr.io/distroless/static-debian12:nonroot
 
+LABEL org.opencontainers.image.title="TokenPulse Hub" \
+      org.opencontainers.image.source="https://github.com/TJRedwolf/tokenpulse" \
+      org.opencontainers.image.licenses="MIT"
+
 COPY --from=go-builder /out/tokenpulse-hub /tokenpulse-hub
 COPY --from=go-builder --chown=65532:65532 /out/pb_data /pb_data
 COPY --from=go-builder /src/scripts/install.sh /scripts/install.sh
@@ -56,6 +60,9 @@ ENV TOKENPULSE_DEPLOY_MODE=docker
 
 EXPOSE 8090
 VOLUME ["/pb_data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["/tokenpulse-hub", "healthcheck"]
 
 ENTRYPOINT ["/tokenpulse-hub"]
 CMD ["serve", "--http=0.0.0.0:8090", "--dir=/pb_data"]

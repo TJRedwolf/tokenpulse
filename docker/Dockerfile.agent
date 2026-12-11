@@ -18,6 +18,10 @@ RUN mkdir -p /out/state && chmod 1777 /out/state
 # (e.g. /root, ~/.claude, ~/.hermes) are often 0700/0600 on the host; mounts are :ro.
 FROM gcr.io/distroless/static-debian12:latest
 
+LABEL org.opencontainers.image.title="TokenPulse Agent" \
+      org.opencontainers.image.source="https://github.com/TJRedwolf/tokenpulse" \
+      org.opencontainers.image.licenses="MIT"
+
 COPY --from=go-builder /out/tokenpulse-agent /tokenpulse-agent
 COPY --from=go-builder /out/state /var/lib/tokenpulse
 

@@ -11,6 +11,15 @@ services:
     image: containrrr/watchtower:latest
     container_name: tokenpulse-watchtower
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-hub
     environment:
       - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}

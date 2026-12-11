@@ -173,3 +173,21 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 		}
 	}
 }
+
+func TestRunHealthcheck(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	if code := runHealthcheck([]string{"--url", okSrv.URL}); code != 0 {
+		t.Fatalf("expected exit 0 for 200 health endpoint, got %d", code)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+	if code := runHealthcheck([]string{"--url=" + failSrv.URL}); code != 1 {
+		t.Fatalf("expected exit 1 for 503 health endpoint, got %d", code)
+	}
+}

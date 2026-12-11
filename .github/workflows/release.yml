@@ -8,12 +8,48 @@ on:
 permissions: {}
 
 jobs:
+  verify:
+    name: Pre-Release Verification
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet & race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./shared/... ./hub/... ./agent/...
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Web typecheck & build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
   docker:
     name: Build & Push Docker Images
+    needs: [verify]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       matrix:
         include:
@@ -55,14 +91,19 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
   goreleaser:
     name: Release Multi-Platform Binaries
+    needs: [verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -78,6 +119,8 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
 
       - name: Install web dependencies
         working-directory: web

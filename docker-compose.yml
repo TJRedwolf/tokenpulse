@@ -16,12 +16,19 @@ services:
     cap_drop:
       - ALL
     ports:
-      - "8090:8090"
+      - "${TOKENPULSE_BIND_ADDR:-0.0.0.0}:8090:8090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - pb_data:/pb_data
     environment:
-      - TZ=UTC
-      # - TOKENPULSE_PUBLIC_READONLY=false
+      - TZ=${TZ:-UTC}
+      - TOKENPULSE_PUBLIC_READONLY=${TOKENPULSE_PUBLIC_READONLY:-false}
+      - TOKENPULSE_ALLOW_SIGNUP=${TOKENPULSE_ALLOW_SIGNUP:-false}
+      - TOKENPULSE_RETENTION_DAYS=${TOKENPULSE_RETENTION_DAYS:-0}
       - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-}
       - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-}
 
@@ -51,7 +58,8 @@ services:
   #     # Using an explicit scope prevents Watchtower from restarting unrelated containers on the host.
   #     - "com.centurylinklabs.watchtower.scope=tokenpulse-agent"
   #   depends_on:
-  #     - tokenpulse-hub
+  #     tokenpulse-hub:
+  #       condition: service_healthy
   #   environment:
   #     - TOKENPULSE_URL=http://tokenpulse-hub:8090
   #     - TOKENPULSE_TOKEN=replace-with-device-token

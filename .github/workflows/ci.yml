@@ -49,6 +49,25 @@ jobs:
           go build -o bin/tokenpulse-hub ./hub
           go build -o bin/tokenpulse-agent ./agent
 
+  go-cross-platform:
+    name: Go Cross-Platform Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run agent & shared tests
+        run: go test -count=1 ./shared/... ./agent/...
+
   web:
     name: Web Typecheck & Build
     runs-on: ubuntu-latest
@@ -72,8 +91,18 @@ jobs:
       - name: TypeScript check
         run: npm run typecheck
 
+      - name: Run web unit tests
+        run: npm test
+
       - name: Build production bundle
         run: npm run build
+
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
 
   embed-and-scripts:
     name: Embedded Hub & Script Check
@@ -88,20 +117,22 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Download web dist
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          name: web-dist
+          path: hub/dist
 
-      - name: Validate install.sh syntax
-        run: bash -n scripts/install.sh
+      - name: Validate install.sh syntax and shellcheck
+        run: |
+          bash -n scripts/install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/install.sh
+          fi
 
       - name: Build embedded Hub binary
         run: |
-          make build-web
-          make build-hub
+          go build -trimpath -tags embed_web -o bin/tokenpulse-hub ./hub
           ls -lh bin/tokenpulse-hub
 
   docker-build:

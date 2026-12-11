@@ -13,6 +13,8 @@ builds:
     binary: tokenpulse-agent
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -29,6 +31,7 @@ builds:
     env:
       - CGO_ENABLED=0
     flags:
+      - -trimpath
       - -tags=embed_web
     goos:
       - linux
@@ -53,6 +56,9 @@ archives:
     ids:
       - tokenpulse-hub
     name_template: "tokenpulse-hub_{{ .Os }}_{{ .Arch }}"
+    files:
+      - scripts/install.sh
+      - scripts/install.ps1
     format_overrides:
       - goos: windows
         formats: [zip]

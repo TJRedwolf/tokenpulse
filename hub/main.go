@@ -25,6 +25,10 @@ import (
 var version = "dev"
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck(os.Args[2:]))
+	}
+
 	updates.WaitForPreviousProcess()
 	updates.CleanupOldBinary()
 
@@ -35,6 +39,28 @@ func main() {
 	if err := app.Start(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func runHealthcheck(args []string) int {
+	targetURL := "http://127.0.0.1:8090/api/health"
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--url" && i+1 < len(args) {
+			targetURL = strings.TrimSpace(args[i+1])
+			i++
+		} else if strings.HasPrefix(args[i], "--url=") {
+			targetURL = strings.TrimSpace(strings.TrimPrefix(args[i], "--url="))
+		}
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
 }
 
 func setupApp(app core.App) error {
