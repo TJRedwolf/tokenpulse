@@ -1,0 +1,19 @@
+services:
+  tokenpulse-hub:
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.scope=tokenpulse-hub"
+    environment:
+      - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
+      - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:?Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env}
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: tokenpulse-watchtower
+    restart: unless-stopped
+    command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-hub
+    environment:
+      - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}
+      - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:?Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env (e.g. openssl rand -hex 32)}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

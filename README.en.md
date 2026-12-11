@@ -69,7 +69,8 @@ tokenpulse/
 ```bash
 # Option 1: Hub + Watchtower sidecar (enables one-click Web updates; requires a random token)
 echo "TOKENPULSE_UPDATER_WEBHOOK_TOKEN=$(openssl rand -hex 32)" >> .env
-docker compose pull && docker compose up -d
+docker compose -f docker-compose.yml -f docker-compose.watchtower.yml pull
+docker compose -f docker-compose.yml -f docker-compose.watchtower.yml up -d
 
 # Option 2: Hub only (least privilege; update manually, no token needed)
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
@@ -77,7 +78,7 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
-The Hub listens on `http://localhost:8090` by default with data persisted in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_UPDATE_CHECK`, `TOKENPULSE_GITHUB_TOKEN` (GitHub API token for release checks), and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
+Compose publishes port 8090 on all host interfaces by default. Open `http://localhost:8090` on the host. Data persists in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_UPDATE_CHECK`, `TOKENPULSE_GITHUB_TOKEN` (GitHub API token for release checks), and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
 
 ### 2. Deploy the Agent
 

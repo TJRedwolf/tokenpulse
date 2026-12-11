@@ -15,9 +15,6 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
-      - "com.centurylinklabs.watchtower.scope=tokenpulse-hub"
     ports:
       - "8090:8090"
     volumes:
@@ -25,25 +22,8 @@ services:
     environment:
       - TZ=UTC
       # - TOKENPULSE_PUBLIC_READONLY=false
-      # Built-in Watchtower webhook for one-click Hub updates from the Web panel.
-      # Remove watchtower below (or clear this URL) if you prefer manual docker compose updates.
-      - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
-      # SECURITY: Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env (e.g. `openssl rand -hex 32`) when using Watchtower.
+      - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-}
       - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-}
-
-  # Optional sidecar for one-click Hub updates from the Web panel (not exposed on host ports).
-  # If you prefer updating manually on the host, remove this service or run:
-  #   docker compose up -d tokenpulse-hub
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: tokenpulse-watchtower
-    restart: unless-stopped
-    command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-hub
-    environment:
-      - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.44}
-      - WATCHTOWER_HTTP_API_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:?Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env (e.g. openssl rand -hex 32)}
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
 
   # Optional: run tokenpulse-agent in Docker to monitor AI CLI logs on this host.
   # Uncomment below and fill in TOKENPULSE_TOKEN from the Hub UI ("Add Device").

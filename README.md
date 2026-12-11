@@ -69,7 +69,8 @@ tokenpulse/
 ```bash
 # 方式 1：同时启动 Hub 与 Watchtower（支持 Web 面板一键更新，需先设置随机令牌）
 echo "TOKENPULSE_UPDATER_WEBHOOK_TOKEN=$(openssl rand -hex 32)" >> .env
-docker compose pull && docker compose up -d
+docker compose -f docker-compose.yml -f docker-compose.watchtower.yml pull
+docker compose -f docker-compose.yml -f docker-compose.watchtower.yml up -d
 
 # 方式 2：仅启动 Hub（最小权限，后续手动更新，无需配置令牌）
 docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
@@ -77,7 +78,7 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-默认监听 `http://localhost:8090`，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_GITHUB_TOKEN`（GitHub API 版本检查令牌，提高限流配额）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
+Compose 默认向主机所有网络接口发布 8090 端口，本机可通过 `http://localhost:8090` 访问，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_GITHUB_TOKEN`（GitHub API 版本检查令牌，提高限流配额）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
 
 ### 2. 部署探针（Agent）
 
