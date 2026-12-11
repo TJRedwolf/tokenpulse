@@ -33,9 +33,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [publicReadOnly, setPublicReadOnly] = React.useState(false);
   const [configLoaded, setConfigLoaded] = React.useState(false);
   const [hubVersion, setHubVersion] = React.useState<string | undefined>(undefined);
+  const sessionGeneration = React.useRef(0);
 
   const login = React.useCallback(async (identity: string, password: string) => {
+    const generation = ++sessionGeneration.current;
     const res = await loginWithPassword(identity, password);
+    if (sessionGeneration.current !== generation) return;
     localStorage.setItem(TOKEN_KEY, res.token);
     localStorage.setItem(USER_KEY, JSON.stringify(res.record));
     setToken(res.token);
@@ -43,6 +46,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = React.useCallback(() => {
+    sessionGeneration.current++;
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     setToken(null);
@@ -72,18 +76,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
-    if (!localStorage.getItem(TOKEN_KEY)) return;
+    const originalToken = localStorage.getItem(TOKEN_KEY);
+    if (!originalToken) return;
+    const generation = sessionGeneration.current;
     let cancelled = false;
+    const isCurrent = () => !cancelled && generation === sessionGeneration.current &&
+      localStorage.getItem(TOKEN_KEY) === originalToken;
     refreshAuth()
       .then((res) => {
-        if (cancelled) return;
+        if (!isCurrent()) return;
         localStorage.setItem(TOKEN_KEY, res.token);
         localStorage.setItem(USER_KEY, JSON.stringify(res.record));
         setToken(res.token);
         setUser(res.record);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (!isCurrent()) return;
         if (err instanceof ApiError && err.status === 401) {
           logout();
         }

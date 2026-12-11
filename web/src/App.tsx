@@ -18,14 +18,14 @@ function LoadingScreen() {
 }
 
 function AppRouter() {
-  const { isAuthenticated, publicReadOnly, configLoaded } = useAuth();
+  const { user, isAuthenticated, publicReadOnly, configLoaded } = useAuth();
   if (!isAuthenticated && !configLoaded) {
     return <LoadingScreen />;
   }
   if (isAuthenticated || publicReadOnly) {
     return (
       <React.Suspense fallback={<LoadingScreen />}>
-        <Dashboard />
+        <Dashboard key={isAuthenticated ? `user:${user?.id ?? ''}` : 'guest'} />
       </React.Suspense>
     );
   }
