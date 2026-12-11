@@ -150,9 +150,8 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const yamlDeviceToken = escapeYamlDoubleQuoted(deviceToken);
   const yamlDeviceName = escapeYamlDoubleQuoted(deviceName);
 
-  const dockerComposeSnippet = includeWatchtower
-    ? `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
-services:
+  const composeYaml = includeWatchtower
+    ? `services:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
@@ -190,11 +189,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
-  agent_state:
-EOF
-docker compose pull && docker compose up -d`
-    : `mkdir -p ~/tokenpulse-agent && cd ~/tokenpulse-agent && cat > docker-compose.yml <<'EOF'
-services:
+  agent_state:`
+    : `services:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
@@ -216,9 +212,22 @@ services:
       - agent_state:/var/lib/tokenpulse
 
 volumes:
-  agent_state:
+  agent_state:`;
+
+  const dockerComposeSnippet = `(
+set -eu
+umask 077
+mkdir -p ~/tokenpulse-agent
+cd ~/tokenpulse-agent
+chmod 700 .
+tmp=$(mktemp ./docker-compose.yml.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp" <<'EOF'
+${composeYaml}
 EOF
-docker compose pull && docker compose up -d`;
+mv -f "$tmp" docker-compose.yml
+docker compose pull && docker compose up -d
+)`;
 
   const bashInstallSnippet = `curl -fsSL ${quoteBashSingle(`${hubUrl}/install.sh`)} | bash -s -- \\
   --url ${quoteBashSingle(hubUrl)} \\
