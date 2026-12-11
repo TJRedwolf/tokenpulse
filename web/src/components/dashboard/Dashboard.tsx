@@ -37,6 +37,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { usePolling } from '@/hooks/usePolling';
 import {
   ApiError,
   deleteDevice,
@@ -73,6 +74,22 @@ const LoginModal = React.lazy(() =>
 );
 
 const VALID_RANGES = new Set<TimeRange>(['24h', '7d', '30d', '90d', '365d', 'all']);
+const REFRESH_INTERVALS = [30_000, 60_000, 0] as const;
+const REFRESH_STORAGE_KEY = 'tokenpulse_refresh_interval_ms';
+
+function getInitialRefreshInterval(): number {
+  try {
+    if (typeof window !== 'undefined') {
+      const saved = Number(localStorage.getItem(REFRESH_STORAGE_KEY));
+      if ((REFRESH_INTERVALS as readonly number[]).includes(saved)) {
+        return saved;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 30_000;
+}
 
 function parseQueryFromUrl(): AnalyticsQuery {
   if (typeof window === 'undefined') return { range: '30d' };
@@ -127,7 +144,10 @@ export function Dashboard() {
   const [data, setData] = React.useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [syncError, setSyncError] = React.useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = React.useState<Date | null>(null);
+  const [refreshIntervalMs, setRefreshIntervalMs] = React.useState<number>(getInitialRefreshInterval);
+  const lastDataJsonRef = React.useRef<string | null>(null);
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
@@ -175,13 +195,30 @@ export function Dashboard() {
     loginModalOpen ||
     Boolean(editingDevice) ||
     Boolean(deletingDevice) ||
-    Boolean(deletedDeviceName);
+    Boolean(deletedDeviceName) ||
+    Boolean(rotatedTokenInfo);
 
   const abortRef = React.useRef<AbortController | null>(null);
+  const updatesAbortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
     syncQueryToUrl(query);
   }, [query]);
+
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(REFRESH_STORAGE_KEY, String(refreshIntervalMs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [refreshIntervalMs]);
+
+  const cycleRefreshInterval = React.useCallback(() => {
+    setRefreshIntervalMs((prev) => {
+      const idx = REFRESH_INTERVALS.indexOf(prev as (typeof REFRESH_INTERVALS)[number]);
+      return REFRESH_INTERVALS[(idx + 1) % REFRESH_INTERVALS.length];
+    });
+  }, []);
 
   React.useEffect(() => {
     const onPopState = () => setQuery(parseQueryFromUrl());
@@ -189,41 +226,65 @@ export function Dashboard() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const loadAnalytics = React.useCallback(async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+  const loadAnalytics = React.useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchAnalytics(query, controller.signal);
-      if (controller.signal.aborted) return;
-      setData(res);
-      setLastSyncedAt(new Date());
-    } catch (err) {
-      if (
-        controller.signal.aborted ||
-        (err instanceof DOMException && err.name === 'AbortError') ||
-        (err instanceof Error && err.name === 'AbortError')
-      ) {
-        return;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
       }
-      if (err instanceof ApiError && err.status === 401) {
-        if (isAuthenticated) {
-          logout();
-        } else {
-          setError(err.message);
+      try {
+        const res = await fetchAnalytics(query, controller.signal);
+        if (controller.signal.aborted) return;
+        const serialized = JSON.stringify(res);
+        if (serialized !== lastDataJsonRef.current) {
+          lastDataJsonRef.current = serialized;
+          setData(res);
         }
-        return;
+        setError(null);
+        setSyncError(null);
+        setLastSyncedAt(new Date());
+      } catch (err) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          if (isAuthenticated) {
+            logout();
+          } else {
+            setError(err.message);
+          }
+          return;
+        }
+        if (
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return;
+        }
+        const msg =
+          err instanceof ApiError && err.status === 408
+            ? tRef.current('app.requestTimeout')
+            : err instanceof Error
+            ? err.message
+            : tRef.current('app.loadFailed');
+        if (silent && lastDataJsonRef.current !== null) {
+          setSyncError(msg);
+        } else {
+          setError(msg);
+        }
+      } finally {
+        if (!silent && abortRef.current === controller) {
+          setLoading(false);
+        }
       }
-      setError(err instanceof Error ? err.message : tRef.current('app.loadFailed'));
-    } finally {
-      if (abortRef.current === controller) {
-        setLoading(false);
-      }
-    }
-  }, [query, isAuthenticated, logout]);
+    },
+    [query, isAuthenticated, logout]
+  );
 
   React.useEffect(() => {
     loadAnalytics();
@@ -232,8 +293,10 @@ export function Dashboard() {
     };
   }, [loadAnalytics]);
 
-  React.useEffect(() => {
+  const loadUpdatesQuiet = React.useCallback(() => {
+    updatesAbortRef.current?.abort();
     const controller = new AbortController();
+    updatesAbortRef.current = controller;
     fetchUpdates(controller.signal)
       .then((res) => {
         if (!controller.signal.aborted) {
@@ -243,52 +306,30 @@ export function Dashboard() {
       .catch(() => {
         // non-blocking update check for header badge
       });
-    return () => controller.abort();
-  }, [isAuthenticated]);
-
-  const anyModalOpenRef = React.useRef(anyModalOpen);
-  anyModalOpenRef.current = anyModalOpen;
+  }, []);
 
   React.useEffect(() => {
-    let activeController: AbortController | null = null;
-    const timer = setInterval(() => {
-      if (document.hidden || anyModalOpenRef.current) return;
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-      fetchUpdates(controller.signal)
-        .then((res) => {
-          if (!controller.signal.aborted) {
-            setUpdatesInfo(res);
-          }
-        })
-        .catch(() => {
-          // non-blocking periodic update check for header badge
-        });
-    }, 10 * 60 * 1000);
+    loadUpdatesQuiet();
     return () => {
-      clearInterval(timer);
-      activeController?.abort();
+      updatesAbortRef.current?.abort();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, loadUpdatesQuiet]);
 
-  React.useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.hidden || anyModalOpenRef.current) return;
-      loadAnalytics();
-    }, 30_000);
-    return () => clearInterval(timer);
-  }, [loadAnalytics]);
+  usePolling(loadUpdatesQuiet, {
+    intervalMs: 10 * 60 * 1000,
+    paused: anyModalOpen,
+  });
 
-  React.useEffect(() => {
-    const onVisibilityChange = () => {
-      if (!document.hidden && !anyModalOpenRef.current) {
-        loadAnalytics();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [loadAnalytics]);
+  usePolling(
+    () => {
+      loadAnalytics({ silent: true });
+    },
+    {
+      intervalMs: refreshIntervalMs,
+      paused: anyModalOpen || refreshIntervalMs <= 0,
+      runOnVisible: true,
+    }
+  );
 
   const handleSelectTool = React.useCallback((tool: string) => {
     setQuery((prev) => ({ ...prev, tool: prev.tool === tool ? undefined : tool }));
@@ -361,6 +402,19 @@ export function Dashboard() {
           </div>
 
           <div ref={menuRef} className="relative flex items-center gap-1">
+            {hasUpdates && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setUpdatesOpen(true)}
+                className="hidden sm:inline-flex gap-1.5 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+                title={t('updates.updateAvailable')}
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                <span>{t('app.updatesAvailable')}</span>
+              </Button>
+            )}
+
             <Button
               variant="ghost"
               size="sm"
@@ -374,7 +428,7 @@ export function Dashboard() {
             <Button
               variant="ghost"
               size="icon"
-              onClick={loadAnalytics}
+              onClick={() => loadAnalytics()}
               disabled={loading}
               title={t('common.refresh')}
               aria-label={t('common.refresh')}
@@ -396,7 +450,7 @@ export function Dashboard() {
               <ChevronDown className="h-3 w-3 text-muted-foreground" />
               {hasUpdates && (
                 <span
-                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-amber-500"
+                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-amber-500 sm:hidden"
                   aria-hidden="true"
                 />
               )}
@@ -555,7 +609,7 @@ export function Dashboard() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl space-y-4 px-4 pb-8 pt-3 sm:px-6">
-        <ErrorBoundary onReset={loadAnalytics}>
+        <ErrorBoundary onReset={() => loadAnalytics()}>
           <FilterBar
             query={query}
             filters={data?.filters}
@@ -615,11 +669,18 @@ export function Dashboard() {
               <BreakdownCharts
                 byTool={data?.by_tool ?? []}
                 byModel={data?.by_model ?? []}
+                selectedTool={query.tool}
+                selectedModel={query.model}
                 onSelectTool={handleSelectTool}
                 onSelectModel={handleSelectModel}
               />
 
-              <ActivityHeatmap data={data?.heatmap ?? []} />
+              <ActivityHeatmap
+                data={data?.heatmap ?? []}
+                hasActiveFilters={Boolean(
+                  query.group || query.tag || query.owner || query.device || query.tool || query.model
+                )}
+              />
 
               <DeviceGrid
                 devices={data?.by_device ?? []}
@@ -672,14 +733,33 @@ export function Dashboard() {
           )}
         </ErrorBoundary>
 
-        <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-4 font-mono text-[11px] text-muted-foreground/80">
+        <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-4 font-mono text-[11px] text-muted-foreground">
           <span className="tabular-nums">
             TokenPulse{formattedVersion ? ` ${formattedVersion}` : ''}
           </span>
-          <span className="tabular-nums">
-            {t('footer.autoRefresh')}
-            {lastSyncText ? ` · ${t('footer.lastSync', { time: lastSyncText })}` : ''}
-          </span>
+          <div className="flex flex-wrap items-center gap-2 tabular-nums">
+            <button
+              type="button"
+              onClick={cycleRefreshInterval}
+              title={t('footer.autoRefreshToggleTitle')}
+              className="cursor-pointer rounded px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
+            >
+              {refreshIntervalMs > 0
+                ? t('footer.autoRefreshInterval', { seconds: refreshIntervalMs / 1000 })
+                : t('footer.autoRefreshPaused')}
+            </button>
+            {lastSyncText && (
+              <span>· {t('footer.lastSync', { time: lastSyncText })}</span>
+            )}
+            {syncError && (
+              <span
+                title={syncError}
+                className="text-amber-600 dark:text-amber-400"
+              >
+                · {t('footer.syncFailed')}
+              </span>
+            )}
+          </div>
         </footer>
       </main>
 
@@ -689,7 +769,7 @@ export function Dashboard() {
           <AddDeviceModal
             open={addOpen}
             onOpenChange={setAddOpen}
-            onCreated={loadAnalytics}
+            onCreated={() => loadAnalytics()}
           />
         )}
 
@@ -700,7 +780,7 @@ export function Dashboard() {
             onOpenChange={(open) => {
               if (!open) setEditingDevice(null);
             }}
-            onSaved={loadAnalytics}
+            onSaved={() => loadAnalytics()}
           />
         )}
 
@@ -708,7 +788,7 @@ export function Dashboard() {
           <PricingModal
             open={pricingOpen}
             onOpenChange={setPricingOpen}
-            onUpdated={loadAnalytics}
+            onUpdated={() => loadAnalytics()}
             canEdit={isAdmin}
           />
         )}
@@ -722,7 +802,7 @@ export function Dashboard() {
             currentUserId={user?.id}
             updatesInfo={updatesInfo}
             onUpdatesChange={setUpdatesInfo}
-            onRefreshAnalytics={loadAnalytics}
+            onRefreshAnalytics={() => loadAnalytics()}
           />
         )}
 

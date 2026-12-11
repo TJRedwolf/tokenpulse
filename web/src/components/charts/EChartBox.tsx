@@ -67,16 +67,31 @@ interface EChartBoxProps {
   className?: string;
   height?: number | string;
   onClick?: (params: unknown) => void;
+  ariaLabel?: string;
 }
 
-export function EChartBox({ option, className, height = 280, onClick }: EChartBoxProps) {
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+export function EChartBox({ option, className, height = 280, onClick, ariaLabel }: EChartBoxProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const chartRef = React.useRef<echarts.ECharts | null>(null);
   const onClickRef = React.useRef(onClick);
+  const [reducedMotion, setReducedMotion] = React.useState(prefersReducedMotion);
 
   React.useEffect(() => {
     onClickRef.current = onClick;
   }, [onClick]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
 
   React.useEffect(() => {
     const el = containerRef.current;
@@ -89,6 +104,12 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
       onClickRef.current?.(params);
     };
     chart.on('click', handleClick);
+
+    const handleMouseLeave = () => {
+      chart.dispatchAction({ type: 'hideTip' });
+      chart.dispatchAction({ type: 'updateAxisPointer', currTrigger: 'leave' });
+    };
+    el.addEventListener('mouseleave', handleMouseLeave);
 
     let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
@@ -104,6 +125,7 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
+      el.removeEventListener('mouseleave', handleMouseLeave);
       ro.disconnect();
       chart.off('click', handleClick);
       chart.dispose();
@@ -113,13 +135,36 @@ export function EChartBox({ option, className, height = 280, onClick }: EChartBo
 
   React.useEffect(() => {
     const chart = chartRef.current;
+    const el = containerRef.current;
     if (!chart) return;
-    chart.setOption(option, { replaceMerge: ['series'] });
-  }, [option]);
+
+    const normalizedOption: EChartsOption = {
+      animation: !reducedMotion,
+      animationDurationUpdate: 0,
+      ...option,
+      ...(option.tooltip && !Array.isArray(option.tooltip)
+        ? {
+            tooltip: {
+              confine: true,
+              transitionDuration: 0,
+              hideDelay: 0,
+              ...option.tooltip,
+            },
+          }
+        : {}),
+    };
+
+    chart.setOption(normalizedOption, { replaceMerge: ['series'], lazyUpdate: true });
+    if (el && !el.matches(':hover')) {
+      chart.dispatchAction({ type: 'hideTip' });
+    }
+  }, [option, reducedMotion]);
 
   return (
     <div
       ref={containerRef}
+      role={ariaLabel ? 'img' : undefined}
+      aria-label={ariaLabel}
       className={cn('w-full', className)}
       style={{ height: typeof height === 'number' ? `${height}px` : height }}
     />

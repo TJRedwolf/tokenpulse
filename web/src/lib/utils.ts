@@ -7,16 +7,17 @@ export function cn(...inputs: ClassValue[]) {
 
 export function formatTokens(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '0';
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toLocaleString();
+  const abs = Math.abs(n);
+  if (abs >= 999_995_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 999_950) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return Math.round(n).toLocaleString('en-US');
 }
 
 export function formatUSD(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '$0.00';
   if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
-  return `$${n.toLocaleString(undefined, {
+  return `$${n.toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;

@@ -187,20 +187,21 @@ export function DeviceGrid({
                   key={d.device_id}
                   role={onSelectDevice ? 'button' : undefined}
                   tabIndex={onSelectDevice ? 0 : undefined}
+                  aria-pressed={onSelectDevice ? isSelected : undefined}
                   onClick={() => onSelectDevice?.(d.device_id)}
                   onKeyDown={(e) => {
-                    if (!onSelectDevice) return;
+                    if (!onSelectDevice || e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelectDevice(d.device_id);
                     }
                   }}
                   className={cn(
-                    'group relative flex h-full flex-col justify-between rounded-lg border p-4 outline-none transition-all focus-visible:ring-2 focus-visible:ring-ring',
+                    'group relative flex h-full flex-col justify-between rounded-lg border p-4 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                     onSelectDevice && 'cursor-pointer',
                     d.online
                       ? 'border-border bg-card hover:bg-muted/40 dark:bg-background/40 dark:hover:bg-muted/30'
-                      : 'border-border bg-zinc-50/80 opacity-75 hover:opacity-95 dark:bg-background/20',
+                      : 'border-border/70 bg-zinc-50/80 opacity-70 grayscale-[30%] hover:opacity-95 hover:grayscale-0 dark:bg-background/20',
                     isSelected &&
                       'border-emerald-500/60 ring-1 ring-emerald-500/50 dark:border-emerald-500/50'
                   )}
@@ -355,33 +356,33 @@ export function DeviceGrid({
 
                     {/* Active Tools: single-line primary tools + +N overflow popover */}
                     {sortedTools.length > 0 && (
-                      <div
-                        data-device-popover
-                        className="relative mt-2.5 flex items-center gap-1 overflow-x-auto no-scrollbar"
-                      >
-                        {visibleTools.map((tool) => (
-                          <span
-                            key={tool}
-                            className="inline-flex shrink-0 items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-zinc-700 whitespace-nowrap dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
-                          >
-                            {tool}
-                          </span>
-                        ))}
-                        {hiddenTools.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedToolsId((prev) =>
-                                prev === d.device_id ? null : d.device_id
-                              );
-                            }}
-                            title={hiddenTools.join(', ')}
-                            className="inline-flex shrink-0 items-center rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
-                          >
-                            +{hiddenTools.length}
-                          </button>
-                        )}
+                      <div data-device-popover className="relative mt-2.5">
+                        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                          {visibleTools.map((tool) => (
+                            <span
+                              key={tool}
+                              className="inline-flex shrink-0 items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-zinc-700 whitespace-nowrap dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
+                            >
+                              {tool}
+                            </span>
+                          ))}
+                          {hiddenTools.length > 0 && (
+                            <button
+                              type="button"
+                              aria-expanded={expandedToolsId === d.device_id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedToolsId((prev) =>
+                                  prev === d.device_id ? null : d.device_id
+                                );
+                              }}
+                              title={hiddenTools.join(', ')}
+                              className="inline-flex shrink-0 items-center rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              +{hiddenTools.length}
+                            </button>
+                          )}
+                        </div>
 
                         {expandedToolsId === d.device_id && hiddenTools.length > 0 && (
                           <div
@@ -432,17 +433,22 @@ export function DeviceGrid({
                       </div>
                     </div>
 
-                    {/* Global usage share progress bar (2px) */}
+                    {/* Global usage share progress bar */}
                     <div
-                      className="mt-2 h-0.5 w-full overflow-hidden rounded-full bg-track"
+                      className="mt-2.5 space-y-1"
                       title={t('device.usageShare', { pct: `${sharePct.toFixed(1)}%` })}
                     >
-                      <div
-                        className="h-full rounded-full bg-emerald-500/80 transition-all dark:bg-emerald-500/70"
-                        style={{
-                          width: `${Math.max(sharePct, (d.total_tokens || 0) > 0 ? 2 : 0)}%`,
-                        }}
-                      />
+                      <div className="flex items-center justify-end text-[10px] font-mono text-muted-foreground tabular-nums">
+                        <span>{t('device.shareLabel', { pct: `${sharePct.toFixed(1)}%` })}</span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-track">
+                        <div
+                          className="h-full rounded-full bg-emerald-500/80 transition-all dark:bg-emerald-500/70"
+                          style={{
+                            width: `${Math.max(sharePct, (d.total_tokens || 0) > 0 ? 2 : 0)}%`,
+                          }}
+                        />
+                      </div>
                     </div>
 
                     <div className="mt-2.5 flex items-center justify-between border-t border-zinc-200/80 pt-2.5 text-[11px] text-muted-foreground dark:border-border">

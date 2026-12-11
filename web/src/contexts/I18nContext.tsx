@@ -33,12 +33,14 @@ const zh = {
   'app.title': 'TokenPulse — AI 用量监控平台',
   'app.pricing': '模型定价',
   'app.updates': '更新',
+  'app.updatesAvailable': '有更新',
   'app.adminLogin': '管理员登录',
   'app.signOut': '退出登录',
   'app.accountSettings': '账户与设置',
   'app.themeDark': '深色',
   'app.themeLight': '浅色',
   'app.loadFailed': '加载统计数据失败',
+  'app.requestTimeout': '请求超时，请检查 Hub 连接或稍后重试',
   'app.deleteFailed': '删除设备失败',
   'app.deleteDeviceTitle': '删除设备',
   'app.deleteDeviceConfirmPrefix': '确定要移除设备 ',
@@ -106,6 +108,7 @@ const zh = {
   'chart.series.cost': '费用 (USD)',
   'chart.hideCache': '隐藏缓存',
   'chart.showCache': '显示缓存',
+  'chart.cacheHitRate': '缓存命中率',
 
   // BreakdownCharts
   'chart.toolTitle': 'AI 工具占比',
@@ -114,11 +117,29 @@ const zh = {
   'chart.otherToolsCount': '其他 ({count})',
   'chart.modelTitle': '热门模型排行',
   'chart.modelEmpty': '暂无模型使用记录。',
+  'chart.showAllModels': '展开全部 ({count})',
+  'chart.showLessModels': '收起',
+  'chart.modelFamilyTooltip': '系列：{family}',
 
   // ActivityHeatmap
   'chart.heatmapTitle': '365 天活跃热力图',
   'chart.heatmapScope': '近 365 天',
+  'chart.heatmapScopeFiltered': '近 365 天 · 跟随筛选',
+  'chart.heatmapScopeTitle': '统计范围固定为近 365 天，并跟随当前分组、成员、设备、工具与模型筛选条件',
   'chart.heatmapSummary': '活跃 {active} 天 · 连续 {streak} 天 · 峰值 {peak}',
+  'chart.heatmapLess': '少',
+  'chart.heatmapMore': '多',
+  'chart.heatmapToday': '今日',
+  'chart.weekday.0': '周日',
+  'chart.weekday.1': '周一',
+  'chart.weekday.2': '周二',
+  'chart.weekday.3': '周三',
+  'chart.weekday.4': '周四',
+  'chart.weekday.5': '周五',
+  'chart.weekday.6': '周六',
+  'chart.dayShort.1': '一',
+  'chart.dayShort.3': '三',
+  'chart.dayShort.5': '五',
   'chart.records': '记录',
 
   // DeviceGrid
@@ -139,6 +160,7 @@ const zh = {
   'device.heartbeat': '心跳 {time}',
   'device.offlineSince': '离线 · {time}',
   'device.usageShare': '占当前区间总用量 {pct}',
+  'device.shareLabel': '占比 {pct}',
   'device.allToolsTitle': '全部活跃工具',
   'device.deployDocker': 'Docker',
   'device.deployBinary': '二进制',
@@ -261,7 +283,11 @@ const zh = {
 
   // Footer
   'footer.autoRefresh': '自动刷新 30s',
+  'footer.autoRefreshInterval': '自动刷新 {seconds}s',
+  'footer.autoRefreshPaused': '自动刷新已暂停',
+  'footer.autoRefreshToggleTitle': '点击切换自动刷新间隔或暂停',
   'footer.lastSync': '最后同步 {time}',
+  'footer.syncFailed': '后台同步失败',
 
   // Phase 3 additions
   'filter.allTags': '全部标签',
@@ -317,12 +343,14 @@ const en: Record<TranslationKey, string> = {
   'app.title': 'TokenPulse — AI Token Telemetry',
   'app.pricing': 'Pricing',
   'app.updates': 'Updates',
+  'app.updatesAvailable': 'Update',
   'app.adminLogin': 'Admin Login',
   'app.signOut': 'Sign out',
   'app.accountSettings': 'Account & Settings',
   'app.themeDark': 'Dark',
   'app.themeLight': 'Light',
   'app.loadFailed': 'Failed to load analytics',
+  'app.requestTimeout': 'Request timed out. Check your connection to Hub and try again.',
   'app.deleteFailed': 'Failed to delete device',
   'app.deleteDeviceTitle': 'Delete Device',
   'app.deleteDeviceConfirmPrefix': 'Are you sure you want to remove ',
@@ -386,6 +414,7 @@ const en: Record<TranslationKey, string> = {
   'chart.series.cost': 'Cost (USD)',
   'chart.hideCache': 'Hide Cache',
   'chart.showCache': 'Show Cache',
+  'chart.cacheHitRate': 'Cache Hit Rate',
 
   'chart.toolTitle': 'AI Tool Distribution',
   'chart.toolEmpty': 'No tool usage recorded yet.',
@@ -393,10 +422,28 @@ const en: Record<TranslationKey, string> = {
   'chart.otherToolsCount': 'Other ({count})',
   'chart.modelTitle': 'Top Models',
   'chart.modelEmpty': 'No model usage recorded yet.',
+  'chart.showAllModels': 'Show all ({count})',
+  'chart.showLessModels': 'Show less',
+  'chart.modelFamilyTooltip': 'Family: {family}',
 
   'chart.heatmapTitle': '365-Day Activity Heatmap',
   'chart.heatmapScope': 'Last 365d',
+  'chart.heatmapScopeFiltered': 'Last 365d · Filtered',
+  'chart.heatmapScopeTitle': 'Always covers the last 365 days and follows active group, member, device, tool, and model filters',
   'chart.heatmapSummary': '{active} active · {streak}d streak · Peak {peak}',
+  'chart.heatmapLess': 'Less',
+  'chart.heatmapMore': 'More',
+  'chart.heatmapToday': 'Today',
+  'chart.weekday.0': 'Sun',
+  'chart.weekday.1': 'Mon',
+  'chart.weekday.2': 'Tue',
+  'chart.weekday.3': 'Wed',
+  'chart.weekday.4': 'Thu',
+  'chart.weekday.5': 'Fri',
+  'chart.weekday.6': 'Sat',
+  'chart.dayShort.1': 'Mon',
+  'chart.dayShort.3': 'Wed',
+  'chart.dayShort.5': 'Fri',
   'chart.records': 'Records',
 
   'device.title': 'Connected Devices',
@@ -416,6 +463,7 @@ const en: Record<TranslationKey, string> = {
   'device.heartbeat': 'Heartbeat {time}',
   'device.offlineSince': 'Offline · {time}',
   'device.usageShare': '{pct} of range total',
+  'device.shareLabel': '{pct} share',
   'device.allToolsTitle': 'All active tools',
   'device.deployDocker': 'Docker',
   'device.deployBinary': 'Binary',
@@ -532,7 +580,11 @@ const en: Record<TranslationKey, string> = {
   'errorBoundary.retry': 'Retry',
 
   'footer.autoRefresh': 'Auto-refresh 30s',
+  'footer.autoRefreshInterval': 'Auto-refresh {seconds}s',
+  'footer.autoRefreshPaused': 'Auto-refresh paused',
+  'footer.autoRefreshToggleTitle': 'Click to cycle auto-refresh interval or pause',
   'footer.lastSync': 'Last synced {time}',
+  'footer.syncFailed': 'Background sync failed',
 
   'filter.allTags': 'All Tags',
   'filter.tagAria': 'Filter by tag',
@@ -606,8 +658,13 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     [locale]
   );
 
+  const value = React.useMemo(
+    () => ({ locale, setLocale, toggleLocale, t }),
+    [locale, setLocale, toggleLocale, t]
+  );
+
   return (
-    <I18nContext.Provider value={{ locale, setLocale, toggleLocale, t }}>
+    <I18nContext.Provider value={value}>
       {children}
     </I18nContext.Provider>
   );

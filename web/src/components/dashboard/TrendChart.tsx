@@ -2,9 +2,10 @@ import * as React from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
+import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { cn, formatTokens, formatUSD } from '@/lib/utils';
+import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
 import type { TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
@@ -17,6 +18,18 @@ type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_BUCKETS = 500;
+const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
+
+function getInitialHiddenSeries(): Set<SeriesKey> {
+  try {
+    if (typeof window !== 'undefined' && localStorage.getItem(HIDE_CACHE_STORAGE_KEY) === '1') {
+      return new Set<SeriesKey>(['cacheRead', 'cacheWrite']);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set<SeriesKey>();
+}
 
 function emptyPoint(timestamp: string): TimeseriesPoint {
   return {
@@ -140,7 +153,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
   const isDark = theme === 'dark';
-  const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(() => new Set());
+  const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(getInitialHiddenSeries);
 
   const toggleSeries = React.useCallback((key: SeriesKey) => {
     setHiddenSeries((prev) => {
@@ -155,6 +168,14 @@ export function TrendChart({ data, range }: TrendChartProps) {
   }, []);
 
   const cacheHidden = hiddenSeries.has('cacheRead') && hiddenSeries.has('cacheWrite');
+
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(HIDE_CACHE_STORAGE_KEY, cacheHidden ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [cacheHidden]);
 
   const toggleCacheSeries = React.useCallback(() => {
     setHiddenSeries((prev) => {
@@ -172,11 +193,11 @@ export function TrendChart({ data, range }: TrendChartProps) {
 
   const palette = React.useMemo(
     () => ({
-      input: isDark ? '#71717a' : '#3f3f46',
-      output: isDark ? '#d4d4d8' : '#71717a',
-      cacheRead: isDark ? '#10b981' : '#059669',
-      cacheWrite: isDark ? '#06b6d4' : '#0891b2',
-      cost: isDark ? '#f59e0b' : '#d97706',
+      input: isDark ? '#64748b' : '#475569',
+      output: isDark ? '#cbd5e1' : '#94a3b8',
+      cacheRead: isDark ? '#14b8a6' : '#0d9488',
+      cacheWrite: isDark ? '#38bdf8' : '#0284c7',
+      cost: isDark ? '#f97316' : '#ea580c',
     }),
     [isDark]
   );
@@ -205,11 +226,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
   const seriesData = React.useMemo(() => fillMissingBuckets(data, range), [data, range]);
 
   const option = React.useMemo<EChartsOption>(() => {
-    const textColor = isDark ? '#a1a1aa' : '#6b7280';
-    const splitLineColor = isDark ? 'rgba(255,255,255,0.07)' : '#e5e7eb';
-    const axisLineColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.09)';
-    const tooltipBg = isDark ? '#111113' : '#ffffff';
-    const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
+    const chartTheme = getChartTheme(isDark);
+    const { textColor, splitLineColor, axisLineColor, tooltipBorder } = chartTheme;
 
     let prevYear: string | undefined;
     const displays = seriesData.map((p) => {
@@ -228,6 +246,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
         name: t('chart.series.input'),
         type: 'bar',
         stack: 'tokens',
+        barMaxWidth: 32,
+        emphasis: { focus: 'series' },
         data: seriesData.map((d) => d.input_tokens),
         itemStyle: { color: palette.input },
       });
@@ -237,6 +257,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
         name: t('chart.series.output'),
         type: 'bar',
         stack: 'tokens',
+        barMaxWidth: 32,
+        emphasis: { focus: 'series' },
         data: seriesData.map((d) => d.output_tokens),
         itemStyle: { color: palette.output },
       });
@@ -246,6 +268,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
         name: t('chart.series.cacheRead'),
         type: 'bar',
         stack: 'tokens',
+        barMaxWidth: 32,
+        emphasis: { focus: 'series' },
         data: seriesData.map((d) => d.cache_read_tokens),
         itemStyle: { color: palette.cacheRead },
       });
@@ -255,6 +279,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
         name: t('chart.series.cacheWrite'),
         type: 'bar',
         stack: 'tokens',
+        barMaxWidth: 32,
+        emphasis: { focus: 'series' },
         data: seriesData.map((d) => d.cache_write_tokens),
         itemStyle: { color: palette.cacheWrite },
       });
@@ -267,6 +293,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
         smooth: false,
         symbol: 'circle',
         symbolSize: 4,
+        emphasis: { focus: 'series' },
         data: seriesData.map((d) => Number(d.cost_usd.toFixed(4))),
         lineStyle: { color: palette.cost, width: 1.75 },
         itemStyle: { color: palette.cost },
@@ -275,10 +302,8 @@ export function TrendChart({ data, range }: TrendChartProps) {
 
     return {
       tooltip: {
+        ...getTooltipBase(chartTheme),
         trigger: 'axis',
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
         axisPointer: { type: 'shadow' },
         formatter: (params: unknown) => {
           const items = Array.isArray(params) ? params : [];
@@ -287,14 +312,24 @@ export function TrendChart({ data, range }: TrendChartProps) {
           const pt = seriesData[idx];
           const display = displays[idx];
           if (!pt || !display) return '';
-          return [
+          const cacheDenom = pt.input_tokens + pt.cache_read_tokens + pt.cache_write_tokens;
+          const hasCache = pt.cache_read_tokens > 0 || pt.cache_write_tokens > 0;
+          const lines = [
             `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
             `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.input'))}</span><b>${escapeHtml(formatTokens(pt.input_tokens))}</b></div>`,
             `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.output'))}</span><b>${escapeHtml(formatTokens(pt.output_tokens))}</b></div>`,
             `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.cacheRead'))}</span><b>${escapeHtml(formatTokens(pt.cache_read_tokens))}</b></div>`,
             `<div style="${rowStyle}"><span>${escapeHtml(t('chart.series.cacheWrite'))}</span><b>${escapeHtml(formatTokens(pt.cache_write_tokens))}</b></div>`,
-            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${escapeHtml(formatUSD(pt.cost_usd))}</b></div>`,
-          ].join('');
+          ];
+          if (cacheDenom > 0 && hasCache) {
+            lines.push(
+              `<div style="${rowStyle}"><span>${escapeHtml(t('chart.cacheHitRate'))}</span><b>${escapeHtml(formatPercent(pt.cache_read_tokens / cacheDenom))}</b></div>`
+            );
+          }
+          lines.push(
+            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${escapeHtml(formatUSD(pt.cost_usd))}</b></div>`
+          );
+          return lines.join('');
         },
       },
       legend: { show: false },
@@ -389,7 +424,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
             {t('chart.trendEmpty')}
           </div>
         ) : (
-          <EChartBox option={option} height={250} />
+          <EChartBox option={option} height={250} ariaLabel={t('chart.trendTitle')} />
         )}
       </CardContent>
     </Card>

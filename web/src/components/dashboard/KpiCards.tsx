@@ -53,7 +53,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
       {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
       <div
         tabIndex={0}
-        className="group relative rounded-tl-lg bg-card p-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring sm:p-4 md:rounded-bl-lg"
+        className="group relative rounded-tl-lg bg-card p-3.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:p-4 md:rounded-bl-lg"
       >
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.totalTokens')}
@@ -106,7 +106,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
           {formatUSD(totalCost)}
         </div>
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-          {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString() })}
+          {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString('en-US') })}
         </div>
       </div>
 

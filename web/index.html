@@ -3,17 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="TokenPulse — Lightweight self-hosted AI coding token telemetry dashboard" />
+    <meta name="theme-color" content="#09090b" />
     <title>TokenPulse</title>
     <script>
       (function () {
         try {
-          var theme = localStorage.getItem('tokenpulse_theme');
-          var isLight =
-            theme === 'light' ||
-            (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+          var saved = localStorage.getItem('tokenpulse_theme');
+          var theme =
+            saved === 'light' || saved === 'dark'
+              ? saved
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+              ? 'light'
+              : 'dark';
           var root = document.documentElement;
           root.classList.remove('light', 'dark');
-          root.classList.add(isLight ? 'light' : 'dark');
+          root.classList.add(theme);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#f4f5f7' : '#09090b');
           var locale = localStorage.getItem('tokenpulse_locale');
           if (locale === 'en') {
             root.lang = 'en';
