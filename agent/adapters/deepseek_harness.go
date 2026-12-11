@@ -22,9 +22,12 @@ import (
 const maxDSHZstdDecompressedBytes = 64 * 1024 * 1024 // 64 MiB
 
 type dshFileMeta struct {
-	sessionID string
-	cwd       string
-	model     string
+	sessionID                      string
+	cwd                            string
+	model                          string
+	offset                         int64
+	covered, seeded, endSeed       bool
+	version, seedLength, lineIndex int
 }
 
 // DeepSeekHarnessAdapter is a read-only adapter for DeepSeek Harness session logs
@@ -135,9 +138,7 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 			break
 		}
 		best := bySessionDir[dir]
-		if !best.isZstd {
-			activeStreams[best.path] = struct{}{}
-		}
+		activeStreams[best.path] = struct{}{}
 		recs, sid, streamModel, covered := a.collectDSHSessionStream(ctx, best.path, best.isZstd, deviceID, state)
 		dirName := filepath.Base(dir)
 		if streamModel != "" {
@@ -221,7 +222,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	var seenEndSeed bool
 	var lineIdx int
 	var fileRecs []protocol.UsageRecordDTO
-	var hasAssistantUsage bool
+	var hasAssistantUsage, replaying bool
 
 	handleLine := func(line []byte, lineOffset int64) error {
 		curIdx := lineIdx
@@ -296,6 +297,9 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 				return nil
 			}
 			hasAssistantUsage = true
+			if replaying {
+				return nil
+			}
 			usedModel := firstNonEmpty(ev.Data.Model, model, "deepseek-chat")
 			msgID := fmt.Sprintf("off-%d", lineOffset)
 			if ev.Seq > 0 {
@@ -308,168 +312,102 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 		return nil
 	}
 
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, sessionID, model, false
+	}
+	var start int64
+	if state != nil {
+		start = state.GetOffset(path)
+	}
+	if start < 0 || start > info.Size() {
+		start = 0
+	}
+	a.mu.Lock()
+	cached, found := a.metaCache[path]
+	a.mu.Unlock()
+	found = found && start > 0 && cached.offset == start
+	if found && start == info.Size() {
+		return nil, cached.sessionID, cached.model, cached.covered
+	}
+
+	matches := func(line []byte) bool {
+		return bytes.Contains(line, []byte(`"assistant/message"`)) || bytes.Contains(line, []byte(`"request/context"`)) ||
+			bytes.Contains(line, []byte(`"session"`)) || bytes.Contains(line, []byte(`"session/end-seed"`))
+	}
+	scanReader := func(src io.Reader) error {
+		r := bufio.NewReaderSize(src, 64*1024)
+		var offset int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			line, n, oversized, _, err := readLineBounded(r, maxJSONLLineBytes)
+			if !oversized && matches(line) {
+				_ = handleLine(line, offset)
+			}
+			offset += n
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
 	if isZstd {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, sessionID, "", false
-		}
-		if state != nil && state.GetOffset(path) == info.Size() {
-			return nil, sessionID, "", true
-		}
 		f, err := os.Open(path)
 		if err != nil {
-			return nil, sessionID, "", false
+			return nil, sessionID, model, false
 		}
+		defer f.Close()
 		zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 		if err != nil {
-			_ = f.Close()
-			return nil, sessionID, "", false
+			return nil, sessionID, model, false
 		}
-		reader := bufio.NewReaderSize(io.LimitReader(zr, maxDSHZstdDecompressedBytes), 64*1024)
-		var lineOffset int64
-		for {
-			if ctx.Err() != nil {
-				break
-			}
-			line, n, oversized, _, readErr := readLineBounded(reader, maxJSONLLineBytes)
-			if n > 0 {
-				if !oversized {
-					trimmed := bytes.TrimSpace(line)
-					if len(trimmed) > 0 && (bytes.Contains(trimmed, []byte(`"assistant/message"`)) ||
-						bytes.Contains(trimmed, []byte(`"request/context"`)) ||
-						bytes.Contains(trimmed, []byte(`"session"`)) ||
-						bytes.Contains(trimmed, []byte(`"session/end-seed"`))) {
-						_ = handleLine(trimmed, lineOffset)
-					}
-				}
-				lineOffset += n
-			}
-			if readErr != nil {
-				break
-			}
+		defer zr.Close()
+		replaying = start == info.Size()
+		err = scanReader(io.LimitReader(zr, maxDSHZstdDecompressedBytes))
+		if err != nil {
+			return fileRecs, sessionID, model, hasAssistantUsage
 		}
-		zr.Close()
-		_ = f.Close()
-		if ctx.Err() == nil && state != nil {
+		if state != nil {
 			state.SetOffset(path, info.Size())
 		}
-		return fileRecs, sessionID, model, hasAssistantUsage || len(fileRecs) > 0
-	}
-
-	info, statErr := os.Stat(path)
-	var startOffset int64
-	if state != nil {
-		startOffset = state.GetOffset(path)
-	}
-	if statErr == nil && (startOffset < 0 || startOffset > info.Size()) {
-		startOffset = 0
-	}
-	if statErr == nil && startOffset == info.Size() {
-		a.mu.Lock()
-		cached := a.metaCache[path]
-		a.mu.Unlock()
-		return nil, firstNonEmpty(cached.sessionID, sessionID), cached.model, false
-	}
-	if startOffset == 0 {
-		a.mu.Lock()
-		delete(a.metaCache, path)
-		a.mu.Unlock()
-	} else if statErr == nil && startOffset > 0 && startOffset < info.Size() {
-		a.mu.Lock()
-		cached, ok := a.metaCache[path]
-		a.mu.Unlock()
-		if ok {
-			if cached.sessionID != "" {
-				sessionID = cached.sessionID
+	} else {
+		if found {
+			sessionID, cwd, model = cached.sessionID, cached.cwd, cached.model
+			hasAssistantUsage, isSeeded, seenEndSeed = cached.covered, cached.seeded, cached.endSeed
+			headVer, seedLength, lineIdx = cached.version, cached.seedLength, cached.lineIndex
+		} else if start > 0 {
+			// Rebuild prior coverage and context once on restart, even for an idle stream.
+			f, err := os.Open(path)
+			if err != nil {
+				return nil, sessionID, model, false
 			}
-			if cached.cwd != "" {
-				cwd = cached.cwd
+			replaying = true
+			err = scanReader(io.LimitReader(f, start))
+			_ = f.Close()
+			if err != nil {
+				return nil, sessionID, model, hasAssistantUsage
 			}
-			if cached.model != "" {
-				model = cached.model
-			}
-		} else if peeked := peekDSHSessionMeta(path, startOffset); peeked.sessionID != "" || peeked.cwd != "" || peeked.model != "" {
-			if peeked.sessionID != "" {
-				sessionID = peeked.sessionID
-			}
-			if peeked.cwd != "" {
-				cwd = peeked.cwd
-			}
-			if peeked.model != "" {
-				model = peeked.model
-			}
+			replaying = false
+		}
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, matches, handleLine); err != nil {
+			return fileRecs, sessionID, model, hasAssistantUsage
 		}
 	}
-
-	if err := scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
-		return bytes.Contains(line, []byte(`"assistant/message"`)) ||
-			bytes.Contains(line, []byte(`"request/context"`)) ||
-			bytes.Contains(line, []byte(`"session"`)) ||
-			bytes.Contains(line, []byte(`"session/end-seed"`))
-	}, handleLine); err == nil {
+	if state != nil {
+		offset := state.GetOffset(path)
 		a.mu.Lock()
 		if a.metaCache == nil {
 			a.metaCache = make(map[string]dshFileMeta)
 		}
-		a.metaCache[path] = dshFileMeta{
-			sessionID: sessionID,
-			cwd:       cwd,
-			model:     model,
-		}
+		a.metaCache[path] = dshFileMeta{sessionID: sessionID, cwd: cwd, model: model, offset: offset,
+			covered: hasAssistantUsage, seeded: isSeeded, endSeed: seenEndSeed, version: headVer, seedLength: seedLength, lineIndex: lineIdx}
 		a.mu.Unlock()
 	}
-
-	return fileRecs, sessionID, model, hasAssistantUsage || len(fileRecs) > 0
-}
-
-func peekDSHSessionMeta(path string, maxOffset int64) dshFileMeta {
-	var meta dshFileMeta
-	if maxOffset <= 0 {
-		return meta
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return meta
-	}
-	defer f.Close()
-
-	r := bufio.NewReaderSize(io.LimitReader(f, maxOffset), 64*1024)
-	for {
-		line, n, oversized, _, readErr := readLineBounded(r, maxJSONLLineBytes)
-		if n > 0 && !oversized {
-			if bytes.Contains(line, []byte(`"session"`)) ||
-				bytes.Contains(line, []byte(`"request/context"`)) ||
-				bytes.Contains(line, []byte(`"assistant/message"`)) {
-				var ev struct {
-					Type string `json:"type"`
-					ID   string `json:"id"`
-					CWD  string `json:"cwd"`
-					Data *struct {
-						Model string `json:"model"`
-					} `json:"data"`
-				}
-				if json.Unmarshal(line, &ev) == nil {
-					switch ev.Type {
-					case "session":
-						if strings.TrimSpace(ev.ID) != "" {
-							meta.sessionID = strings.TrimSpace(ev.ID)
-						}
-						if strings.TrimSpace(ev.CWD) != "" {
-							meta.cwd = strings.TrimSpace(ev.CWD)
-						}
-					case "request/context", "assistant/message":
-						if ev.Data != nil && strings.TrimSpace(ev.Data.Model) != "" {
-							meta.model = strings.TrimSpace(ev.Data.Model)
-						}
-					}
-				}
-			}
-		}
-		if readErr != nil {
-			break
-		}
-	}
-	return meta
+	return fileRecs, sessionID, model, hasAssistantUsage
 }
 
 func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID, fallbackModel string, state OffsetStore) (protocol.UsageRecordDTO, bool) {

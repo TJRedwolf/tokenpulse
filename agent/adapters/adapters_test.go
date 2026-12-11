@@ -297,6 +297,21 @@ func TestClineMetadataInPlaceAndRestart(t *testing.T) {
 	}
 }
 
+func TestUnchangedDeepSeekStreamStillCoversCache(t *testing.T) {
+	dir := t.TempDir()
+	stream := filepath.Join(dir, "session-folder", "session.jsonl")
+	writeFixture(t, stream, `{"type":"session","id":"fixture","version":1}`+"\n"+`{"type":"assistant/message","seq":1,"data":{"model":"fixture","usage":{"inputTokens":100}}}`+"\n")
+	writeFixture(t, filepath.Join(dir, "fixture.json"), `{"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":100}}}}}}`)
+	st := newMemStore()
+	adapter := &DeepSeekHarnessAdapter{}
+	for i, reader := range []*DeepSeekHarnessAdapter{adapter, adapter, {}} {
+		recs, err := reader.Collect(context.Background(), []string{dir}, st)
+		if err != nil || (i == 0 && (len(recs) != 1 || recs[0].InputTokens != 100)) || (i > 0 && len(recs) != 0) {
+			t.Fatalf("scan %d: %+v, %v", i, recs, err)
+		}
+	}
+}
+
 func TestCustomRulesAdapter(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "sub", "custom.jsonl")
