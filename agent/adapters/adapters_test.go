@@ -312,6 +312,38 @@ func TestUnchangedDeepSeekStreamStillCoversCache(t *testing.T) {
 	}
 }
 
+func TestCodexZstdBudgetResumesAcrossPartialLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl.zst")
+	raw := "first\nsecond-line\nthird-line" // The final record has no newline.
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := enc.EncodeAll([]byte(raw), nil)
+	enc.Close()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, budget := range []int64{4, 6, int64(len(raw))} {
+		st := newMemStore()
+		var lines []string
+		for range len(raw) + 1 {
+			err := scanCodexZstd(context.Background(), path, st, budget, func(line []byte, off int64, emit bool) error {
+				if emit {
+					lines = append(lines, fmt.Sprintf("%d:%s", off, line))
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := strings.Join(lines, ","); got != "0:first,6:second-line,18:third-line" {
+			t.Fatalf("budget %d emitted %q", budget, got)
+		}
+	}
+}
+
 func TestCustomRulesAdapter(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "sub", "custom.jsonl")

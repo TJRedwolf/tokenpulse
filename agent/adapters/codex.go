@@ -164,7 +164,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			sessionID: strings.TrimSuffix(strings.TrimSuffix(base, ".zst"), ".jsonl"),
 		}
 
-		handleLine := func(line []byte, lineOffset int64) error {
+		handleLine := func(line []byte, lineOffset int64, emit bool) error {
 			var entry codexLogEntry
 			if err := json.Unmarshal(line, &entry); err != nil {
 				return nil
@@ -252,6 +252,9 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				return nil
 			}
 
+			if !emit {
+				return nil
+			}
 			usedModel := meta.model
 			if usedModel == "" {
 				usedModel = "codex"
@@ -284,7 +287,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 
 		if strings.HasSuffix(strings.ToLower(path), ".zst") {
-			_ = scanCodexZstd(ctx, path, state, handleLine)
+			_ = scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, handleLine)
 			continue
 		}
 
@@ -351,7 +354,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				bytes.Contains(line, []byte(`"turn_context"`)) ||
 				bytes.Contains(line, []byte(`"model"`))
 		}
-		if err := scanJSONLIncrementalFiltered(ctx, path, state, codexPrefilter, handleLine); err != nil {
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, codexPrefilter, func(line []byte, offset int64) error { return handleLine(line, offset, true) }); err != nil {
 			continue
 		}
 
@@ -376,13 +379,19 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 	return records, nil
 }
 
-func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLine func(line []byte, lineOffset int64) error) error {
+func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	if state != nil && state.GetOffset(path) == info.Size() {
-		return nil
+	// A zero resume position marks true EOF for this version of the archive.
+	mtimeKey, progressKey := "zstd-mtime\x00"+path, "zstd-progress\x00"+path
+	var resume int64
+	if state != nil && state.GetOffset(path) == info.Size() && state.GetOffset(mtimeKey) == info.ModTime().UnixNano() {
+		resume = state.GetOffset(progressKey)
+		if resume == 0 {
+			return nil
+		}
 	}
 
 	f, err := os.Open(path)
@@ -397,32 +406,41 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, handleLi
 	}
 	defer zr.Close()
 
-	reader := bufio.NewReaderSize(io.LimitReader(zr, maxCodexZstdDecompressedBytes), 64*1024)
-	var lineOffset int64
+	// Zstd streams are not seekable. Replay the prefix for session/model context,
+	// emitting only complete records that end beyond the previous checkpoint.
+	decoded := bufio.NewReaderSize(zr, 64*1024)
+	window := &io.LimitedReader{R: decoded, N: resume + budget}
+	reader := bufio.NewReaderSize(window, 64*1024)
+	var offset, next int64
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		line, n, oversized, _, readErr := readLineBounded(reader, maxJSONLLineBytes)
-		if n > 0 {
-			if !oversized {
-				trimmed := bytes.TrimSpace(line)
-				if len(trimmed) > 0 {
-					_ = handleLine(trimmed, lineOffset)
-				}
+		line, n, oversized, newline, readErr := readLineBounded(reader, maxJSONLLineBytes)
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if readErr == io.EOF && window.N == 0 {
+			if _, err := decoded.Peek(1); err == nil {
+				next = offset + n
+			} else if err != io.EOF {
+				return err
 			}
-			lineOffset += n
 		}
+		if !oversized && len(line) > 0 && (newline || next == 0) {
+			if err := handleLine(bytes.TrimSpace(line), offset, offset+n > resume); err != nil {
+				return err
+			}
+		}
+		offset += n
 		if readErr == io.EOF {
 			break
 		}
-		if readErr != nil {
-			return readErr
-		}
 	}
-
 	if state != nil {
 		state.SetOffset(path, info.Size())
+		state.SetOffset(mtimeKey, info.ModTime().UnixNano())
+		state.SetOffset(progressKey, next)
 	}
 	return nil
 }
