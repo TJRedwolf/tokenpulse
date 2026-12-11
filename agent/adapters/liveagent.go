@@ -137,7 +137,7 @@ func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, devic
 		}
 	}
 
-	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"session_meta"`)) || bytes.Contains(line, []byte(`"usage"`))
 	}, func(line []byte, lineOffset int64) error {
 		var row struct {

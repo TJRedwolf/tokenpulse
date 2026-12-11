@@ -146,7 +146,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 			continue
 		}
 		if strings.HasSuffix(lower, ".jsonl") {
-			err := scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+			err := scanJSONLIncremental(ctx, path, state, &records, func(line []byte, lineOffset int64) error {
 				if rec, ok := parseOpenCodeEntry(deviceID, path, fmt.Sprintf("off-%d", lineOffset), "", 0, line); ok {
 					records = append(records, rec)
 				}

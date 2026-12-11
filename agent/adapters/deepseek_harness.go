@@ -393,7 +393,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			}
 			replaying = false
 		}
-		if err := scanJSONLIncrementalFiltered(ctx, path, state, matches, handleLine); err != nil {
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, &fileRecs, matches, handleLine); err != nil {
 			return fileRecs, sessionID, model, hasAssistantUsage
 		}
 	}

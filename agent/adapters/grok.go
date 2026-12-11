@@ -113,7 +113,7 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 			}
 		}
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"session/update"`))
 		}, func(line []byte, _ int64) error {
 			var entry struct {

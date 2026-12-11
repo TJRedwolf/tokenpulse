@@ -94,7 +94,7 @@ func TestEnqueueCollectedStreamsLargeBackfillWithoutDrops(t *testing.T) {
 	}
 
 	triggerCalled := false
-	enqueueCollected(context.Background(), st, true, drain, func() {
+	enqueueCollected(context.Background(), st, st.BeginCollection("fixture", store.ToolRoots), true, drain, func() {
 		triggerCalled = true
 		drain(context.Background())
 	}, recs)
@@ -128,7 +128,7 @@ func TestEnqueueCollectedStopsFlushingWhenHubUnreachable(t *testing.T) {
 		flushCalls++
 	}
 
-	enqueueCollected(context.Background(), st, true, noopFlush, func() {}, recs)
+	enqueueCollected(context.Background(), st, st.BeginCollection("fixture", store.ToolRoots), true, noopFlush, func() {}, recs)
 
 	if flushCalls > 1 {
 		t.Fatalf("expected flushFn to be called at most once when unreachable, got %d", flushCalls)

@@ -312,6 +312,35 @@ func TestUnchangedDeepSeekStreamStillCoversCache(t *testing.T) {
 	}
 }
 
+func TestSharedRootSelectsOneParserPerLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGENT_HOST_HOME", dir)
+	writeFixture(t, filepath.Join(dir, "rollout.jsonl"), `{"type":"token_usage_record","model":"fixture","payload":{"id":"one","usage":{"input_tokens":25}}}`+"\n")
+	writeFixture(t, filepath.Join(dir, "claude.jsonl"), `{"type":"assistant","sessionId":"fixture-session","message":{"id":"one","model":"fixture","usage":{"input_tokens":25}}}`+"\n")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	for range 2 {
+		st, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, adapter := range DefaultAdapters() {
+			c := st.BeginCollection(adapter.Name(), store.SharedRoots)
+			recs, err := adapter.Collect(context.Background(), []string{dir}, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Commit(recs)
+		}
+		batch := st.PeekBatch(100)
+		if len(batch) != 2 || batch[0].Tool != protocol.ToolClaudeCode || batch[1].Tool != protocol.ToolCodex || batch[0].InputTokens != 25 || batch[1].InputTokens != 25 {
+			t.Fatalf("shared root: %+v", batch)
+		}
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCodexZstdBudgetResumesAcrossPartialLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl.zst")
 	raw := "first\nsecond-line\nthird-line" // The final record has no newline.
@@ -709,7 +738,8 @@ func TestBuildRecordClampUTF8AndFilteredScan(t *testing.T) {
 
 	st := newMemStore()
 	var kept []string
-	err := scanJSONLIncrementalFiltered(context.Background(), p, st, func(line []byte) bool {
+	var records []protocol.UsageRecordDTO
+	err := scanJSONLIncrementalFiltered(context.Background(), p, st, &records, func(line []byte) bool {
 		return strings.Contains(string(line), `"keep"`)
 	}, func(line []byte, _ int64) error {
 		kept = append(kept, string(line))

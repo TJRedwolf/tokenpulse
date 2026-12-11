@@ -63,7 +63,7 @@ func (a *OpenMausBotAdapter) Collect(ctx context.Context, roots []string, state 
 			break
 		}
 		fileSession := filepathBaseNoExt(path)
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"model"`))
 		}, func(line []byte, lineOffset int64) error {
 			var entry struct {

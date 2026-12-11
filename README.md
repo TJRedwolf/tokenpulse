@@ -109,6 +109,8 @@ volumes:
   - agent_state:/var/lib/tokenpulse
 ```
 
+全局 `AGENT_SCAN_ROOTS` 下，多个内置适配器能识别同一格式时，由最先提取到用量的适配器负责该日志。已知来源的兼容格式可单独配置 `scan_roots.by_tool`。
+
 **探针常用子命令**
 
 ```bash

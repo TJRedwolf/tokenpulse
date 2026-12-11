@@ -621,15 +621,24 @@ func deviceIDFromStore(state OffsetStore) string {
 // scanJSONLIncremental reads a JSONL file from the last stored byte offset and invokes
 // handleLine for each complete JSON line. Partial trailing lines without a newline are
 // only consumed if they are valid JSON, preventing data loss on concurrent writes.
-func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, handleLine func(line []byte, lineOffset int64) error) error {
-	return scanJSONLIncrementalFiltered(ctx, path, state, nil, handleLine)
+func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, handleLine func(line []byte, lineOffset int64) error) error {
+	return scanJSONLIncrementalFiltered(ctx, path, state, records, nil, handleLine)
 }
 
 // scanJSONLIncrementalFiltered behaves like scanJSONLIncremental but skips invoking
 // handleLine when prefilter is non-nil and returns false for the trimmed line.
 // Offsets still advance past skipped complete lines.
-func scanJSONLIncrementalFiltered(ctx context.Context, path string, state OffsetStore, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
-	return scanJSONLIncrementalFilteredWithLimit(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+func scanJSONLIncrementalFiltered(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
+	c, tracked := state.(*store.Checkpoint)
+	if tracked && !c.CanReadFile(path) {
+		return nil
+	}
+	before := len(*records)
+	err := scanJSONLIncrementalFilteredWithLimit(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+	if tracked && len(*records) > before {
+		c.ClaimFile(path)
+	}
+	return err
 }
 
 func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, state OffsetStore, maxLineBytes int, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {

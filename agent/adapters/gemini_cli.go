@@ -87,7 +87,7 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		if strings.HasSuffix(strings.ToLower(path), ".jsonl") {
 			fileSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 			projectHint := filepath.Base(filepath.Dir(filepath.Dir(path)))
-			_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+			_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 				return bytes.Contains(line, []byte(`"tokens"`)) || bytes.Contains(line, []byte(`"usageMetadata"`))
 			}, func(line []byte, lineOffset int64) error {
 				var msg struct {

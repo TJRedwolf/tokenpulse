@@ -57,7 +57,7 @@ func (a *CodeFuseAdapter) Collect(ctx context.Context, roots []string, state Off
 		}
 		fileSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte("usage")) || bytes.Contains(line, []byte("token_usage"))
 		}, func(line []byte, lineOffset int64) error {
 			var entry struct {

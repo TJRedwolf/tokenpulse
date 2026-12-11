@@ -61,7 +61,7 @@ func collectWorkBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 	fileSession := filepathBaseNoExt(path)
 	fallbackProject := filepath.Base(filepath.Dir(path))
 
-	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"rawUsage"`)) || bytes.Contains(line, []byte(`"usage"`))
 	}, func(line []byte, lineOffset int64) error {
 		var entry struct {

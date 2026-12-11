@@ -339,14 +339,22 @@ func runAgent(parent context.Context, args []string) error {
 				if ctx.Err() != nil {
 					break
 				}
-				recs, err := a.Collect(ctx, cfg.ScanRoots.RootsFor(a.Name()), st)
+				roots := cfg.ScanRoots.RootsFor(a.Name())
+				// Overrides can share a file. A legacy path-only cursor cannot identify its reader.
+				scope := store.DefaultRoots
+				if len(roots) > 0 {
+					scope = store.ToolRoots
+					if len(cfg.ScanRoots.ByTool[a.Name()]) == 0 && a.Name() != protocol.ToolCustom {
+						scope = store.SharedRoots
+					}
+				}
+				checkpoint := st.BeginCollection(a.Name(), scope)
+				recs, err := a.Collect(ctx, roots, checkpoint)
 				if err != nil {
 					log.Printf("adapter %s collect error: %v", a.Name(), err)
 					continue
 				}
-				if len(recs) > 0 {
-					enqueueCollected(ctx, st, cfg.HubURL != "", runFlush, triggerFlush, recs)
-				}
+				enqueueCollected(ctx, st, checkpoint, cfg.HubURL != "", runFlush, triggerFlush, recs)
 			}
 			if st.Dirty() {
 				if err := st.Save(); err != nil {
@@ -695,12 +703,14 @@ func runAgent(parent context.Context, args []string) error {
 func enqueueCollected(
 	ctx context.Context,
 	st *store.Store,
+	checkpoint *store.Checkpoint,
 	hubConfigured bool,
 	flushFn func(context.Context),
 	triggerFlush func(),
 	recs []protocol.UsageRecordDTO,
 ) {
 	if len(recs) == 0 {
+		checkpoint.Commit(nil)
 		return
 	}
 	maxQ := st.MaxQueueSize()
@@ -708,7 +718,7 @@ func enqueueCollected(
 		maxQ = store.DefaultMaxQueueSize
 	}
 	if st.QueueLen()+len(recs) <= maxQ {
-		st.Enqueue(recs)
+		checkpoint.Commit(recs)
 		if triggerFlush != nil {
 			triggerFlush()
 		}
@@ -726,7 +736,7 @@ func enqueueCollected(
 	hubReachable := hubConfigured && flushFn != nil
 	for start := 0; start < len(recs); start += chunkSize {
 		if ctx.Err() != nil {
-			st.Enqueue(recs[start:])
+			checkpoint.Commit(recs[start:])
 			break
 		}
 		end := start + chunkSize
@@ -743,12 +753,16 @@ func enqueueCollected(
 			}
 		}
 		if !hubReachable {
-			st.Enqueue(recs[start:])
+			checkpoint.Commit(recs[start:])
+			break
+		}
+		if end == len(recs) {
+			checkpoint.Commit(chunk)
 			break
 		}
 
 		st.Enqueue(chunk)
-		if hubReachable && end < len(recs) && st.QueueLen() >= maxQ-chunkSize {
+		if st.QueueLen() >= maxQ-chunkSize {
 			before := st.QueueLen()
 			flushFn(ctx)
 			if st.QueueLen() >= before {

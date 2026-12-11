@@ -43,7 +43,7 @@ func (a *genericJSONLAdapter) Collect(ctx context.Context, roots []string, state
 		}
 		fileSession := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte("usage")) || bytes.Contains(line, []byte("token"))
 		}, func(line []byte, lineOffset int64) error {
 			// Parse only metadata and token usage; never read message content or prompts.

@@ -22,6 +22,14 @@ type CustomRulesAdapter struct {
 	Rules []config.CustomRule
 }
 
+type ruleOffsets struct {
+	OffsetStore
+	prefix string
+}
+
+func (s ruleOffsets) GetOffset(path string) int64      { return s.OffsetStore.GetOffset(s.prefix + path) }
+func (s ruleOffsets) SetOffset(path string, off int64) { s.OffsetStore.SetOffset(s.prefix+path, off) }
+
 // NewCustomRulesAdapter constructs an adapter for the given declarative rules.
 func NewCustomRulesAdapter(rules []config.CustomRule) *CustomRulesAdapter {
 	return &CustomRulesAdapter{Rules: rules}
@@ -97,12 +105,22 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	filesByRule := make([][]string, len(a.Rules))
+	readers := make(map[string]int)
+	for i, rule := range a.Rules {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		filesByRule[i] = matchRuleGlob(rule.Glob, roots)
+		for _, path := range filesByRule[i] {
+			readers[path]++
+		}
+	}
 
-	for _, rule := range a.Rules {
+	for i, rule := range a.Rules {
 		if ctx.Err() != nil {
 			break
 		}
-		files := matchRuleGlob(rule.Glob, roots)
 		format := strings.ToLower(strings.TrimSpace(rule.Format))
 		if format == "" {
 			format = "jsonl"
@@ -111,10 +129,19 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		if toolName == "" {
 			toolName = protocol.ToolCustom
 		}
+		var scoped OffsetStore
 
-		for _, path := range files {
+		for _, path := range filesByRule[i] {
 			if ctx.Err() != nil {
 				break
+			}
+			readerState := state
+			if state != nil && readers[path] > 1 {
+				if scoped == nil {
+					definition, _ := json.Marshal(rule)
+					scoped = ruleOffsets{state, protocol.HashOneWay(string(definition)) + "\x00"}
+				}
+				readerState = scoped
 			}
 			switch format {
 			case "json":
@@ -122,7 +149,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				if err != nil {
 					continue
 				}
-				if state != nil && state.GetOffset(path) == info.Size() {
+				if readerState != nil && readerState.GetOffset(path) == info.Size() {
 					continue
 				}
 				data, err := readFileBounded(path, maxReadFileBytes)
@@ -134,11 +161,11 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				}
 				recs := extractCustomJSON(deviceID, toolName, path, rule.Fields, data)
 				records = append(records, recs...)
-				if state != nil {
-					state.SetOffset(path, int64(len(data)))
+				if readerState != nil {
+					readerState.SetOffset(path, int64(len(data)))
 				}
 			default: // "jsonl"
-				_ = scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+				_ = scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
 					var obj map[string]any
 					if err := json.Unmarshal(line, &obj); err != nil {
 						return nil

@@ -109,6 +109,8 @@ volumes:
   - agent_state:/var/lib/tokenpulse
 ```
 
+For shared `AGENT_SCAN_ROOTS`, the first built-in adapter to extract usage owns that log. Use `scan_roots.by_tool` to assign compatible formats to a known tool.
+
 **Agent CLI Subcommands**
 
 ```bash

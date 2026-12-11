@@ -59,7 +59,7 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 		base := strings.ToLower(filepath.Base(path))
 		switch base {
 		case "usage_audit.jsonl":
-			_ = scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+			_ = scanJSONLIncremental(ctx, path, state, &records, func(line []byte, lineOffset int64) error {
 				var entry struct {
 					TS               any    `json:"ts"`
 					JobID            string `json:"job_id"`

@@ -138,7 +138,7 @@ func collectPiJSONLFiles(
 		var sessionStart time.Time
 		var lastModel string
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"usage"`)) ||
 				bytes.Contains(line, []byte(`"model_usage"`)) ||
 				bytes.Contains(line, []byte(`"session"`))

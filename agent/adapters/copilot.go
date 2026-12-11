@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -65,7 +66,7 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 		coveredResponses := make(map[string]struct{})
 		var fallbacks []candidate
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte("gen_ai.usage")) || bytes.Contains(line, []byte(`"session.usage_record"`))
 		}, func(line []byte, lineOffset int64) error {
 			if bytes.Contains(line, []byte(`"session.usage_record"`)) {
@@ -211,6 +212,9 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 				}
 			}
 			records = append(records, fb.rec)
+			if c, ok := state.(*store.Checkpoint); ok {
+				c.ClaimFile(path)
+			}
 		}
 	}
 

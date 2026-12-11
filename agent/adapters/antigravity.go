@@ -124,7 +124,7 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 				bytes.Contains(line, []byte(`"cache_read_tokens"`)) ||
 				bytes.Contains(line, []byte(`"cache_write_tokens"`))
 		}
-		_ = scanJSONLIncrementalFiltered(ctx, file, state, antigravityPrefilter, func(line []byte, lineOffset int64) error {
+		_ = scanJSONLIncrementalFiltered(ctx, file, state, &records, antigravityPrefilter, func(line []byte, lineOffset int64) error {
 			// Parse strictly the metadata fields; never touch content/thinking/tool_calls.
 			var entry struct {
 				StepIndex        int    `json:"step_index"`

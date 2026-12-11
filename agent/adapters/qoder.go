@@ -142,7 +142,7 @@ func collectQoderSegmentJSONL(ctx context.Context, path, deviceID string, state 
 		sessionID = filepathBaseNoExt(path)
 	}
 
-	_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+	_ = scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"model.response.completed"`))
 	}, func(line []byte, lineOffset int64) error {
 		var entry struct {

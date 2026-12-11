@@ -104,7 +104,7 @@ func collectClaudeStyleJSONLFile(ctx context.Context, path, deviceID, toolName s
 	var fileRecords []protocol.UsageRecordDTO
 	idxByDedup := make(map[string]int)
 
-	err := scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+	err := scanJSONLIncrementalFiltered(ctx, path, state, &fileRecords, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"usage"`))
 	}, func(line []byte, lineOffset int64) error {
 		var entry claudeLogEntry

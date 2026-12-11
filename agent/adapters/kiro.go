@@ -170,7 +170,7 @@ func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID st
 
 func collectKiroJSONL(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var out []protocol.UsageRecordDTO
-	_ = scanJSONLIncremental(ctx, path, state, func(line []byte, lineOffset int64) error {
+	_ = scanJSONLIncremental(ctx, path, state, &out, func(line []byte, lineOffset int64) error {
 		var entry struct {
 			ID              any    `json:"id"`
 			Model           string `json:"model"`

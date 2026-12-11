@@ -74,7 +74,7 @@ func (a *DevinAdapter) Collect(ctx context.Context, roots []string, state Offset
 			continue
 		}
 		sessionID := filepath.Base(filepath.Dir(path))
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, func(line []byte) bool {
+		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"metrics"`))
 		}, func(line []byte, lineOffset int64) error {
 			var wrapper struct {
