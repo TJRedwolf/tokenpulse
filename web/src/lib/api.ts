@@ -23,6 +23,13 @@ export class ApiError extends Error {
   }
 }
 
+export class RequestTimeoutError extends Error {
+  constructor(message = 'Request timed out') {
+    super(message);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
@@ -43,8 +50,12 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
+  let timedOut = false;
   const timeoutCtrl = new AbortController();
-  const timerId = window.setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    timeoutCtrl.abort();
+  }, timeoutMs);
   const onCallerAbort = () => timeoutCtrl.abort();
   if (callerSignal) {
     if (callerSignal.aborted) {
@@ -74,6 +85,11 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
     } catch {
       throw new ApiError(res.status, 'Invalid JSON response');
     }
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new RequestTimeoutError();
+    }
+    throw err;
   } finally {
     window.clearTimeout(timerId);
     if (callerSignal) {

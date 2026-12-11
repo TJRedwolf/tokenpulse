@@ -1,25 +1,40 @@
 import * as React from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
-import { useI18n } from '@/contexts/I18nContext';
+import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
+import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { formatTokens, formatUSD } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
 interface ActivityHeatmapProps {
   data: HeatmapDay[];
+  hasActiveFilters?: boolean;
 }
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const ZH_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
+export function ActivityHeatmap({ data, hasActiveFilters = false }: ActivityHeatmapProps) {
   const { theme } = useTheme();
   const { locale, t } = useI18n();
   const isDark = theme === 'dark';
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = React.useState(740);
+  const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
+
+  const updateScrollEdge = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 2) {
+      setScrollEdge({ left: false, right: false });
+      return;
+    }
+    setScrollEdge({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft < maxScroll - 4,
+    });
+  }, []);
 
   React.useEffect(() => {
     const el = scrollRef.current;
@@ -29,15 +44,16 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       if (el.clientWidth > 0) {
         setContainerWidth(el.clientWidth);
       }
+      updateScrollEdge();
     };
     updateWidth();
 
     const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [updateScrollEdge]);
 
-  const cellSize = Math.min(21, Math.max(13, Math.floor((containerWidth - 44) / 53)));
+  const cellSize = Math.min(24, Math.max(13, Math.floor((containerWidth - 44) / 53)));
   const cellGap = cellSize >= 17 ? 3 : 2;
   const innerWidth = Math.max(containerWidth, 32 + 53 * cellSize + 12);
   const chartHeight = 24 + 7 * cellSize + 8;
@@ -45,10 +61,13 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
   const hasScrolledRef = React.useRef(false);
   React.useEffect(() => {
     const el = scrollRef.current;
-    if (!el || hasScrolledRef.current) return;
-    el.scrollLeft = el.scrollWidth;
-    hasScrolledRef.current = true;
-  }, [data, innerWidth]);
+    if (!el) return;
+    if (!hasScrolledRef.current) {
+      el.scrollLeft = el.scrollWidth;
+      hasScrolledRef.current = true;
+    }
+    updateScrollEdge();
+  }, [data, innerWidth, updateScrollEdge]);
 
   const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
     const now = new Date();
@@ -62,10 +81,8 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       const day = String(d.getUTCDate()).padStart(2, '0');
       return `${y}-${m}-${day}`;
     };
-    const range: [string, string] = [fmtDate(start), fmtDate(end)];
-    const spansYears = start.getUTCFullYear() !== end.getUTCFullYear();
-    const startYm = `${start.getUTCFullYear()}-${start.getUTCMonth() + 1}`;
-    const endYm = `${end.getUTCFullYear()}-${end.getUTCMonth() + 1}`;
+    const todayKey = fmtDate(end);
+    const range: [string, string] = [fmtDate(start), todayKey];
 
     const dayMap = new Map<string, HeatmapDay>();
     const positive: number[] = [];
@@ -78,7 +95,10 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       }
     }
 
-    const seriesData: Array<[string, number]> = [];
+    const todayBorderColor = isDark ? '#e4e4e7' : '#18181b';
+    const seriesData: Array<
+      [string, number] | { value: [string, number]; itemStyle: { borderColor: string; borderWidth: number } }
+    > = [];
     let activeDays = 0;
     const cursor = new Date(start);
     while (cursor <= end) {
@@ -86,7 +106,14 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       const entry = dayMap.get(key);
       const val = entry?.total_tokens ?? 0;
       if (val > 0) activeDays += 1;
-      seriesData.push([key, val]);
+      if (key === todayKey) {
+        seriesData.push({
+          value: [key, val],
+          itemStyle: { borderColor: todayBorderColor, borderWidth: 1.5 },
+        });
+      } else {
+        seriesData.push([key, val]);
+      }
       cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
 
@@ -142,16 +169,12 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
     const colors = isDark
       ? ['#064e3b', '#047857', '#10b981', '#34d399']
       : ['#d1fae5', '#6ee7b7', '#10b981', '#047857'];
-    const borderColor = isDark ? '#111113' : '#ffffff';
-    const textColor = isDark ? '#a1a1aa' : '#6b7280';
-    const tooltipBorder = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
-    const tooltipBg = isDark ? '#111113' : '#ffffff';
+    const chartTheme = getChartTheme(isDark);
+    const { surfaceBg: borderColor, textColor } = chartTheme;
 
     const chartOption: EChartsOption = {
       tooltip: {
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: isDark ? '#fafafa' : '#09090b', fontSize: 12 },
+        ...getTooltipBase(chartTheme),
         formatter: (p: unknown) => {
           const value = (p as { value?: unknown })?.value;
           if (!Array.isArray(value) || value.length < 2) return '';
@@ -160,15 +183,14 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           const parsed = new Date(`${date}T00:00:00Z`);
           const weekday = Number.isNaN(parsed.getTime())
             ? ''
-            : locale === 'zh'
-            ? ZH_WEEKDAYS[parsed.getUTCDay()]
-            : EN_WEEKDAYS[parsed.getUTCDay()];
+            : t(`chart.weekday.${parsed.getUTCDay()}` as TranslationKey);
+          const todayBadge = date === todayKey ? ` · ${t('chart.heatmapToday')}` : '';
           return [
-            `<b>${escapeHtml(date)}${weekday ? ` (${escapeHtml(weekday)})` : ''}</b>`,
+            `<b>${escapeHtml(date)}${weekday ? ` (${escapeHtml(weekday)})` : ''}${escapeHtml(todayBadge)}</b>`,
             `${escapeHtml(t('common.tokens'))}: ${escapeHtml(formatTokens(val))}`,
             entry ? `${escapeHtml(t('common.cost'))}: ${escapeHtml(formatUSD(entry.cost_usd))}` : '',
             entry && entry.record_count > 0
-              ? `${escapeHtml(t('chart.records'))}: ${escapeHtml(entry.record_count.toLocaleString())}`
+              ? `${escapeHtml(t('chart.records'))}: ${escapeHtml(entry.record_count.toLocaleString('en-US'))}`
               : '',
           ]
             .filter(Boolean)
@@ -204,10 +226,8 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           color: textColor,
           fontSize: 10,
           formatter: (param: { yyyy: string; MM: string; M: number }) => {
-            const yy = param.yyyy.slice(-2);
-            const ym = `${param.yyyy}-${param.M}`;
-            if (param.M === 1 || (spansYears && (ym === startYm || ym === endYm))) {
-              return `${yy}/${param.MM}`;
+            if (param.M === 1) {
+              return param.yyyy;
             }
             return locale === 'zh' ? `${param.M}月` : EN_MONTHS[param.M - 1] ?? param.MM;
           },
@@ -216,7 +236,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           color: textColor,
           fontSize: 10,
           firstDay: 1,
-          nameMap: locale === 'zh' ? ['', '一', '', '三', '', '五', ''] : ['', 'Mon', '', 'Wed', '', 'Fri', ''],
+          nameMap: ['', t('chart.dayShort.1'), '', t('chart.dayShort.3'), '', t('chart.dayShort.5'), ''],
         },
         splitLine: { show: false },
       },
@@ -257,8 +277,11 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
       <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
-          <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-            {t('chart.heatmapScope')}
+          <span
+            title={t('chart.heatmapScopeTitle')}
+            className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+          >
+            {hasActiveFilters ? t('chart.heatmapScopeFiltered') : t('chart.heatmapScope')}
           </span>
         </div>
 
@@ -272,7 +295,7 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
           </span>
 
           <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-            <span>{locale === 'zh' ? '少' : 'Less'}</span>
+            <span>{t('chart.heatmapLess')}</span>
             <div className="flex items-center gap-1">
               {legendItems.map((item, idx) => (
                 <div key={idx} className="group relative flex items-center">
@@ -287,14 +310,32 @@ export function ActivityHeatmap({ data }: ActivityHeatmapProps) {
                 </div>
               ))}
             </div>
-            <span>{locale === 'zh' ? '多' : 'More'}</span>
+            <span>{t('chart.heatmapMore')}</span>
           </div>
         </div>
       </CardHeader>
       <CardContent>
-        <div ref={scrollRef} className="overflow-x-auto no-scrollbar">
-          <div style={{ width: innerWidth }}>
-            <EChartBox option={option} height={chartHeight} />
+        <div className="relative">
+          {scrollEdge.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-card to-transparent"
+            />
+          )}
+          {scrollEdge.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card to-transparent"
+            />
+          )}
+          <div
+            ref={scrollRef}
+            onScroll={updateScrollEdge}
+            className="overflow-x-auto no-scrollbar"
+          >
+            <div style={{ width: innerWidth }}>
+              <EChartBox option={option} height={chartHeight} ariaLabel={t('chart.heatmapTitle')} />
+            </div>
           </div>
         </div>
       </CardContent>
