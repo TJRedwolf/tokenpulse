@@ -19,11 +19,11 @@
 
 ## Key Features
 
-- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down filtering), activity heatmap, URL-synced filters, English/Chinese localization, and dark/light themes.
-- **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view`; admins can manage all devices and custom pricing overrides, while members manage their own devices with read-only pricing access.
-- **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest (with built-in fallback rates) and supports admin-configured per-model price overrides.
+- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down + group/tag/member/device/tool/model filtering), 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
+- **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable directly from the user menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
+- **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest via ETag (with built-in fallback rates and manual sync trigger), and supports admin-configured custom models, overrides, and reset-to-default.
 - **Version Checks & Remote Self-Update**: Supports Hub and Agent version checks as well as binary self-update and webhook-triggered upgrades.
-- **One-Click Device Onboarding**: The Docker Hub image pre-packages `/install.sh`, `/install.ps1`, and `/downloads/{file}` (standalone binary deployments require `scripts/` and `downloads/` in the working directory); the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
+- **One-Click Device Onboarding**: The Docker Hub image pre-packages `/install.sh`, `/install.ps1`, and `/downloads/{version}/{file}` (standalone binary deployments require `scripts/` and `downloads/` in the working directory); the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
 
 ---
 
@@ -55,7 +55,7 @@ tokenpulse/
 
 - **CLI & Terminal Agents**: `claude-code`, `codex`, `gemini-cli`, `opencode`, `openclaw`, `copilot`, `kimi`, `codebuddy`, `workbuddy`, `deepseek-harness`, `codefuse`, `qoder`, `grok`, `goose`, `zcode`, `pi`, `omp`, `craft`, `droid`, `devin`, `minimax-code`, `stepcode`, `dim`, `liveagent`, `openmausbot`, `hermes`
 - **IDEs, Desktop Apps & Extensions**: `cursor`, `cline`, `roo-code`, `kilocode`, `zed`, `kiro`, `antigravity`, `raft`, `cindy`, `alma`, `catpaw`
-- **Custom Rules & Passive Receiver**: Declarative YAML/JSON log rules and an optional passive local HTTP receiver (`--listen 127.0.0.1:4318`) for OTLP JSON (`/v1/metrics`) and lightweight hooks (`/hook`).
+- **Custom Rules & Passive Receiver**: Declarative YAML/JSON log rules and an optional passive local HTTP receiver (`--listen 127.0.0.1:4318`) supporting OTLP `/v1/metrics` (JSON & Protobuf), `/v1/traces`, `/v1/logs`, batch `/hook`, gzip, `/healthz`, and optional `TOKENPULSE_RECEIVER_TOKEN` auth.
 
 > [!NOTE]
 > **Accuracy Disclaimer**: Because TokenPulse is 100% read-only and never proxies API traffic, local log schemas and token accounting vary widely across tools, OSes, and versions. **Reported usage may be approximate or incomplete, and some tool versions may not log usable counts locally** (e.g., newer Cursor / Grok Build writes zero counts locally, Qoder built-in models require `QODER_EXPOSE_TOKEN_USAGE`, and some tools only persist cumulative session totals). Treat provider billing as the source of truth; for tools without local token logs, use the OTLP / Hook receiver instead. Selected log path conventions and field semantics reference [`yetone/magpie`](https://github.com/yetone/magpie).
@@ -78,7 +78,12 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 Pulls the prebuilt multi-arch image from GHCR by default to avoid heavy local compilation on small VPSes. To build from local source instead, uncomment `build:` in `docker-compose.yml` and run `docker compose up -d --build`.
 
-Compose publishes port 8090 on all host interfaces by default. Open `http://localhost:8090` on the host. Data persists in `pb_data`. The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_UPDATE_CHECK`, `TOKENPULSE_GITHUB_TOKEN` (GitHub API token for release checks), and `TOKENPULSE_DEPLOY_MODE`. Log in to the dashboard and use **Add Device** to copy a pre-filled **Docker Compose** snippet or **one-line install command**.
+Compose publishes port 8090 via `${TOKENPULSE_BIND_ADDR:-0.0.0.0}:8090:8090` (set `TOKENPULSE_BIND_ADDR=127.0.0.1` behind a reverse proxy). Open `http://localhost:8090` on the host. Data persists in `pb_data`; see [.env.example](./.env.example) for the full list of environment variables.
+
+> [!IMPORTANT]
+> **First-Time Admin Setup**: Public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`). After the first start, open the PocketBase Admin UI at `http://localhost:8090/_/` to create a superuser, then create an admin record (`role=admin`) in the `users` collection. You can then sign in at `http://localhost:8090` and use **Add Device** to copy pre-filled install commands.
+
+The `watchtower` sidecar communicates only over the internal Docker network (mounts `/var/run/docker.sock`) and requires `TOKENPULSE_UPDATER_WEBHOOK_TOKEN` in `.env` (no hardcoded default token; custom updaters can override `TOKENPULSE_UPDATER_WEBHOOK_URL`). Other common env vars: `TOKENPULSE_PUBLIC_READONLY`, `TOKENPULSE_RETENTION_DAYS` (raw record retention in days while keeping hourly rollups), `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC`, `TOKENPULSE_UPDATE_CHECK`, `TOKENPULSE_GITHUB_TOKEN`, and `TOKENPULSE_RATE_LIMIT`.
 
 ### 2. Deploy the Agent
 
@@ -93,7 +98,14 @@ curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/i
 
 Agent self-updates require an HTTPS Hub or a loopback HTTP address. Remote HTTP Hubs still receive usage reports.
 
-For Windows PowerShell, use [scripts/install.ps1](./scripts/install.ps1).
+For Windows PowerShell, use [scripts/install.ps1](./scripts/install.ps1) (supports `-Uninstall` for removal):
+
+```powershell
+irm https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.ps1 | iex
+Install-TokenPulseAgent -Url "https://your-hub.example" -Token "<DEVICE_TOKEN>" -Name "my-windows-pc"
+```
+
+On Linux / macOS, run `install.sh --uninstall` to remove the agent and service files.
 
 **Option B: Read-Only Docker Mount**
 
@@ -115,11 +127,28 @@ For shared `AGENT_SCAN_ROOTS`, the first built-in adapter to extract usage owns 
 **Agent CLI Subcommands**
 
 ```bash
-tokenpulse-agent detect   # Detect installed AI tools and readable log files
-tokenpulse-agent run      # Start continuous collection and reporting
-tokenpulse-agent status   # Show connectivity, today's uploads, and offline queue
-tokenpulse-agent version  # Print agent version
+tokenpulse-agent detect [--verbose] [--json] [--tool <name>]   # Detect installed AI tools and readable log files
+tokenpulse-agent diagnose --dry-run [--tool <name>]            # Read-only collection preview (no state written, no uploads)
+tokenpulse-agent diagnose --sample <log-file>                  # Print strictly redacted JSON/JSONL key schema (zero raw strings)
+tokenpulse-agent run                                           # Start continuous collection and reporting
+tokenpulse-agent status                                        # Show connectivity, today's uploads, and offline queue
+tokenpulse-agent version                                       # Print agent version
 ```
+
+**Common Environment Variables** (see [.env.example](./.env.example) for the complete reference):
+
+| Scope | Variable | Description |
+| --- | --- | --- |
+| Hub | `TOKENPULSE_BIND_ADDR` | Compose host bind address (default `0.0.0.0`) |
+| Hub | `TOKENPULSE_ALLOW_SIGNUP` | Enable public `users` self-registration (default `false`) |
+| Hub | `TOKENPULSE_PUBLIC_READONLY` | Allow unauthenticated read-only dashboard access (default `false`) |
+| Hub | `TOKENPULSE_RETENTION_DAYS` | Days to retain raw `usage_records` (`0` = keep forever; hourly rollups preserved) |
+| Hub | `TOKENPULSE_RATE_LIMIT` | Enable built-in API rate limiting (default `true`) |
+| Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | Override LiteLLM pricing source or disable auto-sync |
+| Agent | `TOKENPULSE_DISABLED_TOOLS` | Comma-separated built-in adapter names to disable |
+| Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | Passive OTLP/Hook receiver address and optional auth token |
+| Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | Custom CA certificate bundle or explicit HTTP proxy URL |
+| Agent | `TOKENPULSE_LOG_LEVEL` | Log level: `debug`, `info`, `warn`, `error` |
 
 ---
 
@@ -131,8 +160,8 @@ gofmt -w ./shared ./hub ./agent
 go vet ./...
 go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
-# Frontend typecheck and production build
-cd web && npm ci && npm run typecheck && npm run build && cd ..
+# Frontend typecheck, unit tests, and production build
+cd web && npm ci && npm run typecheck && npm test && npm run build && cd ..
 
 # Build Hub (with embedded frontend; build-hub runs build-web automatically) and Agent binaries
 make build-hub

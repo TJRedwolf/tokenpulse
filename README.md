@@ -19,11 +19,11 @@
 
 ## 核心功能
 
-- **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图、工具/模型/设备分布图（支持点击图表下钻筛选）与活跃热力图，支持筛选条件 URL 同步、中英文切换及深浅主题。
-- **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view` 共享团队汇总视图；管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
-- **自动定价与自定义覆盖**：Hub 定时同步 LiteLLM 模型定价清单（含内置兜底费率），并支持管理员在界面中配置自定义单价覆盖。
+- **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图、工具/模型/设备分布图（支持点击图表下钻与按分组/标签/成员/设备/工具/模型筛选）、365 天活跃热力图（按小时预聚合加速）、本地时区聚合与 CSV/JSON 报表导出，支持筛选条件 URL 同步、中英文切换及深浅主题。
+- **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view`（可在顶栏用户菜单一键开关）共享团队汇总视图；支持设备 Token 轮换与停用/启用（不丢失历史数据）；默认锁定匿名注册（`TOKENPULSE_ALLOW_SIGNUP=false`），管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
+- **自动定价与自定义覆盖**：Hub 定时增量同步 LiteLLM 模型定价清单（支持 ETag、内置国产/主流模型兜底费率与手动同步），管理员可在界面新增自定义模型、覆盖单价或恢复默认。
 - **版本检查与远程自更新**：支持 Hub 与 Agent 的版本更新检测及单二进制/Webhook 触发升级。
-- **一键部署引导**：Docker 镜像版 Hub 预打包了 `/install.sh`、`/install.ps1` 与 `/downloads/{file}`（单二进制部署需在工作目录放置对应 `scripts/` 与 `downloads/` 目录）；网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制带 Token 的一键安装命令或 Docker Compose 片段。
+- **一键部署引导**：Docker 镜像版 Hub 预打包了 `/install.sh`、`/install.ps1` 与 `/downloads/{version}/{file}`（单二进制部署需在工作目录放置对应 `scripts/` 与 `downloads/` 目录）；网页端「添加设备」弹窗填写设备名、分组与标签后，可直接复制带 Token 的一键安装命令或 Docker Compose 片段。
 
 ---
 
@@ -55,7 +55,7 @@ tokenpulse/
 
 - **CLI / 终端助手**：`claude-code`、`codex`、`gemini-cli`、`opencode`、`openclaw`、`copilot`、`kimi`、`codebuddy`、`workbuddy`、`deepseek-harness`、`codefuse`、`qoder`、`grok`、`goose`、`zcode`、`pi`、`omp`、`craft`、`droid`、`devin`、`minimax-code`、`stepcode`、`dim`、`liveagent`、`openmausbot`、`hermes`
 - **IDE / 桌面端 / 扩展**：`cursor`、`cline`、`roo-code`、`kilocode`、`zed`、`kiro`、`antigravity`、`raft`、`cindy`、`alma`、`catpaw`
-- **自定义扩展与被动接收**：支持 YAML/JSON 自定义声明式规则，以及可选本地 HTTP 被动接收器（`--listen 127.0.0.1:4318`，支持 OTLP `/v1/metrics` 与 `/hook`）。
+- **自定义扩展与被动接收**：支持 YAML/JSON 自定义声明式规则，以及可选本地 HTTP 被动接收器（`--listen 127.0.0.1:4318`，支持 OTLP `/v1/metrics` JSON/Protobuf、`/v1/traces`、`/v1/logs`、批量 `/hook`、gzip、`/healthz` 与可选 `TOKENPULSE_RECEIVER_TOKEN` 鉴权）。
 
 > [!NOTE]
 > **数据准确性说明**：由于探针坚持 100% 纯只读、不做流量代理，各工具的本地日志格式、统计口径与落盘完整性随版本和平台变化较大，**统计结果可能并不完全精确，且部分工具在不同版本下可能无法采到用量**（例如新版 Cursor / Grok Build 本地计数器恒为 0，Qoder 自有模型需配置 `QODER_EXPOSE_TOKEN_USAGE` 才会写入 Token，部分工具仅落盘会话累计值）。实际使用请以账单为准；对本地不落盘精确 Token 的工具，可配合 OTLP / Hook 被动接收器补齐。部分路径与日志字段口径参考了 [`yetone/magpie`](https://github.com/yetone/magpie)。
@@ -78,7 +78,12 @@ docker compose pull tokenpulse-hub && docker compose up -d tokenpulse-hub
 
 默认直接从 GHCR 拉取预构建多架构镜像，避免在低配 VPS 上本地编译导致 CPU 占满；如需从本地源码构建，可取消 `docker-compose.yml` 中 `build:` 的注释并执行 `docker compose up -d --build`。
 
-Compose 默认向主机所有网络接口发布 8090 端口，本机可通过 `http://localhost:8090` 访问，数据持久化在 `pb_data` 卷中。`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_UPDATE_CHECK`（版本检查开关）、`TOKENPULSE_GITHUB_TOKEN`（GitHub API 版本检查令牌，提高限流配额）、`TOKENPULSE_DEPLOY_MODE`。首次访问登录面板后，在「添加设备」弹窗填写设备信息即可复制带 Token 的 **Docker Compose** 或 **一键安装命令**。
+Compose 默认通过 `${TOKENPULSE_BIND_ADDR:-0.0.0.0}:8090:8090` 暴露 8090 端口（反向代理部署可设为 `127.0.0.1`），本机可通过 `http://localhost:8090` 访问，数据持久化在 `pb_data` 卷中，完整环境变量参考 [.env.example](./.env.example)。
+
+> [!IMPORTANT]
+> **首次初始化管理员账号**：为保障默认安全，Hub 默认锁定公开注册（`TOKENPULSE_ALLOW_SIGNUP=false`）。首次启动后，请先打开 PocketBase 管理后台 `http://localhost:8090/_/` 创建超级管理员（或在首次启动日志中查看初始化链接），随后在 `users` 集合新建一个 `role=admin` 的用户，即可返回 `http://localhost:8090` 登录看板并在「添加设备」弹窗获取带 Token 的安装命令。
+
+`watchtower` 伴生服务仅在 Docker 内网通信（挂载 `/var/run/docker.sock`），无默认硬编码令牌，启用时必须在 `.env` 中配置 `TOKENPULSE_UPDATER_WEBHOOK_TOKEN`（也可通过 `TOKENPULSE_UPDATER_WEBHOOK_URL` 对接自定义更新器）。其他常用环境变量：`TOKENPULSE_PUBLIC_READONLY`（公开只读看板）、`TOKENPULSE_RETENTION_DAYS`（原始明细留存天数，保留按小时汇总）、`TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC`、`TOKENPULSE_UPDATE_CHECK`、`TOKENPULSE_GITHUB_TOKEN`、`TOKENPULSE_RATE_LIMIT`。
 
 ### 2. 部署探针（Agent）
 
@@ -93,7 +98,14 @@ curl -fsSL https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/i
 
 Agent 自更新要求 Hub 使用 HTTPS 或本机回环 HTTP 地址。使用远程 HTTP Hub 时仍可正常上报用量。
 
-Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1)。
+Windows PowerShell 可使用 [scripts/install.ps1](./scripts/install.ps1) 一键安装（支持 `-Uninstall` 卸载）：
+
+```powershell
+irm https://raw.githubusercontent.com/TJRedwolf/tokenpulse/main/scripts/install.ps1 | iex
+Install-TokenPulseAgent -Url "https://your-hub.example" -Token "<DEVICE_TOKEN>" -Name "my-windows-pc"
+```
+
+Linux / macOS 卸载同样可直接执行 `install.sh --uninstall`。
 
 **方式 B：Docker 只读挂载模式**
 
@@ -115,11 +127,28 @@ volumes:
 **探针常用子命令**
 
 ```bash
-tokenpulse-agent detect   # 检测本机已安装的 AI 工具与日志可读状态
-tokenpulse-agent run      # 启动常驻采集与上报
-tokenpulse-agent status   # 查看连接状态、今日上报数与离线队列
-tokenpulse-agent version  # 查看探针版本
+tokenpulse-agent detect [--verbose] [--json] [--tool <name>]   # 检测本机已安装的 AI 工具与日志可读状态
+tokenpulse-agent diagnose --dry-run [--tool <name>]            # 纯只读试跑采集并输出脱敏统计（不写状态、不上报）
+tokenpulse-agent diagnose --sample <log-file>                  # 输出严格脱敏的 JSON/JSONL 结构树（不含任何原文字符串）
+tokenpulse-agent run                                           # 启动常驻采集与上报
+tokenpulse-agent status                                        # 查看连接状态、今日上报数与离线队列
+tokenpulse-agent version                                       # 查看探针版本
 ```
+
+**常用环境变量速查**（完整清单见 [.env.example](./.env.example)）：
+
+| 作用域 | 变量名 | 说明 |
+| --- | --- | --- |
+| Hub | `TOKENPULSE_BIND_ADDR` | Compose 宿主绑定地址，默认 `0.0.0.0` |
+| Hub | `TOKENPULSE_ALLOW_SIGNUP` | 是否开放 `users` 公开注册，默认 `false` |
+| Hub | `TOKENPULSE_PUBLIC_READONLY` | 允许未登录游客只读访问脱敏看板，默认 `false` |
+| Hub | `TOKENPULSE_RETENTION_DAYS` | 原始明细留存天数（`0` 为永久；按小时汇总表始终保留） |
+| Hub | `TOKENPULSE_RATE_LIMIT` | 启用内置限流，默认 `true` |
+| Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | 自定义 LiteLLM 定价源或关闭自动同步 |
+| Agent | `TOKENPULSE_DISABLED_TOOLS` | 逗号分隔禁用指定内置适配器（降低资源开销） |
+| Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | 启用 OTLP/Hook 本地接收器及可选鉴权令牌 |
+| Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | 自定义企业内网 CA 证书或 HTTP 代理 |
+| Agent | `TOKENPULSE_LOG_LEVEL` | 日志级别：`debug` / `info` / `warn` / `error` |
 
 ---
 
@@ -131,8 +160,8 @@ gofmt -w ./shared ./hub ./agent
 go vet ./...
 go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
-# 前端类型检查与生产构建
-cd web && npm ci && npm run typecheck && npm run build && cd ..
+# 前端类型检查、单元测试与生产构建
+cd web && npm ci && npm run typecheck && npm test && npm run build && cd ..
 
 # 编译内嵌前端的 Hub 单二进制与 Agent 二进制（build-hub 已自动触发 build-web）
 make build-hub
