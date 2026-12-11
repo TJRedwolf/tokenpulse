@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ const (
 	DefaultMaxQueueSize    = 100000
 	maxDailyHistoryDays    = 30
 	maxPersistedWatermarks = 20000
+	watermarkTTL           = 30 * 24 * time.Hour
 )
 
 // FileOffset tracks the last processed byte or size offset for an individual log file.
@@ -376,7 +378,8 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 	}
 }
 
-// PruneMissingOffsets removes offset entries whose file paths no longer exist on disk.
+// PruneMissingOffsets removes offset entries whose file paths no longer exist on disk,
+// and prunes stale watermarks (missing file-backed keys or expired anonymous stream keys).
 // Returns the number of pruned entries.
 func (s *Store) PruneMissingOffsets() int {
 	s.mu.Lock()
@@ -384,26 +387,51 @@ func (s *Store) PruneMissingOffsets() int {
 	for p := range s.state.Offsets {
 		paths = append(paths, p)
 	}
+	wmSnapshot := make(map[string]time.Time, len(s.state.Watermarks))
+	for k, v := range s.state.Watermarks {
+		wmSnapshot[k] = v.UpdatedAt
+	}
+	now := s.nowFn().UTC()
 	s.mu.Unlock()
 
-	var missing []string
+	var missingOffsets []string
 	for _, p := range paths {
 		path := p[strings.LastIndexByte(p, 0)+1:]
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			missing = append(missing, p)
+			missingOffsets = append(missingOffsets, p)
 		}
 	}
-	if len(missing) == 0 {
+
+	var staleWatermarks []string
+	for k, updatedAt := range wmSnapshot {
+		if fp, ok := extractWatermarkFilePath(k); ok {
+			if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) {
+				staleWatermarks = append(staleWatermarks, k)
+			}
+		} else if !updatedAt.IsZero() && now.Sub(updatedAt) > watermarkTTL {
+			staleWatermarks = append(staleWatermarks, k)
+		}
+	}
+
+	if len(missingOffsets) == 0 && len(staleWatermarks) == 0 {
 		return 0
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pruned := 0
-	for _, p := range missing {
+	for _, p := range missingOffsets {
 		if _, ok := s.state.Offsets[p]; ok {
 			delete(s.state.Offsets, p)
 			pruned++
+		}
+	}
+	for _, k := range staleWatermarks {
+		if cur, ok := s.state.Watermarks[k]; ok {
+			if _, isFile := extractWatermarkFilePath(k); isFile || cur.UpdatedAt.Equal(wmSnapshot[k]) {
+				delete(s.state.Watermarks, k)
+				pruned++
+			}
 		}
 	}
 	if pruned > 0 {
@@ -411,6 +439,27 @@ func (s *Store) PruneMissingOffsets() int {
 		s.dirty = true
 	}
 	return pruned
+}
+
+func extractWatermarkFilePath(key string) (string, bool) {
+	// Keys formatted as "<scope>\x00<filepath>" or "<tool>|<filepath>|..."
+	if idx := strings.LastIndexByte(key, 0); idx >= 0 {
+		cand := key[idx+1:]
+		if filepath.IsAbs(cand) {
+			return cand, true
+		}
+	}
+	if parts := strings.Split(key, "|"); len(parts) >= 2 {
+		for _, part := range parts {
+			if filepath.IsAbs(part) {
+				return part, true
+			}
+		}
+	}
+	if filepath.IsAbs(key) {
+		return key, true
+	}
+	return "", false
 }
 
 // Enqueue appends records to the offline pending queue, dropping the oldest entries
@@ -567,15 +616,38 @@ func (s *Store) TodaySent() int64 {
 	return s.state.DailySent[today]
 }
 
+func (s *Store) cloneStateLocked() persistedState {
+	snap := persistedState{
+		DeviceID:   s.state.DeviceID,
+		TargetHash: s.state.TargetHash,
+	}
+	if len(s.state.Offsets) > 0 {
+		snap.Offsets = maps.Clone(s.state.Offsets)
+	}
+	if len(s.state.Watermarks) > 0 {
+		snap.Watermarks = maps.Clone(s.state.Watermarks)
+	}
+	if len(s.state.Queue) > 0 {
+		snap.Queue = slices.Clone(s.state.Queue)
+	}
+	if len(s.state.DailySent) > 0 {
+		snap.DailySent = maps.Clone(s.state.DailySent)
+	}
+	return snap
+}
+
 // Save atomically persists the current state to disk with 0600 permissions.
+// JSON encoding happens outside s.mu so large offline queues do not stall collectors or receivers.
 func (s *Store) Save() error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 
 	s.mu.Lock()
 	snapVersion := s.version
-	data, err := json.Marshal(s.state)
+	snap := s.cloneStateLocked()
 	s.mu.Unlock()
+
+	data, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}
@@ -609,8 +681,16 @@ func (s *Store) Save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		return err
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		renameErr = os.Rename(tmpName, s.path)
+		if renameErr == nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	if renameErr != nil {
+		return renameErr
 	}
 	s.mu.Lock()
 	s.savedVersion = snapVersion

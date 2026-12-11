@@ -2,12 +2,15 @@ package receiver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -29,10 +32,11 @@ const (
 	otlpTempCumulative   = 2
 )
 
-// Receiver is an optional local passive HTTP server for OTLP metrics and webhook hooks.
+// Receiver is an optional local passive HTTP server for OTLP metrics/traces/logs and webhook hooks.
 type Receiver struct {
 	listenAddr string
 	deviceID   string
+	authToken  string
 	onRecords  func([]protocol.UsageRecordDTO)
 	seq        atomic.Uint64
 
@@ -62,13 +66,42 @@ func NewPersistent(listenAddr string, st *store.Store, onQueued func()) *Receive
 	return r
 }
 
-func (r *Receiver) accept(w http.ResponseWriter, checkpoint *store.Checkpoint, records []protocol.UsageRecordDTO) {
+// SetAuthToken configures an optional shared Bearer/header token required for /hook and /v1/* endpoints.
+func (r *Receiver) SetAuthToken(token string) {
+	r.authToken = strings.TrimSpace(token)
+}
+
+func (r *Receiver) authorize(w http.ResponseWriter, req *http.Request) bool {
+	if r.authToken == "" {
+		return true
+	}
+	provided := strings.TrimSpace(req.Header.Get("X-TokenPulse-Token"))
+	if provided == "" {
+		if auth := strings.TrimSpace(req.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			provided = strings.TrimSpace(auth[7:])
+		}
+	}
+	if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(r.authToken)) != 1 {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	return true
+}
+
+func (r *Receiver) stageRecords(checkpoint *store.Checkpoint, records []protocol.UsageRecordDTO) {
 	if r.store != nil {
 		if checkpoint != nil {
 			checkpoint.Commit(records)
 		} else {
 			r.store.Enqueue(records)
 		}
+	} else if len(records) > 0 && r.onRecords != nil {
+		r.onRecords(records)
+	}
+}
+
+func (r *Receiver) persistAndAck(w http.ResponseWriter, accepted int) {
+	if r.store != nil {
 		if r.store.Dirty() {
 			if err := r.store.Save(); err != nil {
 				writeJSONError(w, http.StatusServiceUnavailable, "unable to save received usage")
@@ -78,24 +111,36 @@ func (r *Receiver) accept(w http.ResponseWriter, checkpoint *store.Checkpoint, r
 		if r.onQueued != nil && r.store.QueueLen() > 0 {
 			r.onQueued()
 		}
-	} else if len(records) > 0 && r.onRecords != nil {
-		r.onRecords(records)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(records)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": accepted})
 }
 
-// Handler returns the HTTP handler for /v1/metrics and /hook.
+func (r *Receiver) accept(w http.ResponseWriter, checkpoint *store.Checkpoint, records []protocol.UsageRecordDTO) {
+	r.stageRecords(checkpoint, records)
+	r.persistAndAck(w, len(records))
+}
+
+// Handler returns the HTTP handler for /healthz, /v1/metrics, /v1/traces, /v1/logs, and /hook.
 func (r *Receiver) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
 	mux.HandleFunc("/v1/metrics", r.handleOTLPMetrics)
+	mux.HandleFunc("/v1/traces", r.handleOTLPTraces)
+	mux.HandleFunc("/v1/logs", r.handleOTLPLogs)
 	mux.HandleFunc("/hook", r.handleHook)
 	return mux
 }
 
 // Start runs the HTTP server until ctx is cancelled.
 func (r *Receiver) Start(ctx context.Context) error {
-	if !isLoopbackListenAddr(r.listenAddr) {
-		log.Printf("WARNING: passive receiver binding to non-loopback address %q; /hook and /v1/metrics are unauthenticated", r.listenAddr)
+	if !isLoopbackListenAddr(r.listenAddr) && r.authToken == "" {
+		log.Printf("WARNING: passive receiver binding to non-loopback address %q without receiver token; configure TOKENPULSE_RECEIVER_TOKEN to require authentication", r.listenAddr)
 	}
 
 	srv := &http.Server{
@@ -126,54 +171,86 @@ func (r *Receiver) Start(ctx context.Context) error {
 }
 
 type hookPayload struct {
-	Tool             string `json:"tool"`
-	Model            string `json:"model"`
-	InputTokens      int64  `json:"input_tokens"`
-	OutputTokens     int64  `json:"output_tokens"`
-	CacheReadTokens  int64  `json:"cache_read_tokens"`
-	CacheWriteTokens int64  `json:"cache_write_tokens"`
-	SessionID        string `json:"session_id"`
-	MessageID        string `json:"message_id"`
-	ProjectPath      string `json:"project_path"`
-	RecordedAt       string `json:"recorded_at"`
+	Tool             string   `json:"tool"`
+	Model            string   `json:"model"`
+	InputTokens      int64    `json:"input_tokens"`
+	OutputTokens     int64    `json:"output_tokens"`
+	CacheReadTokens  int64    `json:"cache_read_tokens"`
+	CacheWriteTokens int64    `json:"cache_write_tokens"`
+	CostUSD          *float64 `json:"cost_usd,omitempty"`
+	SessionID        string   `json:"session_id"`
+	MessageID        string   `json:"message_id"`
+	ProjectPath      string   `json:"project_path"`
+	RecordedAt       any      `json:"recorded_at"`
 }
 
-func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+func parseFlexibleTimestamp(raw any) time.Time {
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return time.Time{}
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05Z", "2006-01-02 15:04:05"} {
+			if parsed, err := time.Parse(layout, s); err == nil {
+				return parsed.UTC()
+			}
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return unixTimestampToTime(n)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return unixTimestampToTime(n)
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			return unixTimestampToTime(int64(v))
+		}
+	case int64:
+		return unixTimestampToTime(v)
 	}
-	body, tooLarge, err := readLimitedBody(req.Body, maxBodyBytes)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "failed to read body")
-		return
-	}
-	if tooLarge {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
-		return
-	}
-	var p hookPayload
-	if err := json.Unmarshal(body, &p); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
+	return time.Time{}
+}
 
+func unixTimestampToTime(n int64) time.Time {
+	if n <= 0 {
+		return time.Time{}
+	}
+	switch {
+	case n > 1e16:
+		return time.Unix(0, n).UTC()
+	case n > 1e13:
+		return time.UnixMicro(n).UTC()
+	case n > 1e11:
+		return time.UnixMilli(n).UTC()
+	default:
+		return time.Unix(n, 0).UTC()
+	}
+}
+
+func (r *Receiver) hookPayloadToRecord(p hookPayload) (protocol.UsageRecordDTO, error) {
 	tool := strings.TrimSpace(p.Tool)
 	if tool == "" {
 		tool = protocol.ToolHook
 	}
 	model := strings.TrimSpace(p.Model)
 	if model == "" {
-		writeJSONError(w, http.StatusBadRequest, "model is required")
-		return
+		return protocol.UsageRecordDTO{}, errors.New("model is required")
 	}
 	if p.InputTokens < 0 || p.OutputTokens < 0 || p.CacheReadTokens < 0 || p.CacheWriteTokens < 0 {
-		writeJSONError(w, http.StatusBadRequest, "token counts must be non-negative")
-		return
+		return protocol.UsageRecordDTO{}, errors.New("token counts must be non-negative")
 	}
 	if p.InputTokens == 0 && p.OutputTokens == 0 && p.CacheReadTokens == 0 && p.CacheWriteTokens == 0 {
-		writeJSONError(w, http.StatusBadRequest, "at least one token count must be positive")
-		return
+		return protocol.UsageRecordDTO{}, errors.New("at least one token count must be positive")
+	}
+	var costPtr *float64
+	if p.CostUSD != nil {
+		c := *p.CostUSD
+		if math.IsNaN(c) || math.IsInf(c, 0) || c < 0 {
+			return protocol.UsageRecordDTO{}, errors.New("cost_usd must be finite and non-negative")
+		}
+		costPtr = &c
 	}
 
 	msgID := strings.TrimSpace(p.MessageID)
@@ -181,11 +258,9 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		msgID = fmt.Sprintf("hook-%d-%d", time.Now().UnixNano(), r.seq.Add(1))
 	}
 
-	ts := time.Now().UTC()
-	if strings.TrimSpace(p.RecordedAt) != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(p.RecordedAt)); err == nil {
-			ts = parsed.UTC()
-		}
+	ts := parseFlexibleTimestamp(p.RecordedAt)
+	if ts.IsZero() {
+		ts = time.Now().UTC()
 	}
 
 	rec := protocol.UsageRecordDTO{
@@ -196,36 +271,125 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		OutputTokens:     p.OutputTokens,
 		CacheReadTokens:  p.CacheReadTokens,
 		CacheWriteTokens: p.CacheWriteTokens,
+		CostUSD:          costPtr,
 		ProjectHash:      protocol.HashOneWay(p.ProjectPath),
 		SessionHash:      protocol.HashOneWay(p.SessionID),
 		RecordedAt:       ts,
 	}
 	if err := protocol.ValidateUsageRecord(rec); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return protocol.UsageRecordDTO{}, err
+	}
+	return rec, nil
+}
+
+func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !r.authorize(w, req) {
+		return
+	}
+	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	if tooLarge {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
-	r.accept(w, nil, []protocol.UsageRecordDTO{rec})
+	var payloads []hookPayload
+	if trimmed[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&payloads); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		if len(payloads) > 1000 {
+			writeJSONError(w, http.StatusBadRequest, "batch size exceeds 1000 records")
+			return
+		}
+	} else {
+		var p hookPayload
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&p); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		payloads = []hookPayload{p}
+	}
+
+	records := make([]protocol.UsageRecordDTO, 0, len(payloads))
+	for _, p := range payloads {
+		rec, err := r.hookPayloadToRecord(p)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		records = append(records, rec)
+	}
+
+	r.accept(w, nil, records)
+}
+
+type otlpTemporality int
+
+func (t *otlpTemporality) UnmarshalJSON(data []byte) error {
+	var n int
+	if err := json.Unmarshal(data, &n); err == nil {
+		*t = otlpTemporality(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		switch strings.ToUpper(strings.TrimSpace(s)) {
+		case "", "0", "AGGREGATION_TEMPORALITY_UNSPECIFIED", "UNSPECIFIED":
+			*t = otlpTempUnspecified
+		case "1", "AGGREGATION_TEMPORALITY_DELTA", "DELTA":
+			*t = otlpTempDelta
+		case "2", "AGGREGATION_TEMPORALITY_CUMULATIVE", "CUMULATIVE":
+			*t = otlpTempCumulative
+		default:
+			*t = otlpTempUnspecified
+		}
+		return nil
+	}
+	return errors.New("invalid aggregationTemporality")
 }
 
 type otlpExportRequest struct {
-	ResourceMetrics []struct {
-		Resource struct {
-			Attributes []otlpAttribute `json:"attributes"`
-		} `json:"resource"`
-		ScopeMetrics []struct {
-			Metrics []struct {
-				Name  string          `json:"name"`
-				Sum   *otlpMetricData `json:"sum"`
-				Gauge *otlpMetricData `json:"gauge"`
-			} `json:"metrics"`
-		} `json:"scopeMetrics"`
-	} `json:"resourceMetrics"`
+	ResourceMetrics []otlpResourceMetrics `json:"resourceMetrics"`
+}
+
+type otlpResourceMetrics struct {
+	Resource struct {
+		Attributes []otlpAttribute `json:"attributes"`
+	} `json:"resource"`
+	ScopeMetrics []otlpScopeMetrics `json:"scopeMetrics"`
+}
+
+type otlpScopeMetrics struct {
+	Metrics []otlpMetric `json:"metrics"`
+}
+
+type otlpMetric struct {
+	Name  string          `json:"name"`
+	Sum   *otlpMetricData `json:"sum"`
+	Gauge *otlpMetricData `json:"gauge"`
 }
 
 type otlpMetricData struct {
 	DataPoints             []otlpDataPoint `json:"dataPoints"`
-	AggregationTemporality int             `json:"aggregationTemporality"`
+	AggregationTemporality otlpTemporality `json:"aggregationTemporality"`
 }
 
 type otlpDataPoint struct {
@@ -239,8 +403,9 @@ type otlpDataPoint struct {
 type otlpAttribute struct {
 	Key   string `json:"key"`
 	Value struct {
-		StringValue string `json:"stringValue"`
-		IntValue    any    `json:"intValue"`
+		StringValue string   `json:"stringValue"`
+		IntValue    any      `json:"intValue"`
+		DoubleValue *float64 `json:"doubleValue"`
 	} `json:"value"`
 }
 
@@ -249,7 +414,10 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	body, tooLarge, err := readLimitedBody(req.Body, maxBodyBytes)
+	if !r.authorize(w, req) {
+		return
+	}
+	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read body")
 		return
@@ -259,150 +427,164 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var payload otlpExportRequest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid otlp json")
-		return
+	ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
+	if strings.Contains(ct, "application/x-protobuf") || strings.Contains(ct, "application/protobuf") {
+		payload, err = decodeOTLPMetricsProto(body)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid otlp protobuf")
+			return
+		}
+	} else {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if err := dec.Decode(&payload); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid otlp json")
+			return
+		}
 	}
 
-	// Serialize the read/compute/commit cycle across concurrent OTLP requests.
-	r.cumMu.Lock()
-	defer r.cumMu.Unlock()
-	var checkpoint *store.Checkpoint
-	if r.store != nil {
-		checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
-	}
+	// Serialize cumulative delta computation and in-memory staging under cumMu,
+	// then release cumMu BEFORE disk fsync so concurrent OTLP requests do not serialize on I/O.
+	var records []protocol.UsageRecordDTO
+	func() {
+		r.cumMu.Lock()
+		defer r.cumMu.Unlock()
+		var checkpoint *store.Checkpoint
+		if r.store != nil {
+			checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
+		}
 
-	type aggKey struct {
-		tool      string
-		model     string
-		sessionID string
-		project   string
-		tsNano    int64
-	}
-	type aggVal struct {
-		in, out, cacheRead, cacheWrite int64
-	}
-	grouped := make(map[aggKey]*aggVal)
-	var order []aggKey
+		type aggKey struct {
+			tool      string
+			model     string
+			sessionID string
+			project   string
+			tsNano    int64
+		}
+		type aggVal struct {
+			in, out, cacheRead, cacheWrite int64
+		}
+		grouped := make(map[aggKey]*aggVal)
+		var order []aggKey
 
-	for _, rm := range payload.ResourceMetrics {
-		resAttrs := attrsToMap(rm.Resource.Attributes)
-		resTool := firstNonEmpty(resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
+		for _, rm := range payload.ResourceMetrics {
+			resAttrs := attrsToMap(rm.Resource.Attributes)
+			resTool := firstNonEmpty(resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
 
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				if !strings.Contains(strings.ToLower(m.Name), "token") {
-					continue
-				}
-				type metricSeries struct {
-					dps         []otlpDataPoint
-					temporality int
-				}
-				var seriesList []metricSeries
-				if m.Sum != nil {
-					seriesList = append(seriesList, metricSeries{
-						dps:         m.Sum.DataPoints,
-						temporality: m.Sum.AggregationTemporality,
-					})
-				}
-				if m.Gauge != nil {
-					seriesList = append(seriesList, metricSeries{
-						dps:         m.Gauge.DataPoints,
-						temporality: otlpTempDelta,
-					})
-				}
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if !strings.Contains(strings.ToLower(m.Name), "token") {
+						continue
+					}
+					type metricSeries struct {
+						dps         []otlpDataPoint
+						temporality int
+					}
+					var seriesList []metricSeries
+					if m.Sum != nil {
+						seriesList = append(seriesList, metricSeries{
+							dps:         m.Sum.DataPoints,
+							temporality: int(m.Sum.AggregationTemporality),
+						})
+					}
+					if m.Gauge != nil {
+						seriesList = append(seriesList, metricSeries{
+							dps:         m.Gauge.DataPoints,
+							temporality: otlpTempDelta,
+						})
+					}
 
-				for _, series := range seriesList {
-					for _, dp := range series.dps {
-						val := extractDataPointInt64(dp)
-						if val < 0 || (val == 0 && series.temporality != otlpTempCumulative) {
-							continue
-						}
-						attrs := attrsToMap(dp.Attributes)
-						model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
-						if model == "" {
-							continue
-						}
-						tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resTool)
-						sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
-						projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
-						tsNano := parseNano(dp.TimeUnixNano)
-
-						tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
-						bucket := normalizeTokenBucket(tokenType)
-
-						if series.temporality == otlpTempCumulative {
-							stream, _ := json.Marshal([]string{resAttrs["service.instance.id"], m.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(dp.StartTimeUnixNano), 10)})
-							key := "otlp:" + protocol.HashOneWay(string(stream))
-							val = r.applyCumulativeDelta(checkpoint, key, val, tsNano)
-							if val <= 0 {
+					for _, series := range seriesList {
+						for _, dp := range series.dps {
+							val := extractDataPointInt64(dp)
+							if val < 0 || (val == 0 && series.temporality != otlpTempCumulative) {
 								continue
 							}
-						}
+							attrs := attrsToMap(dp.Attributes)
+							model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
+							if model == "" {
+								continue
+							}
+							tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resTool)
+							sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
+							projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
+							tsNano := parseNano(dp.TimeUnixNano)
 
-						key := aggKey{
-							tool:      tool,
-							model:     model,
-							sessionID: sessionID,
-							project:   projectPath,
-							tsNano:    tsNano,
-						}
-						agg, ok := grouped[key]
-						if !ok {
-							agg = &aggVal{}
-							grouped[key] = agg
-							order = append(order, key)
-						}
+							tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
+							bucket := normalizeTokenBucket(tokenType)
 
-						switch bucket {
-						case "output":
-							agg.out += val
-						case "cache_read":
-							agg.cacheRead += val
-						case "cache_write":
-							agg.cacheWrite += val
-						default:
-							agg.in += val
+							if series.temporality == otlpTempCumulative {
+								stream, _ := json.Marshal([]string{resAttrs["service.instance.id"], m.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(dp.StartTimeUnixNano), 10)})
+								key := "otlp:" + protocol.HashOneWay(string(stream))
+								val = r.applyCumulativeDelta(checkpoint, key, val, tsNano)
+								if val <= 0 {
+									continue
+								}
+							}
+
+							key := aggKey{
+								tool:      tool,
+								model:     model,
+								sessionID: sessionID,
+								project:   projectPath,
+								tsNano:    tsNano,
+							}
+							agg, ok := grouped[key]
+							if !ok {
+								agg = &aggVal{}
+								grouped[key] = agg
+								order = append(order, key)
+							}
+
+							switch bucket {
+							case "output":
+								agg.out += val
+							case "cache_read":
+								agg.cacheRead += val
+							case "cache_write":
+								agg.cacheWrite += val
+							default:
+								agg.in += val
+							}
 						}
 					}
 				}
 			}
 		}
-	}
 
-	var records []protocol.UsageRecordDTO
-	for _, k := range order {
-		agg := grouped[k]
-		ts := time.Now().UTC()
-		projectHash := protocol.HashOneWay(k.project)
-		var msgID string
-		if k.tsNano > 0 {
-			ts = time.Unix(0, k.tsNano).UTC()
-			msgID = fmt.Sprintf("otlp|%d|%s|%s", k.tsNano, k.model, projectHash)
-		} else {
-			msgID = fmt.Sprintf("otlp|0|%s|%s|%d", k.model, projectHash, r.seq.Add(1))
+		for _, k := range order {
+			agg := grouped[k]
+			ts := time.Now().UTC()
+			projectHash := protocol.HashOneWay(k.project)
+			var msgID string
+			if k.tsNano > 0 {
+				ts = time.Unix(0, k.tsNano).UTC()
+				msgID = fmt.Sprintf("otlp|%d|%s|%s", k.tsNano, k.model, projectHash)
+			} else {
+				msgID = fmt.Sprintf("otlp|0|%s|%s|%d", k.model, projectHash, r.seq.Add(1))
+			}
+			rec := protocol.UsageRecordDTO{
+				DedupKey:         protocol.MakeDedupKey(r.deviceID, k.tool, k.sessionID, msgID),
+				Tool:             clampUTF8Bytes(k.tool, protocol.MaxToolLen),
+				Model:            clampUTF8Bytes(k.model, protocol.MaxModelLen),
+				InputTokens:      agg.in,
+				OutputTokens:     agg.out,
+				CacheReadTokens:  agg.cacheRead,
+				CacheWriteTokens: agg.cacheWrite,
+				ProjectHash:      projectHash,
+				SessionHash:      protocol.HashOneWay(k.sessionID),
+				RecordedAt:       ts,
+			}
+			if err := protocol.ValidateUsageRecord(rec); err != nil {
+				continue
+			}
+			records = append(records, rec)
 		}
-		rec := protocol.UsageRecordDTO{
-			DedupKey:         protocol.MakeDedupKey(r.deviceID, k.tool, k.sessionID, msgID),
-			Tool:             clampUTF8Bytes(k.tool, protocol.MaxToolLen),
-			Model:            clampUTF8Bytes(k.model, protocol.MaxModelLen),
-			InputTokens:      agg.in,
-			OutputTokens:     agg.out,
-			CacheReadTokens:  agg.cacheRead,
-			CacheWriteTokens: agg.cacheWrite,
-			ProjectHash:      projectHash,
-			SessionHash:      protocol.HashOneWay(k.sessionID),
-			RecordedAt:       ts,
-		}
-		if err := protocol.ValidateUsageRecord(rec); err != nil {
-			continue
-		}
-		records = append(records, rec)
-	}
 
-	r.accept(w, checkpoint, records)
+		r.stageRecords(checkpoint, records)
+	}()
+
+	r.persistAndAck(w, len(records))
 }
 
 func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) int64 {
@@ -455,6 +637,208 @@ func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 	return body, false, nil
 }
 
+func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
+	var reader io.Reader = req.Body
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "gzip") {
+		gr, err := gzip.NewReader(req.Body)
+		if err != nil {
+			return nil, false, err
+		}
+		defer gr.Close()
+		reader = gr
+	}
+	return readLimitedBody(reader, maxBytes)
+}
+
+func (r *Receiver) recordFromOTLPAttributes(resAttrs, itemAttrs map[string]string, fallbackID string, tsNano int64) (protocol.UsageRecordDTO, bool) {
+	tool := firstNonEmpty(itemAttrs["tokenpulse.tool"], itemAttrs["tool"], itemAttrs["gen_ai.system"], resAttrs["tokenpulse.tool"], resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
+	model := firstNonEmpty(
+		itemAttrs["gen_ai.response.model"],
+		itemAttrs["gen_ai.request.model"],
+		itemAttrs["model"],
+		itemAttrs["llm.model"],
+	)
+	if model == "" {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	inTok := parseAttrInt64(itemAttrs, "gen_ai.usage.input_tokens", "input_tokens", "prompt_tokens")
+	outTok := parseAttrInt64(itemAttrs, "gen_ai.usage.output_tokens", "output_tokens", "completion_tokens")
+	cacheRead := parseAttrInt64(itemAttrs, "gen_ai.usage.cache_read.input_tokens", "cache_read_tokens", "cache_read_input_tokens")
+	cacheWrite := parseAttrInt64(itemAttrs, "gen_ai.usage.cache_creation.input_tokens", "cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens")
+	if inTok <= 0 && outTok <= 0 && cacheRead <= 0 && cacheWrite <= 0 {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	var costPtr *float64
+	if rawCost := firstNonEmpty(itemAttrs["cost_usd"], itemAttrs["gen_ai.usage.cost"]); rawCost != "" {
+		if c, err := strconv.ParseFloat(rawCost, 64); err == nil && !math.IsNaN(c) && !math.IsInf(c, 0) && c >= 0 {
+			costPtr = &c
+		}
+	}
+
+	sessionID := firstNonEmpty(itemAttrs["session.id"], itemAttrs["session_id"], itemAttrs["gen_ai.conversation.id"], itemAttrs["conversation_id"])
+	project := firstNonEmpty(itemAttrs["project.path"], itemAttrs["cwd"], resAttrs["project.path"], resAttrs["working_directory"], resAttrs["cwd"])
+	if tsNano <= 0 {
+		tsNano = time.Now().UTC().UnixNano()
+	}
+	msgID := firstNonEmpty(itemAttrs["gen_ai.response.id"], itemAttrs["request.id"], fallbackID)
+	if msgID == "" {
+		msgID = fmt.Sprintf("otlp-evt-%d-%d", tsNano, r.seq.Add(1))
+	}
+
+	rec := protocol.UsageRecordDTO{
+		DedupKey:         protocol.MakeDedupKey(r.deviceID, tool, sessionID, msgID),
+		Tool:             clampUTF8Bytes(tool, protocol.MaxToolLen),
+		Model:            clampUTF8Bytes(model, protocol.MaxModelLen),
+		InputTokens:      max(inTok, 0),
+		OutputTokens:     max(outTok, 0),
+		CacheReadTokens:  max(cacheRead, 0),
+		CacheWriteTokens: max(cacheWrite, 0),
+		CostUSD:          costPtr,
+		ProjectHash:      protocol.HashOneWay(project),
+		SessionHash:      protocol.HashOneWay(sessionID),
+		RecordedAt:       time.Unix(0, tsNano).UTC(),
+	}
+	if err := protocol.ValidateUsageRecord(rec); err != nil {
+		return protocol.UsageRecordDTO{}, false
+	}
+	return rec, true
+}
+
+func parseAttrInt64(attrs map[string]string, keys ...string) int64 {
+	for _, k := range keys {
+		raw := strings.TrimSpace(attrs[k])
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return n
+		}
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			return int64(f)
+		}
+	}
+	return 0
+}
+
+type otlpTracesRequest struct {
+	ResourceSpans []struct {
+		Resource struct {
+			Attributes []otlpAttribute `json:"attributes"`
+		} `json:"resource"`
+		ScopeSpans []struct {
+			Spans []struct {
+				SpanID            string          `json:"spanId"`
+				StartTimeUnixNano any             `json:"startTimeUnixNano"`
+				EndTimeUnixNano   any             `json:"endTimeUnixNano"`
+				Attributes        []otlpAttribute `json:"attributes"`
+			} `json:"spans"`
+		} `json:"scopeSpans"`
+	} `json:"resourceSpans"`
+}
+
+func (r *Receiver) handleOTLPTraces(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !r.authorize(w, req) {
+		return
+	}
+	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	if tooLarge {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	var payload otlpTracesRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid otlp traces json")
+		return
+	}
+
+	var records []protocol.UsageRecordDTO
+	for _, rs := range payload.ResourceSpans {
+		resAttrs := attrsToMap(rs.Resource.Attributes)
+		for _, ss := range rs.ScopeSpans {
+			for _, sp := range ss.Spans {
+				tsNano := parseNano(sp.EndTimeUnixNano)
+				if tsNano <= 0 {
+					tsNano = parseNano(sp.StartTimeUnixNano)
+				}
+				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(sp.Attributes), sp.SpanID, tsNano); ok {
+					records = append(records, rec)
+				}
+			}
+		}
+	}
+	r.accept(w, nil, records)
+}
+
+type otlpLogsRequest struct {
+	ResourceLogs []struct {
+		Resource struct {
+			Attributes []otlpAttribute `json:"attributes"`
+		} `json:"resource"`
+		ScopeLogs []struct {
+			LogRecords []struct {
+				TimeUnixNano         any             `json:"timeUnixNano"`
+				ObservedTimeUnixNano any             `json:"observedTimeUnixNano"`
+				Attributes           []otlpAttribute `json:"attributes"`
+			} `json:"logRecords"`
+		} `json:"scopeLogs"`
+	} `json:"resourceLogs"`
+}
+
+func (r *Receiver) handleOTLPLogs(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !r.authorize(w, req) {
+		return
+	}
+	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	if tooLarge {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	var payload otlpLogsRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid otlp logs json")
+		return
+	}
+
+	var records []protocol.UsageRecordDTO
+	for _, rl := range payload.ResourceLogs {
+		resAttrs := attrsToMap(rl.Resource.Attributes)
+		for _, sl := range rl.ScopeLogs {
+			for _, lr := range sl.LogRecords {
+				tsNano := parseNano(lr.TimeUnixNano)
+				if tsNano <= 0 {
+					tsNano = parseNano(lr.ObservedTimeUnixNano)
+				}
+				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(lr.Attributes), "", tsNano); ok {
+					records = append(records, rec)
+				}
+			}
+		}
+	}
+	r.accept(w, nil, records)
+}
+
 func attrsToMap(attrs []otlpAttribute) map[string]string {
 	out := make(map[string]string, len(attrs))
 	for _, a := range attrs {
@@ -462,6 +846,8 @@ func attrsToMap(attrs []otlpAttribute) map[string]string {
 			out[a.Key] = a.Value.StringValue
 		} else if a.Value.IntValue != nil {
 			out[a.Key] = fmt.Sprintf("%v", a.Value.IntValue)
+		} else if a.Value.DoubleValue != nil {
+			out[a.Key] = strconv.FormatFloat(*a.Value.DoubleValue, 'f', -1, 64)
 		}
 	}
 	return out

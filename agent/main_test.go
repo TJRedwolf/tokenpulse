@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
+	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -181,5 +182,33 @@ func TestDirWatcherHandlesFileRootsAndSQLiteSidecars(t *testing.T) {
 	matchedWal := dw.matchingAdapters([]string{dbFile + "-wal"}, all)
 	if len(matchedWal) != 1 || matchedWal[0].Name() != protocol.ToolCursor {
 		t.Fatalf("expected cursor adapter matched on -wal sidecar event, got %+v", matchedWal)
+	}
+}
+
+func TestBuildAdaptersDisabledToolsAndRedactSchemaValue(t *testing.T) {
+	cfg := &config.Config{
+		DisabledTools: []string{protocol.ToolCursor, protocol.ToolZed},
+	}
+	list := buildAdapters(cfg)
+	for _, a := range list {
+		if a.Name() == protocol.ToolCursor || a.Name() == protocol.ToolZed {
+			t.Fatalf("expected disabled tool %q to be excluded", a.Name())
+		}
+	}
+
+	raw := map[string]any{
+		"prompt": "super secret user prompt and sk-123456",
+		"usage": map[string]any{
+			"input_tokens": float64(42),
+		},
+		"items": []any{"secret1", "secret2"},
+	}
+	redacted := redactSchemaValue(raw, 0).(map[string]any)
+	if redacted["prompt"] != "<string:len=38>" {
+		t.Fatalf("expected prompt string to be strictly redacted, got %v", redacted["prompt"])
+	}
+	items := redacted["items"].([]any)
+	if len(items) != 2 || items[0] != "<array:len=2>" || items[1] != "<string:len=7>" {
+		t.Fatalf("unexpected redacted array: %+v", items)
 	}
 }

@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -50,6 +52,10 @@ func main() {
 		if err := detectCmd(args); err != nil {
 			log.Fatalf("tokenpulse-agent detect: %v", err)
 		}
+	case "diagnose":
+		if err := diagnoseCmd(args); err != nil {
+			log.Fatalf("tokenpulse-agent diagnose: %v", err)
+		}
 	case "status":
 		if err := statusCmd(args); err != nil {
 			log.Fatalf("tokenpulse-agent status: %v", err)
@@ -73,7 +79,8 @@ Usage:
 
 Commands:
   run       Start watcher, periodic log scanner, heartbeat, and optional receiver
-  detect    Scan local paths and report detected AI tools and readable log files
+  detect    Scan local paths and report detected AI tools and readable log files (--verbose, --json, --tool)
+  diagnose  Read-only dry-run collection or strictly redacted log schema sampler (--dry-run, --sample)
   status    Show configuration, Hub connectivity, today's uploads, and offline queue
   version   Print agent version
 
@@ -101,10 +108,50 @@ func parseCommonFlags(name string, args []string) (config.LoadOptions, error) {
 	return opts, nil
 }
 
+func configureLogger(levelStr string) {
+	var level slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
+
+func newHubClient(cfg *config.Config) (*client.Client, error) {
+	return client.NewWithOptions(cfg.HubURL, cfg.Token, client.Options{
+		UserAgent:  "tokenpulse-agent/" + version,
+		TLSCAFile:  cfg.TLSCAFile,
+		ProxyURL:   cfg.ProxyURL,
+		EnableGzip: true,
+	})
+}
+
 func buildAdapters(cfg *config.Config) []adapters.AgentAdapter {
-	list := adapters.DefaultAdapters()
+	disabled := make(map[string]struct{}, len(cfg.DisabledTools))
+	for _, name := range cfg.DisabledTools {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			disabled[norm] = struct{}{}
+		}
+	}
+	raw := adapters.DefaultAdapters()
 	if len(cfg.CustomRules) > 0 {
-		list = append(list, adapters.NewCustomRulesAdapter(cfg.CustomRules))
+		raw = append(raw, adapters.NewCustomRulesAdapter(cfg.CustomRules))
+	}
+	if len(disabled) == 0 {
+		return raw
+	}
+	list := make([]adapters.AgentAdapter, 0, len(raw))
+	for _, a := range raw {
+		if _, skip := disabled[strings.ToLower(a.Name())]; skip {
+			continue
+		}
+		list = append(list, a)
 	}
 	return list
 }
@@ -123,8 +170,21 @@ func detectActiveTools(cfg *config.Config, list []adapters.AgentAdapter) ([]adap
 }
 
 func detectCmd(args []string) error {
-	opts, err := parseCommonFlags("detect", args)
-	if err != nil {
+	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
+	var opts config.LoadOptions
+	var asJSON bool
+	var verbose bool
+	var toolFilter string
+	fs.StringVar(&opts.ConfigPath, "config", "", "path to YAML config")
+	fs.StringVar(&opts.Name, "name", "", "device name")
+	fs.StringVar(&opts.URL, "url", "", "hub URL")
+	fs.StringVar(&opts.Token, "token", "", "device token")
+	fs.DurationVar(&opts.Interval, "interval", 0, "scan/heartbeat interval")
+	fs.StringVar(&opts.Listen, "listen", "", "optional passive HTTP receiver listen address")
+	fs.BoolVar(&asJSON, "json", false, "output detection results as JSON")
+	fs.BoolVar(&verbose, "verbose", false, "show configured scan roots and disabled tools")
+	fs.StringVar(&toolFilter, "tool", "", "filter output to a single tool name")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, err := config.Load(opts)
@@ -132,7 +192,31 @@ func detectCmd(args []string) error {
 		return err
 	}
 
-	results, _ := detectActiveTools(cfg, buildAdapters(cfg))
+	adapterList := buildAdapters(cfg)
+	if tf := strings.ToLower(strings.TrimSpace(toolFilter)); tf != "" {
+		var filtered []adapters.AgentAdapter
+		for _, a := range adapterList {
+			if strings.EqualFold(a.Name(), tf) {
+				filtered = append(filtered, a)
+			}
+		}
+		adapterList = filtered
+	}
+
+	results, _ := detectActiveTools(cfg, adapterList)
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(results)
+	}
+	if verbose {
+		if len(cfg.DisabledTools) > 0 {
+			fmt.Printf("Disabled tools: %s\n", strings.Join(cfg.DisabledTools, ", "))
+		}
+		if len(cfg.ScanRoots.Global) > 0 {
+			fmt.Printf("Global scan roots: %s\n", strings.Join(cfg.ScanRoots.Global, ", "))
+		}
+	}
 	fmt.Printf("%-14s %-10s %-10s %-10s %-40s %s\n", "TOOL", "DETECTED", "READABLE", "FILES", "PATHS", "ERROR")
 	for _, r := range results {
 		paths := "-"
@@ -172,26 +256,30 @@ func statusCmd(args []string) error {
 
 	hubStatus := "unconfigured"
 	if cfg.HubURL != "" {
-		cli := client.New(cfg.HubURL, cfg.Token)
-		deployMode := updater.DetectDeployMode()
-		canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
-			DeviceID:      st.DeviceID(),
-			DeviceName:    cfg.DeviceName,
-			OS:            runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			AgentVersion:  version,
-			ActiveTools:   activeTools,
-			Timestamp:     time.Now().UTC(),
-			DeployMode:    deployMode,
-			CanSelfUpdate: &canSelfUpdate,
-		})
-		if err != nil {
-			hubStatus = fmt.Sprintf("unreachable (%v)", err)
+		cli, cliErr := newHubClient(cfg)
+		if cliErr != nil {
+			hubStatus = fmt.Sprintf("invalid client config (%v)", cliErr)
 		} else {
-			hubStatus = "connected"
+			deployMode := updater.DetectDeployMode()
+			canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
+				DeviceID:      st.DeviceID(),
+				DeviceName:    cfg.DeviceName,
+				OS:            runtime.GOOS,
+				Arch:          runtime.GOARCH,
+				AgentVersion:  version,
+				ActiveTools:   activeTools,
+				Timestamp:     time.Now().UTC(),
+				DeployMode:    deployMode,
+				CanSelfUpdate: &canSelfUpdate,
+			})
+			if err != nil {
+				hubStatus = fmt.Sprintf("unreachable (%v)", err)
+			} else {
+				hubStatus = "connected"
+			}
 		}
 	}
 
@@ -239,6 +327,7 @@ func runAgent(parent context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	configureLogger(cfg.LogLevel)
 	rawReleaseLock, alreadyRunning, lockErr := acquireInstanceLock(cfg.StatePath, 3*time.Second)
 	if lockErr != nil {
 		log.Printf("instance lock unavailable, continuing anyway: %v", lockErr)
@@ -281,7 +370,10 @@ func runAgent(parent context.Context, args []string) error {
 	defer stop()
 
 	adapterList := buildAdapters(cfg)
-	cli := client.New(cfg.HubURL, cfg.Token)
+	cli, err := newHubClient(cfg)
+	if err != nil {
+		return err
+	}
 
 	// File watcher for near-real-time log tailing.
 	dw, err := newDirWatcher(maxWatchedDirs)
@@ -579,6 +671,9 @@ func runAgent(parent context.Context, args []string) error {
 	// Optional passive HTTP receiver: enqueue and signal non-blocking flush immediately.
 	if cfg.Receiver.Listen != "" {
 		recv := receiver.NewPersistent(cfg.Receiver.Listen, st, triggerFlush)
+		if cfg.Receiver.Token != "" {
+			recv.SetAuthToken(cfg.Receiver.Token)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

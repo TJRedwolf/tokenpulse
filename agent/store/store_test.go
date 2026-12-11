@@ -438,3 +438,44 @@ func TestStoreWatermarkPersistenceAndPruning(t *testing.T) {
 		t.Fatal("expected newest watermark to be retained")
 	}
 }
+
+func TestPruneMissingOffsetsAlsoPrunesStaleWatermarks(t *testing.T) {
+	dir := t.TempDir()
+	existingFile := filepath.Join(dir, "alive.db")
+	if err := os.WriteFile(existingFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(dir, "deleted.db")
+
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.nowFn = func() time.Time { return now }
+
+	st.SetWatermark("zed\x00"+existingFile, TokenWatermark{Total: 10})
+	st.SetWatermark("zed\x00"+missingFile, TokenWatermark{Total: 20})
+	st.SetWatermark("otlp:old-stream", TokenWatermark{Total: 30})
+
+	// Advance clock by 31 days and set a fresh anonymous stream.
+	now = now.Add(31 * 24 * time.Hour)
+	st.SetWatermark("otlp:fresh-stream", TokenWatermark{Total: 40})
+
+	pruned := st.PruneMissingOffsets()
+	if pruned != 2 {
+		t.Fatalf("expected 2 pruned watermarks (deleted file + expired otlp), got %d", pruned)
+	}
+	if _, ok := st.GetWatermark("zed\x00" + existingFile); !ok {
+		t.Fatal("expected existing file watermark to remain even after 31 days")
+	}
+	if _, ok := st.GetWatermark("otlp:fresh-stream"); !ok {
+		t.Fatal("expected fresh anonymous watermark to remain")
+	}
+	if _, ok := st.GetWatermark("zed\x00" + missingFile); ok {
+		t.Fatal("expected deleted file watermark to be pruned")
+	}
+	if _, ok := st.GetWatermark("otlp:old-stream"); ok {
+		t.Fatal("expected expired anonymous watermark to be pruned")
+	}
+}
