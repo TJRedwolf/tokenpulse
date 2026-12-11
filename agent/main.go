@@ -202,6 +202,12 @@ func statusCmd(args []string) error {
 }
 
 func runCmd(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runAgent(ctx, args)
+}
+
+func runAgent(parent context.Context, args []string) error {
 	opts, err := parseCommonFlags("run", args)
 	if err != nil {
 		return err
@@ -248,7 +254,7 @@ func runCmd(args []string) error {
 	deployMode := updater.DetectDeployMode()
 	canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(parent)
 	defer stop()
 
 	adapterList := buildAdapters(cfg)
@@ -561,8 +567,14 @@ func runCmd(args []string) error {
 	}
 
 	log.Printf("tokenpulse-agent %s started (device=%s interval=%s)", version, cfg.DeviceName, cfg.Interval)
-	triggerHeartbeat()
-	scheduleScan(true, nil)
+	periodic := func() {
+		triggerHeartbeat()
+		scheduleScan(true, nil)
+		if cfg.HubURL != "" && st.QueueLen() > 0 {
+			triggerFlush()
+		}
+	}
+	periodic()
 
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
@@ -627,8 +639,7 @@ func runCmd(args []string) error {
 			log.Printf("tokenpulse-agent shutting down")
 			return nil
 		case <-ticker.C:
-			triggerHeartbeat()
-			scheduleScan(true, nil)
+			periodic()
 		case <-pruneTicker.C:
 			triggerPrune()
 		case ev, ok := <-watchEvents:

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +27,49 @@ func makeTestUsageRecords(n int) []protocol.UsageRecordDTO {
 		}
 	}
 	return recs
+}
+
+func TestIdleAgentRetriesRestoredQueue(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Enqueue(makeTestUsageRecords(1))
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_HOST_HOME", dir)
+	t.Setenv("AGENT_SCAN_ROOTS", t.TempDir())
+	t.Setenv("TOKENPULSE_STATE_PATH", path)
+	t.Setenv("TOKENPULSE_LISTEN", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var uploads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tokenpulse/ingest" {
+			if uploads.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(w, `{"accepted":1}`)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+		if uploads.Load() >= 2 {
+			if saved, err := store.Open(path); err == nil && saved.QueueLen() == 0 {
+				cancel()
+			}
+		}
+	}))
+	defer srv.Close()
+	if err := runAgent(ctx, []string{"--config", filepath.Join(dir, "agent.yaml"), "--url", srv.URL, "--token", "fixture", "--interval", "50ms"}); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != context.Canceled || uploads.Load() != 2 {
+		t.Fatalf("idle upload attempts %d, exit %v", uploads.Load(), ctx.Err())
+	}
 }
 
 func TestEnqueueCollectedStreamsLargeBackfillWithoutDrops(t *testing.T) {
