@@ -9,6 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +27,7 @@ const (
 
 // FileOffset tracks the last processed byte or size offset for an individual log file.
 type FileOffset struct {
+	Reader    string    `json:"reader,omitempty"`
 	Offset    int64     `json:"offset"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -56,6 +60,7 @@ type Store struct {
 	maxQueueSize int
 	state        persistedState
 	headSeq      uint64
+	ackedPrefix  int
 	version      uint64
 	savedVersion uint64
 	dirty        bool
@@ -185,6 +190,7 @@ func (s *Store) BindTarget(targetHash string) bool {
 	s.state.Offsets = make(map[string]FileOffset)
 	s.state.Watermarks = make(map[string]TokenWatermark)
 	s.state.Queue = nil
+	s.ackedPrefix = 0
 	s.state.DailySent = make(map[string]int64)
 	s.headSeq = 0
 	s.state.DeviceID = generateDeviceID()
@@ -208,6 +214,10 @@ func (s *Store) GetOffset(path string) int64 {
 func (s *Store) SetOffset(path string, offset int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setOffsetLocked(path, offset)
+}
+
+func (s *Store) setOffsetLocked(path string, offset int64) {
 	if offset < 0 {
 		offset = 0
 	}
@@ -237,6 +247,10 @@ func (s *Store) SetWatermark(key string, wm TokenWatermark) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setWatermarkLocked(key, wm)
+}
+
+func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 	if s.state.Watermarks == nil {
 		s.state.Watermarks = make(map[string]TokenWatermark)
 	}
@@ -245,28 +259,120 @@ func (s *Store) SetWatermark(key string, wm TokenWatermark) {
 	if len(s.state.Watermarks) > maxPersistedWatermarks {
 		// Evict the oldest 10% to avoid pruning on every single write.
 		targetEvict := len(s.state.Watermarks) - maxPersistedWatermarks + maxPersistedWatermarks/10
-		for i := 0; i < targetEvict && len(s.state.Watermarks) > 0; i++ {
-			var oldestKey string
-			var oldestTime time.Time
-			first := true
-			for k, v := range s.state.Watermarks {
-				if k == key {
-					continue
-				}
-				if first || v.UpdatedAt.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.UpdatedAt
-					first = false
-				}
+		keys := make([]string, 0, len(s.state.Watermarks)-1)
+		for k := range s.state.Watermarks {
+			if k != key {
+				keys = append(keys, k)
 			}
-			if oldestKey == "" {
-				break
-			}
-			delete(s.state.Watermarks, oldestKey)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return s.state.Watermarks[keys[i]].UpdatedAt.Before(s.state.Watermarks[keys[j]].UpdatedAt)
+		})
+		for _, k := range keys[:targetEvict] {
+			delete(s.state.Watermarks, k)
 		}
 	}
 	s.version++
 	s.dirty = true
+}
+
+// ScanScope determines how a collector resumes legacy files and handles shared roots.
+type ScanScope int
+
+const (
+	DefaultRoots ScanScope = iota
+	ToolRoots
+	SharedRoots
+)
+
+// Checkpoint stages one collector's progress until its records are queued.
+// A checkpoint belongs to a single collection pass.
+type Checkpoint struct {
+	store      *Store
+	tool       string
+	scope      ScanScope
+	claimed    map[string]bool
+	offsets    map[string]int64
+	watermarks map[string]TokenWatermark
+}
+
+func (s *Store) BeginCollection(tool string, scope ScanScope) *Checkpoint {
+	return &Checkpoint{store: s, tool: tool, scope: scope, offsets: make(map[string]int64), watermarks: make(map[string]TokenWatermark)}
+}
+
+// CanReadFile lets the first built-in parser that actually found usage own a shared file.
+func (c *Checkpoint) CanReadFile(path string) bool {
+	if c.scope != SharedRoots {
+		return true
+	}
+	c.store.mu.Lock()
+	defer c.store.mu.Unlock()
+	owner := c.store.state.Offsets[path].Reader
+	return owner == "" || owner == c.tool
+}
+
+func (c *Checkpoint) ClaimFile(path string) {
+	if c.scope == SharedRoots {
+		if c.claimed == nil {
+			c.claimed = make(map[string]bool)
+		}
+		c.claimed[path] = true
+	}
+}
+
+func (c *Checkpoint) DeviceID() string { return c.store.DeviceID() }
+
+func (c *Checkpoint) GetOffset(path string) int64 {
+	if off, ok := c.offsets[path]; ok {
+		return off
+	}
+	c.store.mu.Lock()
+	defer c.store.mu.Unlock()
+	entry, ok := c.store.state.Offsets[c.tool+"\x00"+path]
+	if !ok && c.scope == DefaultRoots {
+		legacy := c.store.state.Offsets[path]
+		if legacy.Reader == "" || legacy.Reader == c.tool {
+			entry = legacy
+		}
+	}
+	return entry.Offset
+}
+
+func (c *Checkpoint) SetOffset(path string, offset int64) { c.offsets[path] = offset }
+
+func (c *Checkpoint) GetWatermark(key string) (TokenWatermark, bool) {
+	if wm, ok := c.watermarks[key]; ok {
+		return wm, true
+	}
+	return c.store.GetWatermark(key)
+}
+
+func (c *Checkpoint) SetWatermark(key string, wm TokenWatermark) {
+	if key != "" {
+		c.watermarks[key] = wm
+	}
+}
+
+func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
+	s := c.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enqueueLocked(records)
+	for path, offset := range c.offsets {
+		s.setOffsetLocked(c.tool+"\x00"+path, offset)
+	}
+	for path := range c.claimed {
+		entry := s.state.Offsets[path]
+		if entry.Reader == "" {
+			entry.Reader, entry.UpdatedAt = c.tool, s.nowFn().UTC()
+			s.state.Offsets[path] = entry
+			s.version++
+			s.dirty = true
+		}
+	}
+	for key, wm := range c.watermarks {
+		s.setWatermarkLocked(key, wm)
+	}
 }
 
 // PruneMissingOffsets removes offset entries whose file paths no longer exist on disk.
@@ -281,7 +387,8 @@ func (s *Store) PruneMissingOffsets() int {
 
 	var missing []string
 	for _, p := range paths {
-		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+		path := p[strings.LastIndexByte(p, 0)+1:]
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			missing = append(missing, p)
 		}
 	}
@@ -308,12 +415,19 @@ func (s *Store) PruneMissingOffsets() int {
 // Enqueue appends records to the offline pending queue, dropping the oldest entries
 // if the queue exceeds maxQueueSize.
 func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enqueueLocked(records)
+}
+
+func (s *Store) enqueueLocked(records []protocol.UsageRecordDTO) {
 	if len(records) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
+	if len(records) > cap(s.state.Queue)-len(s.state.Queue) {
+		s.ackedPrefix = 0 // append will allocate new storage
+	}
 	s.state.Queue = append(s.state.Queue, records...)
 	if len(s.state.Queue) > s.maxQueueSize {
 		excess := len(s.state.Queue) - s.maxQueueSize
@@ -321,6 +435,7 @@ func (s *Store) Enqueue(records []protocol.UsageRecordDTO) {
 		trimmed := make([]protocol.UsageRecordDTO, s.maxQueueSize)
 		copy(trimmed, s.state.Queue[excess:])
 		s.state.Queue = trimmed
+		s.ackedPrefix = 0
 		s.headSeq += uint64(excess)
 		log.Printf("warning: offline queue exceeded max size (%d), dropped %d oldest records", s.maxQueueSize, excess)
 	}
@@ -389,14 +504,19 @@ func (s *Store) ackLocked(n int) {
 	if n >= len(s.state.Queue) {
 		s.headSeq += uint64(len(s.state.Queue))
 		s.state.Queue = nil
+		s.ackedPrefix = 0
 		s.version++
 		s.dirty = true
 		return
 	}
-	remaining := len(s.state.Queue) - n
-	next := make([]protocol.UsageRecordDTO, remaining)
-	copy(next, s.state.Queue[n:])
-	s.state.Queue = next
+	clear(s.state.Queue[:n])
+	s.state.Queue = s.state.Queue[n:]
+	s.ackedPrefix += n
+	// Release a mostly empty large backing array without copying on each ACK.
+	if s.ackedPrefix >= 4096 && s.ackedPrefix/3 >= len(s.state.Queue) {
+		s.state.Queue = slices.Clone(s.state.Queue)
+		s.ackedPrefix = 0
+	}
 	s.headSeq += uint64(n)
 	s.version++
 	s.dirty = true

@@ -96,6 +96,57 @@ func TestStoreOffsetsQueueAndCounters(t *testing.T) {
 	}
 }
 
+func TestCollectionCheckpointIsolatesReadersAndCommitsWithQueue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	logFile := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(logFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetOffset(logFile, 9)
+	for _, reader := range []struct {
+		scope ScanScope
+		want  int64
+	}{{DefaultRoots, 9}, {SharedRoots, 0}} {
+		if got := st.BeginCollection("codex", reader.scope).GetOffset(logFile); got != reader.want {
+			t.Fatalf("legacy=%v: offset %d", reader.scope, got)
+		}
+	}
+	c := st.BeginCollection("codex", ToolRoots)
+	c.SetOffset(logFile, 24)
+	c.SetWatermark("usage", TokenWatermark{Total: 12})
+	check := func(offset int64, queued int) {
+		t.Helper()
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := saved.BeginCollection("codex", ToolRoots).GetOffset(logFile)
+		_, has := saved.GetWatermark("usage")
+		if got != offset || saved.QueueLen() != queued || has != (queued > 0) {
+			t.Fatalf("snapshot: offset %d, queue %d, watermark %v", got, saved.QueueLen(), has)
+		}
+	}
+	check(0, 0)
+	c.Commit([]protocol.UsageRecordDTO{{DedupKey: "fixture"}})
+	check(24, 1)
+	if st.BeginCollection("claude-code", ToolRoots).GetOffset(logFile) != 0 || st.PruneMissingOffsets() != 0 {
+		t.Fatal("reader shared or pruned a live offset")
+	}
+	if err := os.Remove(logFile); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.PruneMissingOffsets(); got != 2 {
+		t.Fatalf("pruned %d legacy and scoped offsets, want 2", got)
+	}
+}
+
 func TestStoreDirtyTracking(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	st, err := Open(path)
