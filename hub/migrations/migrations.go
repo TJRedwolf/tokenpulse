@@ -93,6 +93,9 @@ func EnsureSchema(app core.App) error {
 	if err := ensureModelPricesCollection(app); err != nil {
 		return err
 	}
+	if err := ensureUsageHourlyRollupsTable(app); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -138,6 +141,10 @@ func ensureUsersFields(app core.App) (*core.Collection, error) {
 		}
 	} else if col.CreateRule != nil {
 		col.CreateRule = nil
+		changed = true
+	}
+
+	if addIndexIfMissing(col, "idx_users_team_share", false, "team_group, share_team_view", "") {
 		changed = true
 	}
 
@@ -275,7 +282,23 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	if addIndexIfMissing(col, "idx_usage_records_owner_model", false, "owner, model", "") {
 		changed = true
 	}
-	if addIndexIfMissing(col, "idx_usage_records_zero_cost", false, "model", "cost_usd <= 0") {
+	if addIndexIfMissing(col, "idx_usage_records_owner_tool_recorded", false, "owner, tool, recorded_at", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_owner_model_recorded", false, "owner, model, recorded_at", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_project_hash", false, "project_hash", "project_hash != ''") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_session_hash", false, "session_hash", "session_hash != ''") {
+		changed = true
+	}
+	if existingZero := col.GetIndex("idx_usage_records_zero_cost"); existingZero == "" || !strings.Contains(existingZero, "cost_reported") {
+		if existingZero != "" {
+			col.RemoveIndex("idx_usage_records_zero_cost")
+		}
+		col.AddIndex("idx_usage_records_zero_cost", false, "model, recorded_at", "cost_usd <= 0 AND cost_reported = 0")
 		changed = true
 	}
 
@@ -323,6 +346,64 @@ func ensureModelPricesCollection(app core.App) error {
 	if changed {
 		if err := app.Save(col); err != nil {
 			return fmt.Errorf("save model_prices collection: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureUsageHourlyRollupsTable(app core.App) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS usage_hourly_rollups (
+			bucket_hour TEXT NOT NULL,
+			device TEXT NOT NULL,
+			owner TEXT NOT NULL,
+			tool TEXT NOT NULL,
+			model TEXT NOT NULL,
+			input_tokens INTEGER NOT NULL DEFAULT 0,
+			output_tokens INTEGER NOT NULL DEFAULT 0,
+			cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+			cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+			cost_usd REAL NOT NULL DEFAULT 0,
+			record_count INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (bucket_hour, device, owner, tool, model)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_owner_hour ON usage_hourly_rollups (owner, bucket_hour)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_device_hour ON usage_hourly_rollups (device, bucket_hour)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_hour ON usage_hourly_rollups (bucket_hour)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
+			return fmt.Errorf("ensure usage_hourly_rollups: %w", err)
+		}
+	}
+
+	// Idempotent one-time backfill when upgrading an existing database with usage_records.
+	var rollupCnt, rawCnt int
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups").Row(&rollupCnt)
+	if rollupCnt == 0 {
+		_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&rawCnt)
+		if rawCnt > 0 {
+			if _, err := app.DB().NewQuery(`
+				INSERT OR REPLACE INTO usage_hourly_rollups
+					(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
+				SELECT
+					substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour,
+					device,
+					owner,
+					tool,
+					model,
+					COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
+					COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
+					COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+					COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
+					COALESCE(SUM(COALESCE(cost_usd, 0)), 0),
+					COUNT(*)
+				FROM usage_records
+				WHERE recorded_at != ''
+				GROUP BY substr(recorded_at, 1, 13), device, owner, tool, model
+			`).Execute(); err != nil {
+				return fmt.Errorf("backfill usage_hourly_rollups: %w", err)
+			}
 		}
 	}
 	return nil

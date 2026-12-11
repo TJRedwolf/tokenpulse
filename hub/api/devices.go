@@ -224,6 +224,40 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 		return e.ForbiddenError("You do not have permission to delete this device.", nil)
 	}
 
+	// Delete usage_records in bounded batches outside the final transaction to avoid long SQLite write locks.
+	const deleteBatchSize = 5000
+	ctx := e.Request.Context()
+	for {
+		var ids []string
+		if err := e.App.DB().
+			NewQuery("SELECT id FROM usage_records WHERE device = {:device} LIMIT {:limit}").
+			WithContext(ctx).
+			Bind(dbx.Params{"device": device.Id, "limit": deleteBatchSize}).
+			Column(&ids); err != nil {
+			return e.InternalServerError("Failed to delete device usage records.", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		placeholders := make([]string, len(ids))
+		params := make(dbx.Params, len(ids))
+		for i, recID := range ids {
+			key := fmt.Sprintf("id_%d", i)
+			placeholders[i] = "{:" + key + "}"
+			params[key] = recID
+		}
+		if _, err := e.App.DB().
+			NewQuery("DELETE FROM usage_records WHERE id IN (" + strings.Join(placeholders, ", ") + ")").
+			WithContext(ctx).
+			Bind(params).
+			Execute(); err != nil {
+			return e.InternalServerError("Failed to delete device usage records.", err)
+		}
+		if len(ids) < deleteBatchSize {
+			break
+		}
+	}
+
 	err = e.App.RunInTransaction(func(txApp core.App) error {
 		if _, err := txApp.DB().
 			NewQuery("DELETE FROM usage_records WHERE device = {:device}").
@@ -231,6 +265,10 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 			Execute(); err != nil {
 			return err
 		}
+		_, _ = txApp.DB().
+			NewQuery("DELETE FROM usage_hourly_rollups WHERE device = {:device}").
+			Bind(dbx.Params{"device": device.Id}).
+			Execute()
 		return txApp.Delete(device)
 	})
 	if err != nil {

@@ -52,6 +52,7 @@ func setupApp(app core.App) error {
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
+		migrations.StartRetentionLoop(ctx, app)
 
 		api.Register(se.Router, pricingSvc, updatesSvc)
 

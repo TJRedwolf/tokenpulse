@@ -1,8 +1,10 @@
 package api
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -12,17 +14,19 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/klauspost/compress/zstd"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/security"
 )
 
 const (
-	maxIngestBatchSize      = 1000
-	maxHeartbeatShortLen    = 32
-	maxHeartbeatVersionLen  = 64
-	maxHeartbeatErrorLen    = 512
-	maxHeartbeatActiveTools = 64
+	maxIngestBatchSize         = 1000
+	maxDecompressedIngestBytes = 16 << 20 // 16 MiB decompressed cap
+	maxHeartbeatShortLen       = 32
+	maxHeartbeatVersionLen     = 64
+	maxHeartbeatErrorLen       = 512
+	maxHeartbeatActiveTools    = 64
 )
 
 func clampUTF8Bytes(s string, maxBytes int) string {
@@ -262,6 +266,41 @@ func resolveRequestBaseURL(e *core.RequestEvent) string {
 	return scheme + "://" + host
 }
 
+func decodeIngestBatch(e *core.RequestEvent, dst *protocol.IngestBatchRequest) error {
+	enc := strings.ToLower(strings.TrimSpace(e.Request.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" {
+		return e.BindBody(dst)
+	}
+	var reader io.Reader
+	switch enc {
+	case "gzip":
+		gr, err := gzip.NewReader(e.Request.Body)
+		if err != nil {
+			return fmt.Errorf("invalid gzip payload: %w", err)
+		}
+		defer gr.Close()
+		reader = gr
+	case "zstd":
+		zr, err := zstd.NewReader(e.Request.Body, zstd.WithDecoderMaxMemory(16<<20))
+		if err != nil {
+			return fmt.Errorf("invalid zstd payload: %w", err)
+		}
+		defer zr.Close()
+		reader = zr
+	default:
+		return fmt.Errorf("unsupported Content-Encoding %q", enc)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(reader, maxDecompressedIngestBytes+1))
+	if err != nil {
+		return fmt.Errorf("read compressed payload: %w", err)
+	}
+	if int64(len(raw)) > maxDecompressedIngestBytes {
+		return fmt.Errorf("decompressed payload exceeds %d bytes", maxDecompressedIngestBytes)
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		device := auth.DeviceFromEvent(e)
@@ -270,7 +309,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		var req protocol.IngestBatchRequest
-		if err := e.BindBody(&req); err != nil {
+		if err := decodeIngestBatch(e, &req); err != nil {
 			return e.BadRequestError("Invalid ingest payload.", err)
 		}
 		if len(req.Records) > maxIngestBatchSize {
@@ -283,8 +322,52 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		ownerID := device.GetString("owner")
-		if _, err := e.App.FindCollectionByNameOrId("usage_records"); err != nil {
-			return e.InternalServerError("usage_records collection not found.", err)
+
+		type preparedRecord struct {
+			item        protocol.UsageRecordDTO
+			tool        string
+			model       string
+			costUSD     float64
+			recordedStr string
+			bucketHour  string
+		}
+		prepared := make([]preparedRecord, 0, len(req.Records))
+		// Validate and price outside the SQLite write transaction to minimize write lock duration.
+		for i, item := range req.Records {
+			if err := protocol.ValidateUsageRecord(item); err != nil {
+				resp.Rejected++
+				if len(resp.Errors) < 20 {
+					resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: %v", i, err))
+				}
+				continue
+			}
+
+			costUSD := 0.0
+			if item.CostUSD != nil {
+				costUSD = *item.CostUSD
+			} else if pricingSvc != nil {
+				costUSD = pricingSvc.CalculateCost(
+					item.Model,
+					item.InputTokens,
+					item.OutputTokens,
+					item.CacheReadTokens,
+					item.CacheWriteTokens,
+				)
+			}
+
+			utcTime := item.RecordedAt.UTC()
+			recordedStr := utcTime.Format(sqliteTimeLayout)
+			prepared = append(prepared, preparedRecord{
+				item:        item,
+				tool:        strings.TrimSpace(item.Tool),
+				model:       strings.TrimSpace(item.Model),
+				costUSD:     costUSD,
+				recordedStr: recordedStr,
+				bucketHour:  utcTime.Format("2006-01-02 15") + ":00:00Z",
+			})
+		}
+		if len(prepared) == 0 {
+			return e.JSON(http.StatusOK, resp)
 		}
 
 		const insertSQL = `INSERT INTO usage_records
@@ -292,45 +375,47 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:cost_reported}, {:recorded_at})
 			ON CONFLICT(device, dedup_key) DO NOTHING`
 
+		const upsertRollupSQL = `INSERT INTO usage_hourly_rollups
+			(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
+			VALUES ({:bucket_hour}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:cost_usd}, {:record_count})
+			ON CONFLICT(bucket_hour, device, owner, tool, model) DO UPDATE SET
+				input_tokens = input_tokens + excluded.input_tokens,
+				output_tokens = output_tokens + excluded.output_tokens,
+				cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+				cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+				cost_usd = cost_usd + excluded.cost_usd,
+				record_count = record_count + excluded.record_count`
+
+		type rollupKey struct {
+			bucketHour string
+			tool       string
+			model      string
+		}
+		type rollupDelta struct {
+			in, out, cr, cw int64
+			cost            float64
+			count           int64
+		}
+
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
-			for i, item := range req.Records {
-				if err := protocol.ValidateUsageRecord(item); err != nil {
-					resp.Rejected++
-					if len(resp.Errors) < 20 {
-						resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: %v", i, err))
-					}
-					continue
-				}
-
-				costUSD := 0.0
-				if item.CostUSD != nil {
-					costUSD = *item.CostUSD
-				} else if pricingSvc != nil {
-					costUSD = pricingSvc.CalculateCost(
-						item.Model,
-						item.InputTokens,
-						item.OutputTokens,
-						item.CacheReadTokens,
-						item.CacheWriteTokens,
-					)
-				}
-
+			rollups := make(map[rollupKey]*rollupDelta)
+			for i, p := range prepared {
 				res, err := txApp.DB().NewQuery(insertSQL).Bind(dbx.Params{
 					"id":                 security.RandomString(15),
-					"dedup_key":          item.DedupKey,
+					"dedup_key":          p.item.DedupKey,
 					"device":             device.Id,
 					"owner":              ownerID,
-					"tool":               strings.TrimSpace(item.Tool),
-					"model":              strings.TrimSpace(item.Model),
-					"input_tokens":       item.InputTokens,
-					"output_tokens":      item.OutputTokens,
-					"cache_read_tokens":  item.CacheReadTokens,
-					"cache_write_tokens": item.CacheWriteTokens,
-					"project_hash":       item.ProjectHash,
-					"session_hash":       item.SessionHash,
-					"cost_usd":           costUSD,
-					"cost_reported":      item.CostUSD != nil,
-					"recorded_at":        item.RecordedAt.UTC().Format(sqliteTimeLayout),
+					"tool":               p.tool,
+					"model":              p.model,
+					"input_tokens":       p.item.InputTokens,
+					"output_tokens":      p.item.OutputTokens,
+					"cache_read_tokens":  p.item.CacheReadTokens,
+					"cache_write_tokens": p.item.CacheWriteTokens,
+					"project_hash":       p.item.ProjectHash,
+					"session_hash":       p.item.SessionHash,
+					"cost_usd":           p.costUSD,
+					"cost_reported":      p.item.CostUSD != nil,
+					"recorded_at":        p.recordedStr,
 				}).Execute()
 				if err != nil {
 					return fmt.Errorf("insert usage record %d: %w", i, err)
@@ -344,22 +429,55 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					continue
 				}
 				resp.Accepted++
+
+				rk := rollupKey{bucketHour: p.bucketHour, tool: p.tool, model: p.model}
+				rd := rollups[rk]
+				if rd == nil {
+					rd = &rollupDelta{}
+					rollups[rk] = rd
+				}
+				rd.in += p.item.InputTokens
+				rd.out += p.item.OutputTokens
+				rd.cr += p.item.CacheReadTokens
+				rd.cw += p.item.CacheWriteTokens
+				rd.cost += p.costUSD
+				rd.count++
+			}
+
+			for rk, rd := range rollups {
+				if _, err := txApp.DB().NewQuery(upsertRollupSQL).Bind(dbx.Params{
+					"bucket_hour":        rk.bucketHour,
+					"device":             device.Id,
+					"owner":              ownerID,
+					"tool":               rk.tool,
+					"model":              rk.model,
+					"input_tokens":       rd.in,
+					"output_tokens":      rd.out,
+					"cache_read_tokens":  rd.cr,
+					"cache_write_tokens": rd.cw,
+					"cost_usd":           rd.cost,
+					"record_count":       rd.count,
+				}).Execute(); err != nil {
+					return fmt.Errorf("upsert hourly rollup: %w", err)
+				}
+			}
+
+			// Touch device last_seen within the same transaction to avoid a second SQLite commit.
+			if resp.Accepted > 0 {
+				if _, err := txApp.DB().
+					NewQuery("UPDATE devices SET last_seen = {:last_seen}, offline = {:offline} WHERE id = {:id}").
+					Bind(dbx.Params{
+						"last_seen": time.Now().UTC().Format(sqliteTimeLayout),
+						"offline":   false,
+						"id":        device.Id,
+					}).
+					Execute(); err != nil {
+					return fmt.Errorf("touch device last_seen: %w", err)
+				}
 			}
 			return nil
 		}); err != nil {
 			return e.InternalServerError("Failed to ingest usage records.", err)
-		}
-
-		// Touch device last_seen on successful ingest via targeted UPDATE to avoid clobbering concurrent changes.
-		if resp.Accepted > 0 {
-			_, _ = e.App.DB().
-				NewQuery("UPDATE devices SET last_seen = {:last_seen}, offline = {:offline} WHERE id = {:id}").
-				Bind(dbx.Params{
-					"last_seen": time.Now().UTC().Format(sqliteTimeLayout),
-					"offline":   false,
-					"id":        device.Id,
-				}).
-				Execute()
 		}
 
 		return e.JSON(http.StatusOK, resp)

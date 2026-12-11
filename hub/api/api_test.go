@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -1885,5 +1886,61 @@ func TestSecurityHardeningQuotasPartialUpdateAndRateLimit(t *testing.T) {
 	}
 	if !got429 {
 		t.Fatalf("expected guest endpoint to enforce 429 rate limit after exceeding burst")
+	}
+}
+
+func TestGzipIngestUpdatesHourlyRollupsAndHeatmap(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, tok := env.createUser(t, "gz@example.com", "member", "", false)
+	rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: "gz-dev"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create device status=%d", rec.Code)
+	}
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &dev)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	payload, _ := json.Marshal(protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records: []protocol.UsageRecordDTO{
+			{
+				DedupKey:     protocol.MakeDedupKey(dev.DeviceID, "claude-code", "s1", "m1"),
+				Tool:         "claude-code",
+				Model:        "claude-sonnet-4",
+				InputTokens:  1000,
+				OutputTokens: 200,
+				RecordedAt:   now,
+			},
+		},
+	})
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(payload)
+	_ = gw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/ingest", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+	respRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(respRec, req)
+	if respRec.Code != http.StatusOK {
+		t.Fatalf("gzip ingest status=%d body=%s", respRec.Code, respRec.Body.String())
+	}
+
+	var rollupCount int64
+	if err := env.app.DB().NewQuery("SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups").Row(&rollupCount); err != nil || rollupCount != 1 {
+		t.Fatalf("expected rollup record_count=1 after ingest, got %d (err=%v)", rollupCount, err)
+	}
+
+	anRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", tok, nil)
+	if anRec.Code != http.StatusOK {
+		t.Fatalf("analytics status=%d", anRec.Code)
+	}
+	var an protocol.AnalyticsResponse
+	_ = json.Unmarshal(anRec.Body.Bytes(), &an)
+	if len(an.Heatmap) != 1 || an.Heatmap[0].TotalTokens != 1200 {
+		t.Fatalf("expected heatmap from rollups with 1200 tokens, got %+v", an.Heatmap)
 	}
 }
