@@ -6,7 +6,7 @@ import {
   validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
-import { formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/lib/utils.js';
+import { createSvgPreviewUrl, formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/lib/utils.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -250,5 +250,25 @@ describe('period comparisons', () => {
     ]);
     assert.equal(fall[2].point.total_tokens, 7);
     assert.equal(alignPeriods(fall, [])[2].current.point.total_tokens, 7);
+  });
+});
+
+describe('SVG card previews', () => {
+  it('keeps the Hub SVG bytes intact for preview and download', async () => {
+    const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><title>统计</title></svg>');
+    const url = createSvgPreviewUrl(new Blob([bytes], { type: 'image/svg+xml; charset=utf-8' }));
+    try {
+      assert.ok(url.startsWith('blob:'));
+      assert.deepEqual(new Uint8Array(await (await fetch(url)).arrayBuffer()), bytes);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  });
+
+  it('rejects empty, missing or non-SVG content types', () => {
+    assert.throws(() => createSvgPreviewUrl(new Blob([], { type: 'image/svg+xml' })));
+    for (const type of ['', 'text/html', 'application/json', 'image/svg+xml-invalid']) {
+      assert.throws(() => createSvgPreviewUrl(new Blob(['not a card'], { type })));
+    }
   });
 });

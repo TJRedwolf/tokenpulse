@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"encoding/xml"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1000,6 +1002,176 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 	}
 }
 
+const statsCardPath = "/api/tokenpulse/me/card.svg?kind=stats&locale=en&theme=light&tz="
+
+func (env *testEnv) expectProfileStats(test *testing.T, token, zone, total string, active, current, longest int) string {
+	test.Helper()
+	response := env.doJSON(test, http.MethodGet, statsCardPath+url.QueryEscape(zone), token, nil)
+	var card struct {
+		XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+		Text    []string `xml:"text"`
+	}
+	if response.Code != http.StatusOK || xml.Unmarshal(response.Body.Bytes(), &card) != nil {
+		test.Fatalf("expected SVG: HTTP %d, %s", response.Code, response.Body.String())
+	}
+	if response.Header().Get("Content-Type") != "image/svg+xml; charset=utf-8" ||
+		response.Header().Get("Cache-Control") != "private, no-store" || response.Header().Get("X-Content-Type-Options") != "nosniff" {
+		test.Fatalf("unexpected profile card headers: %v", response.Header())
+	}
+	for label, expected := range map[string]string{
+		"All-time tokens": total, "Active days": strconv.Itoa(active),
+		"Current streak": strconv.Itoa(current), "Longest streak": strconv.Itoa(longest),
+	} {
+		index := slices.Index(card.Text, label)
+		if index < 0 || index+1 >= len(card.Text) || card.Text[index+1] != expected {
+			test.Fatalf("%s: want %s = %s, got %v", zone, label, expected, card.Text)
+		}
+	}
+	return response.Body.String()
+}
+
+func (env *testEnv) addCardUsage(test *testing.T, token string, records ...protocol.UsageRecordDTO) protocol.CreateDeviceResponse {
+	test.Helper()
+	created := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: "fixture-host"})
+	var device protocol.CreateDeviceResponse
+	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &device) != nil {
+		test.Fatalf("create profile fixture: HTTP %d", created.Code)
+	}
+	for index := range records {
+		records[index].DedupKey = strconv.Itoa(index)
+		records[index].Tool, records[index].Model = "fixture-tool", "fixture-model"
+	}
+	response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/ingest", device.DeviceToken, protocol.IngestBatchRequest{Records: records})
+	var ack protocol.IngestBatchResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != len(records) {
+		test.Fatalf("profile fixture ingest: HTTP %d, %+v", response.Code, ack)
+	}
+	return device
+}
+
+func TestProfileCardsArePrivate(test *testing.T) {
+	env := newTestEnv(test)
+	member, token := env.createUser(test, "member@example.invalid", "member", "fixture-team", true)
+	admin, adminToken := env.createUser(test, "admin@example.invalid", "admin", "fixture-team", true)
+	member.Set("name", "fixture-name")
+	if err := env.app.Save(member); err != nil {
+		test.Fatal(err)
+	}
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
+	env.expectProfileStats(test, token, "UTC", "0", 0, 0, 0)
+	cost := 123.456
+	record := protocol.UsageRecordDTO{
+		RecordedAt: time.Now().UTC(), InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 30, CacheWriteTokens: 4,
+		ProjectHash: protocol.HashOneWay("fixture-project"), SessionHash: protocol.HashOneWay("fixture-session"), CostUSD: &cost,
+	}
+	device := env.addCardUsage(test, token, record)
+	env.addCardUsage(test, adminToken, protocol.UsageRecordDTO{RecordedAt: record.RecordedAt.AddDate(0, 0, -5), InputTokens: 77})
+	heatmapPath := "/api/tokenpulse/me/card.svg?kind=heatmap&locale=zh&theme=dark&tz=Asia%2FShanghai"
+	for _, public := range []string{"false", "true"} {
+		test.Setenv("TOKENPULSE_PUBLIC_READONLY", public)
+		for _, path := range []string{statsCardPath + "UTC", heatmapPath} {
+			for _, invalidAuth := range []string{"", device.DeviceToken} {
+				if response := env.doJSON(test, http.MethodGet, path, invalidAuth, nil); response.Code != http.StatusUnauthorized {
+					test.Fatalf("guest/device must not see cards (public=%s): HTTP %d", public, response.Code)
+				}
+			}
+		}
+	}
+	stats := env.expectProfileStats(test, token, "UTC", "1,234", 1, 1, 1)
+	env.expectProfileStats(test, adminToken, "UTC", "77", 1, 0, 1)
+	heatmap := env.doJSON(test, http.MethodGet, heatmapPath, token, nil)
+	var rendered struct {
+		Title string `xml:"title"`
+		Rects []struct {
+			Fill string `xml:"fill,attr"`
+		} `xml:"rect"`
+	}
+	if heatmap.Code != http.StatusOK || xml.Unmarshal(heatmap.Body.Bytes(), &rendered) != nil || !strings.Contains(rendered.Title, "热力图") || len(rendered.Rects) != 1+365+5 {
+		test.Fatalf("expected a Chinese, 365-day SVG heatmap: HTTP %d, %q, %d rectangles", heatmap.Code, rendered.Title, len(rendered.Rects))
+	}
+	if rendered.Rects[0].Fill != "#111113" || rendered.Rects[365].Fill != rendered.Rects[370].Fill || !strings.Contains(heatmap.Body.String(), "活跃 1 天") {
+		test.Fatal("expected a dark heatmap with only today active at peak intensity")
+	}
+	for _, excluded := range []string{member.Id, admin.Id, device.DeviceID, "@", "fixture-", "123.456", "USD", "费用", record.ProjectHash, record.SessionHash, "Asia/Shanghai", "href=", "<script", "<image", "<foreignObject"} {
+		if strings.Contains(stats, excluded) || strings.Contains(heatmap.Body.String(), excluded) {
+			test.Fatalf("unexpected private or external content: %q", excluded)
+		}
+	}
+	for _, invalid := range []string{"", "Local", "Missing%2FZone", "UTC&owner=" + member.Id, "UTC&tz=UTC", "UTC&include_cost=true"} {
+		if response := env.doJSON(test, http.MethodGet, statsCardPath+invalid, adminToken, nil); response.Code != http.StatusBadRequest {
+			test.Fatalf("unexpected response for option %q: HTTP %d", invalid, response.Code)
+		}
+	}
+	superusers, err := env.app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		test.Fatal(err)
+	}
+	superuser := core.NewRecord(superusers)
+	superuser.SetEmail("superuser@example.invalid")
+	superuser.SetRandomPassword()
+	if err := env.app.Save(superuser); err != nil {
+		test.Fatal(err)
+	}
+	superToken, err := superuser.NewAuthToken()
+	if err != nil {
+		test.Fatal(err)
+	}
+	if response := env.doJSON(test, http.MethodGet, heatmapPath, superToken, nil); response.Code != http.StatusForbidden {
+		test.Fatalf("expected non-users collection to be rejected, got HTTP %d", response.Code)
+	}
+}
+
+func TestProfileCardCalendarWindow(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "window@example.invalid", "member", "", false)
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	var records []protocol.UsageRecordDTO
+	for _, ago := range []int{365, 364, 363, 362, 2, 1} {
+		records = append(records, protocol.UsageRecordDTO{RecordedAt: today.AddDate(0, 0, -ago), CacheReadTokens: 1})
+	}
+	records = append(records, protocol.UsageRecordDTO{RecordedAt: today}, protocol.UsageRecordDTO{RecordedAt: now.Add(time.Minute), OutputTokens: 100})
+	env.addCardUsage(test, token, records...)
+	env.expectProfileStats(test, token, "UTC", "6", 5, 2, 3)
+	env.addCardUsage(test, token, protocol.UsageRecordDTO{RecordedAt: now, CacheWriteTokens: 10})
+	env.expectProfileStats(test, token, "UTC", "16", 6, 3, 3)
+}
+
+func TestProfileCardUsesHistoricalDSTOffsets(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "dst@example.invalid", "member", "", false)
+	location, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		test.Fatal(err)
+	}
+	now := time.Now().In(location)
+	var records []protocol.UsageRecordDTO
+	for monthsAgo := time.Month(1); monthsAgo <= 11; monthsAgo++ {
+		midnight := time.Date(now.Year(), now.Month()-monthsAgo, 15, 0, 0, 0, 0, location)
+		records = append(records,
+			protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 1},
+			protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 1})
+	}
+	env.addCardUsage(test, token, records...)
+	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+	env.expectProfileStats(test, token, "UTC", "22", 11, 0, 1)
+	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count != 22 {
+		test.Fatalf("prune DST fixtures: %d, %v", count, err)
+	}
+	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+}
+
+func TestProfileCardRetainsFractionalMidnight(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "midnight@example.invalid", "member", "", false)
+	midnight := time.Now().UTC().AddDate(0, 0, -10).Truncate(24 * time.Hour).Add(18*time.Hour + 15*time.Minute)
+	env.addCardUsage(test, token,
+		protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 4},
+		protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 5})
+	env.expectProfileStats(test, token, "Asia/Kathmandu", "9", 2, 0, 2)
+	env.expectProfileStats(test, token, "UTC", "9", 1, 0, 1)
+}
+
 func TestShareTeamViewSymmetry(t *testing.T) {
 	env := newTestEnv(t)
 
@@ -1980,6 +2152,8 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	late.DedupKey = "late"
 	late.RecordedAt = oldTime.Add(50 * time.Minute)
 	ingest(device, 1, 1, late, old)
+	env.expectProfileStats(test, token, "Asia/Kolkata", "300", 3, 1, 2)
+	env.expectProfileStats(test, token, "UTC", "300", 2, 1, 1)
 	if data := read("?range=all&tool=archived"); data.KPI.TotalTokens != 260 || data.KPI.RecordCount != 4 {
 		test.Fatalf("first late arrival: %+v", data.KPI)
 	}

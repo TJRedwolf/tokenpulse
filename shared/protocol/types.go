@@ -313,6 +313,13 @@ type UpdateProfileRequest struct {
 	ShareTeamView *bool   `json:"share_team_view,omitempty"`
 }
 
+type ProfileCardQuery struct {
+	Kind     string `json:"kind"`
+	TimeZone string `json:"tz"`
+	Locale   string `json:"locale"`
+	Theme    string `json:"theme"`
+}
+
 // SyncPricingResponse reports the outcome of a manual LiteLLM pricing sync.
 type SyncPricingResponse struct {
 	OK         bool `json:"ok"`

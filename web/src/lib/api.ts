@@ -7,6 +7,7 @@ import type {
   CreateDeviceResponse,
   DeviceRecord,
   ModelPrice,
+  ProfileCardQuery,
   PublicConfigResponse,
   RotateDeviceTokenResponse,
   SyncPricingResponse,
@@ -37,7 +38,11 @@ type RequestOptions = RequestInit & {
   timeoutMs?: number;
 };
 
-async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestOptions = {},
+  readBody?: (response: Response) => Promise<T>
+): Promise<T> {
   const { auth = true, timeoutMs = 20000, signal: callerSignal, ...fetchInit } = init;
   const token = auth ? getStoredToken() : null;
   const headers = new Headers(fetchInit.headers);
@@ -75,6 +80,7 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
       }
       throw new ApiError(res.status, msg);
     }
+    if (readBody) return await readBody(res);
     if (res.status === 204) {
       return undefined as T;
     }
@@ -197,6 +203,18 @@ export async function updateProfile(payload: UpdateProfileRequest): Promise<User
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
+}
+
+export function fetchProfileCard(
+  { kind, tz, locale, theme }: ProfileCardQuery,
+  signal: AbortSignal
+): Promise<Blob> {
+  const params = new URLSearchParams({ kind, tz, locale, theme });
+  return request<Blob>(
+    `/api/tokenpulse/me/card.svg?${params}`,
+    { signal, headers: { Accept: 'image/svg+xml' }, cache: 'no-store', referrerPolicy: 'no-referrer' },
+    (response) => response.blob()
+  );
 }
 
 export async function fetchPricing(): Promise<ModelPrice[]> {

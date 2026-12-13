@@ -9,6 +9,13 @@ export function localDayAsUtcMs(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
+export function createSvgPreviewUrl(blob: Blob): string {
+  if (!blob.size || blob.type.split(';', 1)[0].trim() !== 'image/svg+xml') {
+    throw new Error('Invalid SVG response');
+  }
+  return URL.createObjectURL(blob);
+}
+
 export function formatTokens(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '0';
   const abs = Math.abs(n);

@@ -7,6 +7,7 @@ import {
   Container,
   Copy,
   DollarSign,
+  IdCard,
   Languages,
   LogIn,
   LogOut,
@@ -71,6 +72,9 @@ const UpdatesModal = React.lazy(() =>
 );
 const LoginModal = React.lazy(() =>
   import('@/components/auth/LoginModal').then((m) => ({ default: m.LoginModal }))
+);
+const ProfileCardsModal = React.lazy(() =>
+  import('@/components/profile/ProfileCardsModal').then((module) => ({ default: module.ProfileCardsModal }))
 );
 
 const REFRESH_INTERVALS = [30_000, 60_000, 0] as const;
@@ -140,6 +144,7 @@ export function Dashboard() {
   const [togglingTeamShare, setTogglingTeamShare] = React.useState(false);
   const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
+  const [cardsOpen, setCardsOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
@@ -173,6 +178,7 @@ export function Dashboard() {
     pricingOpen ||
     updatesOpen ||
     loginModalOpen ||
+    cardsOpen ||
     Boolean(editingDevice) ||
     Boolean(deletingDevice) ||
     Boolean(deletedDeviceName) ||
@@ -525,6 +531,21 @@ export function Dashboard() {
                   </span>
                 </button>
 
+                {isAuthenticated && user?.id && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setCardsOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    <IdCard className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>{t('cards.title')}</span>
+                  </button>
+                )}
+
                 {isAuthenticated && user?.team_group && (
                   <button
                     type="button"
@@ -810,6 +831,10 @@ export function Dashboard() {
             onUpdatesChange={setUpdatesInfo}
             onRefreshAnalytics={() => loadAnalytics()}
           />
+        )}
+
+        {isAuthenticated && user?.id && cardsOpen && (
+          <ProfileCardsModal onOpenChange={setCardsOpen} />
         )}
 
         {loginModalOpen && (
