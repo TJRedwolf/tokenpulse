@@ -467,14 +467,32 @@ func TestPruneMissingOffsetsAlsoPrunesStaleWatermarks(t *testing.T) {
 	st.SetWatermark("zed\x00"+existingFile, TokenWatermark{Total: 10})
 	st.SetWatermark("zed\x00"+missingFile, TokenWatermark{Total: 20})
 	st.SetWatermark("otlp:old-stream", TokenWatermark{Total: 30})
+	fileKeys := []string{
+		"droid:" + existingFile, "dsh:" + existingFile, "grok:" + existingFile, "codebuddy-ide:" + dir,
+		"cursor:" + existingFile + ":session:1", "goose:" + existingFile + ":session:2",
+		"hermes:" + existingFile + ":session:3", "zed:" + existingFile + ":session:4",
+		"cline-meta:" + protocol.MakeDedupKey("device", "cline", "task", "model"),
+	}
+	for _, key := range fileKeys {
+		st.SetWatermark(key, TokenWatermark{Total: 100})
+	}
 
 	// Advance clock by 31 days and set a fresh anonymous stream.
 	now = now.Add(31 * 24 * time.Hour)
 	st.SetWatermark("otlp:fresh-stream", TokenWatermark{Total: 40})
+	st.SetWatermark("hermes:"+missingFile+":gone", TokenWatermark{Total: 50})
 
 	pruned := st.PruneMissingOffsets()
-	if pruned != 2 {
-		t.Fatalf("expected 2 pruned watermarks (deleted file + expired otlp), got %d", pruned)
+	if pruned != 3 {
+		t.Fatalf("expected 3 pruned watermarks (deleted files + expired otlp), got %d", pruned)
+	}
+	for _, key := range fileKeys {
+		if watermark, ok := st.GetWatermark(key); !ok || watermark.Total != 100 {
+			t.Fatalf("lost file watermark after 31 days: %s", key)
+		}
+	}
+	if _, ok := st.GetWatermark("hermes:" + missingFile + ":gone"); ok {
+		t.Fatal("missing database watermark was retained")
 	}
 	if _, ok := st.GetWatermark("zed\x00" + existingFile); !ok {
 		t.Fatal("expected existing file watermark to remain even after 31 days")

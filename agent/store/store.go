@@ -428,7 +428,7 @@ func (s *Store) PruneMissingOffsets() int {
 			if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) {
 				staleWatermarks = append(staleWatermarks, k)
 			}
-		} else if !updatedAt.IsZero() && now.Sub(updatedAt) > watermarkTTL {
+		} else if !strings.HasPrefix(k, "cline-meta:") && !updatedAt.IsZero() && now.Sub(updatedAt) > watermarkTTL {
 			staleWatermarks = append(staleWatermarks, k)
 		}
 	}
@@ -462,6 +462,16 @@ func (s *Store) PruneMissingOffsets() int {
 }
 
 func extractWatermarkFilePath(key string) (string, bool) {
+	if tool, path, found := strings.Cut(key, ":"); found {
+		switch tool {
+		case "droid", "dsh", "codebuddy-ide", "grok":
+			return path, path != ""
+		case "cursor", "goose", "hermes", "zed":
+			volume := filepath.VolumeName(path)
+			file, _, hasSession := strings.Cut(path[len(volume):], ":")
+			return volume + file, hasSession && file != ""
+		}
+	}
 	// Keys formatted as "<scope>\x00<filepath>" or "<tool>|<filepath>|..."
 	if idx := strings.LastIndexByte(key, 0); idx >= 0 {
 		cand := key[idx+1:]
