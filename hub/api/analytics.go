@@ -48,10 +48,15 @@ func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error
 }
 
 func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export bool) (protocol.AnalyticsResponse, int, string, error) {
+	e.Response.Header().Set("Cache-Control", "no-store")
 	q := e.Request.URL.Query()
 	isGuest := auth.IsGuest(e)
-	if isGuest && (calendarRange(strings.TrimSpace(q.Get("range"))) || q.Get("compare") != "") {
-		return protocol.AnalyticsResponse{}, http.StatusUnauthorized, "Authentication required.", fmt.Errorf("login required for calendar and comparison")
+	if isGuest && (calendarRange(strings.TrimSpace(q.Get("range"))) || q.Get("compare") != "" || q.Has("project") || q.Has("session")) {
+		return protocol.AnalyticsResponse{}, http.StatusUnauthorized, "Authentication required.", fmt.Errorf("login required for these analytics filters")
+	}
+	drilldown, err := parseDetailFilter(q)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusBadRequest, "Invalid project or session filter.", err
 	}
 	groupFilter := strings.TrimSpace(q.Get("group"))
 	tagFilter := strings.TrimSpace(q.Get("tag"))
@@ -96,7 +101,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	}
 
 	if !isAll && len(visibleOwners) == 0 {
-		return emptyAnalyticsResponse(current, prior), http.StatusOK, "", nil
+		return emptyAnalyticsResponse(current, prior, isGuest), http.StatusOK, "", nil
 	}
 
 	ctx := e.Request.Context()
@@ -165,7 +170,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 		sort.Slice(allFilterDevices, func(i, j int) bool {
 			return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
 		})
-		resp := emptyAnalyticsResponse(current, prior)
+		resp := emptyAnalyticsResponse(current, prior, isGuest)
 		resp.Filters = protocol.FilterOptions{
 			Tools:   tools,
 			Models:  models,
@@ -211,7 +216,13 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	// Build dimension WHERE clause (visibility + owner/device/tool/model/group/tag filters).
 	dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilter, deviceFilter, toolFilter, modelFilters, groupDeviceIDs, groupOwnerIDs, tagDeviceIDs)
 
-	scope := analyticsScope{app: e.App, pricing: pricingSvc, where: dimWhere, params: dimParams, archived: hasArchive, now: now}
+	baseScope := analyticsScope{app: e.App, pricing: pricingSvc, where: dimWhere, params: dimParams, archived: hasArchive, now: now}
+	scope := baseScope
+	scope.rankings = !isGuest && (!export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json"))
+	if drilldown.active() {
+		scope = drilldown.retainedScope(scope)
+		rollupsReady = false
+	}
 	guestDetailsOnly := isGuest && (!current.from.IsZero() || q.Get("to") != "")
 	today := calendarDay(now.In(current.location))
 	todayStart := localTimeOn(today, today, current.location)
@@ -250,11 +261,6 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query previous period.", err
 		}
 		previous = &protocol.AnalyticsPrevious{Period: baseline.period, KPI: baseline.kpi, Timeseries: baseline.timeseries, Available: baseline.kpi.RecordCount > 0}
-	}
-	projectWhere, projectParams := buildRangeWhere(dimWhere, dimParams, current.from, current.to)
-	byProject, err := queryTopProjects(ctx, e.App, projectWhere, projectParams, 10)
-	if err != nil {
-		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query project breakdown.", err
 	}
 
 	// Build device summaries (both filtered ByDevice and FilterOptions.Devices).
@@ -295,14 +301,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 
 	ownerOptions := buildOwnerFilterOptions(users, isGuest)
 
-	return protocol.AnalyticsResponse{
+	response := protocol.AnalyticsResponse{
 		Period:     selected.period,
 		Previous:   previous,
 		KPI:        selected.kpi,
 		Timeseries: selected.timeseries,
 		ByTool:     selected.byTool,
 		ByModel:    mergeModelBreakdown(selected.byModel),
-		ByProject:  byProject,
+		ByProject:  selected.byProject,
 		ByDevice:   byDevice,
 		Heatmap:    heatmap,
 		Filters: protocol.FilterOptions{
@@ -313,7 +319,13 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 			Tags:    sortedKeys(tagSet),
 			Owners:  ownerOptions,
 		},
-	}, http.StatusOK, "", nil
+	}
+	if !isGuest {
+		if err := scope.addUsageDetails(ctx, baseScope, current, prior, &response); err != nil {
+			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query usage details.", err
+		}
+	}
+	return response, http.StatusOK, "", nil
 }
 
 type analyticsScope struct {
@@ -322,15 +334,16 @@ type analyticsScope struct {
 	where    string
 	params   dbx.Params
 	archived bool
+	rankings bool
 	now      time.Time
 }
 
 type periodStats struct {
-	period          protocol.AnalyticsPeriod
-	kpi             protocol.KPISummary
-	timeseries      []protocol.TimeseriesPoint
-	byTool, byModel []protocol.BreakdownItem
-	byDevice        map[string]deviceAggRow
+	period                     protocol.AnalyticsPeriod
+	kpi                        protocol.KPISummary
+	timeseries                 []protocol.TimeseriesPoint
+	byTool, byModel, byProject []protocol.BreakdownItem
+	byDevice                   map[string]deviceAggRow
 }
 
 func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWindow, breakdowns bool) (periodStats, error) {
@@ -356,6 +369,12 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		stats.byDevice, err = queryDeviceAgg(ctx, scope.app, source, where, params)
 		if err != nil {
 			return stats, err
+		}
+		if scope.rankings {
+			stats.byProject, err = queryBreakdown(ctx, scope.app, rawUsage, "project_hash", where, params)
+			if err != nil {
+				return stats, err
+			}
 		}
 	}
 	var earliest time.Time
@@ -420,28 +439,30 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 	}
 	updateError := d.GetString("update_error")
 	summary := protocol.DeviceSummary{
-		DeviceID:       d.Id,
-		DeviceName:     d.GetString("name"),
-		OS:             d.GetString("os"),
-		Arch:           d.GetString("arch"),
-		AgentVersion:   d.GetString("agent_version"),
-		LastSeenAt:     lastSeenPtr,
-		Online:         isDeviceOnline(d, now),
-		Disabled:       d.GetBool("disabled"),
-		TotalTokens:    rangeAgg.TotalTokens,
-		CostUSD:        rangeAgg.CostUSD,
-		TodayTokens:    todayAgg.TotalTokens,
-		TodayCostUSD:   todayAgg.CostUSD,
-		GroupName:      d.GetString("group_name"),
-		Tags:           decodeStringSlice(d.Get("tags")),
-		Owner:          d.GetString("owner"),
-		OwnerName:      ownerName,
-		ActiveTools:    decodeStringSlice(d.Get("active_tools")),
-		DeployMode:     d.GetString("deploy_mode"),
-		CanSelfUpdate:  d.GetBool("can_self_update"),
-		DesiredVersion: d.GetString("desired_version"),
-		UpdateStatus:   d.GetString("update_status"),
-		UpdateError:    updateError,
+		DeviceID:             d.Id,
+		DeviceName:           d.GetString("name"),
+		OS:                   d.GetString("os"),
+		Arch:                 d.GetString("arch"),
+		AgentVersion:         d.GetString("agent_version"),
+		LastSeenAt:           lastSeenPtr,
+		Online:               isDeviceOnline(d, now),
+		Disabled:             d.GetBool("disabled"),
+		TotalTokens:          rangeAgg.TotalTokens,
+		CostUSD:              rangeAgg.CostUSD,
+		CostUnavailable:      rangeAgg.CostUnavailable,
+		TodayTokens:          todayAgg.TotalTokens,
+		TodayCostUSD:         todayAgg.CostUSD,
+		TodayCostUnavailable: todayAgg.CostUnavailable,
+		GroupName:            d.GetString("group_name"),
+		Tags:                 decodeStringSlice(d.Get("tags")),
+		Owner:                d.GetString("owner"),
+		OwnerName:            ownerName,
+		ActiveTools:          decodeStringSlice(d.Get("active_tools")),
+		DeployMode:           d.GetString("deploy_mode"),
+		CanSelfUpdate:        d.GetBool("can_self_update"),
+		DesiredVersion:       d.GetString("desired_version"),
+		UpdateStatus:         d.GetString("update_status"),
+		UpdateError:          updateError,
 	}
 	if isGuest {
 		summary.OS = ""
@@ -489,7 +510,7 @@ func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.Owne
 	return ownerOptions
 }
 
-func emptyAnalyticsResponse(current analyticsWindow, prior *analyticsWindow) protocol.AnalyticsResponse {
+func emptyAnalyticsResponse(current analyticsWindow, prior *analyticsWindow, guest bool) protocol.AnalyticsResponse {
 	resp := protocol.AnalyticsResponse{
 		Period:     current.metadata(),
 		Timeseries: []protocol.TimeseriesPoint{},
@@ -507,6 +528,13 @@ func emptyAnalyticsResponse(current analyticsWindow, prior *analyticsWindow) pro
 	}
 	if prior != nil {
 		resp.Previous = &protocol.AnalyticsPrevious{Period: prior.metadata(), Timeseries: []protocol.TimeseriesPoint{}}
+	}
+	if !guest {
+		resp.Detail = &protocol.UsageDetail{}
+		resp.PricingCoverage = &protocol.PricingCoverage{UnpricedModels: []protocol.UnpricedModel{}}
+		if resp.Previous != nil {
+			resp.Previous.PricingCoverage = resp.PricingCoverage
+		}
 	}
 	return resp
 }
@@ -598,9 +626,10 @@ func computeWindowHours(fromTime, toTime, earliestInRange, now time.Time) float6
 }
 
 type deviceAggRow struct {
-	DeviceID    string  `db:"device_id"`
-	TotalTokens int64   `db:"total_tokens"`
-	CostUSD     float64 `db:"cost_usd"`
+	DeviceID        string  `db:"device_id"`
+	TotalTokens     int64   `db:"total_tokens"`
+	CostUSD         float64 `db:"cost_usd"`
+	CostUnavailable bool    `db:"-"`
 }
 
 func cloneParams(src dbx.Params) dbx.Params {
@@ -859,26 +888,29 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 	if err := scope.app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, nil, err
 	}
-	fallback, err := scope.fallbackCosts(ctx, window, dateExpr)
+	fallback, err := scope.fallbackCosts(ctx, window, dateExpr, false)
 	if err != nil {
 		return nil, nil, err
 	}
 	todayKey := todayStart.In(window.location).Format(time.DateOnly)
-	byDate := make(map[string]float64)
+	byDate := costAdjustments{}
+	byDevice := costAdjustments{}
 	for _, extra := range fallback {
-		byDate[extra.Bucket] += extra.CostUSD
-		if device, ok := todayByDev[extra.DeviceID]; ok && extra.Bucket == todayKey {
-			device.CostUSD += extra.CostUSD
-			todayByDev[extra.DeviceID] = device
+		byDate.add(extra.Bucket, extra)
+		if extra.Bucket == todayKey {
+			byDevice.add(extra.DeviceID, extra)
 		}
 	}
+	byDevice.applyDevices(todayByDev, scope.archived)
 	out := make([]protocol.HeatmapDay, 0, len(rows))
 	for _, r := range rows {
+		amount, unavailable := byDate[r.Date].apply(r.CostUSD, r.TotalTokens, scope.archived)
 		out = append(out, protocol.HeatmapDay{
-			Date:        r.Date,
-			TotalTokens: r.TotalTokens,
-			CostUSD:     r.CostUSD + byDate[r.Date],
-			RecordCount: r.RecordCount,
+			Date:            r.Date,
+			TotalTokens:     r.TotalTokens,
+			CostUSD:         amount,
+			CostUnavailable: unavailable,
+			RecordCount:     r.RecordCount,
 		})
 	}
 	return out, todayByDev, nil
@@ -904,8 +936,14 @@ func queryDeviceAgg(ctx context.Context, app core.App, source, where string, par
 }
 
 func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
+	var keyExpr string
+	order := "total_tokens DESC, key ASC"
 	switch field {
 	case "tool", "model":
+		keyExpr = fmt.Sprintf("CASE WHEN %s = '' THEN 'unknown' ELSE %s END", field, field)
+	case "project_hash":
+		keyExpr = projectKeySQL
+		order = fmt.Sprintf("(key = 'unknown') DESC, total_tokens DESC, key ASC LIMIT %d", projectLimit+2)
 	default:
 		return nil, fmt.Errorf("unsupported breakdown field %q", field)
 	}
@@ -921,7 +959,7 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 	}
 	var rows []row
 	q := fmt.Sprintf(`SELECT
-		CASE WHEN %s = '' THEN 'unknown' ELSE %s END AS key,
+		%s AS key,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -932,7 +970,7 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 	FROM %s
 	WHERE %s
 	GROUP BY key
-	ORDER BY total_tokens DESC, key ASC`, field, field, source, rangeWhere)
+	ORDER BY %s`, keyExpr, source, rangeWhere, order)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
@@ -941,61 +979,6 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 		out = append(out, protocol.BreakdownItem{
 			Key:              r.Key,
 			Label:            r.Key,
-			InputTokens:      r.InputTokens,
-			OutputTokens:     r.OutputTokens,
-			CacheReadTokens:  r.CacheReadTokens,
-			CacheWriteTokens: r.CacheWriteTokens,
-			TotalTokens:      r.TotalTokens,
-			CostUSD:          r.CostUSD,
-			RecordCount:      r.RecordCount,
-		})
-	}
-	return out, nil
-}
-
-func queryTopProjects(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params, limit int) ([]protocol.BreakdownItem, error) {
-	if limit <= 0 {
-		limit = 10
-	}
-	type row struct {
-		Key              string  `db:"key"`
-		InputTokens      int64   `db:"input_tokens"`
-		OutputTokens     int64   `db:"output_tokens"`
-		CacheReadTokens  int64   `db:"cache_read_tokens"`
-		CacheWriteTokens int64   `db:"cache_write_tokens"`
-		TotalTokens      int64   `db:"total_tokens"`
-		CostUSD          float64 `db:"cost_usd"`
-		RecordCount      int64   `db:"record_count"`
-	}
-	var rows []row
-	params := cloneParams(rangeParams)
-	params["proj_limit"] = limit
-	q := fmt.Sprintf(`SELECT
-		project_hash AS key,
-		COALESCE(SUM(input_tokens), 0) AS input_tokens,
-		COALESCE(SUM(output_tokens), 0) AS output_tokens,
-		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
-		COALESCE(SUM(cost_usd), 0) AS cost_usd,
-		COUNT(*) AS record_count
-	FROM usage_records
-	WHERE %s AND COALESCE(project_hash, '') != ''
-	GROUP BY project_hash
-	ORDER BY total_tokens DESC, key ASC
-	LIMIT {:proj_limit}`, rangeWhere)
-	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
-		return nil, err
-	}
-	out := make([]protocol.BreakdownItem, 0, len(rows))
-	for _, r := range rows {
-		label := r.Key
-		if len(label) > 8 {
-			label = label[:8]
-		}
-		out = append(out, protocol.BreakdownItem{
-			Key:              r.Key,
-			Label:            "proj:" + label,
 			InputTokens:      r.InputTokens,
 			OutputTokens:     r.OutputTokens,
 			CacheReadTokens:  r.CacheReadTokens,
@@ -1106,6 +1089,7 @@ func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownIte
 		acc.CacheWriteTokens += item.CacheWriteTokens
 		acc.TotalTokens += item.TotalTokens
 		acc.CostUSD += item.CostUSD
+		acc.CostUnavailable = acc.CostUSD == 0 && (acc.CostUnavailable || item.CostUnavailable)
 		acc.RecordCount += item.RecordCount
 		grouped[key] = acc
 	}
@@ -1133,6 +1117,7 @@ func sortedKeys(m map[string]struct{}) []string {
 }
 
 type fallbackCost struct {
+	Project          string  `db:"project_key"`
 	Model            string  `db:"model"`
 	Tool             string  `db:"tool"`
 	DeviceID         string  `db:"device_id"`
@@ -1141,71 +1126,79 @@ type fallbackCost struct {
 	OutputTokens     int64   `db:"output_tokens"`
 	CacheReadTokens  int64   `db:"cache_read_tokens"`
 	CacheWriteTokens int64   `db:"cache_write_tokens"`
+	Reported         bool    `db:"cost_reported"`
+	Quoted           bool    `db:"-"`
 	CostUSD          float64 `db:"-"`
 }
 
-func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr string) ([]fallbackCost, error) {
+func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr string, groupProjects bool) ([]fallbackCost, error) {
 	if scope.pricing == nil {
 		return nil, nil
 	}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
+	projectExpr := `''`
+	if groupProjects {
+		projectExpr = projectKeySQL
+	}
+	if !scope.archived {
+		where += ` AND cost_reported = 0`
+	}
 	query := fmt.Sprintf(`SELECT
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
 		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
 		device AS device_id,
 		%s AS bucket,
+		%s AS project_key,
+		cost_reported,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
-	WHERE %s AND cost_usd <= 0 AND cost_reported = 0
-	GROUP BY model, tool, device_id, bucket`, bucketExpr, where)
+	WHERE %s AND cost_usd <= 0
+	GROUP BY model, tool, device_id, bucket, project_key, cost_reported`, bucketExpr, projectExpr, where)
 	var rows []fallbackCost
 	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	for index := range rows {
 		row := &rows[index]
+		if row.Reported {
+			continue
+		}
 		row.CostUSD = scope.pricing.CalculateCost(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
+		if row.CostUSD == 0 {
+			_, row.Quoted = scope.pricing.LookupRate(row.Model)
+		}
 	}
 	return rows, nil
 }
 
 func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window analyticsWindow, bucketExpr string, stats *periodStats) error {
-	rows, err := scope.fallbackCosts(ctx, window, bucketExpr)
-	if err != nil || len(rows) == 0 {
+	rows, err := scope.fallbackCosts(ctx, window, bucketExpr, len(stats.byProject) > 0)
+	if err != nil || (len(rows) == 0 && !scope.archived) {
 		return err
 	}
-	models := make(map[string]*protocol.BreakdownItem, len(stats.byModel))
-	for index := range stats.byModel {
-		item := &stats.byModel[index]
-		models[item.Key] = item
+	models, tools, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}
+	devices, points := costAdjustments{}, costAdjustments{}
+	for _, row := range rows {
+		models.add(row.Model, row)
+		points.add(row.Bucket, row)
+		if len(stats.byTool) > 0 {
+			tools.add(row.Tool, row)
+			devices.add(row.DeviceID, row)
+		}
+		if row.Project != "" {
+			projects.add(row.Project, row)
+		}
 	}
-	tools := make(map[string]*protocol.BreakdownItem, len(stats.byTool))
-	for index := range stats.byTool {
-		item := &stats.byTool[index]
-		tools[item.Key] = item
-	}
-	points := make(map[string]*protocol.TimeseriesPoint, len(stats.timeseries))
+	models.applyBreakdown(stats.byModel, scope.archived)
+	tools.applyBreakdown(stats.byTool, scope.archived)
+	projects.applyBreakdown(stats.byProject, false)
+	devices.applyDevices(stats.byDevice, scope.archived)
 	for index := range stats.timeseries {
 		point := &stats.timeseries[index]
-		points[point.Timestamp] = point
-	}
-	for _, row := range rows {
-		if model := models[row.Model]; model != nil {
-			model.CostUSD += row.CostUSD
-		}
-		if tool := tools[row.Tool]; tool != nil {
-			tool.CostUSD += row.CostUSD
-		}
-		if dev, ok := stats.byDevice[row.DeviceID]; ok {
-			dev.CostUSD += row.CostUSD
-			stats.byDevice[row.DeviceID] = dev
-		}
-		if point := points[row.Bucket]; point != nil {
-			point.CostUSD += row.CostUSD
-		}
+		point.CostUSD, point.CostUnavailable = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)
 	}
 	return nil
 }

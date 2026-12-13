@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
 	"math"
@@ -453,6 +454,9 @@ func TestAnalyticsSQLAggregationAccuracy(t *testing.T) {
 	}
 	if an30.KPI.TotalCostUSD < expectedSonnetCost+0.36 {
 		t.Fatalf("expected KPI TotalCostUSD >= fallback+0.37, got %v", an30.KPI.TotalCostUSD)
+	}
+	if len(an30.ByProject) != 1 || math.Abs(an30.ByProject[0].CostUSD-an30.KPI.TotalCostUSD) > 1e-9 {
+		t.Fatalf("project breakdown must include the same estimated costs as the KPI: %+v", an30.ByProject)
 	}
 	if len(an30.ByTool) != 3 || len(an30.ByModel) != 3 || len(an30.ByDevice) != 2 {
 		t.Fatalf("expected 3 tools, 3 models, 2 devices; got tools=%d models=%d devices=%d",
@@ -1179,21 +1183,26 @@ func (env *testEnv) expectProfileStats(test *testing.T, token, zone, total strin
 	return response.Body.String()
 }
 
-func (env *testEnv) addCardUsage(test *testing.T, token string, records ...protocol.UsageRecordDTO) protocol.CreateDeviceResponse {
+func (env *testEnv) addDeviceUsage(test *testing.T, token string, records ...protocol.UsageRecordDTO) protocol.CreateDeviceResponse {
 	test.Helper()
 	created := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: "fixture-host"})
 	var device protocol.CreateDeviceResponse
 	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &device) != nil {
-		test.Fatalf("create profile fixture: HTTP %d", created.Code)
+		test.Fatalf("create device fixture: HTTP %d", created.Code)
 	}
 	for index := range records {
 		records[index].DedupKey = strconv.Itoa(index)
-		records[index].Tool, records[index].Model = "fixture-tool", "fixture-model"
+		if records[index].Tool == "" {
+			records[index].Tool = "fixture-tool"
+		}
+		if records[index].Model == "" {
+			records[index].Model = "fixture-model"
+		}
 	}
 	response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/ingest", device.DeviceToken, protocol.IngestBatchRequest{Records: records})
 	var ack protocol.IngestBatchResponse
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != len(records) {
-		test.Fatalf("profile fixture ingest: HTTP %d, %+v", response.Code, ack)
+		test.Fatalf("fixture ingest: HTTP %d, %+v", response.Code, ack)
 	}
 	return device
 }
@@ -1213,8 +1222,8 @@ func TestProfileCardsArePrivate(test *testing.T) {
 		RecordedAt: time.Now().UTC(), InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 30, CacheWriteTokens: 4,
 		ProjectHash: protocol.HashOneWay("fixture-project"), SessionHash: protocol.HashOneWay("fixture-session"), CostUSD: &cost,
 	}
-	device := env.addCardUsage(test, token, record)
-	env.addCardUsage(test, adminToken, protocol.UsageRecordDTO{RecordedAt: record.RecordedAt.AddDate(0, 0, -5), InputTokens: 77})
+	device := env.addDeviceUsage(test, token, record)
+	env.addDeviceUsage(test, adminToken, protocol.UsageRecordDTO{RecordedAt: record.RecordedAt.AddDate(0, 0, -5), InputTokens: 77})
 	heatmapPath := "/api/tokenpulse/me/card.svg?kind=heatmap&locale=zh&theme=dark&tz=Asia%2FShanghai"
 	for _, public := range []string{"false", "true"} {
 		test.Setenv("TOKENPULSE_PUBLIC_READONLY", public)
@@ -1280,9 +1289,9 @@ func TestProfileCardCalendarWindow(test *testing.T) {
 		records = append(records, protocol.UsageRecordDTO{RecordedAt: today.AddDate(0, 0, -ago), CacheReadTokens: 1})
 	}
 	records = append(records, protocol.UsageRecordDTO{RecordedAt: today}, protocol.UsageRecordDTO{RecordedAt: now.Add(time.Minute), OutputTokens: 100})
-	env.addCardUsage(test, token, records...)
+	env.addDeviceUsage(test, token, records...)
 	env.expectProfileStats(test, token, "UTC", "6", 5, 2, 3)
-	env.addCardUsage(test, token, protocol.UsageRecordDTO{RecordedAt: now, CacheWriteTokens: 10})
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{RecordedAt: now, CacheWriteTokens: 10})
 	env.expectProfileStats(test, token, "UTC", "16", 6, 3, 3)
 }
 
@@ -1301,7 +1310,7 @@ func TestProfileCardUsesHistoricalDSTOffsets(test *testing.T) {
 			protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 1},
 			protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 1})
 	}
-	env.addCardUsage(test, token, records...)
+	env.addDeviceUsage(test, token, records...)
 	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
 	env.expectProfileStats(test, token, "UTC", "22", 11, 0, 1)
 	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count != 22 {
@@ -1314,7 +1323,7 @@ func TestProfileCardRetainsFractionalMidnight(test *testing.T) {
 	env := newTestEnv(test)
 	_, token := env.createUser(test, "midnight@example.invalid", "member", "", false)
 	midnight := time.Now().UTC().AddDate(0, 0, -10).Truncate(24 * time.Hour).Add(18*time.Hour + 15*time.Minute)
-	env.addCardUsage(test, token,
+	env.addDeviceUsage(test, token,
 		protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 4},
 		protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 5})
 	env.expectProfileStats(test, token, "Asia/Kathmandu", "9", 2, 0, 2)
@@ -2272,6 +2281,35 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	if before.KPI.TotalTokens != 200 || before.KPI.RecordCount != 4 || len(before.Heatmap) != 2 || before.Heatmap[0].TotalTokens != 160 {
 		test.Fatalf("archive after replay: %+v, %+v", before.KPI, before.Heatmap)
 	}
+	if coverage := before.PricingCoverage; coverage == nil || coverage.ArchivedTokens != 160 || coverage.EstimatedTokens != 40 || coverage.CoverageRate == nil || *coverage.CoverageRate != 1 {
+		test.Fatalf("coverage must exclude archived tokens: %+v", coverage)
+	}
+	if before.Detail == nil || !before.Detail.Archived || before.Detail.UnidentifiedSessionTokens != 40 || len(before.ByProject) != 1 || before.ByProject[0].Key != "unknown" || before.ByProject[0].TotalTokens != 40 {
+		test.Fatalf("only retained records can be unidentified: %+v %+v", before.Detail, before.ByProject)
+	}
+	archived := read("?range=all&tool=archived")
+	if archived.Detail == nil || !archived.Detail.Archived || archived.Detail.FirstAt != "" || len(archived.ByProject) != 0 || archived.PricingCoverage == nil || archived.PricingCoverage.ArchivedTokens != 160 || archived.PricingCoverage.CoverageRate != nil {
+		test.Fatalf("archived-only usage has no detail or coverage denominator: %+v %+v", archived.Detail, archived.PricingCoverage)
+	}
+	unknown := read("?range=all&tool=archived&project=unknown")
+	if unknown.Detail == nil || !unknown.Detail.Archived || unknown.KPI.RecordCount != 0 || len(unknown.Heatmap) != 0 || unknown.PricingCoverage == nil || unknown.PricingCoverage.ArchivedTokens != 0 || unknown.PricingCoverage.CoverageRate != nil {
+		test.Fatalf("archives cannot be attributed to an unknown project: %+v", unknown)
+	}
+	const csvPath = "/api/tokenpulse/analytics/export?format=csv&range=all&project=unknown"
+	unavailable := env.doJSON(test, http.MethodGet, csvPath+"&tool=archived", token, nil)
+	lines := strings.Split(strings.TrimSpace(unavailable.Body.String()), "\n")
+	if unavailable.Code != http.StatusOK || len(lines) != 2 || !strings.Contains(lines[0], "section,key,") || !strings.HasPrefix(lines[1], "detail,unavailable,") {
+		test.Fatalf("archive-only project CSV should not report zero usage: %s", unavailable.Body.String())
+	}
+	partial := env.doJSON(test, http.MethodGet, csvPath, token, nil)
+	if partial.Code != http.StatusOK || !strings.Contains(partial.Body.String(), "detail,partial,") || !strings.Contains(partial.Body.String(), "kpi,total,40,0,0,0,40,") {
+		test.Fatalf("partial project CSV must label retained totals: %s", partial.Body.String())
+	}
+	nextDate := oldTime.AddDate(0, 0, 1).Format(time.DateOnly)
+	compared := read("?range=custom&from=" + nextDate + "&to=" + nextDate + "&compare=previous&project=unknown")
+	if compared.Detail == nil || compared.Detail.Archived || !compared.Detail.PreviousArchived || compared.Previous == nil || compared.Previous.Available {
+		test.Fatalf("archived baseline is not zero project usage: %+v %+v", compared.Detail, compared.Previous)
+	}
 	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: old.Model, InputCostPerToken: 0.00001}); err != nil {
 		test.Fatal(err)
 	}
@@ -2293,6 +2331,10 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	}
 	if data := read("?range=all&model=fixture-old"); data.KPI.TotalTokens != 10 || data.KPI.RecordCount != 1 {
 		test.Fatalf("archive-only model: %+v", data.KPI)
+	}
+	archivedCSV := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-old", token, nil)
+	if archivedCSV.Code != http.StatusOK || !strings.Contains(archivedCSV.Body.String(), "kpi,total,0,10,0,0,10,,1") || !strings.Contains(archivedCSV.Body.String(), "model,fixture-old,0,10,0,0,10,,1") {
+		test.Fatalf("zero archived cost has no known price source: %s", archivedCSV.Body.String())
 	}
 	if data := read("?range=24h"); data.KPI.TotalTokens != 40 || data.KPI.RecordCount != 1 {
 		test.Fatalf("short window: %+v", data.KPI)
@@ -2329,6 +2371,198 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	var remaining int
 	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_archived_keys").Row(&remaining); err != nil || remaining != 0 {
 		test.Fatalf("archived keys after deleting device: %d, %v", remaining, err)
+	}
+}
+
+func TestAnalyticsMixedPricingExports(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "coverage@example.invalid", "member", "", false)
+	start := time.Date(2024, 5, 11, 10, 0, 0, 0, time.UTC)
+	zero := 0.0
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "unknown-price", Model: "fixture-unpriced", InputTokens: 10, RecordedAt: start})
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "reported", Model: "fixture-reported", InputTokens: 20, CostUSD: &zero, RecordedAt: start.Add(time.Hour)})
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "estimated", Model: "gpt-4o", InputTokens: 1_000_000, RecordedAt: start.Add(2 * time.Hour)})
+	const path = "/api/tokenpulse/analytics/export?range=custom&from=2024-05-11&to=2024-05-11&tz=UTC&format="
+	response := env.doJSON(test, http.MethodGet, path+"json", token, nil)
+	var data protocol.AnalyticsResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil || len(data.ByModel) != 3 || len(data.ByTool) != 3 || len(data.ByDevice) != 3 || len(data.Timeseries) != 3 {
+		test.Fatalf("expected three distinct rows per dimension: %s", response.Body.String())
+	}
+	export := env.doJSON(test, http.MethodGet, path+"csv", token, nil)
+	rows, err := csv.NewReader(export.Body).ReadAll()
+	if export.Code != http.StatusOK || err != nil || len(rows) == 0 || len(rows[0]) != 9 {
+		test.Fatalf("CSV export: HTTP %d, %v", export.Code, err)
+	}
+	amounts := make(map[string]string)
+	for _, row := range rows {
+		amounts[row[0]+":"+row[6]] = row[7]
+	}
+	check := func(section string, tokens int64, cost float64, unavailable bool) {
+		test.Helper()
+		key := section + ":" + strconv.FormatInt(tokens, 10)
+		if unavailable != (tokens == 10) || (tokens == 1_000_000) != (cost > 0) {
+			test.Errorf("%s JSON cost=%v unavailable=%t", key, cost, unavailable)
+		}
+		want := strconv.FormatFloat(cost, 'f', 6, 64)
+		if tokens == 10 {
+			want = ""
+		}
+		if amount, found := amounts[key]; !found || amount != want {
+			test.Errorf("%s CSV amount=%q found=%t, want %q", key, amount, found, want)
+		}
+	}
+	for index, model := range data.ByModel {
+		tool, device, point := data.ByTool[index], data.ByDevice[index], data.Timeseries[index]
+		check("model", model.TotalTokens, model.CostUSD, model.CostUnavailable)
+		check("tool", tool.TotalTokens, tool.CostUSD, tool.CostUnavailable)
+		check("device", device.TotalTokens, device.CostUSD, device.CostUnavailable)
+		check("timeseries", point.TotalTokens, point.CostUSD, point.CostUnavailable)
+	}
+}
+
+func TestAnalyticsUsageDetails(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "viewer@example.invalid", "member", "fixture", true)
+	_, peer := env.createUser(test, "peer@example.invalid", "member", "fixture", true)
+	_, private := env.createUser(test, "private@example.invalid", "member", "fixture", false)
+	first := protocol.HashOneWay("fixture-alpha")
+	second := protocol.HashOneWay("fixture-beta")
+	session := protocol.HashOneWay("fixture-session")
+	start := time.Date(2024, 5, 11, 11, 10, 0, 123_000_000, time.UTC)
+	previous := start.Add(-24 * time.Hour)
+	end := start.Add(time.Hour)
+	zero := 0.0
+	device := env.addDeviceUsage(test, token,
+		protocol.UsageRecordDTO{ProjectHash: first, SessionHash: session, Tool: "codex", Model: "gpt-4o", InputTokens: 10, OutputTokens: 20, RecordedAt: start},
+		protocol.UsageRecordDTO{ProjectHash: first, SessionHash: session, Tool: "codex", Model: "gpt-4o", CacheReadTokens: 30, CostUSD: &zero, RecordedAt: end},
+		protocol.UsageRecordDTO{ProjectHash: first, SessionHash: session, Tool: "other", CacheWriteTokens: 10, RecordedAt: start},
+		protocol.UsageRecordDTO{Tool: "codex", InputTokens: 12, RecordedAt: start},
+		protocol.UsageRecordDTO{Tool: "codex", InputTokens: 8, RecordedAt: start},
+		protocol.UsageRecordDTO{ProjectHash: first, SessionHash: session, Tool: "codex", InputTokens: 7, RecordedAt: previous},
+		protocol.UsageRecordDTO{ProjectHash: second, SessionHash: session, Tool: "codex", InputTokens: 500, RecordedAt: previous},
+	)
+	if _, err := env.app.DB().NewQuery(`UPDATE usage_records SET project_hash='fake-project-key', session_hash='fake-session-key' WHERE input_tokens=8`).Execute(); err != nil {
+		test.Fatal(err)
+	}
+	env.addDeviceUsage(test, peer, protocol.UsageRecordDTO{ProjectHash: second, SessionHash: session, Tool: "codex", Model: "gpt-4o", InputTokens: 10, RecordedAt: start})
+	hidden := env.addDeviceUsage(test, private, protocol.UsageRecordDTO{ProjectHash: first, SessionHash: session, Tool: "codex", InputTokens: 500, RecordedAt: start})
+	const endpoint = "/api/tokenpulse/analytics"
+	const window = "?range=custom&from=2024-05-11&to=2024-05-11&tz=UTC&compare=previous"
+	read := func(path string) protocol.AnalyticsResponse {
+		test.Helper()
+		response := env.doJSON(test, http.MethodGet, endpoint+path, token, nil)
+		if strings.Contains(response.Body.String(), "fake-project-key") || strings.Contains(response.Body.String(), "fake-session-key") {
+			test.Fatalf("invalid legacy identifiers exposed in %s", path)
+		}
+		var data protocol.AnalyticsResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil {
+			test.Fatalf("analytics %s: HTTP %d %s", path, response.Code, response.Body.String())
+		}
+		return data
+	}
+	data := read(window)
+	if data.KPI.TotalTokens != 100 || len(data.ByProject) != 3 || data.ByProject[0].Key != first || data.ByProject[0].TotalTokens != 70 || len(data.BySession) != 3 {
+		test.Fatalf("team rankings: %+v %+v", data.ByProject, data.BySession)
+	}
+	if detail := data.Detail; detail == nil || detail.Archived || detail.FirstAt != start.Format("2006-01-02T15:04:05.000Z") || detail.LastAt != end.Format("2006-01-02T15:04:05.000Z") || detail.UnidentifiedSessionTokens != 20 {
+		test.Fatalf("detail window: %+v", detail)
+	}
+	if top := data.BySession[0]; top.Key != session || top.DeviceID != device.DeviceID || top.Tool != "codex" || top.TotalTokens != 60 || top.RecordCount != 2 || top.FirstAt != data.Detail.FirstAt || top.LastAt != data.Detail.LastAt {
+		test.Fatalf("session identity and timeline: %+v", top)
+	}
+	coverage := data.PricingCoverage
+	if coverage == nil || coverage.ReportedTokens != 30 || coverage.EstimatedTokens != 40 || coverage.UnpricedTokens != 30 || coverage.CoverageRate == nil || *coverage.CoverageRate != 0.7 ||
+		!slices.Equal(coverage.UnpricedModels, []protocol.UnpricedModel{{Model: "fixture-model", TotalTokens: 30}}) {
+		test.Fatalf("token-weighted coverage including reported zero and cached tokens: %+v", coverage)
+	}
+	if merged := read(window + "&project=" + first + "," + second); merged.KPI.TotalTokens != 80 || len(merged.ByProject) != 2 || merged.Detail == nil || merged.Detail.UnidentifiedSessionTokens != 0 {
+		test.Fatalf("merged project filter: %+v", merged)
+	}
+	if missing := read(window + "&project=unknown"); missing.KPI.TotalTokens != 20 || len(missing.BySession) != 0 || missing.PricingCoverage == nil || missing.PricingCoverage.CoverageRate == nil || *missing.PricingCoverage.CoverageRate != 0 {
+		test.Fatalf("unknown project with no pricing: %+v", missing)
+	}
+	if exported := read("/export" + window + "&project=unknown&format=json"); len(exported.ByProject) != 1 || exported.ByProject[0].Key != "unknown" || exported.ByProject[0].TotalTokens != 20 || len(exported.BySession) != 0 {
+		test.Fatalf("unidentified export: %+v %+v", exported.ByProject, exported.BySession)
+	}
+	unpriced := env.doJSON(test, http.MethodGet, endpoint+"/export"+window+"&project=unknown&format=csv", token, nil)
+	if unpriced.Code != http.StatusOK || !strings.Contains(unpriced.Body.String(), "pricing,unpriced,,,,,20,,") || !strings.Contains(unpriced.Body.String(), "kpi,total,20,0,0,0,20,,2") {
+		test.Fatalf("fully unpriced CSV should leave the amount blank: %s", unpriced.Body.String())
+	}
+	filter := "&session=" + session + "&tool=codex&device=" + device.DeviceID
+	if selected := read(window + filter); selected.KPI.TotalTokens != 60 || len(selected.BySession) != 1 || len(selected.Timeseries) != 2 || selected.Timeseries[1].TotalTokens != 30 {
+		test.Fatalf("session filter must include device and tool: %+v", selected)
+	}
+	query := window + filter + "&project=" + first
+	selected := read(query)
+	if selected.Previous == nil || selected.Previous.KPI.TotalTokens != 7 || selected.KPI.TotalTokens != 60 || selected.PricingCoverage == nil || selected.PricingCoverage.UnpricedTokens != 0 ||
+		selected.KPI.TotalCostUSD != env.pricingSvc.CalculateCost("gpt-4o", 10, 20, 0, 0) {
+		test.Fatalf("combined filters or reported zero ignored: %+v", selected)
+	}
+	if baseline := selected.Previous.PricingCoverage; baseline == nil || baseline.UnpricedTokens != 7 || baseline.CoverageRate == nil || *baseline.CoverageRate != 0 {
+		test.Fatalf("previous coverage must use the same filters and prior window: %+v", baseline)
+	}
+	if exported := read("/export" + query + "&format=json"); exported.Previous != nil || exported.KPI != selected.KPI || !slices.Equal(exported.Timeseries, selected.Timeseries) {
+		test.Fatalf("filtered JSON export: %+v", exported)
+	}
+	csv := env.doJSON(test, http.MethodGet, endpoint+"/export"+query+"&format=csv", token, nil)
+	if csv.Code != http.StatusOK || !strings.Contains(csv.Body.String(), "kpi,total,10,20,30,0,60,") {
+		test.Fatalf("filtered CSV export: HTTP %d %s", csv.Code, csv.Body.String())
+	}
+	if denied := read(window + "&session=" + session + "&tool=codex&device=" + hidden.DeviceID); denied.KPI.RecordCount != 0 || len(denied.BySession) != 0 || len(denied.ByProject) != 0 {
+		test.Fatalf("private usage visible after drill-down: %+v", denied)
+	}
+	for _, path := range []string{endpoint + "?range=all", endpoint + "/export?range=all&format=json"} {
+		guest := env.doJSON(test, http.MethodGet, path, "", nil)
+		if guest.Code != http.StatusOK {
+			test.Fatalf("public analytics: HTTP %d", guest.Code)
+		}
+		for _, excluded := range []string{first, second, session, `"by_project"`, `"by_session"`, `"detail"`, `"pricing_coverage"`} {
+			if strings.Contains(guest.Body.String(), excluded) {
+				test.Errorf("public response contains %q", excluded)
+			}
+		}
+		for _, suffix := range []string{"&project=" + first, filter} {
+			if response := env.doJSON(test, http.MethodGet, path+suffix, "", nil); response.Code != http.StatusUnauthorized {
+				test.Errorf("guest filter %s: HTTP %d", suffix, response.Code)
+			}
+		}
+	}
+	for _, invalid := range []string{"project=alias", "project=unknown," + first, "project=" + strings.Repeat(first+",", 32) + second, "session=" + session, "session=invalid&tool=codex&device=" + device.DeviceID} {
+		if response := env.doJSON(test, http.MethodGet, endpoint+"?"+invalid, token, nil); response.Code != http.StatusBadRequest {
+			test.Errorf("invalid filter %s: HTTP %d", invalid, response.Code)
+		}
+	}
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "fixture-model"}); err != nil {
+		test.Fatal(err)
+	}
+	if priced := read(window).PricingCoverage; priced == nil || priced.ReportedTokens != 30 || priced.EstimatedTokens != 70 || len(priced.UnpricedModels) != 0 || priced.CoverageRate == nil || *priced.CoverageRate != 1 {
+		test.Fatalf("a matched zero rate is not missing pricing: %+v", priced)
+	}
+}
+
+func TestAnalyticsUsageDetailLimits(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "ranking@example.invalid", "member", "", false)
+	stamp := time.Now().UTC().Add(-time.Minute)
+	records := []protocol.UsageRecordDTO{{RecordedAt: stamp, InputTokens: 1}}
+	for index := range 101 {
+		records = append(records, protocol.UsageRecordDTO{
+			ProjectHash: protocol.HashOneWay("project-" + strconv.Itoa(index)),
+			SessionHash: protocol.HashOneWay("session-" + strconv.Itoa(index)),
+			InputTokens: int64(index + 2), RecordedAt: stamp,
+		})
+	}
+	env.addDeviceUsage(test, token, records...)
+	response := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics?range=all", token, nil)
+	var data protocol.AnalyticsResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil || data.Detail == nil || !data.Detail.ProjectsTruncated || !data.Detail.SessionsTruncated {
+		test.Fatalf("expected both truncation flags: HTTP %d %+v", response.Code, data.Detail)
+	}
+	if len(data.BySession) != 20 || data.BySession[19].TotalTokens != 83 || len(data.ByProject) != 101 || !slices.ContainsFunc(data.ByProject, func(item protocol.BreakdownItem) bool {
+		return item.Key == "unknown" && item.TotalTokens == 1
+	}) {
+		test.Fatalf("expected the top 20 sessions and top 100 projects plus unknown, got %d and %d", len(data.BySession), len(data.ByProject))
 	}
 }
 

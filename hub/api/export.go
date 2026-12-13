@@ -41,7 +41,6 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 				return e.InternalServerError("Failed to marshal export JSON.", err)
 			}
 			e.Response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="tokenpulse-report-%s.json"`, stamp))
-			e.Response.Header().Set("Cache-Control", "no-store")
 			return e.Blob(http.StatusOK, "application/json; charset=utf-8", data)
 
 		case "csv":
@@ -53,6 +52,42 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 			_ = cw.Write([]string{
 				"section", "key", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens", "cost_usd", "records",
 			})
+			finish := func() error {
+				cw.Flush()
+				if err := cw.Error(); err != nil {
+					return e.InternalServerError("Failed to generate CSV report.", err)
+				}
+				e.Response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="tokenpulse-report-%s.csv"`, stamp))
+				return e.Blob(http.StatusOK, "text/csv; charset=utf-8", buf.Bytes())
+			}
+			if resp.Detail != nil && resp.Detail.Archived && !resp.Period.Approximate {
+				if resp.KPI.RecordCount == 0 {
+					_ = cw.Write([]string{"detail", "unavailable", "", "", "", "", "", "", ""})
+					return finish()
+				}
+				_ = cw.Write([]string{"detail", "partial", "", "", "", "", "", "", ""})
+			}
+			coverage := resp.PricingCoverage
+			if coverage != nil {
+				for _, part := range []struct {
+					source string
+					tokens int64
+				}{
+					{"reported", coverage.ReportedTokens}, {"estimated", coverage.EstimatedTokens},
+					{"unpriced", coverage.UnpricedTokens}, {"archived", coverage.ArchivedTokens},
+				} {
+					if part.tokens > 0 {
+						_ = cw.Write([]string{"pricing", part.source, "", "", "", "", strconv.FormatInt(part.tokens, 10), "", ""})
+					}
+				}
+			}
+			formatCost := func(amount float64, unavailable bool) string {
+				if unavailable {
+					return ""
+				}
+				return fmt.Sprintf("%.6f", amount)
+			}
+			unknownTotal := resp.KPI.TotalCostUSD == 0 && coverage != nil && (coverage.UnpricedTokens > 0 || coverage.ArchivedTokens > 0)
 			_ = cw.Write([]string{
 				"kpi", "total",
 				strconv.FormatInt(resp.KPI.InputTokens, 10),
@@ -60,7 +95,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 				strconv.FormatInt(resp.KPI.CacheReadTokens, 10),
 				strconv.FormatInt(resp.KPI.CacheWriteTokens, 10),
 				strconv.FormatInt(resp.KPI.TotalTokens, 10),
-				fmt.Sprintf("%.6f", resp.KPI.TotalCostUSD),
+				formatCost(resp.KPI.TotalCostUSD, unknownTotal),
 				strconv.FormatInt(resp.KPI.RecordCount, 10),
 			})
 			for _, item := range resp.ByModel {
@@ -71,7 +106,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 					strconv.FormatInt(item.CacheReadTokens, 10),
 					strconv.FormatInt(item.CacheWriteTokens, 10),
 					strconv.FormatInt(item.TotalTokens, 10),
-					fmt.Sprintf("%.6f", item.CostUSD),
+					formatCost(item.CostUSD, item.CostUnavailable),
 					strconv.FormatInt(item.RecordCount, 10),
 				})
 			}
@@ -83,7 +118,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 					strconv.FormatInt(item.CacheReadTokens, 10),
 					strconv.FormatInt(item.CacheWriteTokens, 10),
 					strconv.FormatInt(item.TotalTokens, 10),
-					fmt.Sprintf("%.6f", item.CostUSD),
+					formatCost(item.CostUSD, item.CostUnavailable),
 					strconv.FormatInt(item.RecordCount, 10),
 				})
 			}
@@ -92,7 +127,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 					"device", sanitizeCSVCell(dev.DeviceName),
 					"", "", "", "",
 					strconv.FormatInt(dev.TotalTokens, 10),
-					fmt.Sprintf("%.6f", dev.CostUSD),
+					formatCost(dev.CostUSD, dev.CostUnavailable),
 					"",
 				})
 			}
@@ -104,17 +139,11 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 					strconv.FormatInt(pt.CacheReadTokens, 10),
 					strconv.FormatInt(pt.CacheWriteTokens, 10),
 					strconv.FormatInt(pt.TotalTokens, 10),
-					fmt.Sprintf("%.6f", pt.CostUSD),
+					formatCost(pt.CostUSD, pt.CostUnavailable),
 					"",
 				})
 			}
-			cw.Flush()
-			if err := cw.Error(); err != nil {
-				return e.InternalServerError("Failed to generate CSV report.", err)
-			}
-			e.Response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="tokenpulse-report-%s.csv"`, stamp))
-			e.Response.Header().Set("Cache-Control", "no-store")
-			return e.Blob(http.StatusOK, "text/csv; charset=utf-8", buf.Bytes())
+			return finish()
 
 		default:
 			return e.BadRequestError("Unsupported export format (supported: csv, json).", nil)

@@ -1,0 +1,96 @@
+package api
+
+import (
+	"context"
+
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+)
+
+type costAdjustment struct {
+	amount          float64
+	knownZeroTokens int64
+	unpriced        bool
+}
+
+type costAdjustments map[string]costAdjustment
+
+func (adjustments costAdjustments) add(key string, row fallbackCost) {
+	adjustment := adjustments[key]
+	adjustment.amount += row.CostUSD
+	tokens := row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheWriteTokens
+	if row.Reported || row.Quoted {
+		adjustment.knownZeroTokens += tokens
+	} else if row.CostUSD == 0 && tokens > 0 {
+		adjustment.unpriced = true
+	}
+	adjustments[key] = adjustment
+}
+
+func (adjustment costAdjustment) apply(amount float64, tokens int64, archived bool) (float64, bool) {
+	amount += adjustment.amount
+	return amount, amount == 0 && (adjustment.unpriced || (archived && adjustment.knownZeroTokens < tokens))
+}
+
+func (adjustments costAdjustments) applyBreakdown(items []protocol.BreakdownItem, archived bool) {
+	for index := range items {
+		item := &items[index]
+		item.CostUSD, item.CostUnavailable = adjustments[item.Key].apply(item.CostUSD, item.TotalTokens, archived)
+	}
+}
+
+func (adjustments costAdjustments) applyDevices(devices map[string]deviceAggRow, archived bool) {
+	for key, device := range devices {
+		device.CostUSD, device.CostUnavailable = adjustments[key].apply(device.CostUSD, device.TotalTokens, archived)
+		devices[key] = device
+	}
+}
+
+func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window analyticsWindow, totalTokens int64) (*protocol.PricingCoverage, error) {
+	coverage := &protocol.PricingCoverage{UnpricedModels: []protocol.UnpricedModel{}}
+	if totalTokens == 0 {
+		return coverage, nil
+	}
+	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
+	query := `SELECT model,
+		CASE WHEN cost_reported THEN 'reported' WHEN cost_usd > 0 THEN 'estimated' ELSE 'unresolved' END AS source,
+		SUM(` + usageTokensSQL + `) AS total_tokens
+	FROM usage_records WHERE ` + where + `
+	GROUP BY model, source HAVING total_tokens > 0
+	ORDER BY total_tokens DESC, model ASC`
+	var rows []struct {
+		Model       string `db:"model"`
+		Source      string `db:"source"`
+		TotalTokens int64  `db:"total_tokens"`
+	}
+	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		switch row.Source {
+		case "reported":
+			coverage.ReportedTokens += row.TotalTokens
+		case "estimated":
+			coverage.EstimatedTokens += row.TotalTokens
+		default:
+			if scope.pricing != nil {
+				if _, ok := scope.pricing.LookupRate(row.Model); ok {
+					coverage.EstimatedTokens += row.TotalTokens
+					continue
+				}
+			}
+			coverage.UnpricedTokens += row.TotalTokens
+			coverage.UnpricedModels = append(coverage.UnpricedModels, protocol.UnpricedModel{Model: row.Model, TotalTokens: row.TotalTokens})
+		}
+	}
+	covered := coverage.ReportedTokens + coverage.EstimatedTokens
+	retained := covered + coverage.UnpricedTokens
+	if retained > totalTokens || (!scope.archived && retained != totalTokens) {
+		return nil, nil
+	}
+	coverage.ArchivedTokens = totalTokens - retained
+	if retained > 0 {
+		rate := float64(covered) / float64(retained)
+		coverage.CoverageRate = &rate
+	}
+	return coverage, nil
+}

@@ -130,16 +130,53 @@ type IngestBatchResponse struct {
 
 // AnalyticsResponse is the aggregated dashboard payload returned by the hub.
 type AnalyticsResponse struct {
-	Period     AnalyticsPeriod    `json:"period"`
-	Previous   *AnalyticsPrevious `json:"previous,omitempty"`
-	KPI        KPISummary         `json:"kpi"`
-	Timeseries []TimeseriesPoint  `json:"timeseries"`
-	ByTool     []BreakdownItem    `json:"by_tool"`
-	ByModel    []BreakdownItem    `json:"by_model"`
-	ByProject  []BreakdownItem    `json:"by_project,omitempty"`
-	ByDevice   []DeviceSummary    `json:"by_device"`
-	Heatmap    []HeatmapDay       `json:"heatmap"`
-	Filters    FilterOptions      `json:"filters"`
+	Period          AnalyticsPeriod    `json:"period"`
+	Previous        *AnalyticsPrevious `json:"previous,omitempty"`
+	KPI             KPISummary         `json:"kpi"`
+	Timeseries      []TimeseriesPoint  `json:"timeseries"`
+	ByTool          []BreakdownItem    `json:"by_tool"`
+	ByModel         []BreakdownItem    `json:"by_model"`
+	ByProject       []BreakdownItem    `json:"by_project,omitempty"`
+	BySession       []SessionUsage     `json:"by_session,omitempty"`
+	Detail          *UsageDetail       `json:"detail,omitempty"`
+	ByDevice        []DeviceSummary    `json:"by_device"`
+	Heatmap         []HeatmapDay       `json:"heatmap"`
+	Filters         FilterOptions      `json:"filters"`
+	PricingCoverage *PricingCoverage   `json:"pricing_coverage,omitempty"`
+}
+
+type SessionUsage struct {
+	Key         string `json:"key"`
+	DeviceID    string `json:"device_id"`
+	Tool        string `json:"tool"`
+	TotalTokens int64  `json:"total_tokens"`
+	RecordCount int64  `json:"record_count"`
+	FirstAt     string `json:"first_at"`
+	LastAt      string `json:"last_at"`
+}
+
+type UsageDetail struct {
+	FirstAt                   string `json:"first_at,omitempty"`
+	LastAt                    string `json:"last_at,omitempty"`
+	Archived                  bool   `json:"archived"`
+	PreviousArchived          bool   `json:"previous_archived,omitempty"`
+	ProjectsTruncated         bool   `json:"projects_truncated"`
+	SessionsTruncated         bool   `json:"sessions_truncated"`
+	UnidentifiedSessionTokens int64  `json:"unidentified_session_tokens"`
+}
+
+type PricingCoverage struct {
+	ReportedTokens  int64           `json:"reported_tokens"`
+	EstimatedTokens int64           `json:"estimated_tokens"`
+	UnpricedTokens  int64           `json:"unpriced_tokens"`
+	ArchivedTokens  int64           `json:"archived_tokens"`
+	CoverageRate    *float64        `json:"coverage_rate"`
+	UnpricedModels  []UnpricedModel `json:"unpriced_models"`
+}
+
+type UnpricedModel struct {
+	Model       string `json:"model"`
+	TotalTokens int64  `json:"total_tokens"`
 }
 
 type AnalyticsPeriod struct {
@@ -151,10 +188,11 @@ type AnalyticsPeriod struct {
 }
 
 type AnalyticsPrevious struct {
-	Period     AnalyticsPeriod   `json:"period"`
-	KPI        KPISummary        `json:"kpi"`
-	Timeseries []TimeseriesPoint `json:"timeseries"`
-	Available  bool              `json:"available"`
+	Period          AnalyticsPeriod   `json:"period"`
+	KPI             KPISummary        `json:"kpi"`
+	Timeseries      []TimeseriesPoint `json:"timeseries"`
+	Available       bool              `json:"available"`
+	PricingCoverage *PricingCoverage  `json:"pricing_coverage,omitempty"`
 }
 
 // KPISummary holds top-level aggregated metrics for the selected time range and filters.
@@ -181,6 +219,7 @@ type TimeseriesPoint struct {
 	CacheWriteTokens int64   `json:"cache_write_tokens"`
 	TotalTokens      int64   `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd"`
+	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
 }
 
 // BreakdownItem represents aggregated usage grouped by a single dimension (e.g., tool or model).
@@ -193,41 +232,45 @@ type BreakdownItem struct {
 	CacheWriteTokens int64   `json:"cache_write_tokens"`
 	TotalTokens      int64   `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd"`
+	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
 	RecordCount      int64   `json:"record_count"`
 }
 
 // DeviceSummary describes a reporting device and its aggregated usage.
 type DeviceSummary struct {
-	DeviceID       string     `json:"device_id"`
-	DeviceName     string     `json:"device_name"`
-	OS             string     `json:"os,omitempty"`
-	Arch           string     `json:"arch,omitempty"`
-	AgentVersion   string     `json:"agent_version,omitempty"`
-	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
-	Online         bool       `json:"online"`
-	Disabled       bool       `json:"disabled,omitempty"`
-	TotalTokens    int64      `json:"total_tokens"`
-	CostUSD        float64    `json:"cost_usd"`
-	TodayTokens    int64      `json:"today_tokens"`
-	TodayCostUSD   float64    `json:"today_cost_usd"`
-	GroupName      string     `json:"group_name,omitempty"`
-	Tags           []string   `json:"tags,omitempty"`
-	Owner          string     `json:"owner,omitempty"`
-	OwnerName      string     `json:"owner_name,omitempty"`
-	ActiveTools    []string   `json:"active_tools,omitempty"`
-	DeployMode     string     `json:"deploy_mode,omitempty"`
-	CanSelfUpdate  bool       `json:"can_self_update,omitempty"`
-	DesiredVersion string     `json:"desired_version,omitempty"`
-	UpdateStatus   string     `json:"update_status,omitempty"`
-	UpdateError    string     `json:"update_error,omitempty"`
+	DeviceID             string     `json:"device_id"`
+	DeviceName           string     `json:"device_name"`
+	OS                   string     `json:"os,omitempty"`
+	Arch                 string     `json:"arch,omitempty"`
+	AgentVersion         string     `json:"agent_version,omitempty"`
+	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
+	Online               bool       `json:"online"`
+	Disabled             bool       `json:"disabled,omitempty"`
+	TotalTokens          int64      `json:"total_tokens"`
+	CostUSD              float64    `json:"cost_usd"`
+	CostUnavailable      bool       `json:"cost_unavailable,omitempty"`
+	TodayTokens          int64      `json:"today_tokens"`
+	TodayCostUSD         float64    `json:"today_cost_usd"`
+	TodayCostUnavailable bool       `json:"today_cost_unavailable,omitempty"`
+	GroupName            string     `json:"group_name,omitempty"`
+	Tags                 []string   `json:"tags,omitempty"`
+	Owner                string     `json:"owner,omitempty"`
+	OwnerName            string     `json:"owner_name,omitempty"`
+	ActiveTools          []string   `json:"active_tools,omitempty"`
+	DeployMode           string     `json:"deploy_mode,omitempty"`
+	CanSelfUpdate        bool       `json:"can_self_update,omitempty"`
+	DesiredVersion       string     `json:"desired_version,omitempty"`
+	UpdateStatus         string     `json:"update_status,omitempty"`
+	UpdateError          string     `json:"update_error,omitempty"`
 }
 
 // HeatmapDay represents daily activity totals for a calendar heatmap.
 type HeatmapDay struct {
-	Date        string  `json:"date"`
-	TotalTokens int64   `json:"total_tokens"`
-	CostUSD     float64 `json:"cost_usd"`
-	RecordCount int64   `json:"record_count"`
+	Date            string  `json:"date"`
+	TotalTokens     int64   `json:"total_tokens"`
+	CostUSD         float64 `json:"cost_usd"`
+	CostUnavailable bool    `json:"cost_unavailable,omitempty"`
+	RecordCount     int64   `json:"record_count"`
 }
 
 // OwnerFilterOption identifies an owner available in analytics filters.
