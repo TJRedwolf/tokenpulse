@@ -82,7 +82,7 @@ func localTimeOn(day, clock time.Time, location *time.Location) time.Time {
 func (window analyticsWindow) bucketSQL() (string, bool) {
 	start := window.from
 	if start.IsZero() {
-		start = time.Unix(0, 0)
+		start = time.Unix(0, 0).UTC()
 	}
 	var pieces strings.Builder
 	wholeHours := true
@@ -102,7 +102,7 @@ func (window analyticsWindow) bucketSQL() (string, bool) {
 				expression = fmt.Sprintf("MAX('%s', %s)", zoneStart.UTC().Format("2006-01-02T15:04Z"), expression)
 			}
 		}
-		if zoneEnd.IsZero() || !zoneEnd.Before(window.to) || !zoneEnd.After(cursor) {
+		if zoneEnd.IsZero() || window.to.IsZero() || !zoneEnd.Before(window.to) || !zoneEnd.After(cursor) {
 			if pieces.Len() == 0 {
 				return expression, wholeHours
 			}

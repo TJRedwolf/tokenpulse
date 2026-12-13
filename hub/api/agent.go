@@ -103,8 +103,8 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			params["active_tools"] = string(toolsJSON)
 		}
 		if req.CollectionHealth != nil && protocol.ValidateCollectionHealth(req.CollectionHealth) == nil {
-			sentAt := req.Timestamp
-			if sentAt.IsZero() {
+			sentAt := req.Timestamp.UTC()
+			if sentAt.IsZero() || sentAt.Year() < 1970 || sentAt.Year() > 2200 {
 				sentAt = now
 			}
 			snapshot := storedCollectionHealth{SentAt: sentAt.UnixNano(), ReceivedAt: now, Health: req.CollectionHealth}
@@ -113,6 +113,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 				return e.BadRequestError("Invalid collection health payload.", nil)
 			}
 			setClauses = append(setClauses, `collection_health = CASE
+				WHEN NOT COALESCE(json_valid(collection_health), 0) THEN {:collection_health}
 				WHEN json_extract(collection_health, '$.sent_at') = {:health_sent} THEN collection_health
 				WHEN json_extract(collection_health, '$.sent_at') > {:health_sent}
 					AND unixepoch(json_extract(collection_health, '$.received_at')) > {:health_cutoff} THEN collection_health

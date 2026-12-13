@@ -87,7 +87,19 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 				}
 				return fmt.Sprintf("%.6f", amount)
 			}
-			unknownTotal := resp.KPI.TotalCostUSD == 0 && coverage != nil && (coverage.UnpricedTokens > 0 || coverage.ArchivedTokens > 0)
+			unknownTotal := false
+			if resp.KPI.TotalCostUSD == 0 {
+				if coverage != nil {
+					unknownTotal = coverage.UnpricedTokens > 0 || coverage.ArchivedTokens > 0
+				} else {
+					for _, item := range resp.ByModel {
+						if item.CostUnavailable {
+							unknownTotal = true
+							break
+						}
+					}
+				}
+			}
 			_ = cw.Write([]string{
 				"kpi", "total",
 				strconv.FormatInt(resp.KPI.InputTokens, 10),

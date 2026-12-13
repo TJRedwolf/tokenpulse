@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -45,6 +46,18 @@ func Register(app core.App) {
 			if e.Record.GetString("role") != orig.GetString("role") ||
 				e.Record.GetString("team_group") != orig.GetString("team_group") {
 				return e.ForbiddenError("Only admins can modify role or team_group.", nil)
+			}
+		}
+		return e.Next()
+	})
+
+	app.OnRecordAfterDeleteSuccess("devices").BindFunc(func(e *core.RecordEvent) error {
+		for _, query := range []string{
+			"DELETE FROM usage_hourly_rollups WHERE device = {:device}",
+			"DELETE FROM usage_archived_keys WHERE device = {:device}",
+		} {
+			if _, err := e.App.DB().NewQuery(query).Bind(dbx.Params{"device": e.Record.Id}).Execute(); err != nil {
+				return fmt.Errorf("cleanup deleted device %s: %w", e.Record.Id, err)
 			}
 		}
 		return e.Next()
@@ -164,10 +177,11 @@ func ensureProfilePagesCollection(app core.App, usersColID string) error {
 	if err != nil {
 		col = core.NewBaseCollection("profile_pages")
 	}
+	const usernamePattern = "^[a-z0-9][a-z0-9_-]{2,31}$"
 	changed := false
 	for _, field := range []core.Field{
 		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
-		&core.TextField{Name: "username", Required: true, Max: 32},
+		&core.TextField{Name: "username", Required: true, Min: 3, Max: 32, Pattern: usernamePattern},
 		&core.TextField{Name: "nickname", Max: 40},
 		&core.TextField{Name: "bio", Max: 160},
 		&core.TextField{Name: "tz", Required: true, Max: 64},
@@ -177,6 +191,14 @@ func ensureProfilePagesCollection(app core.App, usersColID string) error {
 	} {
 		if col.Fields.GetByName(field.GetName()) == nil {
 			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	if f, ok := col.Fields.GetByName("username").(*core.TextField); ok {
+		if f.Min != 3 || f.Max != 32 || f.Pattern != usernamePattern {
+			f.Min = 3
+			f.Max = 32
+			f.Pattern = usernamePattern
 			changed = true
 		}
 	}
@@ -435,7 +457,7 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 		_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&rawCnt)
 		if rawCnt > 0 {
 			if _, err := app.DB().NewQuery(`
-				INSERT OR REPLACE INTO usage_hourly_rollups
+				INSERT INTO usage_hourly_rollups
 					(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
 				SELECT
 					substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour,
@@ -454,6 +476,102 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 				GROUP BY substr(recorded_at, 1, 13), device, owner, tool, model
 			`).Execute(); err != nil {
 				return fmt.Errorf("backfill usage_hourly_rollups: %w", err)
+			}
+		}
+	}
+
+	if _, err := app.DB().NewQuery(`CREATE TABLE IF NOT EXISTS usage_table_stats (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		raw_count INTEGER NOT NULL DEFAULT 0,
+		raw_cost_usd REAL NOT NULL DEFAULT 0,
+		rollup_count INTEGER NOT NULL DEFAULT 0,
+		rollup_cost_usd REAL NOT NULL DEFAULT 0
+	) WITHOUT ROWID`).Execute(); err != nil {
+		return fmt.Errorf("ensure usage_table_stats: %w", err)
+	}
+
+	statsTriggerStmts := []string{
+		`CREATE TRIGGER IF NOT EXISTS usage_records_stats_insert
+		AFTER INSERT ON usage_records
+		BEGIN
+			UPDATE usage_table_stats
+			SET raw_count = raw_count + 1,
+				raw_cost_usd = raw_cost_usd + COALESCE(NEW.cost_usd, 0)
+			WHERE id = 1;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS usage_records_stats_delete
+		AFTER DELETE ON usage_records
+		BEGIN
+			UPDATE usage_table_stats
+			SET raw_count = MAX(0, raw_count - 1),
+				raw_cost_usd = CASE WHEN raw_count <= 1 THEN 0 ELSE raw_cost_usd - COALESCE(OLD.cost_usd, 0) END
+			WHERE id = 1;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS usage_records_stats_update
+		AFTER UPDATE OF cost_usd ON usage_records WHEN COALESCE(NEW.cost_usd, 0) != COALESCE(OLD.cost_usd, 0)
+		BEGIN
+			UPDATE usage_table_stats
+			SET raw_cost_usd = raw_cost_usd + (COALESCE(NEW.cost_usd, 0) - COALESCE(OLD.cost_usd, 0))
+			WHERE id = 1;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS usage_hourly_rollups_stats_insert
+		AFTER INSERT ON usage_hourly_rollups
+		BEGIN
+			UPDATE usage_table_stats
+			SET rollup_count = rollup_count + COALESCE(NEW.record_count, 0),
+				rollup_cost_usd = rollup_cost_usd + COALESCE(NEW.cost_usd, 0)
+			WHERE id = 1;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS usage_hourly_rollups_stats_delete
+		AFTER DELETE ON usage_hourly_rollups
+		BEGIN
+			UPDATE usage_table_stats
+			SET rollup_count = MAX(0, rollup_count - COALESCE(OLD.record_count, 0)),
+				rollup_cost_usd = CASE WHEN rollup_count <= COALESCE(OLD.record_count, 0) THEN 0 ELSE rollup_cost_usd - COALESCE(OLD.cost_usd, 0) END
+			WHERE id = 1;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS usage_hourly_rollups_stats_update
+		AFTER UPDATE OF record_count, cost_usd ON usage_hourly_rollups
+		WHEN COALESCE(NEW.record_count, 0) != COALESCE(OLD.record_count, 0) OR COALESCE(NEW.cost_usd, 0) != COALESCE(OLD.cost_usd, 0)
+		BEGIN
+			UPDATE usage_table_stats
+			SET rollup_count = MAX(0, rollup_count + (COALESCE(NEW.record_count, 0) - COALESCE(OLD.record_count, 0))),
+				rollup_cost_usd = CASE
+					WHEN rollup_count + (COALESCE(NEW.record_count, 0) - COALESCE(OLD.record_count, 0)) <= 0 THEN 0
+					ELSE rollup_cost_usd + (COALESCE(NEW.cost_usd, 0) - COALESCE(OLD.cost_usd, 0))
+				END
+			WHERE id = 1;
+		END`,
+	}
+
+	var hasStats int
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM usage_table_stats WHERE id = 1").Row(&hasStats); err != nil {
+		return fmt.Errorf("check usage_table_stats: %w", err)
+	}
+	if hasStats == 0 {
+		if err := app.RunInTransaction(func(txApp core.App) error {
+			for _, stmt := range statsTriggerStmts {
+				if _, err := txApp.DB().NewQuery(stmt).Execute(); err != nil {
+					return err
+				}
+			}
+			_, err := txApp.DB().NewQuery(`
+				INSERT INTO usage_table_stats (id, raw_count, raw_cost_usd, rollup_count, rollup_cost_usd)
+				SELECT 1,
+					(SELECT COUNT(*) FROM usage_records),
+					(SELECT COALESCE(SUM(cost_usd), 0) FROM usage_records),
+					(SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups),
+					(SELECT COALESCE(SUM(cost_usd), 0) FROM usage_hourly_rollups)
+				WHERE NOT EXISTS (SELECT 1 FROM usage_table_stats WHERE id = 1)
+			`).Execute()
+			return err
+		}); err != nil {
+			return fmt.Errorf("initialize usage_table_stats: %w", err)
+		}
+	} else {
+		for _, stmt := range statsTriggerStmts {
+			if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
+				return fmt.Errorf("ensure usage_table_stats triggers: %w", err)
 			}
 		}
 	}

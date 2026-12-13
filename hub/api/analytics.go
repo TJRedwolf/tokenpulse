@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -355,7 +356,22 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	}
 	scope.archived = archived
 	stats.period.Approximate = archived
-	bucketExpr, wholeHours := window.bucketSQL()
+	var earliest time.Time
+	if window.from.IsZero() {
+		earliest, err = queryEarliestRecordedAt(ctx, scope.app, scope.usageSource(window, params), where, params)
+		if err != nil {
+			return stats, err
+		}
+	}
+	bucketWindow := window
+	if bucketWindow.from.IsZero() {
+		if earliest.IsZero() {
+			bucketWindow.from = bucketWindow.to
+		} else {
+			bucketWindow.from = earliest.UTC().Truncate(time.Hour)
+		}
+	}
+	bucketExpr, wholeHours := bucketWindow.bucketSQL()
 	source := scope.periodSource(window, params, archived && wholeHours)
 	stats.byModel, err = queryBreakdown(ctx, scope.app, source, "model", where, params)
 	if err != nil {
@@ -375,13 +391,6 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 			if err != nil {
 				return stats, err
 			}
-		}
-	}
-	var earliest time.Time
-	if window.from.IsZero() {
-		earliest, err = queryEarliestRecordedAt(ctx, scope.app, scope.usageSource(window, params), where, params)
-		if err != nil {
-			return stats, err
 		}
 	}
 	stats.timeseries, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
@@ -539,13 +548,19 @@ func emptyAnalyticsResponse(current analyticsWindow, prior *analyticsWindow, gue
 	return resp
 }
 
+var minAnalyticsTime = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func resolveTimeWindow(rangeParam, fromParam, toParam string, now time.Time) (time.Time, time.Time, error) {
 	if fromParam != "" || toParam != "" {
+		maxTo := now.UTC().Add(24 * time.Hour)
 		var fromTime, toTime time.Time
 		if fromParam != "" {
 			t, err := parseFlexibleTime(fromParam, false)
 			if err != nil {
 				return time.Time{}, time.Time{}, err
+			}
+			if t.Before(minAnalyticsTime) {
+				return time.Time{}, time.Time{}, fmt.Errorf("from must not be before 1970-01-01")
 			}
 			fromTime = t
 		}
@@ -553,6 +568,12 @@ func resolveTimeWindow(rangeParam, fromParam, toParam string, now time.Time) (ti
 			t, err := parseFlexibleTime(toParam, true)
 			if err != nil {
 				return time.Time{}, time.Time{}, err
+			}
+			if t.Before(minAnalyticsTime) {
+				return time.Time{}, time.Time{}, fmt.Errorf("to must not be before 1970-01-01")
+			}
+			if t.After(maxTo) {
+				return time.Time{}, time.Time{}, fmt.Errorf("to must not be more than 24 hours in the future")
 			}
 			toTime = t
 		} else {
@@ -818,7 +839,7 @@ func retainedUsageSQL(dimWhere, recordWindow, rollupWindow string) string {
 		)
 		SELECT recorded_at, owner, device, tool, model, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens, cost_usd, 1 AS record_count
-		FROM usage_records
+		FROM usage_records WHERE (` + dimWhere + `)` + recordWindow + `
 		UNION ALL
 		SELECT substr(bucket_hour, 1, 19) || '.000Z', owner, device, tool, model,
 			totals.input_tokens - COALESCE(retained.input_tokens, 0),
@@ -827,18 +848,27 @@ func retainedUsageSQL(dimWhere, recordWindow, rollupWindow string) string {
 			totals.cache_write_tokens - COALESCE(retained.cache_write_tokens, 0),
 			MAX(0, totals.cost_usd - COALESCE(retained.cost_usd, 0)),
 			totals.record_count - COALESCE(retained.record_count, 0)
-		FROM usage_hourly_rollups AS totals LEFT JOIN retained USING (bucket_hour, owner, device, tool, model)
-		WHERE totals.record_count > COALESCE(retained.record_count, 0)` + rollupWindow + `
+		FROM (
+			SELECT bucket_hour, owner, device, tool, model, input_tokens, output_tokens,
+				cache_read_tokens, cache_write_tokens, cost_usd, record_count
+			FROM usage_hourly_rollups WHERE (` + dimWhere + `)` + rollupWindow + `
+		) AS totals LEFT JOIN retained USING (bucket_hour, owner, device, tool, model)
+		WHERE totals.record_count > COALESCE(retained.record_count, 0)
 	)`
 }
 
 func rollupCoverage(ctx context.Context, app core.App) (ready, archived bool, err error) {
 	var countDelta int64
 	var costDelta float64
-	err = app.DB().NewQuery(`SELECT rollups.total - raw.total, rollups.cost - raw.cost FROM
-		(SELECT COALESCE(SUM(record_count), 0) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_hourly_rollups) AS rollups,
-		(SELECT COUNT(*) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_records) AS raw`).
+	err = app.DB().NewQuery(`SELECT rollup_count - raw_count, rollup_cost_usd - raw_cost_usd
+		FROM usage_table_stats WHERE id = 1`).
 		WithContext(ctx).Row(&countDelta, &costDelta)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = app.DB().NewQuery(`SELECT rollups.total - raw.total, rollups.cost - raw.cost FROM
+			(SELECT COALESCE(SUM(record_count), 0) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_hourly_rollups) AS rollups,
+			(SELECT COUNT(*) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_records) AS raw`).
+			WithContext(ctx).Row(&countDelta, &costDelta)
+	}
 	if err != nil {
 		return false, false, err
 	}

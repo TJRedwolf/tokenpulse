@@ -807,15 +807,13 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 	return updated, nil
 }
 
-// RecalculateModelCosts recomputes stored usage_records for a specific model (and any stored variants
-// whose normalized pricing lookup resolves to that model, e.g. after a manual price override).
-func (s *Service) RecalculateModelCosts(model string) (int, error) {
+func (s *Service) resolveRecalculateTargets(model string) ([]string, error) {
 	type modelRow struct {
 		Model string `db:"model"`
 	}
 	var distinctRows []modelRow
 	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows); err != nil {
-		return 0, fmt.Errorf("query usage models for recalculation: %w", err)
+		return nil, fmt.Errorf("query usage models for recalculation: %w", err)
 	}
 
 	targetNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(model)))
@@ -843,7 +841,10 @@ func (s *Service) RecalculateModelCosts(model string) (int, error) {
 			addTarget(row.Model)
 		}
 	}
+	return targets, nil
+}
 
+func (s *Service) recalculateTargetModels(targets []string) (int, error) {
 	var totalAffected int
 	for _, targetModel := range targets {
 		var inRate, outRate, cacheReadRate, cacheWriteRate float64
@@ -861,6 +862,16 @@ func (s *Service) RecalculateModelCosts(model string) (int, error) {
 		totalAffected += affected
 	}
 	return totalAffected, nil
+}
+
+// RecalculateModelCosts recomputes stored usage_records for a specific model (and any stored variants
+// whose normalized pricing lookup resolves to that model, e.g. after a manual price override).
+func (s *Service) RecalculateModelCosts(model string) (int, error) {
+	targets, err := s.resolveRecalculateTargets(model)
+	if err != nil {
+		return 0, err
+	}
+	return s.recalculateTargetModels(targets)
 }
 
 func isValidCost(v float64) bool {
@@ -906,6 +917,9 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 
 	rate := recordToRate(rec)
 	s.mu.Lock()
+	if !isOverride {
+		s.etag = ""
+	}
 	s.rates[model] = rate
 	s.rebuildIndexLocked()
 	s.mu.Unlock()
@@ -928,6 +942,11 @@ func (s *Service) ResetManualOverride(model string) error {
 	rec, err := s.app.FindFirstRecordByData("model_prices", "model", model)
 	if err != nil || rec == nil {
 		return fmt.Errorf("model price not found")
+	}
+
+	preTargets, err := s.resolveRecalculateTargets(model)
+	if err != nil {
+		return fmt.Errorf("resolve affected models before reset for %s: %w", model, err)
 	}
 
 	var fallback *ModelRate
@@ -969,7 +988,21 @@ func (s *Service) ResetManualOverride(model string) error {
 		s.mu.Unlock()
 	}
 
-	if _, err := s.RecalculateModelCosts(model); err != nil {
+	postTargets, err := s.resolveRecalculateTargets(model)
+	if err != nil {
+		return fmt.Errorf("resolve affected models after reset for %s: %w", model, err)
+	}
+	seen := make(map[string]struct{}, len(preTargets)+len(postTargets))
+	targets := make([]string, 0, len(preTargets)+len(postTargets))
+	for _, list := range [][]string{preTargets, postTargets} {
+		for _, m := range list {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				targets = append(targets, m)
+			}
+		}
+	}
+	if _, err := s.recalculateTargetModels(targets); err != nil {
 		return fmt.Errorf("recalculate costs after reset for %s: %w", model, err)
 	}
 	return nil

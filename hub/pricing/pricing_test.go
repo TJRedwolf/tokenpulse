@@ -793,3 +793,101 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 		t.Fatalf("expected original LiteLLM rate after reset and sync, got %+v", restored)
 	}
 }
+
+func TestResetManualOverrideRecalculatesVariantsAndUpsertNonOverrideClearsETag(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("If-None-Match") == `"etag-v2"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"etag-v2"`)
+		_, _ = w.Write([]byte(`{
+			"synced-etag-model": {"input_cost_per_token": 0.000004, "output_cost_per_token": 0.000008, "mode": "chat"}
+		}`))
+	}))
+	defer srv.Close()
+
+	svc := pricing.NewService(app)
+	svc.SetSourceURL(srv.URL)
+	if err := svc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+
+	userID, deviceID := seedTestUserAndDevice(t, app, "reset-variants")
+	datedID := insertUsageRecord(t, app, "var-dated", userID, deviceID, "my-custom-model-20250514", 1_000_000, 0, 0, 0, 0)
+	highID := insertUsageRecord(t, app, "var-high", userID, deviceID, "provider/my-custom-model-high", 1_000_000, 0, 0, 0, 0)
+
+	// 1. Add manual override for base model; both variants must be repriced.
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "my-custom-model",
+		InputCostPerToken:  0.000010,
+		OutputCostPerToken: 0.000020,
+	}); err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+	for _, id := range []string{datedID, highID} {
+		rec, err := app.FindRecordById("usage_records", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(rec.GetFloat("cost_usd")-10.0) > 1e-9 {
+			t.Fatalf("record %s after override cost_usd = %v, want 10.0", id, rec.GetFloat("cost_usd"))
+		}
+	}
+
+	// 2. Reset manual override; variants that previously resolved to my-custom-model must recalculate to 0.
+	if err := svc.ResetManualOverride("my-custom-model"); err != nil {
+		t.Fatalf("ResetManualOverride: %v", err)
+	}
+	for _, id := range []string{datedID, highID} {
+		rec, err := app.FindRecordById("usage_records", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.GetFloat("cost_usd") != 0 {
+			t.Fatalf("record %s after reset cost_usd = %v, want 0", id, rec.GetFloat("cost_usd"))
+		}
+	}
+
+	// 3. UpsertManualPrice with is_override=false must clear ETag so next sync re-fetches instead of 304.
+	n1, err := svc.SyncFromLiteLLM(t.Context())
+	if err != nil || n1 != 1 {
+		t.Fatalf("initial sync: n=%d err=%v", n1, err)
+	}
+	n2, err := svc.SyncFromLiteLLM(t.Context())
+	if err != nil || n2 != 0 || calls != 2 {
+		t.Fatalf("cached 304 sync: n=%d err=%v calls=%d", n2, err, calls)
+	}
+
+	overrideFalse := false
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "synced-etag-model",
+		InputCostPerToken:  0.000099,
+		OutputCostPerToken: 0.000199,
+		IsOverride:         &overrideFalse,
+	}); err != nil {
+		t.Fatalf("UpsertManualPrice non-override: %v", err)
+	}
+	n3, err := svc.SyncFromLiteLLM(t.Context())
+	if err != nil || n3 != 1 {
+		t.Fatalf("sync after non-override upsert: n=%d err=%v, want 1 (must bypass stale ETag)", n3, err)
+	}
+	restored, ok := svc.LookupRate("synced-etag-model")
+	if !ok || math.Abs(restored.InputCostPerToken-0.000004) > 1e-12 || restored.IsOverride {
+		t.Fatalf("expected LiteLLM rate restored after sync, got ok=%v rate=%+v", ok, restored)
+	}
+}

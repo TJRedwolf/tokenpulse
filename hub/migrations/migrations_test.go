@@ -380,3 +380,126 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 		t.Fatalf("expected remRaw=1 remRollup=2, got %d / %d", remRaw, remRollup)
 	}
 }
+
+func TestDeviceDirectDeleteCleanupAndProfilePageUsernameSchema(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	migrations.Register(app)
+
+	// Verify schema-level username constraints on profile_pages and idempotent upgrade.
+	pagesCol, err := app.FindCollectionByNameOrId("profile_pages")
+	if err != nil {
+		t.Fatalf("find profile_pages: %v", err)
+	}
+	usernameField, ok := pagesCol.Fields.GetByName("username").(*core.TextField)
+	if !ok || usernameField.Min != 3 || usernameField.Max != 32 || usernameField.Pattern != "^[a-z0-9][a-z0-9_-]{2,31}$" {
+		t.Fatalf("unexpected profile_pages.username field config: %+v", usernameField)
+	}
+	usernameField.Min = 0
+	usernameField.Pattern = ""
+	if err := app.Save(pagesCol); err != nil {
+		t.Fatalf("downgrade profile_pages schema: %v", err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("re-run EnsureSchema: %v", err)
+	}
+	pagesCol, _ = app.FindCollectionByNameOrId("profile_pages")
+	usernameField, ok = pagesCol.Fields.GetByName("username").(*core.TextField)
+	if !ok || usernameField.Min != 3 || usernameField.Pattern != "^[a-z0-9][a-z0-9_-]{2,31}$" {
+		t.Fatalf("EnsureSchema did not restore username constraints: %+v", usernameField)
+	}
+
+	usersCol, _ := app.FindCollectionByNameOrId("users")
+	u := core.NewRecord(usersCol)
+	u.SetEmail("cleanup@example.com")
+	u.SetPassword("password12345")
+	if err := app.Save(u); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{"ab", "-alice", "_alice", "Alice", "bad/name"} {
+		page := core.NewRecord(pagesCol)
+		page.Set("owner", u.Id)
+		page.Set("username", bad)
+		page.Set("tz", "UTC")
+		if err := app.Save(page); err == nil {
+			t.Errorf("expected profile_pages.username=%q to be rejected by schema", bad)
+		}
+	}
+	validPage := core.NewRecord(pagesCol)
+	validPage.Set("owner", u.Id)
+	validPage.Set("username", "alice_01")
+	validPage.Set("tz", "UTC")
+	if err := app.Save(validPage); err != nil {
+		t.Fatalf("expected valid profile_pages.username to save: %v", err)
+	}
+
+	// Create two devices, ingest usage & archived keys, then delete one directly via app.Delete
+	// (matching PocketBase Admin UI deletion) and verify its rollups & archived keys are cleaned up.
+	devCol, _ := app.FindCollectionByNameOrId("devices")
+	newDev := func(name string) *core.Record {
+		d := core.NewRecord(devCol)
+		d.Set("name", name)
+		d.Set("owner", u.Id)
+		if err := app.Save(d); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	devA := newDev("dev-a")
+	devB := newDev("dev-b")
+
+	urCol, _ := app.FindCollectionByNameOrId("usage_records")
+	oldTime := time.Now().UTC().AddDate(0, 0, -45)
+	for _, dev := range []*core.Record{devA, devB} {
+		rec := core.NewRecord(urCol)
+		rec.Set("dedup_key", "k-"+dev.Id)
+		rec.Set("device", dev.Id)
+		rec.Set("owner", u.Id)
+		rec.Set("tool", "codex")
+		rec.Set("model", "gpt-4o")
+		rec.Set("input_tokens", 100)
+		rec.Set("cost_usd", 0.5)
+		rec.Set("recorded_at", oldTime)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("backfill rollups: %v", err)
+	}
+	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || deleted != 2 {
+		t.Fatalf("prune: deleted=%d err=%v", deleted, err)
+	}
+
+	// Direct delete of devA should clean up devA's rollups and archived keys while keeping devB's intact.
+	if err := app.Delete(devA); err != nil {
+		t.Fatalf("app.Delete(devA): %v", err)
+	}
+	var rollupsA, keysA, rollupsB, keysB int
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups WHERE device = {:d}").Bind(map[string]any{"d": devA.Id}).Row(&rollupsA)
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_archived_keys WHERE device = {:d}").Bind(map[string]any{"d": devA.Id}).Row(&keysA)
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups WHERE device = {:d}").Bind(map[string]any{"d": devB.Id}).Row(&rollupsB)
+	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_archived_keys WHERE device = {:d}").Bind(map[string]any{"d": devB.Id}).Row(&keysB)
+	if rollupsA != 0 || keysA != 0 || rollupsB != 1 || keysB != 1 {
+		t.Fatalf("direct device delete cleanup: devA=(%d,%d) devB=(%d,%d), want (0,0) and (1,1)", rollupsA, keysA, rollupsB, keysB)
+	}
+
+	// Verify usage_table_stats stays synchronized with remaining rows.
+	var rawCnt, rollupCnt int64
+	var rawCost, rollupCost float64
+	if err := app.DB().NewQuery("SELECT raw_count, raw_cost_usd, rollup_count, rollup_cost_usd FROM usage_table_stats WHERE id = 1").
+		Row(&rawCnt, &rawCost, &rollupCnt, &rollupCost); err != nil {
+		t.Fatalf("read usage_table_stats: %v", err)
+	}
+	if rawCnt != 0 || rawCost != 0 || rollupCnt != 1 || rollupCost != 0.5 {
+		t.Fatalf("usage_table_stats = (%d, %v, %d, %v), want (0, 0, 1, 0.5)", rawCnt, rawCost, rollupCnt, rollupCost)
+	}
+}

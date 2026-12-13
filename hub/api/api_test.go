@@ -3145,3 +3145,248 @@ func TestPhase3RotateTokenDisableTagExportResetPricingAndProfile(t *testing.T) {
 		t.Fatalf("unexpected profile after update: %+v", prof)
 	}
 }
+
+func TestAnalyticsTimeBoundsAndAllRangeDST(t *testing.T) {
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "bounds@example.com", "member", "", false)
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	for _, query := range []url.Values{
+		{"from": {"1969-12-31"}},
+		{"from": {"0001-01-01"}},
+		{"to": {"1969-12-31"}},
+		{"to": {"2099-01-01"}},
+		{"to": {"9999-12-30"}},
+		{"from": {"2026-06-15"}, "to": {"2026-06-18"}},
+	} {
+		if _, _, err := resolveAnalyticsPeriods(query, now); err == nil {
+			t.Errorf("expected out-of-bounds query %s to be rejected", query.Encode())
+		}
+	}
+	// Today's end-of-day date must remain valid (within now + 24h).
+	if _, _, err := resolveAnalyticsPeriods(url.Values{"from": {"2026-06-15"}, "to": {"2026-06-15"}}, now); err != nil {
+		t.Fatalf("expected same-day from/to to succeed, got %v", err)
+	}
+
+	// HTTP-level 400 checks for extreme past/future non-calendar bounds.
+	for _, qs := range []string{
+		"?from=1969-12-31&tz=America/New_York",
+		"?from=0001-01-01&to=9999-12-30&tz=America/New_York",
+		"?to=2099-01-01&tz=America/New_York",
+	} {
+		if resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics"+qs, tok, nil); resp.Code != http.StatusBadRequest {
+			t.Errorf("GET /analytics%s status = %d, want 400", qs, resp.Code)
+		}
+	}
+
+	// range=all in DST timezone with no records must succeed with empty timeseries.
+	emptyResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=all&tz=America/New_York", tok, nil)
+	if emptyResp.Code != http.StatusOK {
+		t.Fatalf("range=all empty status=%d body=%s", emptyResp.Code, emptyResp.Body.String())
+	}
+
+	// range=all with data spanning a DST transition in America/New_York (2024-11-03 06:00Z).
+	// Record 1: 2024-11-03 03:30Z = 2024-11-02 23:30 EDT -> local day 2024-11-02
+	// Record 2: 2024-11-03 06:30Z = 2024-11-03 01:30 EST -> local day 2024-11-03
+	env.addDeviceUsage(t, tok,
+		protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 100, RecordedAt: time.Date(2024, 11, 3, 3, 30, 0, 0, time.UTC)},
+		protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 200, RecordedAt: time.Date(2024, 11, 3, 6, 30, 0, 0, time.UTC)},
+	)
+	dstResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=all&tz=America/New_York", tok, nil)
+	var data protocol.AnalyticsResponse
+	if dstResp.Code != http.StatusOK || json.Unmarshal(dstResp.Body.Bytes(), &data) != nil {
+		t.Fatalf("range=all DST status=%d body=%s", dstResp.Code, dstResp.Body.String())
+	}
+	if len(data.Timeseries) != 2 || data.Timeseries[0].Timestamp != "2024-11-02" || data.Timeseries[0].TotalTokens != 100 ||
+		data.Timeseries[1].Timestamp != "2024-11-03" || data.Timeseries[1].TotalTokens != 200 {
+		t.Fatalf("range=all DST timeseries = %+v", data.Timeseries)
+	}
+
+	// Clamped bucketSQL for a recent span must emit only the transitions within that span, not since 1970.
+	ny, _ := time.LoadLocation("America/New_York")
+	clamped := analyticsWindow{
+		from:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		to:       time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC),
+		location: ny,
+	}
+	expr, wholeHours := clamped.bucketSQL()
+	if !wholeHours || strings.Count(expr, "WHEN ") != 2 {
+		t.Fatalf("expected 2 DST WHEN clauses for 2025 NY span, got wholeHours=%v expr=%s", wholeHours, expr)
+	}
+}
+
+func TestRetainedUsageSQLPushdownAndRollupCoverage(t *testing.T) {
+	env := newTestEnv(t)
+	alice, aliceTok := env.createUser(t, "push-alice@example.com", "member", "", false)
+	_, bobTok := env.createUser(t, "push-bob@example.com", "member", "", false)
+
+	// 1. Empty DB: rollups ready, no archive.
+	ready, archived, err := rollupCoverage(t.Context(), env.app)
+	if err != nil || !ready || archived {
+		t.Fatalf("empty coverage = (%v, %v, %v), want (true, false, nil)", ready, archived, err)
+	}
+
+	oldTime := time.Now().UTC().AddDate(0, 0, -45).Truncate(time.Hour).Add(10 * time.Minute)
+	env.addDeviceUsage(t, aliceTok,
+		protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 100, RecordedAt: oldTime},
+		protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 50, RecordedAt: time.Now().UTC().Add(-time.Minute)},
+	)
+	env.addDeviceUsage(t, bobTok,
+		protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 999, RecordedAt: oldTime},
+	)
+
+	// 2. Normal ingest: rollups ready, no archive.
+	ready, archived, err = rollupCoverage(t.Context(), env.app)
+	if err != nil || !ready || archived {
+		t.Fatalf("post-ingest coverage = (%v, %v, %v), want (true, false, nil)", ready, archived, err)
+	}
+
+	// 3. Repricing via manual override keeps rollups in sync via triggers.
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:             "gpt-4o",
+		InputCostPerToken: 0.00001,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ready, archived, err = rollupCoverage(t.Context(), env.app)
+	if err != nil || !ready || archived {
+		t.Fatalf("post-reprice coverage = (%v, %v, %v), want (true, false, nil)", ready, archived, err)
+	}
+
+	// 4. Retention pruning sets archived=true and ready=true.
+	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 30); err != nil || deleted != 2 {
+		t.Fatalf("prune: deleted=%d err=%v", deleted, err)
+	}
+	ready, archived, err = rollupCoverage(t.Context(), env.app)
+	if err != nil || !ready || !archived {
+		t.Fatalf("post-prune coverage = (%v, %v, %v), want (true, true, nil)", ready, archived, err)
+	}
+
+	// 5. retainedUsageSQL must push dimWhere into both UNION ALL branches and preserve tenant isolation.
+	dimWhere := "owner = {:owner}"
+	sqlSrc := retainedUsageSQL(dimWhere, "", "")
+	if strings.Count(sqlSrc, "WHERE ("+dimWhere+")") != 3 {
+		t.Fatalf("expected dimWhere pushed into CTE and both UNION ALL branches, got SQL:\n%s", sqlSrc)
+	}
+	var aliceTokens, aliceCount int64
+	if err := env.app.DB().NewQuery("SELECT SUM(input_tokens), SUM(record_count) FROM "+sqlSrc+" WHERE "+dimWhere).
+		Bind(dbx.Params{"owner": alice.Id}).Row(&aliceTokens, &aliceCount); err != nil {
+		t.Fatalf("query retainedUsageSQL: %v", err)
+	}
+	if aliceTokens != 150 || aliceCount != 2 {
+		t.Fatalf("alice retainedUsageSQL = (%d, %d), want (150, 2)", aliceTokens, aliceCount)
+	}
+
+	// 6. Out-of-sync rollups (rollup cost drifted or missing rows) must mark ready=false.
+	if _, err := env.app.DB().NewQuery("DELETE FROM usage_hourly_rollups").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	ready, archived, err = rollupCoverage(t.Context(), env.app)
+	if err != nil || ready || archived {
+		t.Fatalf("out-of-sync coverage = (%v, %v, %v), want (false, false, nil)", ready, archived, err)
+	}
+}
+
+func TestGuestCSVExportBlankTotalCostWhenUnpriced(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "guestcsv@example.com", "member", "", false)
+
+	// Unpriced model only: guest has PricingCoverage == nil, so kpi,total cost must still be blank.
+	env.addDeviceUsage(t, tok, protocol.UsageRecordDTO{
+		Tool:        "codex",
+		Model:       "fixture-unpriced-guest",
+		InputTokens: 42,
+		RecordedAt:  time.Now().UTC().Add(-time.Minute),
+	})
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all", "", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("guest unpriced CSV status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), "kpi,total,42,0,0,0,42,,1") {
+		t.Fatalf("expected blank kpi total cost for unpriced guest CSV, got:\n%s", resp.Body.String())
+	}
+
+	// Reported-zero model filtered explicitly: cost is known 0.000000, not blank.
+	zero := 0.0
+	env.addDeviceUsage(t, tok, protocol.UsageRecordDTO{
+		Tool:        "codex",
+		Model:       "fixture-zero-reported",
+		InputTokens: 15,
+		CostUSD:     &zero,
+		RecordedAt:  time.Now().UTC().Add(-time.Minute),
+	})
+	zeroResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-zero-reported", "", nil)
+	if zeroResp.Code != http.StatusOK {
+		t.Fatalf("guest reported-zero CSV status=%d body=%s", zeroResp.Code, zeroResp.Body.String())
+	}
+	if !strings.Contains(zeroResp.Body.String(), "kpi,total,15,0,0,0,15,0.000000,1") {
+		t.Fatalf("expected 0.000000 kpi total cost for reported-zero guest CSV, got:\n%s", zeroResp.Body.String())
+	}
+}
+
+func TestHeartbeatCorruptCollectionHealthAndOutOfRangeTimestamp(t *testing.T) {
+	env := newTestEnv(t)
+	_, owner := env.createUser(t, "hb-guard@example.com", "member", "", false)
+	created := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", owner, protocol.CreateDeviceRequest{Name: "hb-box"})
+	var dev protocol.CreateDeviceResponse
+	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &dev) != nil {
+		t.Fatalf("create device: status=%d", created.Code)
+	}
+
+	// Corrupt collection_health in DB with malformed JSON.
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET collection_health = 'not-valid-json' WHERE id = {:id}").
+		Bind(dbx.Params{"id": dev.DeviceID}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send heartbeat with valid CollectionHealth and out-of-range future timestamp (year 9999).
+	// Must succeed (heals malformed JSON) and clamp sent_at to ~now instead of overflowing UnixNano.
+	started := time.Now().UTC().Add(-time.Minute)
+	hb1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		Timestamp: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
+		CollectionHealth: &protocol.CollectionHealth{
+			StartedAt:      started,
+			PendingRecords: 5,
+			Tools:          []protocol.ToolHealth{},
+		},
+	})
+	if hb1.Code != http.StatusOK {
+		t.Fatalf("heartbeat after corrupt JSON + year-9999 timestamp: status=%d body=%s", hb1.Code, hb1.Body.String())
+	}
+
+	// Verify stored snapshot has clamped SentAt in reasonable range and healed JSON.
+	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap storedCollectionHealth
+	if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 5 {
+		t.Fatalf("failed to read healed collection_health: err=%v snap=%+v", err, snap)
+	}
+	sentTime := time.Unix(0, snap.SentAt).UTC()
+	if time.Since(sentTime).Abs() > time.Minute {
+		t.Fatalf("expected year-9999 timestamp to be clamped to now, got %s", sentTime)
+	}
+
+	// Out-of-range past timestamp (year 1960) must also be clamped to ~now and allow updating snapshot.
+	time.Sleep(5 * time.Millisecond)
+	hb2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		Timestamp: time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC),
+		CollectionHealth: &protocol.CollectionHealth{
+			StartedAt:      started,
+			PendingRecords: 9,
+			Tools:          []protocol.ToolHealth{},
+		},
+	})
+	if hb2.Code != http.StatusOK {
+		t.Fatalf("heartbeat with year-1960 timestamp: status=%d body=%s", hb2.Code, hb2.Body.String())
+	}
+	rec, err = env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 9 {
+		t.Fatalf("expected year-1960 timestamp to clamp to now and update health: err=%v snap=%+v", err, snap)
+	}
+}
