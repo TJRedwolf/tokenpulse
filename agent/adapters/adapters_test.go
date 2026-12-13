@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -3164,7 +3165,8 @@ func TestSQLiteAndJSONReadFailuresSurfaceInDiagnostics(t *testing.T) {
 	}
 
 	// 2. Read-only directory (:ro simulation) with WAL-mode SQLite DB and non-empty -wal without -shm.
-	if os.Geteuid() != 0 {
+	// POSIX directory chmod does not block sidecar creation on Windows or for root.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		roDir := t.TempDir()
 		roDB := filepath.Join(roDir, "state.vscdb")
 		db, err := sql.Open("sqlite", roDB)
@@ -3232,7 +3234,7 @@ func TestSQLiteAndJSONReadFailuresSurfaceInDiagnostics(t *testing.T) {
 	}
 
 	// 3. Unreadable JSON file reports ReadErrors=1 in ToolRoots, 0 when unclaimed in SharedRoots.
-	if os.Geteuid() != 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		jsonDir := t.TempDir()
 		unreadable := filepath.Join(jsonDir, "chats", "session-1.json")
 		writeFixture(t, unreadable, `{"sessionId":"s1","messages":[]}`)
@@ -3249,5 +3251,25 @@ func TestSQLiteAndJSONReadFailuresSurfaceInDiagnostics(t *testing.T) {
 		if err != nil || jsonSharedStats.ReadErrors != 0 {
 			t.Fatalf("expected ReadErrors=0 for unclaimed shared-root json file, got stats=%+v err=%v", jsonSharedStats, err)
 		}
+	}
+
+	// 4. Cross-platform readFileBounded failure (oversized file) reports ReadErrors=1 in ToolRoots, 0 when unclaimed in SharedRoots.
+	oversizedPath := filepath.Join(t.TempDir(), "session-oversized.json")
+	writeFixture(t, oversizedPath, strings.Repeat("a", 128))
+	var toolDiag ScanDiagnostics
+	toolCtx := context.WithValue(context.Background(), scanDiagnosticsKey{}, &toolDiag)
+	if _, err := readFileBounded(toolCtx, st.BeginCollection(protocol.ToolGeminiCLI, store.ToolRoots), oversizedPath, 64); err != errFileTooLarge {
+		t.Fatalf("expected errFileTooLarge, got %v", err)
+	}
+	if toolDiag.ReadErrors != 1 {
+		t.Fatalf("expected ReadErrors=1 for oversized json file in ToolRoots, got %+v", toolDiag)
+	}
+	var sharedDiag ScanDiagnostics
+	sharedCtx := context.WithValue(context.Background(), scanDiagnosticsKey{}, &sharedDiag)
+	if _, err := readFileBounded(sharedCtx, st.BeginCollection(protocol.ToolGeminiCLI, store.SharedRoots), oversizedPath, 64); err != errFileTooLarge {
+		t.Fatalf("expected errFileTooLarge in SharedRoots, got %v", err)
+	}
+	if sharedDiag.ReadErrors != 0 {
+		t.Fatalf("expected ReadErrors=0 for unclaimed oversized json file in SharedRoots, got %+v", sharedDiag)
 	}
 }
