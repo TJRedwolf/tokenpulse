@@ -145,15 +145,112 @@ func TestOTLPMetricsEndpoint(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	if len(got) != 1 {
-		t.Fatalf("expected 1 aggregated OTLP record, got %d", len(got))
+	if len(got) != 2 || got[0].InputTokens != 250 || got[1].OutputTokens != 75 || got[0].DedupKey == got[1].DedupKey {
+		t.Fatalf("expected distinct input and output samples: %+v", got)
 	}
-	if got[0].Tool != "codex" || got[0].Model != "o3" || got[0].InputTokens != 250 || got[0].OutputTokens != 75 {
-		t.Fatalf("unexpected OTLP record: %+v", got[0])
+	for _, record := range got {
+		if record.Tool != "codex" || record.Model != "o3" || record.SessionHash != protocol.HashOneWay("secret-raw-session") {
+			t.Fatalf("unexpected OTLP metadata: %+v", record)
+		}
 	}
 	raw, _ := json.Marshal(got)
 	if strings.Contains(string(raw), "SECRET_PROMPT_DO_NOT_LEAK") || strings.Contains(string(raw), "sk-live-secret-api-key-99999") {
 		t.Fatalf("OTLP leaked sensitive attribute: %s", string(raw))
+	}
+}
+
+func TestOTLPMetricRetryAcrossBatchBoundaries(test *testing.T) {
+	const input = `{"timeUnixNano":"1733054400000000000","asInt":"250","attributes":[{"key":"model","value":{"stringValue":"o3"}},{"key":"gen_ai.token.type","value":{"stringValue":"input"}}]}`
+	const output = `{"timeUnixNano":"1733054400000000000","asInt":"75","attributes":[{"key":"model","value":{"stringValue":"o3"}},{"key":"gen_ai.token.type","value":{"stringValue":"output"}}]}`
+	for _, temporality := range []string{"DELTA", "CUMULATIVE"} {
+		test.Run(temporality, func(test *testing.T) {
+			var records []protocol.UsageRecordDTO
+			newHandler := func() http.Handler {
+				return New("", "fixture", func(batch []protocol.UsageRecordDTO) {
+					records = append(records, batch...)
+				}).Handler()
+			}
+			send := func(handler http.Handler, instance, metric string, points ...string) {
+				test.Helper()
+				payload := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.instance.id","value":{"stringValue":%q}}]},"scopeMetrics":[{"metrics":[{"name":%q,"sum":{"aggregationTemporality":%q,"dataPoints":[%s]}}]}]}]}`, instance, metric, temporality, strings.Join(points, ","))
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(payload)))
+				if response.Code != http.StatusOK {
+					test.Fatal(response.Code)
+				}
+			}
+			send(newHandler(), "first", "usage.tokens", input, output)
+			split := newHandler()
+			send(split, "first", "usage.tokens", output)
+			send(split, "first", "usage.tokens", input)
+			if len(records) != 4 || records[0].DedupKey != records[3].DedupKey || records[1].DedupKey != records[2].DedupKey {
+				test.Fatalf("different keys on split retry: %+v", records)
+			}
+			send(split, "second", "usage.tokens", input)
+			send(split, "first", "other.tokens", output)
+			unique := make(map[string]bool)
+			var total int64
+			for _, record := range records {
+				if !unique[record.DedupKey] {
+					total += record.InputTokens + record.OutputTokens
+					unique[record.DedupKey] = true
+				}
+			}
+			if len(unique) != 4 || total != 650 {
+				test.Fatalf("got %d streams, %d tokens; want 4 streams, 650 tokens", len(unique), total)
+			}
+
+			operationPoint := func(operation string, timestamp, value int64, ignored string) string {
+				return fmt.Sprintf(`{"timeUnixNano":"%d","asInt":"%d","attributes":[{"key":"model","value":{"stringValue":"o3"}},{"key":"gen_ai.token.type","value":{"stringValue":"input"}},{"key":"gen_ai.operation.name","value":{"stringValue":%q}},{"key":"unrelated","value":{"stringValue":%q}}]}`, timestamp, value, operation, ignored)
+			}
+			chat := operationPoint("chat", 10, 100, "ignored-a")
+			embeddings := operationPoint("embeddings", 10, 40, "ignored-a")
+			records = nil
+			send(newHandler(), "first", "usage.tokens", chat, embeddings)
+			if len(records) != 2 || records[0].DedupKey == records[1].DedupKey || records[0].InputTokens+records[1].InputTokens != 140 {
+				test.Fatalf("operations should produce distinct records totaling 140 tokens: %+v", records)
+			}
+			split = newHandler()
+			send(split, "first", "usage.tokens", embeddings)
+			send(split, "first", "usage.tokens", operationPoint("chat", 10, 100, "ignored-b"))
+			if len(records) != 4 || records[0].DedupKey != records[3].DedupKey || records[1].DedupKey != records[2].DedupKey {
+				test.Fatalf("operation keys must ignore unrelated attributes and batch order: %+v", records)
+			}
+			if temporality == "CUMULATIVE" {
+				send(split, "first", "usage.tokens", chat, embeddings)
+				send(split, "first", "usage.tokens", operationPoint("chat", 20, 130, "ignored-c"), operationPoint("embeddings", 20, 45, "ignored-c"))
+				if len(records) != 6 || records[4].InputTokens != 30 || records[5].InputTokens != 5 {
+					test.Fatalf("expected independent operation deltas of 30 and 5 after retry: %+v", records)
+				}
+			}
+			encoded, err := json.Marshal(records)
+			if err != nil || bytes.Contains(encoded, []byte("embeddings")) || bytes.Contains(encoded, []byte("ignored-")) {
+				test.Fatal("metric attributes must not appear in outgoing usage records")
+			}
+		})
+	}
+}
+
+func TestOTLPTraceAndLogCacheAccounting(test *testing.T) {
+	for _, sample := range []struct {
+		field string
+		input string
+		want  int64
+	}{
+		{"gen_ai.usage.input_tokens", "150", 100},
+		{"gen_ai.usage.input_tokens", "20", 0},
+		{"input_tokens", "150", 150},
+	} {
+		record, ok := New("", "fixture", nil).recordFromOTLPAttributes(nil, map[string]string{
+			"model":                                "o3",
+			sample.field:                           sample.input,
+			"gen_ai.usage.output_tokens":           "40",
+			"gen_ai.usage.cache_read.input_tokens": "30",
+			"gen_ai.usage.cache_creation.input_tokens": "20",
+		}, "sample", 1733054400000000000)
+		if !ok || record.InputTokens != sample.want || record.OutputTokens != 40 || record.CacheReadTokens != 30 || record.CacheWriteTokens != 20 {
+			test.Fatalf("%s=%s: unexpected usage: %+v", sample.field, sample.input, record)
+		}
 	}
 }
 

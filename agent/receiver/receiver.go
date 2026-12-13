@@ -454,137 +454,88 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
 		}
 
-		type aggKey struct {
-			tool      string
-			model     string
-			sessionID string
-			project   string
-			tsNano    int64
-		}
-		type aggVal struct {
-			in, out, cacheRead, cacheWrite int64
-		}
-		grouped := make(map[aggKey]*aggVal)
-		var order []aggKey
-
-		for _, rm := range payload.ResourceMetrics {
-			resAttrs := attrsToMap(rm.Resource.Attributes)
-			resTool := firstNonEmpty(resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
-
-			for _, sm := range rm.ScopeMetrics {
-				for _, m := range sm.Metrics {
-					if !strings.Contains(strings.ToLower(m.Name), "token") {
+		for _, resource := range payload.ResourceMetrics {
+			resAttrs := attrsToMap(resource.Resource.Attributes)
+			for _, scope := range resource.ScopeMetrics {
+				for _, metric := range scope.Metrics {
+					if !strings.Contains(strings.ToLower(metric.Name), "token") {
 						continue
 					}
-					type metricSeries struct {
-						dps         []otlpDataPoint
-						temporality int
-					}
-					var seriesList []metricSeries
-					if m.Sum != nil {
-						seriesList = append(seriesList, metricSeries{
-							dps:         m.Sum.DataPoints,
-							temporality: int(m.Sum.AggregationTemporality),
-						})
-					}
-					if m.Gauge != nil {
-						seriesList = append(seriesList, metricSeries{
-							dps:         m.Gauge.DataPoints,
-							temporality: otlpTempDelta,
-						})
-					}
-
-					for _, series := range seriesList {
-						for _, dp := range series.dps {
-							val := extractDataPointInt64(dp)
-							if val < 0 || (val == 0 && series.temporality != otlpTempCumulative) {
-								continue
-							}
-							attrs := attrsToMap(dp.Attributes)
-							model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
-							if model == "" {
-								continue
-							}
-							tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resTool)
-							sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
-							projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
-							tsNano := parseNano(dp.TimeUnixNano)
-
-							tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
-							bucket := normalizeTokenBucket(tokenType)
-
-							if series.temporality == otlpTempCumulative {
-								stream, _ := json.Marshal([]string{resAttrs["service.instance.id"], m.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(dp.StartTimeUnixNano), 10)})
-								key := "otlp:" + protocol.HashOneWay(string(stream))
-								val = r.applyCumulativeDelta(checkpoint, key, val, tsNano)
-								if val <= 0 {
-									continue
-								}
-							}
-
-							key := aggKey{
-								tool:      tool,
-								model:     model,
-								sessionID: sessionID,
-								project:   projectPath,
-								tsNano:    tsNano,
-							}
-							agg, ok := grouped[key]
-							if !ok {
-								agg = &aggVal{}
-								grouped[key] = agg
-								order = append(order, key)
-							}
-
-							switch bucket {
-							case "output":
-								agg.out += val
-							case "cache_read":
-								agg.cacheRead += val
-							case "cache_write":
-								agg.cacheWrite += val
-							default:
-								agg.in += val
+					for _, series := range []*otlpMetricData{metric.Sum, metric.Gauge} {
+						if series == nil {
+							continue
+						}
+						for _, point := range series.DataPoints {
+							if record, ok := r.recordFromMetricPoint(checkpoint, resAttrs, metric, series, point); ok {
+								records = append(records, record)
 							}
 						}
 					}
 				}
 			}
 		}
-
-		for _, k := range order {
-			agg := grouped[k]
-			ts := time.Now().UTC()
-			projectHash := protocol.HashOneWay(k.project)
-			var msgID string
-			if k.tsNano > 0 {
-				ts = time.Unix(0, k.tsNano).UTC()
-				msgID = fmt.Sprintf("otlp|%d|%s|%s", k.tsNano, k.model, projectHash)
-			} else {
-				msgID = fmt.Sprintf("otlp|0|%s|%s|%d", k.model, projectHash, r.seq.Add(1))
-			}
-			rec := protocol.UsageRecordDTO{
-				DedupKey:         protocol.MakeDedupKey(r.deviceID, k.tool, k.sessionID, msgID),
-				Tool:             clampUTF8Bytes(k.tool, protocol.MaxToolLen),
-				Model:            clampUTF8Bytes(k.model, protocol.MaxModelLen),
-				InputTokens:      agg.in,
-				OutputTokens:     agg.out,
-				CacheReadTokens:  agg.cacheRead,
-				CacheWriteTokens: agg.cacheWrite,
-				ProjectHash:      projectHash,
-				SessionHash:      protocol.HashOneWay(k.sessionID),
-				RecordedAt:       ts,
-			}
-			if err := protocol.ValidateUsageRecord(rec); err != nil {
-				continue
-			}
-			records = append(records, rec)
-		}
-
 		r.stageRecords(checkpoint, records)
 	}()
 
 	r.persistAndAck(w, len(records))
+}
+
+func (receiver *Receiver) recordFromMetricPoint(checkpoint *store.Checkpoint, resAttrs map[string]string, metric otlpMetric, series *otlpMetricData, point otlpDataPoint) (protocol.UsageRecordDTO, bool) {
+	cumulative := series == metric.Sum && series.AggregationTemporality == otlpTempCumulative
+	value := extractDataPointInt64(point)
+	if value < 0 || (value == 0 && !cumulative) {
+		return protocol.UsageRecordDTO{}, false
+	}
+	attrs := attrsToMap(point.Attributes)
+	model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
+	if model == "" {
+		return protocol.UsageRecordDTO{}, false
+	}
+	tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
+	sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
+	projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
+	bucket := normalizeTokenBucket(strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"])))
+	identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(point.StartTimeUnixNano), 10)}
+	for _, dimension := range []string{"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.response.model", "gen_ai.system", "service.name"} {
+		label := firstNonEmpty(attrs[dimension], resAttrs[dimension])
+		if label == "" || (dimension == "gen_ai.response.model" && label == model) || ((dimension == "gen_ai.system" || dimension == "service.name") && label == tool) {
+			continue
+		}
+		identity = append(identity, dimension, label)
+	}
+	stream, _ := json.Marshal(identity)
+	streamKey := "otlp:" + protocol.HashOneWay(string(stream))
+	tsNano := parseNano(point.TimeUnixNano)
+	if cumulative {
+		value = receiver.applyCumulativeDelta(checkpoint, streamKey, value, tsNano)
+		if value <= 0 {
+			return protocol.UsageRecordDTO{}, false
+		}
+	}
+	messageID := fmt.Sprintf("%s|%t|%d|%d", streamKey, series == metric.Gauge, series.AggregationTemporality, tsNano)
+	if tsNano <= 0 {
+		tsNano = time.Now().UnixNano()
+		messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, receiver.seq.Add(1))
+	}
+	record := protocol.UsageRecordDTO{
+		DedupKey:    protocol.MakeDedupKey(receiver.deviceID, tool, sessionID, messageID),
+		Tool:        clampUTF8Bytes(tool, protocol.MaxToolLen),
+		Model:       clampUTF8Bytes(model, protocol.MaxModelLen),
+		ProjectHash: protocol.HashOneWay(projectPath),
+		SessionHash: protocol.HashOneWay(sessionID),
+		RecordedAt:  time.Unix(0, tsNano).UTC(),
+	}
+	switch bucket {
+	case "output":
+		record.OutputTokens = value
+	case "cache_read":
+		record.CacheReadTokens = value
+	case "cache_write":
+		record.CacheWriteTokens = value
+	default:
+		record.InputTokens = value
+	}
+	return record, protocol.ValidateUsageRecord(record) == nil
 }
 
 func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) int64 {
@@ -662,10 +613,15 @@ func (r *Receiver) recordFromOTLPAttributes(resAttrs, itemAttrs map[string]strin
 		return protocol.UsageRecordDTO{}, false
 	}
 
-	inTok := parseAttrInt64(itemAttrs, "gen_ai.usage.input_tokens", "input_tokens", "prompt_tokens")
+	inTok := parseAttrInt64(itemAttrs, "gen_ai.usage.input_tokens")
 	outTok := parseAttrInt64(itemAttrs, "gen_ai.usage.output_tokens", "output_tokens", "completion_tokens")
 	cacheRead := parseAttrInt64(itemAttrs, "gen_ai.usage.cache_read.input_tokens", "cache_read_tokens", "cache_read_input_tokens")
 	cacheWrite := parseAttrInt64(itemAttrs, "gen_ai.usage.cache_creation.input_tokens", "cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens")
+	if inTok > 0 {
+		inTok = max(max(inTok-cacheRead, 0)-cacheWrite, 0)
+	} else {
+		inTok = parseAttrInt64(itemAttrs, "input_tokens", "prompt_tokens")
+	}
 	if inTok <= 0 && outTok <= 0 && cacheRead <= 0 && cacheWrite <= 0 {
 		return protocol.UsageRecordDTO{}, false
 	}
