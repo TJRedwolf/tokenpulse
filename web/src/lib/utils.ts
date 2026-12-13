@@ -5,6 +5,10 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+export function localDayAsUtcMs(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
 export function formatTokens(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '0';
   const abs = Math.abs(n);

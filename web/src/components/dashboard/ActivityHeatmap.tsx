@@ -4,7 +4,7 @@ import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/E
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { formatTokens, formatUSD } from '@/lib/utils';
+import { formatTokens, formatUSD, localDayAsUtcMs } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
 interface ActivityHeatmapProps {
@@ -69,9 +69,9 @@ export function ActivityHeatmap({ data, hasActiveFilters = false }: ActivityHeat
     updateScrollEdge();
   }, [data, innerWidth, updateScrollEdge]);
 
+  const todayMs = localDayAsUtcMs(new Date());
   const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
-    const now = new Date();
-    const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const end = new Date(todayMs);
     const start = new Date(end);
     start.setUTCDate(end.getUTCDate() - 364);
 
@@ -261,7 +261,7 @@ export function ActivityHeatmap({ data, hasActiveFilters = false }: ActivityHeat
       thresholds: [t1, t2, t3] as const,
       summary: { activeDays, currentStreak, peakTokens: maxTokens },
     };
-  }, [data, isDark, locale, t, cellSize, cellGap]);
+  }, [data, todayMs, isDark, locale, t, cellSize, cellGap]);
 
   const [t1, t2, t3] = thresholds;
   const legendItems = [

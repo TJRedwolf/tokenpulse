@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/shellEscape.js';
-import { formatPercent, formatRelativeTime, formatTokens, formatUSD } from '../.tmp-test/utils.js';
+import { formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/utils.js';
 
 describe('shellEscape security helpers', () => {
   it('escapes YAML double-quoted special characters including $ interpolation', () => {
@@ -19,6 +19,19 @@ describe('shellEscape security helpers', () => {
 });
 
 describe('utils formatting helpers', () => {
+  it('anchors daily chart buckets to the local date on either side of UTC midnight', () => {
+    const previousZone = process.env.TZ;
+    try {
+      process.env.TZ = 'Asia/Shanghai';
+      assert.equal(localDayAsUtcMs(new Date('2024-12-31T16:00:00Z')), Date.UTC(2025, 0, 1));
+      process.env.TZ = 'America/Los_Angeles';
+      assert.equal(localDayAsUtcMs(new Date('2025-01-01T07:59:59Z')), Date.UTC(2024, 11, 31));
+    } finally {
+      if (previousZone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousZone;
+    }
+  });
+
   it('formats token counts across K/M/B magnitudes', () => {
     assert.equal(formatTokens(0), '0');
     assert.equal(formatTokens(null), '0');

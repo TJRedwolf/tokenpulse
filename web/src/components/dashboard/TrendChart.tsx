@@ -5,7 +5,7 @@ import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/E
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
+import { cn, formatPercent, formatTokens, formatUSD, localDayAsUtcMs } from '@/lib/utils';
 import type { TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
@@ -43,10 +43,12 @@ function emptyPoint(timestamp: string): TimeseriesPoint {
   };
 }
 
-function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): TimeseriesPoint[] {
+function fillMissingBuckets(
+  data: TimeseriesPoint[],
+  currentBucketMs: number,
+  range?: TimeRange
+): TimeseriesPoint[] {
   if (data.length === 0) return data;
-
-  const now = new Date();
 
   if (range === '24h') {
     const pointMap = new Map<string, TimeseriesPoint>();
@@ -67,14 +69,8 @@ function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): Timeser
         pointMap.set(pt.timestamp, pt);
       }
     }
-    const currentHourMs = Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      now.getUTCHours()
-    );
-    const startMs = Math.min(currentHourMs - 23 * HOUR_MS, ...parsedMs);
-    const endMs = Math.max(currentHourMs, ...parsedMs);
+    const startMs = Math.min(currentBucketMs - 23 * HOUR_MS, ...parsedMs);
+    const endMs = Math.max(currentBucketMs, ...parsedMs);
     if ((endMs - startMs) / HOUR_MS >= MAX_BUCKETS) {
       return data;
     }
@@ -98,9 +94,8 @@ function fillMissingBuckets(data: TimeseriesPoint[], range?: TimeRange): Timeser
         parsedMs.push(ms);
       }
     }
-    const currentDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const startMs = Math.min(currentDayMs - (days - 1) * DAY_MS, ...parsedMs);
-    const endMs = Math.max(currentDayMs, ...parsedMs);
+    const startMs = Math.min(currentBucketMs - (days - 1) * DAY_MS, ...parsedMs);
+    const endMs = Math.max(currentBucketMs, ...parsedMs);
     if ((endMs - startMs) / DAY_MS >= MAX_BUCKETS) {
       return data;
     }
@@ -223,7 +218,12 @@ export function TrendChart({ data, range }: TrendChartProps) {
     [palette, t]
   );
 
-  const seriesData = React.useMemo(() => fillMissingBuckets(data, range), [data, range]);
+  const currentBucketMs =
+    range === '24h' ? Math.floor(Date.now() / HOUR_MS) * HOUR_MS : localDayAsUtcMs(new Date());
+  const seriesData = React.useMemo(
+    () => fillMissingBuckets(data, currentBucketMs, range),
+    [data, currentBucketMs, range]
+  );
 
   const option = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
