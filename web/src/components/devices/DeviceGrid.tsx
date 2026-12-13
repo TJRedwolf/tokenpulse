@@ -25,7 +25,7 @@ interface DeviceGridProps {
   byTool?: BreakdownItem[];
   selectedDeviceId?: string;
   onAddDevice: () => void;
-  onViewHealth?: (deviceId: string) => void;
+  onViewHealth?: (device: DeviceSummary) => void;
   onEditDevice: (device: DeviceSummary) => void;
   onDeleteDevice: (device: DeviceSummary) => void;
   onRotateToken?: (device: DeviceSummary) => void;
@@ -260,7 +260,7 @@ export function DeviceGrid({
                                   role="menuitem"
                                   onClick={() => {
                                     setOpenMenuId(null);
-                                    onViewHealth(d.device_id);
+                                    onViewHealth(d);
                                   }}
                                   className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
                                 >

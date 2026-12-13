@@ -24,18 +24,25 @@ const rowClass = 'flex min-w-0 flex-1 cursor-pointer items-center justify-betwee
 function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
   const { t: translate } = useI18n();
   const [aliases, setAliases] = React.useState(() => readProjectAliases(userId));
-  const [editing, setEditing] = React.useState('');
+  const [editingHashes, setEditingHashes] = React.useState<string[] | null>(null);
   const [error, setError] = React.useState<'details.limit' | 'details.storageError'>();
+  const userIdRef = React.useRef(userId);
+  React.useEffect(() => {
+    if (userIdRef.current === userId) return;
+    userIdRef.current = userId;
+    setAliases(readProjectAliases(userId));
+    setEditingHashes(null);
+    setError(undefined);
+  }, [userId]);
   const rows = groupProjects(data.by_project ?? [], aliases);
-  const editedGroup = rows.find((row) => row.hashes.join(',') === editing);
   const selected = query.project?.split(',').sort().join(',');
   const listId = React.useId();
 
   function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editedGroup) return;
+    if (!editingHashes?.length) return;
     const form = new FormData(event.currentTarget);
-    const edits = Object.fromEntries(editedGroup.hashes.map((hash) => [hash, form.get(hash)]));
+    const edits = Object.fromEntries(editingHashes.map((hash) => [hash, form.get(hash)]));
     const next = updateProjectAliases(readProjectAliases(userId), edits);
     if (!next) {
       setError('details.limit');
@@ -44,7 +51,7 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
     try {
       localStorage.setItem(projectAliasKey(userId), JSON.stringify(next));
       setAliases(next);
-      setEditing('');
+      setEditingHashes(null);
     } catch {
       setError('details.storageError');
     }
@@ -75,7 +82,7 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
               {key === 'unknown' ? <span className="w-8" /> : (
                 <Button variant="ghost" size="icon" aria-haspopup="dialog" title={translate('details.alias')}
                   aria-label={`${translate('details.alias')} · ${label}`}
-                  onClick={() => { setError(undefined); setEditing(key); }}
+                  onClick={() => { setError(undefined); setEditingHashes([...hashes]); }}
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </Button>
@@ -85,8 +92,8 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
         })}
       </div>
       {data.detail?.projects_truncated && <p className="mt-2 text-[11px] text-muted-foreground">{translate('details.projectLimit')}</p>}
-      <Dialog open={Boolean(editedGroup)} onOpenChange={() => setEditing('')}>
-        <DialogContent className="max-w-sm p-5" onClose={() => setEditing('')}>
+      <Dialog open={Boolean(editingHashes)} onOpenChange={(open) => { if (!open) setEditingHashes(null); }}>
+        <DialogContent className="max-w-sm p-5" onClose={() => setEditingHashes(null)}>
           <DialogHeader>
             <DialogTitle>{translate('details.alias')}</DialogTitle>
             <DialogDescription>{translate('details.aliasHint')}</DialogDescription>
@@ -96,7 +103,7 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
               {rows.map(({ alias }) => alias && <option key={alias} value={alias} />)}
             </datalist>
             <div className="space-y-3">
-              {editedGroup?.hashes.map((hash) => (
+              {editingHashes?.map((hash) => (
                 <label key={hash} className="block space-y-1 text-xs">
                   <span className="font-mono">{hash}</span>
                   <Input name={hash} defaultValue={aliases[hash]} list={listId} maxLength={MAX_ALIAS_LENGTH} spellCheck={false} />
@@ -105,7 +112,7 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
             </div>
             {error && <p role="alert" className="mt-2 text-xs text-destructive">{translate(error, { count: MAX_PROJECTS })}</p>}
             <DialogFooter>
-              <Button variant="outline" size="sm" onClick={() => setEditing('')}>{translate('common.cancel')}</Button>
+              <Button variant="outline" size="sm" onClick={() => setEditingHashes(null)}>{translate('common.cancel')}</Button>
               <Button type="submit" size="sm">{translate('common.save')}</Button>
             </DialogFooter>
           </form>

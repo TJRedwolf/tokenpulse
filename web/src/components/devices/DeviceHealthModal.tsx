@@ -58,7 +58,11 @@ export function DeviceHealthModal({ device, onClose }: DeviceHealthModalProps) {
 function HealthSnapshot({ data }: { data: DeviceHealthResponse }) {
   const { locale, t } = useI18n();
   const date = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'medium' });
-  const time = (value?: string) => value ? date.format(new Date(value)) : t('common.unknown');
+  const time = (value?: string) => {
+    if (!value) return t('common.unknown');
+    const ts = Date.parse(value);
+    return Number.isFinite(ts) ? date.format(ts) : t('common.unknown');
+  };
   const snapshot = data.collection_health;
   const tools = snapshot?.tools ?? [];
   const missing = tools.filter((tool) => tool.status === 'not_found');

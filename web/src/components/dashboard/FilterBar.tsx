@@ -156,7 +156,8 @@ export function FilterBar({
   const hasActiveSubFilters = activeSubFilterCount > 0;
   const resetFilters = () => onChange(clearDimensions(selection));
   const browserZone = browserTimeZone();
-  const localQuery = selection.tz === browserZone ? selection : queryInZone(selection, browserZone);
+  const zoneSource = allowCalendar ? selection : query;
+  const localQuery = zoneSource.tz === browserZone ? zoneSource : queryInZone(zoneSource, browserZone);
   const compareRule = () => {
     switch (query.range) {
       case 'today': return t('filter.compareDay');

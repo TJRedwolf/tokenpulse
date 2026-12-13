@@ -68,7 +68,22 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
   const canPublish = validUsername && tz && (draft.stats || draft.heatmap)
     && profileCardKinds.every((kind) => !draft[kind] || previews[kind]);
   const renamed = saved.username && saved.username !== draft.username;
-  const changed = (Object.keys(saved) as (keyof ProfilePageSettings)[]).some((field) => saved[field] !== draft[field]);
+  const savedTz = queryInZone({ range: 'all' }, saved.tz.trim())?.tz ?? saved.tz.trim();
+  const normalizedSaved: ProfilePageSettings = {
+    ...saved,
+    nickname: saved.nickname.trim(),
+    bio: saved.bio.trim(),
+    tz: savedTz,
+  };
+  const normalizedDraft: ProfilePageSettings = {
+    ...draft,
+    nickname: draft.nickname.trim(),
+    bio: draft.bio.trim(),
+    tz: tz || draft.tz.trim(),
+  };
+  const changed = (Object.keys(normalizedSaved) as (keyof ProfilePageSettings)[]).some(
+    (field) => normalizedSaved[field] !== normalizedDraft[field]
+  );
 
   function edit(change: Partial<ProfilePageSettings>) {
     setDraft((current) => current && { ...current, ...change });
@@ -86,8 +101,9 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
       const result = publish
         ? await publishProfilePage({ ...draft, nickname: draft.nickname.trim(), bio: draft.bio.trim(), tz })
         : await unpublishProfilePage();
-      setSaved(result);
-      setDraft(result);
+      const settings = { ...result, tz: result.tz || browserTimeZone() };
+      setSaved(settings);
+      setDraft(settings);
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 409) setError('page.taken');
       else if (reason instanceof ApiError && reason.status === 400) setError('page.invalid');

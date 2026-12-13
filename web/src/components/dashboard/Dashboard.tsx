@@ -130,10 +130,14 @@ export function Dashboard() {
     [selection, isGuest]
   );
   const [result, setResult] = React.useState<{ query: AnalyticsQuery; data: AnalyticsResponse } | null>(null);
-  const data = result?.query === query ? result.data : null;
+  const data = result?.data ?? null;
+  const isStale = result !== null && result.query !== query;
+  const dataQuery = result?.query ?? query;
   const drilling = Boolean(query.project || query.session);
-  const noRetainedRecords = drilling && data?.detail?.archived && !data.detail.first_at;
-  const partialHistory = drilling && (data?.detail?.archived || data?.detail?.previous_archived);
+  const dataDrilling = Boolean(dataQuery.project || dataQuery.session);
+  const noRetainedRecords = !isStale && drilling && Boolean(data?.detail?.archived && !data.detail.first_at);
+  const partialHistory = !isStale && drilling && Boolean(data?.detail?.archived || data?.detail?.previous_archived);
+  const dataPartialHistory = dataDrilling && Boolean(data?.detail?.archived || data?.detail?.previous_archived);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [syncError, setSyncError] = React.useState<string | null>(null);
@@ -154,7 +158,7 @@ export function Dashboard() {
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [cardsOpen, setCardsOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
-  const [healthDeviceId, setHealthDeviceId] = React.useState<string | null>(null);
+  const [healthDevice, setHealthDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState<string | null>(null);
@@ -184,9 +188,17 @@ export function Dashboard() {
 
   const role = (isGuest ? 'guest' : user?.role || 'member').toLowerCase();
   const isAdmin = isAuthenticated && role === 'admin';
-  const healthDevice = healthDeviceId && isAuthenticated && data?.by_device.find(
-    (device) => device.device_id === healthDeviceId && canViewDeviceHealth(user?.id, device.owner, isAdmin)
-  );
+  const activeHealthDevice =
+    healthDevice && isAuthenticated && canViewDeviceHealth(user?.id, healthDevice.owner, isAdmin)
+      ? data?.by_device.find((device) => device.device_id === healthDevice.device_id) ?? healthDevice
+      : null;
+
+  React.useEffect(() => {
+    if (healthDevice && (!isAuthenticated || !canViewDeviceHealth(user?.id, healthDevice.owner, isAdmin))) {
+      setHealthDevice(null);
+    }
+  }, [healthDevice, isAuthenticated, user?.id, isAdmin]);
+
   const anyModalOpen =
     addOpen ||
     pricingOpen ||
@@ -194,7 +206,7 @@ export function Dashboard() {
     loginModalOpen ||
     cardsOpen ||
     Boolean(editingDevice) ||
-    Boolean(healthDevice) ||
+    Boolean(activeHealthDevice) ||
     Boolean(deletingDevice) ||
     Boolean(deletedDeviceName) ||
     Boolean(rotatedTokenInfo);
@@ -354,6 +366,9 @@ export function Dashboard() {
     try {
       await deleteDevice(removedId);
       setDeletingDevice(null);
+      if (healthDevice?.device_id === removedId) {
+        setHealthDevice(null);
+      }
       setUninstallTab(deletingDevice.deploy_mode === 'binary' ? 'binary' : 'docker');
       setCopiedKey(null);
       setDeletedDeviceName(removedName);
@@ -634,8 +649,8 @@ export function Dashboard() {
             selection={selection}
             query={query}
             filters={result?.data.filters}
-            period={data?.period}
-            previous={data?.previous}
+            period={isStale ? undefined : data?.period}
+            previous={isStale ? undefined : data?.previous}
             allowCalendar={isAuthenticated}
             onChange={setQuery}
             exporting={exporting}
@@ -677,13 +692,13 @@ export function Dashboard() {
             <KpiCards
               kpi={data?.kpi}
               coverage={data?.pricing_coverage}
-              previous={partialHistory ? undefined : data?.previous}
+              previous={isStale || partialHistory ? undefined : data?.previous}
               devices={data?.by_device}
-              loading={loading && !data}
+              loading={loading && !result}
             />
           )}
 
-          {noRetainedRecords ? null : !data && loading ? (
+          {noRetainedRecords ? null : !result && loading ? (
             <div className="space-y-5">
               <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4">
                 <div className="h-4 w-40 rounded bg-muted" />
@@ -711,11 +726,11 @@ export function Dashboard() {
                 {query.session && <h2 className="mb-1.5 text-sm font-medium">{t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}</h2>}
                 <TrendChart
                   data={data?.timeseries ?? []}
-                  range={query.range}
+                  range={dataQuery.range}
                   period={data?.period}
-                  previous={partialHistory ? undefined : data?.previous}
+                  previous={partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous') ? undefined : data?.previous}
                   coverage={data?.pricing_coverage}
-                  sparse={Boolean(drilling && data?.detail?.archived)}
+                  sparse={Boolean(dataDrilling && data?.detail?.archived)}
                 />
               </div>
 
@@ -734,9 +749,9 @@ export function Dashboard() {
 
               {!drilling && <ActivityHeatmap
                 data={data?.heatmap ?? []}
-                tz={query.tz}
+                tz={dataQuery.tz}
                 hasActiveFilters={Boolean(
-                  query.group || query.tag || query.owner || query.device || query.tool || query.model
+                  dataQuery.group || dataQuery.tag || dataQuery.owner || dataQuery.device || dataQuery.tool || dataQuery.model
                 )}
               />}
 
@@ -747,7 +762,7 @@ export function Dashboard() {
                 currentUserId={user?.id}
                 isAdmin={isAdmin}
                 canAdd={isAuthenticated}
-                onViewHealth={isAuthenticated ? setHealthDeviceId : undefined}
+                onViewHealth={isAuthenticated ? setHealthDevice : undefined}
                 onSelectDevice={(deviceId) =>
                   setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
                 }
@@ -820,67 +835,79 @@ export function Dashboard() {
       </main>
 
       {/* Lazy-loaded Modals */}
-      <React.Suspense fallback={null}>
-        {addOpen && (
-          <AddDeviceModal
-            open={addOpen}
-            onOpenChange={setAddOpen}
-            onCreated={() => loadAnalytics()}
-          />
-        )}
+      <ErrorBoundary
+        onReset={() => {
+          setAddOpen(false);
+          setHealthDevice(null);
+          setEditingDevice(null);
+          setPricingOpen(false);
+          setUpdatesOpen(false);
+          setCardsOpen(false);
+          setLoginModalOpen(false);
+        }}
+      >
+        <React.Suspense fallback={null}>
+          {addOpen && (
+            <AddDeviceModal
+              open={addOpen}
+              onOpenChange={setAddOpen}
+              onCreated={() => loadAnalytics()}
+            />
+          )}
 
-        {healthDevice && (
-          <DeviceHealthModal
-            key={healthDevice.device_id}
-            device={healthDevice}
-            onClose={() => setHealthDeviceId(null)}
-          />
-        )}
+          {activeHealthDevice && (
+            <DeviceHealthModal
+              key={activeHealthDevice.device_id}
+              device={activeHealthDevice}
+              onClose={() => setHealthDevice(null)}
+            />
+          )}
 
-        {editingDevice && (
-          <EditDeviceModal
-            device={editingDevice}
-            open={Boolean(editingDevice)}
-            onOpenChange={(open) => {
-              if (!open) setEditingDevice(null);
-            }}
-            onSaved={() => loadAnalytics()}
-          />
-        )}
+          {editingDevice && (
+            <EditDeviceModal
+              device={editingDevice}
+              open={Boolean(editingDevice)}
+              onOpenChange={(open) => {
+                if (!open) setEditingDevice(null);
+              }}
+              onSaved={() => loadAnalytics()}
+            />
+          )}
 
-        {pricingOpen && (
-          <PricingModal
-            open={pricingOpen}
-            onOpenChange={setPricingOpen}
-            onUpdated={() => loadAnalytics()}
-            canEdit={isAdmin}
-          />
-        )}
+          {pricingOpen && (
+            <PricingModal
+              open={pricingOpen}
+              onOpenChange={setPricingOpen}
+              onUpdated={() => loadAnalytics()}
+              canEdit={isAdmin}
+            />
+          )}
 
-        {updatesOpen && (
-          <UpdatesModal
-            open={updatesOpen}
-            onOpenChange={setUpdatesOpen}
-            devices={data?.filters.devices ?? data?.by_device ?? []}
-            isAdmin={isAdmin}
-            currentUserId={user?.id}
-            updatesInfo={updatesInfo}
-            onUpdatesChange={setUpdatesInfo}
-            onRefreshAnalytics={() => loadAnalytics()}
-          />
-        )}
+          {updatesOpen && (
+            <UpdatesModal
+              open={updatesOpen}
+              onOpenChange={setUpdatesOpen}
+              devices={data?.filters.devices ?? data?.by_device ?? []}
+              isAdmin={isAdmin}
+              currentUserId={user?.id}
+              updatesInfo={updatesInfo}
+              onUpdatesChange={setUpdatesInfo}
+              onRefreshAnalytics={() => loadAnalytics()}
+            />
+          )}
 
-        {isAuthenticated && user?.id && cardsOpen && (
-          <ProfileCardsModal onOpenChange={setCardsOpen} />
-        )}
+          {isAuthenticated && user?.id && cardsOpen && (
+            <ProfileCardsModal onOpenChange={setCardsOpen} />
+          )}
 
-        {loginModalOpen && (
-          <LoginModal
-            open={loginModalOpen}
-            onOpenChange={setLoginModalOpen}
-          />
-        )}
-      </React.Suspense>
+          {loginModalOpen && (
+            <LoginModal
+              open={loginModalOpen}
+              onOpenChange={setLoginModalOpen}
+            />
+          )}
+        </React.Suspense>
+      </ErrorBoundary>
 
       <Dialog
         open={Boolean(deletingDevice)}

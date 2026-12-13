@@ -351,6 +351,12 @@ describe('SVG card previews', () => {
     }
   });
 
+  it('returns null instead of throwing for opaque, empty, malformed or non-http origins', () => {
+    for (const origin of ['', 'null', 'not-a-url', 'http://', 'file:///tmp/index.html', 'javascript:alert(1)']) {
+      assert.equal(profileShareLinks(origin, page, options), null);
+    }
+  });
+
   it('keeps the Hub SVG bytes intact for preview and download', async () => {
     const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><title>统计</title></svg>');
     const url = createSvgPreviewUrl(new Blob([bytes], { type: 'image/svg+xml; charset=utf-8' }));

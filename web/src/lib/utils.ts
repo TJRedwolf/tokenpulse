@@ -28,7 +28,12 @@ export function profileShareLinks(
   if (!page.enabled || !profileUsername.test(page.username)) return null;
   const kinds = profileCardKinds.filter((kind) => page[kind]);
   if (!kinds.length) return null;
-  const base = new URL(`/u/${page.username}`, origin);
+  let base: URL;
+  try {
+    base = new URL(`/u/${page.username}`, origin);
+  } catch {
+    return null;
+  }
   if (base.protocol !== 'https:' && base.protocol !== 'http:') return null;
   const params = new URLSearchParams({ locale, theme });
   const address = `${base.origin}${base.pathname}`;
