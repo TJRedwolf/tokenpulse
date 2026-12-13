@@ -87,6 +87,8 @@ The `watchtower` sidecar communicates only over the internal Docker network (mou
 
 ### 2. Deploy the Agent
 
+**Rotating a device token**: Upgrade both the Hub and Agent, then wait for one successful heartbeat with the original token before rotating it and updating the configuration. The same device on the same Hub keeps its checkpoints and offline queue. If the Agent cannot confirm the original device after a credential change, it preserves its state and pauses uploads. Use a separate `TOKENPULSE_STATE_PATH` when switching devices or Hubs.
+
 **Option A: One-line Installer (Linux / macOS)**
 
 ```bash
@@ -149,6 +151,12 @@ tokenpulse-agent version                                       # Print agent ver
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | Passive OTLP/Hook receiver address and optional auth token |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | Custom CA certificate bundle or explicit HTTP proxy URL |
 | Agent | `TOKENPULSE_LOG_LEVEL` | Log level: `debug`, `info`, `warn`, `error` |
+
+**Usage accounting and retention**
+
+- With retention enabled, All Time and the heatmap include hourly archives. Project rankings use only retained records. Archived entries use the start of the UTC hour, so usage near midnight may shift by a day in time zones with fractional-hour offsets. Manual price changes recalculate only the Hub's estimates for retained records, leaving archived and device-reported costs unchanged.
+- When pruning records, the Hub keeps per-device deduplication keys until the device is deleted. Retries do not count twice, and late arrivals still count. Hourly totals cannot reconstruct keys pruned before the upgrade.
+- OTLP `/v1/metrics` records each sample by metric stream and token category. When input, output or other categories arrive separately, record counts represent samples, not requests.
 
 ---
 

@@ -87,6 +87,8 @@ Compose 默认通过 `${TOKENPULSE_BIND_ADDR:-0.0.0.0}:8090:8090` 暴露 8090 �
 
 ### 2. 部署探针（Agent）
 
+**轮换设备 Token**：先升级 Hub 和 Agent，让 Agent 使用原 Token 成功发送一次心跳，再轮换并更新配置。同一 Hub、同一设备会沿用采集断点和离线队列。凭据变更后若无法确认是原设备，Agent 会保留状态并暂停补传。切换到其他设备或 Hub 时，请设置独立的 `TOKENPULSE_STATE_PATH`。
+
 **方式 A：一键脚本安装（Linux / macOS）**
 
 ```bash
@@ -149,6 +151,12 @@ tokenpulse-agent version                                       # 查看探针版
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | 启用 OTLP/Hook 本地接收器及可选鉴权令牌 |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | 自定义企业内网 CA 证书或 HTTP 代理 |
 | Agent | `TOKENPULSE_LOG_LEVEL` | 日志级别：`debug` / `info` / `warn` / `error` |
+
+**统计与留存**
+
+- 开启明细清理后，「全部时间」和热力图包含小时归档，项目排行只统计留存明细。已归档数据按 UTC 小时起点折算本地日期，非整点时区的午夜附近可能有跨日偏差。手动改价只重算留存明细中由 Hub 估算的费用，不改动归档或设备明确上报的费用。
+- 清理明细时，Hub 保留设备级去重键直到设备删除。已处理的记录重传不会重复计数，首次迟到的记录仍可补传。升级前已清理的去重键无法从小时汇总还原。
+- OTLP `/v1/metrics` 按指标流和 Token 类别分别记录采样点。输入、输出等分开上报时，记录数表示采样点数，不是请求数。
 
 ---
 
