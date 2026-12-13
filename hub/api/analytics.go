@@ -105,16 +105,24 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protoc
 	}
 
 	ctx := e.Request.Context()
+	rollupsReady, hasArchive, err := rollupCoverage(ctx, e.App)
+	if err != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to check usage history.", err
+	}
+	rangeSource := rawUsage
+	if hasArchive && rangeParam == "all" && fromParam == "" && toParam == "" {
+		rangeSource = historicalUsage
+	}
 
 	// Build visibility WHERE clause (shared by FilterOptions and dimension queries).
 	visWhere, visParams := buildVisibilityWhere(isAll, visibleOwners)
 
 	// Precompute FilterOptions across all visible data via SQL DISTINCT.
-	tools, err := queryDistinctField(ctx, e.App, "tool", visWhere, visParams)
+	tools, err := queryDistinctField(ctx, e.App, "tool", visWhere, visParams, hasArchive)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query distinct tools.", err
 	}
-	rawModels, err := queryDistinctField(ctx, e.App, "model", visWhere, visParams)
+	rawModels, err := queryDistinctField(ctx, e.App, "model", visWhere, visParams, hasArchive)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query distinct models.", err
 	}
@@ -218,22 +226,32 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protoc
 	heatmapStart := todayStart.AddDate(0, 0, -364)
 
 	// 1. 365-day heatmap SQL aggregation (uses pre-aggregated usage_hourly_rollups when in sync).
-	heatmap, err := queryHeatmap(ctx, e.App, dimWhere, dimParams, heatmapStart, now, tzOffsetMin)
+	heatSource := rawUsage
+	if rollupsReady && tzOffsetMin%60 == 0 {
+		heatSource = historicalUsage
+	} else if hasArchive {
+		heatSource = usageWithRetainedTimes(dimWhere)
+	}
+	heatmap, err := queryHeatmap(ctx, e.App, heatSource, dimWhere, dimParams, heatmapStart, now, tzOffsetMin)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query heatmap.", err
 	}
 
 	// 2. Today's per-device stats SQL aggregation.
-	todayByDev, err := queryDeviceAgg(ctx, e.App, dimWhere, dimParams, todayStart, time.Time{})
+	todayWhere, todayParams := buildRangeWhere(dimWhere, dimParams, todayStart, now)
+	todayByDev, err := queryDeviceAgg(ctx, e.App, rawUsage, todayWhere, todayParams)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query today device stats.", err
 	}
 
 	// Build range WHERE clause (dimension filters + fromTime/toTime).
 	rangeWhere, rangeParams := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
+	if rangeSource == historicalUsage {
+		rangeParams["current_hour"] = now.Truncate(time.Hour).Format(sqliteTimeLayout)
+	}
 
 	// 3. Range stats: by_model, by_tool, by_project, by_device, timeseries, and MIN(recorded_at).
-	rawByModel, err := queryBreakdown(ctx, e.App, "model", rangeWhere, rangeParams)
+	rawByModel, err := queryBreakdown(ctx, e.App, rangeSource, "model", rangeWhere, rangeParams)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query model breakdown.", err
 	}
@@ -253,7 +271,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protoc
 		kpi.RecordCount += m.RecordCount
 	}
 
-	byTool, err := queryBreakdown(ctx, e.App, "tool", rangeWhere, rangeParams)
+	byTool, err := queryBreakdown(ctx, e.App, rangeSource, "tool", rangeWhere, rangeParams)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query tool breakdown.", err
 	}
@@ -263,13 +281,17 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protoc
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query project breakdown.", err
 	}
 
-	rangeByDev, err := queryDeviceAgg(ctx, e.App, dimWhere, dimParams, fromTime, toTime)
+	rangeByDev, err := queryDeviceAgg(ctx, e.App, rangeSource, rangeWhere, rangeParams)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query range device stats.", err
 	}
 
 	useHourly := !fromTime.IsZero() && toTime.Sub(fromTime) <= 48*time.Hour
-	timeseries, err := queryTimeseries(ctx, e.App, rangeWhere, rangeParams, useHourly, tzOffsetMin)
+	seriesSource := rawUsage
+	if rangeSource == historicalUsage {
+		seriesSource = heatSource
+	}
+	timeseries, err := queryTimeseries(ctx, e.App, seriesSource, rangeWhere, rangeParams, useHourly, tzOffsetMin)
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query timeseries.", err
 	}
@@ -287,7 +309,11 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service) (protoc
 
 	var earliestInRange time.Time
 	if fromTime.IsZero() {
-		earliestInRange, err = queryEarliestRecordedAt(ctx, e.App, rangeWhere, rangeParams)
+		firstSource := rawUsage
+		if rangeSource == historicalUsage {
+			firstSource = usageWithRetainedTimes(dimWhere)
+		}
+		earliestInRange, err = queryEarliestRecordedAt(ctx, e.App, firstSource, rangeWhere, rangeParams)
 		if err != nil {
 			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query earliest record time.", err
 		}
@@ -645,7 +671,7 @@ func buildRangeWhere(dimWhere string, dimParams dbx.Params, fromTime, toTime tim
 	return strings.Join(clauses, " AND "), params
 }
 
-func queryDistinctField(ctx context.Context, app core.App, field, where string, params dbx.Params) ([]string, error) {
+func queryDistinctField(ctx context.Context, app core.App, field, where string, params dbx.Params, hasArchive bool) ([]string, error) {
 	switch field {
 	case "tool", "model":
 	default:
@@ -655,7 +681,11 @@ func queryDistinctField(ctx context.Context, app core.App, field, where string, 
 		Val string `db:"val"`
 	}
 	var rows []row
-	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM usage_records WHERE %s AND %s != '' ORDER BY %s ASC", field, where, field, field)
+	source := "usage_records"
+	if hasArchive {
+		source = "usage_hourly_rollups"
+	}
+	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM %s WHERE %s AND %s != '' ORDER BY %s ASC", field, source, where, field, field)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
@@ -668,35 +698,58 @@ func queryDistinctField(ctx context.Context, app core.App, field, where string, 
 	return out, nil
 }
 
-func canUseHourlyRollups(ctx context.Context, app core.App) bool {
-	var rollupRow struct {
-		Total int64   `db:"total"`
-		Cost  float64 `db:"cost"`
-	}
-	if err := app.DB().NewQuery("SELECT COALESCE(SUM(record_count), 0) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_hourly_rollups").WithContext(ctx).One(&rollupRow); err != nil {
-		return false
-	}
-	if rollupRow.Total <= 0 {
-		return false
-	}
-	var rawRow struct {
-		Total int64   `db:"total"`
-		Cost  float64 `db:"cost"`
-	}
-	if err := app.DB().NewQuery("SELECT COUNT(*) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_records").WithContext(ctx).One(&rawRow); err != nil {
-		return false
-	}
-	if rollupRow.Total > rawRow.Total {
-		// Retention pruning has removed older raw records while rollups preserve historical totals.
-		return true
-	}
-	if rollupRow.Total < rawRow.Total {
-		return false
-	}
-	return math.Abs(rollupRow.Cost-rawRow.Cost) < 1e-6
+const rawUsage = `(SELECT *, 1 AS record_count FROM usage_records)`
+
+const historicalUsage = `(
+	SELECT bucket_hour AS recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, record_count
+	FROM usage_hourly_rollups WHERE bucket_hour < {:current_hour}
+	UNION ALL
+	SELECT recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, 1
+	FROM usage_records WHERE recorded_at >= {:current_hour}
+)`
+
+func usageWithRetainedTimes(dimWhere string) string {
+	return `(
+		WITH retained AS (
+			SELECT substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour, owner, device, tool, model,
+				SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+				SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+				SUM(cost_usd) AS cost_usd, COUNT(*) AS record_count
+			FROM usage_records WHERE ` + dimWhere + `
+			GROUP BY bucket_hour, owner, device, tool, model
+		)
+		SELECT recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, cost_usd, 1 AS record_count
+		FROM usage_records
+		UNION ALL
+		SELECT bucket_hour, owner, device, tool, model,
+			totals.input_tokens - COALESCE(retained.input_tokens, 0),
+			totals.output_tokens - COALESCE(retained.output_tokens, 0),
+			totals.cache_read_tokens - COALESCE(retained.cache_read_tokens, 0),
+			totals.cache_write_tokens - COALESCE(retained.cache_write_tokens, 0),
+			MAX(0, totals.cost_usd - COALESCE(retained.cost_usd, 0)),
+			totals.record_count - COALESCE(retained.record_count, 0)
+		FROM usage_hourly_rollups AS totals LEFT JOIN retained USING (bucket_hour, owner, device, tool, model)
+		WHERE totals.record_count > COALESCE(retained.record_count, 0)
+	)`
 }
 
-func queryHeatmap(ctx context.Context, app core.App, dimWhere string, dimParams dbx.Params, start, end time.Time, tzOffsetMin int) ([]protocol.HeatmapDay, error) {
+func rollupCoverage(ctx context.Context, app core.App) (ready, archived bool, err error) {
+	var countDelta int64
+	var costDelta float64
+	err = app.DB().NewQuery(`SELECT rollups.total - raw.total, rollups.cost - raw.cost FROM
+		(SELECT COALESCE(SUM(record_count), 0) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_hourly_rollups) AS rollups,
+		(SELECT COUNT(*) AS total, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_records) AS raw`).
+		WithContext(ctx).Row(&countDelta, &costDelta)
+	if err != nil {
+		return false, false, err
+	}
+	return countDelta > 0 || (countDelta == 0 && math.Abs(costDelta) < 1e-6), countDelta > 0, nil
+}
+
+func queryHeatmap(ctx context.Context, app core.App, source, dimWhere string, dimParams dbx.Params, start, end time.Time, tzOffsetMin int) ([]protocol.HeatmapDay, error) {
 	type row struct {
 		Date        string  `db:"date"`
 		TotalTokens int64   `db:"total_tokens"`
@@ -705,52 +758,20 @@ func queryHeatmap(ctx context.Context, app core.App, dimWhere string, dimParams 
 	}
 	var rows []row
 
-	if tzOffsetMin%60 == 0 && canUseHourlyRollups(ctx, app) {
-		params := cloneParams(dimParams)
-		clauses := []string{dimWhere}
-		if !start.IsZero() {
-			clauses = append(clauses, "bucket_hour >= {:from_hour}")
-			params["from_hour"] = start.UTC().Format("2006-01-02 15") + ":00:00Z"
-		}
-		if !end.IsZero() {
-			clauses = append(clauses, "bucket_hour <= {:to_hour}")
-			params["to_hour"] = end.UTC().Format("2006-01-02 15") + ":00:00Z"
-		}
-		dateExpr := fmt.Sprintf("substr(%s, 1, 10)", sqliteTimeShiftExpr("bucket_hour", tzOffsetMin))
-		q := fmt.Sprintf(`SELECT
-			%s AS date,
-			COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS total_tokens,
-			COALESCE(SUM(cost_usd), 0) AS cost_usd,
-			COALESCE(SUM(record_count), 0) AS record_count
-		FROM usage_hourly_rollups
-		WHERE %s
-		GROUP BY %s
-		ORDER BY date ASC`, dateExpr, strings.Join(clauses, " AND "), dateExpr)
-		if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err == nil {
-			out := make([]protocol.HeatmapDay, 0, len(rows))
-			for _, r := range rows {
-				out = append(out, protocol.HeatmapDay{
-					Date:        r.Date,
-					TotalTokens: r.TotalTokens,
-					CostUSD:     r.CostUSD,
-					RecordCount: r.RecordCount,
-				})
-			}
-			return out, nil
-		}
-	}
-
 	where, params := buildRangeWhere(dimWhere, dimParams, start, end)
+	if source == historicalUsage {
+		params["current_hour"] = end.Truncate(time.Hour).Format(sqliteTimeLayout)
+	}
 	dateExpr := fmt.Sprintf("substr(%s, 1, 10)", sqliteTimeShiftExpr("recorded_at", tzOffsetMin))
 	q := fmt.Sprintf(`SELECT
 		%s AS date,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd,
-		COUNT(*) AS record_count
-	FROM usage_records
+		SUM(record_count) AS record_count
+	FROM %s
 	WHERE %s
 	GROUP BY %s
-	ORDER BY date ASC`, dateExpr, where, dateExpr)
+	ORDER BY date ASC`, dateExpr, source, where, dateExpr)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
@@ -766,16 +787,15 @@ func queryHeatmap(ctx context.Context, app core.App, dimWhere string, dimParams 
 	return out, nil
 }
 
-func queryDeviceAgg(ctx context.Context, app core.App, dimWhere string, dimParams dbx.Params, fromTime, toTime time.Time) (map[string]deviceAggRow, error) {
-	where, params := buildRangeWhere(dimWhere, dimParams, fromTime, toTime)
+func queryDeviceAgg(ctx context.Context, app core.App, source, where string, params dbx.Params) (map[string]deviceAggRow, error) {
 	var rows []deviceAggRow
 	q := fmt.Sprintf(`SELECT
 		device AS device_id,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
-	FROM usage_records
+	FROM %s
 	WHERE %s
-	GROUP BY device`, where)
+	GROUP BY device`, source, where)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
@@ -786,7 +806,7 @@ func queryDeviceAgg(ctx context.Context, app core.App, dimWhere string, dimParam
 	return out, nil
 }
 
-func queryBreakdown(ctx context.Context, app core.App, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
+func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
 	switch field {
 	case "tool", "model":
 	default:
@@ -811,11 +831,11 @@ func queryBreakdown(ctx context.Context, app core.App, field, rangeWhere string,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd,
-		COUNT(*) AS record_count
-	FROM usage_records
+		SUM(record_count) AS record_count
+	FROM %s
 	WHERE %s
 	GROUP BY key
-	ORDER BY total_tokens DESC, key ASC`, field, field, rangeWhere)
+	ORDER BY total_tokens DESC, key ASC`, field, field, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
@@ -891,7 +911,7 @@ func queryTopProjects(ctx context.Context, app core.App, rangeWhere string, rang
 	return out, nil
 }
 
-func queryTimeseries(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params, useHourly bool, tzOffsetMin int) ([]protocol.TimeseriesPoint, error) {
+func queryTimeseries(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params, useHourly bool, tzOffsetMin int) ([]protocol.TimeseriesPoint, error) {
 	shifted := sqliteTimeShiftExpr("recorded_at", tzOffsetMin)
 	bucketExpr := fmt.Sprintf("substr(%s, 1, 10)", shifted)
 	if useHourly {
@@ -915,10 +935,10 @@ func queryTimeseries(ctx context.Context, app core.App, rangeWhere string, range
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
-	FROM usage_records
+	FROM %s
 	WHERE %s
 	GROUP BY timestamp
-	ORDER BY timestamp ASC`, bucketExpr, rangeWhere)
+	ORDER BY timestamp ASC`, bucketExpr, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
@@ -937,11 +957,11 @@ func queryTimeseries(ctx context.Context, app core.App, rangeWhere string, range
 	return out, nil
 }
 
-func queryEarliestRecordedAt(ctx context.Context, app core.App, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
+func queryEarliestRecordedAt(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
 	var row struct {
 		MinAt sql.NullString `db:"min_at"`
 	}
-	q := fmt.Sprintf("SELECT MIN(recorded_at) AS min_at FROM usage_records WHERE %s", rangeWhere)
+	q := fmt.Sprintf("SELECT MIN(recorded_at) AS min_at FROM %s WHERE %s", source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).One(&row); err != nil {
 		return time.Time{}, err
 	}
@@ -1037,7 +1057,8 @@ func applyZeroCostFallback(
 	todayByDev map[string]deviceAggRow,
 ) error {
 	shifted := sqliteTimeShiftExpr("recorded_at", tzOffsetMin)
-	bucketExpr := fmt.Sprintf("substr(%s, 1, 10)", shifted)
+	heatDayExpr := fmt.Sprintf("substr(%s, 1, 10)", shifted)
+	bucketExpr := heatDayExpr
 	if useHourly {
 		bucketExpr = "replace(substr(recorded_at, 1, 13), ' ', 'T') || ':00Z'"
 	}
@@ -1049,6 +1070,7 @@ func applyZeroCostFallback(
 		Tool             string `db:"tool"`
 		DeviceID         string `db:"device_id"`
 		Bucket           string `db:"bucket"`
+		HeatDay          string `db:"heat_day"`
 		InputTokens      int64  `db:"input_tokens"`
 		OutputTokens     int64  `db:"output_tokens"`
 		CacheReadTokens  int64  `db:"cache_read_tokens"`
@@ -1060,6 +1082,7 @@ func applyZeroCostFallback(
 		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
 		device AS device_id,
 		%s AS bucket,
+		%s AS heat_day,
 		(%s) AS in_range,
 		recorded_at BETWEEN {:heat_start} AND {:now} AS in_heatmap,
 		recorded_at >= {:today_start} AS is_today,
@@ -1071,7 +1094,7 @@ func applyZeroCostFallback(
 	WHERE (%s) AND cost_usd <= 0 AND cost_reported = FALSE
 	  AND recorded_at <= {:now}
 	  AND ((%s) OR recorded_at >= {:heat_start})
-	GROUP BY model, tool, device_id, bucket, in_range, in_heatmap, is_today`, bucketExpr, window, dimWhere, window)
+	GROUP BY model, tool, device_id, bucket, heat_day, in_range, in_heatmap, is_today`, bucketExpr, heatDayExpr, window, dimWhere, window)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return err
 	}
@@ -1103,9 +1126,8 @@ func applyZeroCostFallback(
 			continue
 		}
 		if r.InHeatmap {
-			day, _, _ := strings.Cut(r.Bucket, "T")
-			if i, ok := heatIdx[day]; ok {
-				heatmap[i].CostUSD += cost
+			if index, ok := heatIdx[r.HeatDay]; ok {
+				heatmap[index].CostUSD += cost
 			}
 		}
 		if r.IsToday {

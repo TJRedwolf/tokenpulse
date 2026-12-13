@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1146,6 +1147,11 @@ func TestIngestRollsBackStorageFailuresAndPreservesReportedZero(t *testing.T) {
 			}
 		}
 	}
+	shifted := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h&tool=legacy&tz_offset=-60", token, nil)
+	var local protocol.AnalyticsResponse
+	if shifted.Code != http.StatusOK || json.Unmarshal(shifted.Body.Bytes(), &local) != nil || len(local.Heatmap) != 1 || local.Heatmap[0].Date != records[1].RecordedAt.Add(-time.Hour).Format(time.DateOnly) || math.Abs(local.Heatmap[0].CostUSD-2.5) > 1e-8 {
+		t.Fatalf("hourly fallback on previous local day: %d %+v", shifted.Code, local.Heatmap)
+	}
 	if count, err := env.pricingSvc.BackfillZeroCosts(); err != nil || count != 1 {
 		t.Fatalf("backfilled %d: %v", count, err)
 	}
@@ -1890,6 +1896,115 @@ func TestSecurityHardeningQuotasPartialUpdateAndRateLimit(t *testing.T) {
 	}
 	if !got429 {
 		t.Fatalf("expected guest endpoint to enforce 429 rate limit after exceeding burst")
+	}
+}
+
+func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "history@example.invalid", "member", "", false)
+	_, other := env.createUser(test, "other@example.invalid", "member", "", false)
+	create := func(owner string) protocol.CreateDeviceResponse {
+		test.Helper()
+		response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", owner, protocol.CreateDeviceRequest{Name: "fixture"})
+		var device protocol.CreateDeviceResponse
+		if response.Code != http.StatusCreated || json.Unmarshal(response.Body.Bytes(), &device) != nil {
+			test.Fatalf("create device: %d", response.Code)
+		}
+		return device
+	}
+	device, otherDevice := create(token), create(other)
+	ingest := func(target protocol.CreateDeviceResponse, accepted, duplicates int, records ...protocol.UsageRecordDTO) {
+		test.Helper()
+		response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/ingest", target.DeviceToken, protocol.IngestBatchRequest{Records: records})
+		var ack protocol.IngestBatchResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != accepted || ack.Duplicates != duplicates || ack.Rejected != 0 {
+			test.Fatalf("ingest: HTTP %d, %+v", response.Code, ack)
+		}
+	}
+	read := func(path string) protocol.AnalyticsResponse {
+		test.Helper()
+		response := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics"+path, token, nil)
+		var data protocol.AnalyticsResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil {
+			test.Fatalf("analytics %s: %d %s", path, response.Code, response.Body.String())
+		}
+		return data
+	}
+	now := time.Now().UTC()
+	oldTime := now.AddDate(0, 0, -45).Truncate(24 * time.Hour).Add(18*time.Hour + 5*time.Minute)
+	old := protocol.UsageRecordDTO{DedupKey: "old", Tool: "archived", Model: "gpt-4o", InputTokens: 100, RecordedAt: oldTime}
+	second := old
+	second.DedupKey, second.InputTokens = "second", 50
+	recent := protocol.UsageRecordDTO{DedupKey: "recent", Tool: "current", Model: old.Model, InputTokens: 40, RecordedAt: now}
+	archiveOnly := protocol.UsageRecordDTO{DedupKey: "separate", Tool: "archived", Model: "fixture-old", OutputTokens: 10, RecordedAt: oldTime}
+	ingest(device, 4, 1, old, second, recent, archiveOnly, old)
+	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 30); err != nil || count != 3 {
+		test.Fatalf("prune: deleted=%d, err=%v", count, err)
+	}
+	if err := migrations.EnsureSchema(env.app); err != nil {
+		test.Fatal(err)
+	}
+	ingest(device, 0, 2, old, recent)
+	ingest(otherDevice, 1, 0, old)
+	before := read("?range=all&tz_offset=480")
+	if before.KPI.TotalTokens != 200 || before.KPI.RecordCount != 4 || len(before.Heatmap) != 2 || before.Heatmap[0].TotalTokens != 160 {
+		test.Fatalf("archive after replay: %+v, %+v", before.KPI, before.Heatmap)
+	}
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: old.Model, InputCostPerToken: 0.00001}); err != nil {
+		test.Fatal(err)
+	}
+	for _, path := range []string{"?range=all&tz_offset=480", "/export?format=json&range=all&tz_offset=480&device=" + device.DeviceID} {
+		data := read(path)
+		if data.KPI.TotalTokens != 200 || data.KPI.RecordCount != 4 || math.Abs(data.KPI.TotalCostUSD-(before.Heatmap[0].CostUSD+0.0004)) > 1e-10 {
+			test.Fatalf("all-time KPI: %+v", data.KPI)
+		}
+		if len(data.ByDevice) != 1 || data.ByDevice[0].TotalTokens != 200 || len(data.ByModel) != 2 || data.ByModel[0].RecordCount != 3 || data.ByModel[0].TotalTokens != 190 || len(data.ByTool) != 2 || data.ByTool[0].TotalTokens != 160 {
+			test.Fatalf("all-time breakdown: %+v %+v %+v", data.ByDevice, data.ByModel, data.ByTool)
+		}
+		oldDay := oldTime.Add(8 * time.Hour).Format(time.DateOnly)
+		if len(data.Timeseries) != 2 || data.Timeseries[0].Timestamp != oldDay || data.Timeseries[0].TotalTokens != 160 || len(data.Heatmap) != 2 || data.Heatmap[0] != before.Heatmap[0] || data.Heatmap[0].Date != oldDay {
+			test.Fatalf("historical buckets: %+v %+v", data.Timeseries, data.Heatmap)
+		}
+		if !slices.Contains(data.Filters.Tools, "archived") || !slices.Contains(data.Filters.Models, archiveOnly.Model) {
+			test.Fatalf("missing archive filters: %+v", data.Filters)
+		}
+	}
+	if data := read("?range=all&model=fixture-old"); data.KPI.TotalTokens != 10 || data.KPI.RecordCount != 1 {
+		test.Fatalf("archive-only model: %+v", data.KPI)
+	}
+	if data := read("?range=24h"); data.KPI.TotalTokens != 40 || data.KPI.RecordCount != 1 {
+		test.Fatalf("short window: %+v", data.KPI)
+	}
+	late := old
+	late.DedupKey = "late"
+	late.RecordedAt = oldTime.Add(50 * time.Minute)
+	ingest(device, 1, 1, late, old)
+	if data := read("?range=all&tool=archived"); data.KPI.TotalTokens != 260 || data.KPI.RecordCount != 4 {
+		test.Fatalf("first late arrival: %+v", data.KPI)
+	}
+	local := read("?range=all&tool=archived&tz_offset=330")
+	priorDay, nextDay := oldTime.Format(time.DateOnly), oldTime.AddDate(0, 0, 1).Format(time.DateOnly)
+	if len(local.Timeseries) != 2 || local.Timeseries[0].Timestamp != priorDay || local.Timeseries[0].TotalTokens != 160 || local.Timeseries[1].Timestamp != nextDay || local.Timeseries[1].TotalTokens != 100 {
+		test.Fatalf("retained and archived usage across local midnight: %+v", local.Timeseries)
+	}
+	if len(local.Heatmap) != 2 || local.Heatmap[0].Date != priorDay || local.Heatmap[0].RecordCount != 3 || local.Heatmap[1].Date != nextDay || local.Heatmap[1].RecordCount != 1 || math.Abs(local.Heatmap[1].CostUSD-0.001) > 1e-10 {
+		test.Fatalf("heatmap across local midnight: %+v", local.Heatmap)
+	}
+	first := recent
+	first.DedupKey = "first-retained"
+	first.RecordedAt = now.Truncate(time.Hour).Add(-2*time.Hour + 50*time.Minute)
+	ingest(device, 1, 0, first)
+	actual := read("?range=all&tool=current").KPI.BurnRateTokensPerHour
+	expected := 80 / time.Since(first.RecordedAt).Hours()
+	if math.Abs(actual-expected) > 0.1 {
+		test.Fatalf("retained first timestamp rounded despite filter: got %v tokens/hour, want %v", actual, expected)
+	}
+	if response := env.doJSON(test, http.MethodDelete, "/api/tokenpulse/devices/"+device.DeviceID, token, nil); response.Code != http.StatusNoContent {
+		test.Fatalf("delete device: %d", response.Code)
+	}
+	var remaining int
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_archived_keys").Row(&remaining); err != nil || remaining != 0 {
+		test.Fatalf("archived keys after deleting device: %d, %v", remaining, err)
 	}
 }
 
