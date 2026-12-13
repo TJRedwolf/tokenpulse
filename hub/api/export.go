@@ -16,7 +16,7 @@ import (
 
 func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
-		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc)
+		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, true)
 		if err != nil {
 			switch statusCode {
 			case http.StatusBadRequest:

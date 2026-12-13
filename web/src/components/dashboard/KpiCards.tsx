@@ -1,14 +1,16 @@
 import { useI18n } from '@/contexts/I18nContext';
+import { formatChange } from '@/lib/trend';
 import { formatPercent, formatTokens, formatUSD } from '@/lib/utils';
-import type { DeviceSummary, KPISummary } from '@/types/api';
+import type { AnalyticsPrevious, DeviceSummary, KPISummary } from '@/types/api';
 
 interface KpiCardsProps {
   kpi?: KPISummary;
   devices?: DeviceSummary[];
   loading?: boolean;
+  previous?: AnalyticsPrevious;
 }
 
-export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) {
+export function KpiCards({ kpi, devices = [], loading = false, previous }: KpiCardsProps) {
   const { t } = useI18n();
 
   if (loading) {
@@ -47,6 +49,15 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
 
   const regularTokens = inputTokens + outputTokens;
   const cacheTokens = cacheRead + cacheWrite;
+  const prior = previous?.available && kpi?.record_count ? previous.kpi : undefined;
+  const priorCacheRate = prior && prior.input_tokens + prior.cache_read_tokens + prior.cache_write_tokens > 0
+    ? prior.cache_hit_rate
+    : undefined;
+  const change = (value?: string, rate = false) => previous && (
+    <div className="mt-1.5 break-words text-[11px] tabular-nums text-muted-foreground">
+      {value ? t(rate ? 'kpi.rateChange' : 'kpi.change', { value }) : t('kpi.insufficient')}
+    </div>
+  );
 
   return (
     <div className="grid grid-cols-2 gap-px rounded-lg border border-border bg-border shadow-xs dark:shadow-none md:grid-cols-4">
@@ -67,6 +78,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
             cache: formatTokens(cacheTokens),
           })}
         </div>
+        {change(formatChange(totalTokens, prior?.total_tokens, formatTokens))}
 
         <div className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
           <div className="mb-1.5 border-b border-border pb-1 text-[11px] font-medium text-muted-foreground">
@@ -108,6 +120,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
           {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString('en-US') })}
         </div>
+        {change(formatChange(totalCost, prior?.total_cost_usd, formatUSD))}
       </div>
 
       {/* Card 3: Cache Hit Rate */}
@@ -127,6 +140,12 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
         >
           {t('kpi.estSavings', { amount: formatUSD(cacheSavings) })}
         </div>
+        {change(formatChange(
+          computedCacheRate,
+          cacheDenom > 0 ? priorCacheRate : undefined,
+          (delta) => t('kpi.points', { value: (delta * 100).toFixed(1) }),
+          false
+        ))}
       </div>
 
       {/* Card 4: Online Devices / Burn Rate */}
@@ -150,6 +169,7 @@ export function KpiCards({ kpi, devices = [], loading = false }: KpiCardsProps) 
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
           {t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) })}
         </div>
+        {change(formatChange(burnRate, prior?.burn_rate_tokens_per_hour, formatTokens), true)}
       </div>
     </div>
   );

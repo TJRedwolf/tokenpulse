@@ -1,4 +1,4 @@
-package api_test
+package api
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,11 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/TJRedwolf/tokenpulse/hub/api"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
@@ -59,7 +60,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
-	api.Register(r, pricingSvc, updatesSvc)
+	Register(r, pricingSvc, updatesSvc)
 
 	mux, err := r.BuildMux()
 	if err != nil {
@@ -1264,7 +1265,7 @@ func TestAgentUpdateHardeningAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
-	api.Register(r, env.pricingSvc, env.updatesSvc)
+	Register(r, env.pricingSvc, env.updatesSvc)
 	mux, err := r.BuildMux()
 	if err != nil {
 		t.Fatalf("BuildMux: %v", err)
@@ -2005,6 +2006,227 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	var remaining int
 	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_archived_keys").Row(&remaining); err != nil || remaining != 0 {
 		test.Fatalf("archived keys after deleting device: %d, %v", remaining, err)
+	}
+}
+
+func TestAnalyticsPeriodWindows(test *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		test.Fatal(err)
+	}
+	at := func(month time.Month, day, hour int) time.Time {
+		return time.Date(2024, month, day, hour, 0, 0, 0, berlin).UTC()
+	}
+	now := at(3, 31, 12)
+	for _, window := range []struct {
+		query                        string
+		from, to, priorFrom, priorTo time.Time
+		hourly                       bool
+	}{
+		{"range=today", at(3, 31, 0), now, at(3, 30, 0), at(3, 30, 12), true},
+		{"range=yesterday", at(3, 30, 0), at(3, 31, 0), at(3, 29, 0), at(3, 30, 0), true},
+		{"range=this_week", at(3, 25, 0), now, at(3, 18, 0), at(3, 24, 12), false},
+		{"range=last_week", at(3, 18, 0), at(3, 25, 0), at(3, 11, 0), at(3, 18, 0), false},
+		{"range=this_month", at(3, 1, 0), now, at(2, 1, 0), at(3, 1, 0), false},
+		{"range=last_month", at(2, 1, 0), at(3, 1, 0), at(1, 1, 0), at(2, 1, 0), false},
+		{"range=custom&from=2024-03-29&to=2024-03-31", at(3, 29, 0), now, at(3, 26, 0), at(3, 28, 12), false},
+		{"range=24h", at(3, 30, 11), now, at(3, 29, 11), at(3, 30, 11), true},
+		{"", at(3, 1, 11), now, at(1, 31, 11), at(3, 1, 11), false},
+	} {
+		query, err := url.ParseQuery(window.query)
+		if err != nil {
+			test.Fatal(err)
+		}
+		query.Set("tz", berlin.String())
+		query.Set("compare", "previous")
+		current, prior, err := resolveAnalyticsPeriods(query, now)
+		if err != nil || prior == nil || !current.from.Equal(window.from) || !current.to.Equal(window.to) ||
+			!prior.from.Equal(window.priorFrom) || !prior.to.Equal(window.priorTo) || current.hourly != window.hourly || prior.hourly != window.hourly {
+			test.Errorf("%s: current=%+v prior=%+v err=%v, want %+v", query.Encode(), current, prior, err, window)
+		}
+	}
+	all, prior, err := resolveAnalyticsPeriods(url.Values{"range": {"all"}}, now)
+	if err != nil || prior != nil || !all.from.IsZero() || !all.to.Equal(now) || all.hourly {
+		test.Errorf("all: current=%+v prior=%+v err=%v", all, prior, err)
+	}
+	for _, query := range []url.Values{
+		{"range": {"all"}, "compare": {"previous"}},
+		{"range": {"today"}, "compare": {"unknown"}},
+		{"from": {"2024-03-01"}, "compare": {"previous"}},
+		{"range": {"this_month"}, "from": {"2024-03-01"}},
+		{"to": {"9999-12-31"}},
+		{"range": {"today"}, "tz": {"+03:00"}},
+	} {
+		if _, _, err := resolveAnalyticsPeriods(query, now); err == nil {
+			test.Errorf("accepted invalid parameters: %s", query.Encode())
+		}
+	}
+}
+
+func TestAnalyticsPeriodComparison(test *testing.T) {
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "period@example.invalid", "member", "team", true)
+	_, private := env.createUser(test, "private@example.invalid", "member", "team", false)
+	create := func(owner string) string {
+		test.Helper()
+		response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", owner, protocol.CreateDeviceRequest{Name: "fixture"})
+		var device protocol.CreateDeviceResponse
+		if response.Code != http.StatusCreated || json.Unmarshal(response.Body.Bytes(), &device) != nil {
+			test.Fatalf("create device: HTTP %d", response.Code)
+		}
+		return device.DeviceToken
+	}
+	ingest := func(device string, records ...protocol.UsageRecordDTO) {
+		test.Helper()
+		response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/ingest", device, protocol.IngestBatchRequest{Records: records})
+		var ack protocol.IngestBatchResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != len(records) {
+			test.Fatalf("ingest: HTTP %d, %+v", response.Code, ack)
+		}
+	}
+	read := func(path string) protocol.AnalyticsResponse {
+		test.Helper()
+		response := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics"+path, token, nil)
+		var data protocol.AnalyticsResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil {
+			test.Fatalf("analytics %s: HTTP %d %s", path, response.Code, response.Body.String())
+		}
+		return data
+	}
+	record := func(key, tool string, at time.Time, tokens int64) protocol.UsageRecordDTO {
+		return protocol.UsageRecordDTO{DedupKey: key, Tool: tool, Model: "fixture", RecordedAt: at, InputTokens: tokens}
+	}
+	device := create(token)
+	prior := time.Date(2024, 11, 1, 18, 5, 0, 0, time.UTC)
+	start := time.Date(2024, 11, 2, 4, 0, 0, 0, time.UTC)
+	firstOneAM := time.Date(2024, 11, 3, 5, 0, 0, 0, time.UTC)
+	ingest(device,
+		record("prior", "codex", prior, 13), record("start", "codex", start, 2),
+		record("edt", "codex", firstOneAM, 3), record("est", "codex", firstOneAM.Add(time.Hour), 4),
+		record("exclusive-end", "codex", start.Add(49*time.Hour), 100),
+		record("zero", "idle", prior, 0), record("new", "new", start, 7),
+	)
+	ingest(create(private), record("prior", "codex", prior, 500), record("start", "codex", start, 500), record("new", "new", prior, 500))
+	ingest(device, record("odd-hour", "boundary", prior, 8))
+
+	const query = "?range=custom&from=2024-11-02&to=2024-11-03&tz=America%2FNew_York&compare=previous&tool="
+	data := read(query + "codex")
+	if data.Period.TZ != "America/New_York" || data.Period.Bucket != "hour" || data.Period.From != "2024-11-02T04:00:00Z" || data.Period.To != "2024-11-04T05:00:00Z" {
+		test.Fatalf("49-hour calendar window: %+v", data.Period)
+	}
+	if data.KPI.TotalTokens != 9 || data.KPI.RecordCount != 3 || len(data.Timeseries) != 3 || data.Timeseries[1].Timestamp == data.Timeseries[2].Timestamp {
+		test.Fatalf("repeated hour must remain distinct: %+v %+v", data.KPI, data.Timeseries)
+	}
+	if prev := data.Previous; prev == nil || !prev.Available || prev.Period.From != "2024-10-31T04:00:00Z" || prev.Period.To != data.Period.From ||
+		prev.KPI.TotalTokens != 13 || prev.KPI.RecordCount != 1 || len(prev.Timeseries) != 1 || prev.Timeseries[0].TotalTokens != 13 {
+		test.Fatalf("filtered previous two calendar days: %+v", prev)
+	}
+	if prev := read(query + "idle").Previous; prev == nil || !prev.Available || prev.KPI.RecordCount != 1 || prev.KPI.TotalTokens != 0 {
+		test.Fatalf("recorded zero: %+v", prev)
+	}
+	if prev := read(query + "new").Previous; prev == nil || prev.Available || prev.KPI.RecordCount != 0 {
+		test.Fatalf("no visible records: %+v", prev)
+	}
+	exported := read("/export" + query + "codex&format=json")
+	if exported.Previous != nil || exported.KPI.TotalTokens != 9 || !slices.Equal(exported.Timeseries, data.Timeseries) {
+		test.Fatalf("JSON export must contain only current usage: %+v", exported)
+	}
+	csv := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export"+query+"codex&format=csv", token, nil)
+	if csv.Code != http.StatusOK || !strings.Contains(csv.Body.String(), "kpi,total,9,0,0,0,9,") || strings.Contains(csv.Body.String(), "2024-11-01") {
+		test.Fatalf("CSV export: HTTP %d %s", csv.Code, csv.Body.String())
+	}
+
+	for _, day := range []struct{ zone, date, from, to, first, second string }{
+		{"Asia/Amman", "2021-10-29", "2021-10-28T21:00:00Z", "2021-10-29T22:00:00Z", "2021-10-28T21:00Z", "2021-10-28T22:00Z"},
+		{"Australia/Lord_Howe", "2024-10-06", "2024-10-05T13:30:00Z", "2024-10-06T13:00:00Z", "2024-10-05T15:30Z", "2024-10-05T16:00Z"},
+		{"America/New_York", "2024-03-10", "2024-03-10T05:00:00Z", "2024-03-11T04:00:00Z", "2024-03-10T06:00Z", "2024-03-10T07:00Z"},
+	} {
+		var records []protocol.UsageRecordDTO
+		for index, stamp := range []string{day.first, day.second} {
+			at, err := time.Parse("2006-01-02T15:04Z", stamp)
+			if err != nil {
+				test.Fatal(err)
+			}
+			records = append(records, record(stamp, "codex", at, int64(index+1)))
+		}
+		ingest(device, records...)
+		result := read("?range=custom&from=" + day.date + "&to=" + day.date + "&tz=" + day.zone + "&compare=previous")
+		if result.Period.From != day.from || result.Period.To != day.to || result.Period.Bucket != "hour" ||
+			result.Previous == nil || result.Previous.Available || result.Previous.Period.To != day.from {
+			test.Errorf("%s boundaries: %+v previous=%+v", day.zone, result.Period, result.Previous)
+		}
+		if result.KPI.TotalTokens != 3 || len(result.Timeseries) != 2 || result.Timeseries[0].Timestamp != day.first || result.Timeseries[1].Timestamp != day.second {
+			test.Errorf("%s transition: %+v %+v", day.zone, result.KPI, result.Timeseries)
+		}
+	}
+	for _, date := range []string{"2024-02-30", "9999-12-31"} {
+		path := "/api/tokenpulse/analytics?range=custom&from=" + date + "&to=" + date + "&tz=UTC"
+		if response := env.doJSON(test, http.MethodGet, path, token, nil); response.Code != http.StatusBadRequest {
+			test.Errorf("invalid date %s: HTTP %d, want 400", date, response.Code)
+		}
+	}
+
+	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 30); err != nil || count == 0 {
+		test.Fatalf("prune: deleted=%d, err=%v", count, err)
+	}
+	ingest(device, record("late", "codex", prior.Add(50*time.Minute), 17))
+	local := read("?range=custom&from=2024-11-02&to=2024-11-02&tz=Asia%2FKolkata&compare=previous&tool=codex")
+	if local.KPI.TotalTokens != 19 || local.KPI.RecordCount != 2 || len(local.ByTool) != 1 || local.ByTool[0].TotalTokens != 19 ||
+		len(local.ByDevice) != 1 || local.ByDevice[0].TotalTokens != 19 || len(local.ByModel) != 1 || local.ByModel[0].TotalTokens != 19 {
+		test.Fatalf("archived and late usage after local midnight: %+v", local)
+	}
+	if prev := local.Previous; prev == nil || !prev.Available || !prev.Period.Approximate || prev.KPI.TotalTokens != 13 || prev.KPI.RecordCount != 1 {
+		test.Fatalf("archived remainder before local midnight: %+v", prev)
+	}
+	boundary := read("?range=custom&from=2024-11-02&to=2024-11-02&tz=Asia%2FKolkata&compare=previous&tool=boundary")
+	if !boundary.Period.Approximate || boundary.KPI.RecordCount != 0 || boundary.Previous == nil || boundary.Previous.KPI.TotalTokens != 8 {
+		test.Fatalf("an archive bucket crossing midnight must be marked, not double counted: %+v", boundary)
+	}
+	if result := read(query + "new"); result.Previous == nil || result.Previous.Available || result.Previous.Period.Approximate {
+		test.Fatalf("private archive must not affect prior availability or precision: %+v", result.Previous)
+	}
+	if legacy := read("?from=2024-11-01&to=2024-11-01&tool=codex"); legacy.KPI.TotalTokens != 30 || legacy.KPI.RecordCount != 2 {
+		test.Fatalf("legacy UTC dates must count the mixed hour once: %+v", legacy.KPI)
+	}
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	for _, endpoint := range []string{"/api/tokenpulse/analytics?", "/api/tokenpulse/analytics/export?format=json&"} {
+		response := env.doJSON(test, http.MethodGet, endpoint+"from=2024-11-01&to=2024-11-01&tool=codex", "", nil)
+		var guest protocol.AnalyticsResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &guest) != nil || guest.KPI.TotalTokens != 17 || guest.Period.Approximate || guest.Previous != nil {
+			test.Fatalf("public legacy dates must stay limited to retained records: %d, %+v", response.Code, guest)
+		}
+	}
+	const ownerWhere = "owner = {:owner}"
+	for _, history := range []struct {
+		source string
+		params dbx.Params
+	}{
+		{historicalUsage, dbx.Params{"current_hour": time.Now().UTC().Truncate(time.Hour).Format(sqliteTimeLayout)}},
+		{usageWithRetainedTimes(ownerWhere), dbx.Params{}},
+	} {
+		history.params["owner"] = local.ByDevice[0].Owner
+		var total, count int64
+		err := env.app.DB().NewQuery("SELECT SUM(input_tokens), SUM(record_count) FROM "+history.source+" WHERE "+ownerWhere+" AND tool = 'codex'").Bind(history.params).Row(&total, &count)
+		if err != nil || total != 148 || count != 12 {
+			test.Errorf("lifetime usage without range parameters: tokens=%d, records=%d, err=%v", total, count, err)
+		}
+	}
+}
+
+func TestAnalyticsPeriodGuestAccess(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(test)
+	for _, endpoint := range []string{"/api/tokenpulse/analytics?", "/api/tokenpulse/analytics/export?format=json&"} {
+		for _, query := range []string{"range=7d", "from=2024-11-01&to=2024-11-02"} {
+			if response := env.doJSON(test, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusOK {
+				test.Errorf("guest %s%s: HTTP %d, want 200", endpoint, query, response.Code)
+			}
+		}
+		for _, query := range []string{"range=7d&compare=previous", "range=this_week", "range=custom&from=2024-11-01&to=2024-11-02"} {
+			if response := env.doJSON(test, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusUnauthorized {
+				test.Errorf("guest %s%s: HTTP %d, want 401", endpoint, query, response.Code)
+			}
+		}
 	}
 }
 

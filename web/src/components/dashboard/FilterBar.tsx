@@ -1,28 +1,107 @@
 import * as React from 'react';
-import { Download, Filter, RotateCcw, X } from 'lucide-react';
+import { CalendarDays, ChevronDown, Download, Filter, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
-import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
-import type { AnalyticsQuery, FilterOptions, TimeRange } from '@/types/api';
+import { useI18n } from '@/contexts/I18nContext';
+import {
+  CALENDAR_RANGES, FIRST_DATE, ROLLING_RANGES, browserTimeZone, clearDimensions, formatPeriod, queryInZone,
+  validDateRange, withDimension, withPreset, zonedDate,
+} from '@/lib/analyticsQuery';
+import type { AnalyticsPeriod, AnalyticsPrevious, AnalyticsQuery, FilterOptions } from '@/types/api';
 
 interface FilterBarProps {
+  selection: AnalyticsQuery;
   query: AnalyticsQuery;
   filters?: FilterOptions;
+  allowCalendar: boolean;
+  period?: AnalyticsPeriod;
+  previous?: AnalyticsPrevious;
   onChange: (next: AnalyticsQuery) => void;
   onExport?: (format: 'csv' | 'json') => void;
   exporting?: boolean;
 }
 
-const TIME_RANGES: Array<{ value: TimeRange; labelKey: TranslationKey }> = [
-  { value: '24h', labelKey: 'filter.range.24h' },
-  { value: '7d', labelKey: 'filter.range.7d' },
-  { value: '30d', labelKey: 'filter.range.30d' },
-  { value: '90d', labelKey: 'filter.range.90d' },
-  { value: '365d', labelKey: 'filter.range.365d' },
-  { value: 'all', labelKey: 'filter.range.all' },
-];
+function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChange'>) {
+  const { t } = useI18n();
+  const [open, setOpen] = React.useState(false);
+  const [from, setFrom] = React.useState('');
+  const [to, setTo] = React.useState('');
+  const today = zonedDate(Date.now(), query.tz);
+  const valid = validDateRange(from, to, today);
+  const active = !ROLLING_RANGES.some((range) => range === query.range);
+  return (
+    <>
+      <Button
+        size="sm"
+        variant={active ? 'default' : 'outline'}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => {
+          setFrom(query.from ?? today);
+          setTo(query.to ?? today);
+          setOpen(true);
+        }}
+      >
+        <CalendarDays className="h-3.5 w-3.5" />
+        {active ? t(`filter.range.${query.range}`) : t('filter.range.custom')}
+        <ChevronDown className="h-3.5 w-3.5" />
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent
+          className="max-w-sm p-5 max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:max-w-none max-sm:rounded-b-none"
+          onClose={() => setOpen(false)}
+        >
+          <DialogHeader>
+            <DialogTitle>{t('filter.dateTitle')}</DialogTitle>
+            <p className="text-xs text-muted-foreground">{query.tz} · {t('filter.weekStart')}</p>
+          </DialogHeader>
+          <div className="mb-4 grid grid-cols-2 gap-2">
+            {CALENDAR_RANGES.map((range) => (
+              <Button key={range} size="sm" variant={range === query.range ? 'default' : 'outline'}
+                onClick={() => {
+                  onChange(withPreset(query, range));
+                  setOpen(false);
+                }}
+              >
+                {t(`filter.range.${range}`)}
+              </Button>
+            ))}
+          </div>
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (!valid) return;
+            onChange({ ...query, range: 'custom', from, to });
+            setOpen(false);
+          }}>
+            <div className="grid gap-2 min-[370px]:grid-cols-2">
+              <label className="min-w-0 space-y-1 text-xs">
+                <span>{t('filter.from')}</span>
+                <Input type="date" className="min-w-0 px-2" min={FIRST_DATE} max={today} required
+                  value={from} onChange={(event) => setFrom(event.target.value)} />
+              </label>
+              <label className="min-w-0 space-y-1 text-xs">
+                <span>{t('filter.to')}</span>
+                <Input type="date" className="min-w-0 px-2" min={from || FIRST_DATE} max={today} required
+                  value={to} onChange={(event) => setTo(event.target.value)} />
+              </label>
+            </div>
+            {!valid && <p role="alert" className="mt-2 text-xs text-destructive">{t('filter.invalidDates')}</p>}
+            <DialogFooter>
+              <Button variant="outline" size="sm" onClick={() => setOpen(false)}>{t('common.cancel')}</Button>
+              <Button size="sm" type="submit" disabled={!valid}>{t('filter.applyDates')}</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
 
-export function FilterBar({ query, filters, onChange, onExport, exporting }: FilterBarProps) {
+export function FilterBar({
+  selection, query, filters, allowCalendar, period, previous, onChange, onExport, exporting,
+}: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [popoverOpen, setPopoverOpen] = React.useState(false);
@@ -73,6 +152,21 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
     query.model,
   ].filter(Boolean).length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
+  const resetFilters = () => onChange(clearDimensions(selection));
+  const browserZone = browserTimeZone();
+  const localQuery = selection.tz === browserZone ? selection : queryInZone(selection, browserZone);
+  const compareRule = () => {
+    switch (query.range) {
+      case 'today': return t('filter.compareDay');
+      case 'this_week': return t('filter.compareWeek');
+      case 'this_month': return t('filter.compareMonth');
+      case 'yesterday':
+      case 'last_week':
+      case 'last_month': return t('filter.compareFull');
+      case 'custom': return t('filter.compareCustom');
+      default: return t('filter.compareRolling');
+    }
+  };
 
   React.useEffect(() => {
     if (!popoverOpen) return;
@@ -157,20 +251,21 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
         scrollable ? 'min-w-0 flex-1 overflow-x-auto no-scrollbar' : ''
       }`}
     >
-      {TIME_RANGES.map((r) => {
-        const active = query.range === r.value;
+      {ROLLING_RANGES.map((range) => {
+        const active = query.range === range;
         return (
           <button
-            key={r.value}
+            key={range}
             type="button"
-            onClick={() => onChange({ ...query, range: r.value })}
+            aria-pressed={active}
+            onClick={() => onChange(withPreset(query, range))}
             className={`shrink-0 whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
               active
                 ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            {t(r.labelKey)}
+            {t(`filter.range.${range}`)}
           </button>
         );
       })}
@@ -183,7 +278,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
         <Select
           aria-label={t('filter.groupAria')}
           value={query.group ?? ''}
-          onValueChange={(val) => onChange({ ...query, group: val || undefined })}
+          onValueChange={(val) => onChange(withDimension(selection, 'group', val))}
           options={groupOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
         />
@@ -193,7 +288,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
         <Select
           aria-label={t('filter.tagAria')}
           value={query.tag ?? ''}
-          onValueChange={(val) => onChange({ ...query, tag: val || undefined })}
+          onValueChange={(val) => onChange(withDimension(selection, 'tag', val))}
           options={tagOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'max-w-[140px]'}
         />
@@ -203,7 +298,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
         <Select
           aria-label={t('filter.memberAria')}
           value={query.owner ?? ''}
-          onValueChange={(val) => onChange({ ...query, owner: val || undefined })}
+          onValueChange={(val) => onChange(withDimension(selection, 'owner', val))}
           options={memberOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
         />
@@ -212,7 +307,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
       <Select
         aria-label={t('filter.deviceAria')}
         value={query.device ?? ''}
-        onValueChange={(val) => onChange({ ...query, device: val || undefined })}
+        onValueChange={(val) => onChange(withDimension(selection, 'device', val))}
         options={deviceOptions}
         wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
@@ -220,7 +315,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
       <Select
         aria-label={t('filter.toolAria')}
         value={query.tool ?? ''}
-        onValueChange={(val) => onChange({ ...query, tool: val || undefined })}
+        onValueChange={(val) => onChange(withDimension(selection, 'tool', val))}
         options={toolOptions}
         wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
@@ -228,7 +323,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
       <Select
         aria-label={t('filter.modelAria')}
         value={query.model ?? ''}
-        onValueChange={(val) => onChange({ ...query, model: val || undefined })}
+        onValueChange={(val) => onChange(withDimension(selection, 'model', val))}
         options={modelOptions}
         wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
       />
@@ -248,7 +343,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => onChange({ range: query.range })}
+              onClick={resetFilters}
               className="h-8 px-2 text-xs text-muted-foreground"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -293,7 +388,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => onChange({ range: query.range })}
+              onClick={resetFilters}
               className="h-8 px-2 text-xs text-muted-foreground"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -350,7 +445,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
                 {hasActiveSubFilters && (
                   <button
                     type="button"
-                    onClick={() => onChange({ range: query.range })}
+                    onClick={resetFilters}
                     className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                   >
                     {t('filter.reset')}
@@ -383,6 +478,44 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
         </Button>
       </div>
 
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        {allowCalendar && (
+          <>
+            <DatePicker query={query} onChange={onChange} />
+            <label className="flex cursor-pointer items-center gap-1.5 has-disabled:cursor-default has-disabled:opacity-50">
+              <input type="checkbox" className="accent-primary" disabled={query.range === 'all'}
+                checked={query.compare === 'previous'}
+                onChange={(event) => onChange({ ...query, compare: event.target.checked ? 'previous' : undefined })}
+              />
+              {t('filter.compare')}
+            </label>
+          </>
+        )}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground tabular-nums">
+          {period?.from && <span>{t('filter.currentPeriod')} {formatPeriod(period)}</span>}
+          {previous && <span>{t('filter.previousPeriod')} {formatPeriod(previous.period)}</span>}
+          <span>{query.tz}</span>
+          {query.tz !== browserZone && (
+            <>
+              <button type="button" disabled={!localQuery}
+                className="cursor-pointer underline underline-offset-2 enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => localQuery && onChange(localQuery)}>
+                {t('filter.localZone')}
+              </button>
+              {!localQuery && (
+                <span>{t('filter.localZoneDates', { today: zonedDate(Date.now(), browserZone) })}</span>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      {query.compare && (
+        <p className="mt-1.5 text-xs text-muted-foreground">{compareRule()} {t('filter.exportCurrent')}</p>
+      )}
+      {(period?.approximate || previous?.period.approximate) && (
+        <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">{t('filter.approximate')}</p>
+      )}
+
       {/* Mobile Bottom Sheet Drawer */}
       {drawerOpen && (
         <div
@@ -414,7 +547,7 @@ export function FilterBar({ query, filters, onChange, onExport, exporting }: Fil
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => onChange({ range: query.range })}
+                onClick={resetFilters}
                 disabled={!hasActiveSubFilters}
                 className="flex-1"
               >

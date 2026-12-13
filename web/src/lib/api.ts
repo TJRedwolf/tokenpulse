@@ -1,3 +1,4 @@
+import { buildAnalyticsParams } from '@/lib/analyticsQuery';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
@@ -119,22 +120,6 @@ export async function refreshAuth(): Promise<AuthResponse> {
   });
 }
 
-function buildAnalyticsParams(query: AnalyticsQuery): URLSearchParams {
-  const params = new URLSearchParams();
-  params.set('range', query.range);
-  if (query.group) params.set('group', query.group);
-  if (query.tag) params.set('tag', query.tag);
-  if (query.owner) params.set('owner', query.owner);
-  if (query.device) params.set('device', query.device);
-  if (query.tool) params.set('tool', query.tool);
-  if (query.model) params.set('model', query.model);
-  const tzOffsetMin = -new Date().getTimezoneOffset();
-  if (Number.isFinite(tzOffsetMin) && tzOffsetMin !== 0) {
-    params.set('tz_offset', String(tzOffsetMin));
-  }
-  return params;
-}
-
 export async function fetchAnalytics(
   query: AnalyticsQuery,
   signal?: AbortSignal
@@ -149,7 +134,7 @@ export async function downloadAnalyticsExport(
   query: AnalyticsQuery,
   format: 'csv' | 'json'
 ): Promise<void> {
-  const params = buildAnalyticsParams(query);
+  const params = buildAnalyticsParams(query, 'export');
   params.set('format', format);
   const headers = new Headers();
   const token = getStoredToken();

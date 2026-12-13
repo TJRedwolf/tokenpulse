@@ -4,17 +4,19 @@ import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/E
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { formatTokens, formatUSD, localDayAsUtcMs } from '@/lib/utils';
+import { zonedDate } from '@/lib/analyticsQuery';
+import { formatTokens, formatUSD } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
 interface ActivityHeatmapProps {
   data: HeatmapDay[];
+  tz?: string;
   hasActiveFilters?: boolean;
 }
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export function ActivityHeatmap({ data, hasActiveFilters = false }: ActivityHeatmapProps) {
+export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: ActivityHeatmapProps) {
   const { theme } = useTheme();
   const { locale, t } = useI18n();
   const isDark = theme === 'dark';
@@ -69,7 +71,7 @@ export function ActivityHeatmap({ data, hasActiveFilters = false }: ActivityHeat
     updateScrollEdge();
   }, [data, innerWidth, updateScrollEdge]);
 
-  const todayMs = localDayAsUtcMs(new Date());
+  const todayMs = Date.parse(zonedDate(Date.now(), tz));
   const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
     const end = new Date(todayMs);
     const start = new Date(end);

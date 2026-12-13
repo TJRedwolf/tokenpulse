@@ -128,14 +128,31 @@ type IngestBatchResponse struct {
 
 // AnalyticsResponse is the aggregated dashboard payload returned by the hub.
 type AnalyticsResponse struct {
+	Period     AnalyticsPeriod    `json:"period"`
+	Previous   *AnalyticsPrevious `json:"previous,omitempty"`
+	KPI        KPISummary         `json:"kpi"`
+	Timeseries []TimeseriesPoint  `json:"timeseries"`
+	ByTool     []BreakdownItem    `json:"by_tool"`
+	ByModel    []BreakdownItem    `json:"by_model"`
+	ByProject  []BreakdownItem    `json:"by_project,omitempty"`
+	ByDevice   []DeviceSummary    `json:"by_device"`
+	Heatmap    []HeatmapDay       `json:"heatmap"`
+	Filters    FilterOptions      `json:"filters"`
+}
+
+type AnalyticsPeriod struct {
+	From        string `json:"from,omitempty"`
+	To          string `json:"to"`
+	TZ          string `json:"tz"`
+	Bucket      string `json:"bucket"`
+	Approximate bool   `json:"approximate"`
+}
+
+type AnalyticsPrevious struct {
+	Period     AnalyticsPeriod   `json:"period"`
 	KPI        KPISummary        `json:"kpi"`
 	Timeseries []TimeseriesPoint `json:"timeseries"`
-	ByTool     []BreakdownItem   `json:"by_tool"`
-	ByModel    []BreakdownItem   `json:"by_model"`
-	ByProject  []BreakdownItem   `json:"by_project,omitempty"`
-	ByDevice   []DeviceSummary   `json:"by_device"`
-	Heatmap    []HeatmapDay      `json:"heatmap"`
-	Filters    FilterOptions     `json:"filters"`
+	Available  bool              `json:"available"`
 }
 
 // KPISummary holds top-level aggregated metrics for the selected time range and filters.

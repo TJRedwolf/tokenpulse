@@ -5,19 +5,19 @@ import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/E
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { cn, formatPercent, formatTokens, formatUSD, localDayAsUtcMs } from '@/lib/utils';
-import type { TimeRange, TimeseriesPoint } from '@/types/api';
+import { alignPeriods, formatChange, trendBuckets } from '@/lib/trend';
+import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
+import type { AnalyticsPeriod, AnalyticsPrevious, TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
   data: TimeseriesPoint[];
   range?: TimeRange;
+  period?: AnalyticsPeriod;
+  previous?: AnalyticsPrevious;
 }
 
 type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
 
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
-const MAX_BUCKETS = 500;
 const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
 
 function getInitialHiddenSeries(): Set<SeriesKey> {
@@ -31,120 +31,128 @@ function getInitialHiddenSeries(): Set<SeriesKey> {
   return new Set<SeriesKey>();
 }
 
-function emptyPoint(timestamp: string): TimeseriesPoint {
-  return {
-    timestamp,
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_read_tokens: 0,
-    cache_write_tokens: 0,
-    total_tokens: 0,
-    cost_usd: 0,
-  };
+export function TrendChart({ data, period, previous, range }: TrendChartProps) {
+  const buckets = React.useMemo(() => trendBuckets(data, period, range), [data, period, range]);
+  return previous ? (
+    <ComparisonTrend current={buckets} previous={previous} range={range} />
+  ) : (
+    <StackedTrend buckets={buckets} />
+  );
 }
 
-function fillMissingBuckets(
-  data: TimeseriesPoint[],
-  currentBucketMs: number,
-  range?: TimeRange
-): TimeseriesPoint[] {
-  if (data.length === 0) return data;
+type TrendBuckets = ReturnType<typeof trendBuckets>;
 
-  if (range === '24h') {
-    const pointMap = new Map<string, TimeseriesPoint>();
-    const parsedMs: number[] = [];
-    for (const pt of data) {
-      const parsed = new Date(pt.timestamp);
-      if (!Number.isNaN(parsed.getTime())) {
-        const hourMs = Date.UTC(
-          parsed.getUTCFullYear(),
-          parsed.getUTCMonth(),
-          parsed.getUTCDate(),
-          parsed.getUTCHours()
-        );
-        const key = `${new Date(hourMs).toISOString().slice(0, 13)}:00Z`;
-        pointMap.set(key, pt);
-        parsedMs.push(hourMs);
-      } else {
-        pointMap.set(pt.timestamp, pt);
-      }
-    }
-    const startMs = Math.min(currentBucketMs - 23 * HOUR_MS, ...parsedMs);
-    const endMs = Math.max(currentBucketMs, ...parsedMs);
-    if ((endMs - startMs) / HOUR_MS >= MAX_BUCKETS) {
-      return data;
-    }
-    const filled: TimeseriesPoint[] = [];
-    for (let ms = startMs; ms <= endMs && filled.length < MAX_BUCKETS; ms += HOUR_MS) {
-      const key = `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
-      filled.push(pointMap.get(key) ?? emptyPoint(key));
-    }
-    return filled;
-  }
-
-  if (range === '7d' || range === '30d' || range === '90d') {
-    const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-    const pointMap = new Map<string, TimeseriesPoint>();
-    const parsedMs: number[] = [];
-    for (const pt of data) {
-      const dayKey = pt.timestamp.slice(0, 10);
-      pointMap.set(dayKey, pt);
-      const ms = Date.parse(`${dayKey}T00:00:00Z`);
-      if (!Number.isNaN(ms)) {
-        parsedMs.push(ms);
-      }
-    }
-    const startMs = Math.min(currentBucketMs - (days - 1) * DAY_MS, ...parsedMs);
-    const endMs = Math.max(currentBucketMs, ...parsedMs);
-    if ((endMs - startMs) / DAY_MS >= MAX_BUCKETS) {
-      return data;
-    }
-    const filled: TimeseriesPoint[] = [];
-    for (let ms = startMs; ms <= endMs && filled.length < MAX_BUCKETS; ms += DAY_MS) {
-      const key = new Date(ms).toISOString().slice(0, 10);
-      filled.push(pointMap.get(key) ?? emptyPoint(key));
-    }
-    return filled;
-  }
-
-  return data;
-}
-
-function formatBucketDisplay(
-  ts: string,
-  range?: TimeRange,
-  prevYear?: string
-): { axisLabel: string; tooltipLabel: string; year: string } {
-  if (ts.length > 10) {
-    const d = new Date(ts);
-    if (!Number.isNaN(d.getTime())) {
-      const y = String(d.getFullYear());
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const hh = String(d.getHours()).padStart(2, '0');
-      const mm = String(d.getMinutes()).padStart(2, '0');
-      return {
-        axisLabel: `${m}-${day} ${hh}:${mm}`,
-        tooltipLabel: `${y}-${m}-${day} ${hh}:${mm}`,
-        year: y,
-      };
-    }
-  }
-  const dayMatch = /^(\d{4})-(\d{2}-\d{2})$/.exec(ts);
-  if (dayMatch) {
-    const [, year, mmdd] = dayMatch;
-    const omitYear = range === '24h' || range === '7d' || range === '30d' || range === '90d';
-    const isYearTransition = prevYear !== undefined && prevYear !== year;
+function ComparisonTrend({ current, previous, range }: {
+  current: TrendBuckets;
+  previous: AnalyticsPrevious;
+  range?: TimeRange;
+}) {
+  const { theme } = useTheme();
+  const { t } = useI18n();
+  const [metric, setMetric] = React.useState<'total_tokens' | 'cost_usd'>('total_tokens');
+  const rows = React.useMemo(() => alignPeriods(
+    current,
+    previous.available ? trendBuckets(previous.timeseries, previous.period, range) : []
+  ), [current, previous, range]);
+  const currentColor = theme === 'dark' ? '#2dd4bf' : '#0f766e';
+  const previousColor = theme === 'dark' ? '#c4b5fd' : '#7c3aed';
+  const option = React.useMemo<EChartsOption>(() => {
+    const chartTheme = getChartTheme(theme === 'dark');
+    const format = metric === 'cost_usd' ? formatUSD : formatTokens;
+    const formatRow = (label: string, value: string) =>
+      `<div style="display:flex;justify-content:space-between;gap:12px"><span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`;
     return {
-      axisLabel: omitYear && !isYearTransition ? mmdd : ts,
-      tooltipLabel: ts,
-      year,
+      tooltip: {
+        ...getTooltipBase(chartTheme),
+        trigger: 'axis',
+        formatter: (params: unknown) => {
+          if (!Array.isArray(params) || !params.length) return '';
+          const row = rows[params[0].dataIndex];
+          if (!row) return '';
+          const lines: string[] = [];
+          if (row.current) {
+            lines.push(formatRow(t('chart.currentPeriod'), format(row.current.point[metric])), escapeHtml(row.current.tooltipLabel));
+          }
+          if (row.previous) {
+            lines.push(formatRow(t('chart.previousPeriod'), format(row.previous.point[metric])), escapeHtml(row.previous.tooltipLabel));
+          }
+          if (row.current && row.previous) {
+            const change = formatChange(row.current.point[metric], row.previous.point[metric], format);
+            if (change) lines.push(formatRow(t('chart.difference'), change));
+          }
+          return lines.join('');
+        },
+      },
+      grid: { left: 16, right: 16, top: 26, bottom: 24, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: rows.map((row) => row.current?.axisLabel ?? `${t('chart.previousPeriod')} ${row.previous?.axisLabel}`),
+        axisLabel: { color: chartTheme.textColor, fontSize: 11 },
+        axisLine: { lineStyle: { color: chartTheme.axisLineColor } },
+      },
+      yAxis: {
+        type: 'value',
+        name: t(metric === 'cost_usd' ? 'chart.axisUSD' : 'chart.axisTokens'),
+        nameTextStyle: { color: chartTheme.textColor, fontSize: 11 },
+        axisLabel: { color: chartTheme.textColor, fontSize: 11, formatter: format },
+        splitLine: { lineStyle: { color: chartTheme.splitLineColor, type: 'dashed' } },
+      },
+      series: (['current', 'previous'] as const).map((key) => ({
+        type: 'line',
+        name: t(key === 'current' ? 'chart.currentPeriod' : 'chart.previousPeriod'),
+        data: rows.map((row) => row[key]?.point[metric] ?? '-'),
+        lineStyle: { type: key === 'current' ? 'solid' : 'dashed', width: 2 },
+        itemStyle: { color: key === 'current' ? currentColor : previousColor },
+        symbol: 'circle',
+        symbolSize: 5,
+      })),
     };
-  }
-  return { axisLabel: ts, tooltipLabel: ts, year: ts.slice(0, 4) };
+  }, [theme, metric, rows, currentColor, previousColor, t]);
+
+  const legend = (label: string, hasData: boolean, color: string, dashed: boolean) => (
+    <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+      <span className={cn('w-5 border-t-2', dashed && 'border-dashed')} style={{ borderColor: color }} />
+      {hasData ? label : t('chart.noPeriodData', { period: label })}
+    </span>
+  );
+  return (
+    <Card>
+      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <CardTitle>{t('chart.compareTitle')}</CardTitle>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {legend(t('chart.currentPeriod'), current.length > 0, currentColor, false)}
+          {legend(t('chart.previousPeriod'), previous.available, previousColor, true)}
+          <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
+            {(['total_tokens', 'cost_usd'] as const).map((key) => (
+              <button
+                type="button"
+                key={key}
+                aria-pressed={metric === key}
+                onClick={() => setMetric(key)}
+                className={cn('cursor-pointer rounded-sm px-2 py-1', metric === key
+                  ? 'bg-card font-semibold shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground')}
+              >
+                {t(key === 'total_tokens' ? 'common.tokens' : 'common.cost')}
+              </button>
+            ))}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {rows.length > 0 ? (
+          <EChartBox option={option} height={250} ariaLabel={t('chart.compareTitle')} />
+        ) : (
+          <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
+            {t('chart.trendEmpty')}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
 }
 
-export function TrendChart({ data, range }: TrendChartProps) {
+function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
   const { theme } = useTheme();
   const { t } = useI18n();
   const isDark = theme === 'dark';
@@ -218,24 +226,12 @@ export function TrendChart({ data, range }: TrendChartProps) {
     [palette, t]
   );
 
-  const currentBucketMs =
-    range === '24h' ? Math.floor(Date.now() / HOUR_MS) * HOUR_MS : localDayAsUtcMs(new Date());
-  const seriesData = React.useMemo(
-    () => fillMissingBuckets(data, currentBucketMs, range),
-    [data, currentBucketMs, range]
-  );
-
   const option = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
     const { textColor, splitLineColor, axisLineColor, tooltipBorder } = chartTheme;
 
-    let prevYear: string | undefined;
-    const displays = seriesData.map((p) => {
-      const display = formatBucketDisplay(p.timestamp, range, prevYear);
-      prevYear = display.year;
-      return display;
-    });
-    const labels = displays.map((d) => d.axisLabel);
+    const seriesData = buckets.map((bucket) => bucket.point);
+    const labels = buckets.map((bucket) => bucket.axisLabel);
 
     const rowStyle =
       'display:flex;justify-content:space-between;gap:16px;font-family:var(--font-mono),monospace;font-variant-numeric:tabular-nums';
@@ -310,7 +306,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
           if (!items.length) return '';
           const idx = (items[0] as { dataIndex: number }).dataIndex;
           const pt = seriesData[idx];
-          const display = displays[idx];
+          const display = buckets[idx];
           if (!pt || !display) return '';
           const cacheDenom = pt.input_tokens + pt.cache_read_tokens + pt.cache_write_tokens;
           const hasCache = pt.cache_read_tokens > 0 || pt.cache_write_tokens > 0;
@@ -366,7 +362,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
       ],
       series: allSeries,
     };
-  }, [seriesData, range, isDark, palette, hiddenSeries, t]);
+  }, [buckets, isDark, palette, hiddenSeries, t]);
 
   return (
     <Card>
@@ -419,7 +415,7 @@ export function TrendChart({ data, range }: TrendChartProps) {
         </div>
       </CardHeader>
       <CardContent>
-        {data.length === 0 ? (
+        {buckets.length === 0 ? (
           <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>

@@ -48,12 +48,12 @@ import {
   updateDevice,
   updateProfile,
 } from '@/lib/api';
+import { buildAnalyticsParams, guestAnalyticsQuery, parseAnalyticsQuery } from '@/lib/analyticsQuery';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
   DeviceSummary,
-  TimeRange,
   UpdatesResponse,
 } from '@/types/api';
 
@@ -73,7 +73,6 @@ const LoginModal = React.lazy(() =>
   import('@/components/auth/LoginModal').then((m) => ({ default: m.LoginModal }))
 );
 
-const VALID_RANGES = new Set<TimeRange>(['24h', '7d', '30d', '90d', '365d', 'all']);
 const REFRESH_INTERVALS = [30_000, 60_000, 0] as const;
 const REFRESH_STORAGE_KEY = 'tokenpulse_refresh_interval_ms';
 
@@ -92,41 +91,16 @@ function getInitialRefreshInterval(): number {
 }
 
 function parseQueryFromUrl(): AnalyticsQuery {
-  if (typeof window === 'undefined') return { range: '30d' };
-  const params = new URLSearchParams(window.location.search);
-  const rawRange = params.get('range') as TimeRange | null;
-  const range: TimeRange = rawRange && VALID_RANGES.has(rawRange) ? rawRange : '30d';
-  const q: AnalyticsQuery = { range };
-  const group = params.get('group');
-  const tag = params.get('tag');
-  const owner = params.get('owner');
-  const device = params.get('device');
-  const tool = params.get('tool');
-  const model = params.get('model');
-  if (group) q.group = group;
-  if (tag) q.tag = tag;
-  if (owner) q.owner = owner;
-  if (device) q.device = device;
-  if (tool) q.tool = tool;
-  if (model) q.model = model;
-  return q;
+  return parseAnalyticsQuery(typeof window === 'undefined' ? '' : window.location.search);
 }
 
-function syncQueryToUrl(q: AnalyticsQuery) {
-  if (typeof window === 'undefined') return;
-  const params = new URLSearchParams();
-  if (q.range && q.range !== '30d') params.set('range', q.range);
-  if (q.group) params.set('group', q.group);
-  if (q.tag) params.set('tag', q.tag);
-  if (q.owner) params.set('owner', q.owner);
-  if (q.device) params.set('device', q.device);
-  if (q.tool) params.set('tool', q.tool);
-  if (q.model) params.set('model', q.model);
-  const qs = params.toString();
+function syncQueryToUrl(query: AnalyticsQuery, replace: boolean) {
+  const qs = buildAnalyticsParams(query, 'url').toString();
   const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
   const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (nextUrl !== currentUrl) {
-    window.history.replaceState(null, '', nextUrl);
+    if (replace) window.history.replaceState(null, '', nextUrl);
+    else window.history.pushState(null, '', nextUrl);
   }
 }
 
@@ -140,8 +114,14 @@ export function Dashboard() {
     tRef.current = t;
   }, [t]);
 
-  const [query, setQuery] = React.useState<AnalyticsQuery>(parseQueryFromUrl);
-  const [data, setData] = React.useState<AnalyticsResponse | null>(null);
+  const [selection, setQuery] = React.useState<AnalyticsQuery>(parseQueryFromUrl);
+  const restoringUrl = React.useRef(true);
+  const query = React.useMemo(
+    () => (isGuest ? guestAnalyticsQuery(selection) : selection),
+    [selection, isGuest]
+  );
+  const [result, setResult] = React.useState<{ query: AnalyticsQuery; data: AnalyticsResponse } | null>(null);
+  const data = result?.query === query ? result.data : null;
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [syncError, setSyncError] = React.useState<string | null>(null);
@@ -202,8 +182,9 @@ export function Dashboard() {
   const updatesAbortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
-    syncQueryToUrl(query);
-  }, [query]);
+    syncQueryToUrl(selection, restoringUrl.current);
+    restoringUrl.current = false;
+  }, [selection]);
 
   React.useEffect(() => {
     try {
@@ -221,7 +202,10 @@ export function Dashboard() {
   }, []);
 
   React.useEffect(() => {
-    const onPopState = () => setQuery(parseQueryFromUrl());
+    const onPopState = () => {
+      restoringUrl.current = true;
+      setQuery(parseQueryFromUrl());
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -243,7 +227,7 @@ export function Dashboard() {
         const serialized = JSON.stringify(res);
         if (serialized !== lastDataJsonRef.current) {
           lastDataJsonRef.current = serialized;
-          setData(res);
+          setResult({ query, data: res });
         }
         setError(null);
         setSyncError(null);
@@ -278,7 +262,7 @@ export function Dashboard() {
           setError(msg);
         }
       } finally {
-        if (!silent && abortRef.current === controller) {
+        if (abortRef.current === controller) {
           setLoading(false);
         }
       }
@@ -287,6 +271,7 @@ export function Dashboard() {
   );
 
   React.useEffect(() => {
+    lastDataJsonRef.current = null;
     loadAnalytics();
     return () => {
       abortRef.current?.abort();
@@ -553,7 +538,8 @@ export function Dashboard() {
                           share_team_view: !user.share_team_view,
                         });
                         patchUser({ share_team_view: updated.share_team_view });
-                        loadAnalytics();
+                        setResult(null);
+                        setQuery((prev) => ({ ...prev }));
                       } catch (err) {
                         setError(err instanceof Error ? err.message : t('app.loadFailed'));
                       } finally {
@@ -611,8 +597,12 @@ export function Dashboard() {
       <main className="mx-auto max-w-7xl space-y-4 px-4 pb-8 pt-3 sm:px-6">
         <ErrorBoundary onReset={() => loadAnalytics()}>
           <FilterBar
+            selection={selection}
             query={query}
-            filters={data?.filters}
+            filters={result?.data.filters}
+            period={data?.period}
+            previous={data?.previous}
+            allowCalendar={isAuthenticated}
             onChange={setQuery}
             exporting={exporting}
             onExport={async (format) => {
@@ -628,6 +618,15 @@ export function Dashboard() {
             }}
           />
 
+          {isGuest && query !== selection && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-2 text-xs">
+              <span>{t('filter.dateLogin')}</span>
+              <Button size="sm" className="shrink-0" onClick={() => setLoginModalOpen(true)}>
+                {t('login.submit')}
+              </Button>
+            </div>
+          )}
+
           {error && (
             <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
               {error}
@@ -636,6 +635,7 @@ export function Dashboard() {
 
           <KpiCards
             kpi={data?.kpi}
+            previous={data?.previous}
             devices={data?.by_device}
             loading={loading && !data}
           />
@@ -664,7 +664,12 @@ export function Dashboard() {
             </div>
           ) : (
             <>
-              <TrendChart data={data?.timeseries ?? []} range={query.range} />
+              <TrendChart
+                data={data?.timeseries ?? []}
+                range={query.range}
+                period={data?.period}
+                previous={data?.previous}
+              />
 
               <BreakdownCharts
                 byTool={data?.by_tool ?? []}
@@ -677,6 +682,7 @@ export function Dashboard() {
 
               <ActivityHeatmap
                 data={data?.heatmap ?? []}
+                tz={query.tz}
                 hasActiveFilters={Boolean(
                   query.group || query.tag || query.owner || query.device || query.tool || query.model
                 )}

@@ -1,4 +1,6 @@
-export type TimeRange = '24h' | '7d' | '30d' | '90d' | '365d' | 'all';
+export type TimeRange =
+  | '24h' | '7d' | '30d' | '90d' | '365d' | 'all'
+  | 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
 export interface UserRecord {
   id: string;
@@ -106,7 +108,24 @@ export interface FilterOptions {
   owners?: Array<string | OwnerOption>;
 }
 
+export interface AnalyticsPeriod {
+  from?: string;
+  to: string;
+  tz: string;
+  bucket: 'day' | 'hour';
+  approximate: boolean;
+}
+
+export interface AnalyticsPrevious {
+  period: AnalyticsPeriod;
+  kpi: KPISummary;
+  timeseries: TimeseriesPoint[];
+  available: boolean;
+}
+
 export interface AnalyticsResponse {
+  period?: AnalyticsPeriod;
+  previous?: AnalyticsPrevious;
   kpi: KPISummary;
   timeseries: TimeseriesPoint[];
   by_tool: BreakdownItem[];
@@ -119,6 +138,10 @@ export interface AnalyticsResponse {
 
 export interface AnalyticsQuery {
   range: TimeRange;
+  from?: string;
+  to?: string;
+  tz?: string;
+  compare?: 'previous';
   group?: string;
   tag?: string;
   owner?: string;
