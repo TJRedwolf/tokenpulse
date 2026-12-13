@@ -159,13 +159,14 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 
 		info, err := os.Stat(path)
 		if err != nil {
+			noteReadFailure(ctx, state, path, err)
 			continue
 		}
 		if state != nil && state.GetOffset(path) == info.Size() {
 			continue
 		}
 
-		data, err := readFileBounded(path, maxReadFileBytes)
+		data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 		if err != nil {
 			continue
 		}
@@ -212,7 +213,7 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

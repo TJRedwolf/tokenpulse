@@ -123,6 +123,9 @@ func CollectWithDiagnostics(ctx context.Context, adapter AgentAdapter, roots []s
 }
 
 func fileDiagnostics(ctx context.Context, state OffsetStore, path string) *ScanDiagnostics {
+	if ctx == nil {
+		return nil
+	}
 	diagnostics, _ := ctx.Value(scanDiagnosticsKey{}).(*ScanDiagnostics)
 	if diagnostics == nil || ctx.Err() != nil {
 		return nil
@@ -238,22 +241,26 @@ func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
 	return sig, true
 }
 
-func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+func readFileBounded(ctx context.Context, state OffsetStore, path string, maxBytes int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return nil, err
 	}
 	defer f.Close()
 
 	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		noteReadFailure(ctx, state, path, errFileTooLarge)
 		return nil, errFileTooLarge
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
+		noteReadFailure(ctx, state, path, errFileTooLarge)
 		return nil, errFileTooLarge
 	}
 	return data, nil
@@ -296,33 +303,59 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
 }
 
+func probeSQLiteReadOnly(ctx context.Context, db *sql.DB) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := db.PingContext(ctx); err != nil {
+		return err
+	}
+	var one int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master LIMIT 1").Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 // openSQLiteReadOnly opens a SQLite database strictly in read-only mode.
 // On read-only mounts (e.g. Docker :ro) where SQLite cannot create -shm for WAL,
 // it safely falls back to immutable=1 when no non-empty -wal sidecar exists.
-func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
+func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (*sql.DB, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		noteReadFailure(ctx, state, dbPath, err)
+		return nil, err
+	}
 	dsn := sqliteReadOnlyDSN(dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		noteReadFailure(ctx, state, dbPath, err)
 		return nil, err
 	}
-	if pingErr := db.Ping(); pingErr == nil {
+	probeErr := probeSQLiteReadOnly(ctx, db)
+	if probeErr == nil {
 		return db, nil
-	} else {
-		_ = db.Close()
-		walInfo, walErr := os.Stat(dbPath + "-wal")
-		if walErr == nil && walInfo.Size() > 0 {
-			return nil, pingErr
-		}
-		immDB, immErr := sql.Open("sqlite", dsn+"&immutable=1")
-		if immErr != nil {
-			return nil, pingErr
-		}
-		if immPing := immDB.Ping(); immPing != nil {
-			_ = immDB.Close()
-			return nil, pingErr
-		}
-		return immDB, nil
 	}
+	_ = db.Close()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, probeErr
+	}
+	walInfo, walErr := os.Stat(dbPath + "-wal")
+	if walErr == nil && walInfo.Size() > 0 {
+		noteReadFailure(ctx, state, dbPath, probeErr)
+		return nil, probeErr
+	}
+	immDB, immErr := sql.Open("sqlite", dsn+"&immutable=1")
+	if immErr != nil {
+		noteReadFailure(ctx, state, dbPath, probeErr)
+		return nil, probeErr
+	}
+	if immProbe := probeSQLiteReadOnly(ctx, immDB); immProbe != nil {
+		_ = immDB.Close()
+		noteReadFailure(ctx, state, dbPath, probeErr)
+		return nil, probeErr
+	}
+	return immDB, nil
 }
 
 func sqliteSigHash(dbPath string) int64 {

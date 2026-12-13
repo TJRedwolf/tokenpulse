@@ -1576,10 +1576,10 @@ func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
 	// readFileBounded rejects files over the cap.
 	bigPath := filepath.Join(dir, "big.json")
 	writeFixture(t, bigPath, strings.Repeat("a", 128))
-	if _, err := readFileBounded(bigPath, 64); err != errFileTooLarge {
+	if _, err := readFileBounded(context.Background(), nil, bigPath, 64); err != errFileTooLarge {
 		t.Fatalf("expected errFileTooLarge, got %v", err)
 	}
-	if data, err := readFileBounded(bigPath, 128); err != nil || len(data) != 128 {
+	if data, err := readFileBounded(context.Background(), nil, bigPath, 128); err != nil || len(data) != 128 {
 		t.Fatalf("expected exact-limit read to succeed, got len=%d err=%v", len(data), err)
 	}
 
@@ -3017,5 +3017,237 @@ func TestZedAndKiroPruneStaleCacheEntries(t *testing.T) {
 	kiro.mu.Unlock()
 	if kiroSigsLen != 0 {
 		t.Fatalf("expected kiro dbSigs pruned, got %d", kiroSigsLen)
+	}
+}
+
+func TestGrokAndLiveAgentTruncationResetsCaches(t *testing.T) {
+	// 1. GrokAdapter: truncating/rewriting updates.jsonl resets both in-memory state and persisted watermark.
+	grokDir := t.TempDir()
+	grokPath := filepath.Join(grokDir, "sess-1", "updates.jsonl")
+	initialGrok := strings.Join([]string{
+		`{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"user_message_chunk","_meta":{"modelId":"grok-3","totalTokens":400,"agentTimestampMs":1765000001000}}}}`,
+		`{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","_meta":{"modelId":"grok-3","totalTokens":1000,"agentTimestampMs":1765000002000}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, grokPath, initialGrok)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grok := &GrokAdapter{}
+	recs, err := grok.Collect(context.Background(), []string{grokDir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 1000 {
+		t.Fatalf("grok initial collect: recs=%+v err=%v", recs, err)
+	}
+	if wm, ok := st.GetWatermark("grok:" + grokPath); !ok || wm.Total != 1000 {
+		t.Fatalf("expected persisted grok watermark 1000, got %+v (ok=%v)", wm, ok)
+	}
+
+	// Truncate and rewrite with fewer bytes and lower cumulative token count.
+	rewrittenGrok := `{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","_meta":{"modelId":"grok-4","totalTokens":120,"agentTimestampMs":1765000003000}}}}` + "\n"
+	writeFixture(t, grokPath, rewrittenGrok)
+	recs, err = grok.Collect(context.Background(), []string{grokDir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 120 || recs[0].Model != "grok-4" {
+		t.Fatalf("grok post-truncation collect: recs=%+v err=%v", recs, err)
+	}
+	if wm, ok := st.GetWatermark("grok:" + grokPath); !ok || wm.Total != 120 {
+		t.Fatalf("expected persisted grok watermark reset to 120, got %+v (ok=%v)", wm, ok)
+	}
+
+	// Truncate to 0 bytes: persisted watermark must reset to 0 even before new lines arrive.
+	writeFixture(t, grokPath, "")
+	if recs, err := grok.Collect(context.Background(), []string{grokDir}, st); err != nil || len(recs) != 0 {
+		t.Fatalf("grok empty truncation collect: recs=%+v err=%v", recs, err)
+	}
+	if wm, ok := st.GetWatermark("grok:" + grokPath); !ok || wm.Total != 0 {
+		t.Fatalf("expected persisted grok watermark reset to 0 on empty truncation, got %+v (ok=%v)", wm, ok)
+	}
+
+	// 2. LiveAgentAdapter: truncating/rewriting session.jsonl clears stale forkSeq/meta cache.
+	liveDir := t.TempDir()
+	livePath := filepath.Join(liveDir, "sess-live", "session.jsonl")
+	initialLive := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"old-session","cwd":"/proj/old","model":"old-model","fork_seq":10}}`,
+		`{"type":"message","payload":{"seq":11,"sent_at":"2026-12-01T10:00:00Z","message":{"id":"m-11","role":"assistant","usage":{"input_tokens":100,"output_tokens":20}}}}`,
+		`{"type":"message","payload":{"seq":12,"sent_at":"2026-12-01T10:01:00Z","message":{"id":"m-12","role":"assistant","usage":{"input_tokens":50,"output_tokens":10}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, livePath, initialLive)
+
+	liveSt := newMemStore()
+	live := &LiveAgentAdapter{}
+	recs, err = live.Collect(context.Background(), []string{liveDir}, liveSt)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("liveagent initial collect: recs=%+v err=%v", recs, err)
+	}
+
+	// Truncate and rewrite with no fork_seq and seq=1 (<= old fork_seq 10).
+	rewrittenLive := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"new-session","cwd":"/proj/new","model":"new-model"}}`,
+		`{"type":"message","payload":{"seq":1,"sent_at":"2026-12-01T11:00:00Z","message":{"id":"m-1","role":"assistant","usage":{"input_tokens":42,"output_tokens":8}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, livePath, rewrittenLive)
+	recs, err = live.Collect(context.Background(), []string{liveDir}, liveSt)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 42 || recs[0].Model != "new-model" {
+		t.Fatalf("liveagent post-truncation collect dropped seq<=old fork_seq: recs=%+v err=%v", recs, err)
+	}
+}
+
+func TestDeepSeekHarnessSessionFileRacyMtimeGuard(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-racy.json")
+	mkDoc := func(inTok int) string {
+		return fmt.Sprintf(`{"record":{"identity":{"createdAt":"2026-12-01T10:00:00Z","cwd":"/proj/dsh"},"rows":{"modelSelection":{"val":{"lastUsed":{"model":"deepseek-chat"}}},"tokenUsage":{"val":{"totals":{"uncachedInputTokens":%03d,"outputTokens":10,"cacheReadTokens":0,"cacheWriteTokens":0}}}}}}`, inTok)
+	}
+
+	doc1 := mkDoc(100)
+	doc2 := mkDoc(250)
+	if len(doc1) != len(doc2) {
+		t.Fatalf("expected equal-size fixtures: %d vs %d", len(doc1), len(doc2))
+	}
+	writeFixture(t, path, doc1)
+	recent := time.Now().Truncate(time.Second)
+	if err := os.Chtimes(path, recent, recent); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newMemStore()
+	adapter := &DeepSeekHarnessAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 100 {
+		t.Fatalf("initial collect: recs=%+v err=%v", recs, err)
+	}
+
+	// Same size + same recent mtime (<2s old) must NOT be skipped by signature cache.
+	writeFixture(t, path, doc2)
+	if err := os.Chtimes(path, recent, recent); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 150 {
+		t.Fatalf("expected racy-mtime update to emit delta 150, got recs=%+v err=%v", recs, err)
+	}
+
+	// Once mtime is >=2s old, signature caching kicks in.
+	oldTime := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil || len(recs) != 0 {
+		t.Fatalf("expected 0 records on unchanged old file, got recs=%+v err=%v", recs, err)
+	}
+	writeFixture(t, path, mkDoc(400))
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil || len(recs) != 0 {
+		t.Fatalf("expected cached old signature to skip re-read, got recs=%+v err=%v", recs, err)
+	}
+}
+
+func TestSQLiteAndJSONReadFailuresSurfaceInDiagnostics(t *testing.T) {
+	// 1. Corrupt SQLite database reports ReadErrors=1 in ToolRoots, 0 when unclaimed in SharedRoots.
+	corruptDir := t.TempDir()
+	corruptDB := filepath.Join(corruptDir, "state.vscdb")
+	writeFixture(t, corruptDB, "not-a-valid-sqlite-database")
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, stats, err := CollectWithDiagnostics(context.Background(), &CursorAdapter{}, []string{corruptDir}, st.BeginCollection(protocol.ToolCursor, store.ToolRoots))
+	if err != nil || stats.ReadErrors != 1 {
+		t.Fatalf("expected ReadErrors=1 for corrupt sqlite db, got stats=%+v err=%v", stats, err)
+	}
+	_, sharedStats, err := CollectWithDiagnostics(context.Background(), &CursorAdapter{}, []string{corruptDir}, st.BeginCollection(protocol.ToolCursor, store.SharedRoots))
+	if err != nil || sharedStats.ReadErrors != 0 {
+		t.Fatalf("expected ReadErrors=0 for unclaimed shared-root sqlite db, got stats=%+v err=%v", sharedStats, err)
+	}
+
+	// 2. Read-only directory (:ro simulation) with WAL-mode SQLite DB and non-empty -wal without -shm.
+	if os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		roDB := filepath.Join(roDir, "state.vscdb")
+		db, err := sql.Open("sqlite", roDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); INSERT INTO cursorDiskKV VALUES ('composerData:1', '{}');`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		// Keep a non-empty WAL snapshot while closing writer via copying DB+WAL before checkpoint, or open a reader to prevent checkpoint.
+		reader, err := sql.Open("sqlite", sqliteReadOnlyDSN(roDB))
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		tx, err := reader.Begin()
+		if err != nil {
+			_ = reader.Close()
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		var cnt int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM cursorDiskKV`).Scan(&cnt)
+		if _, err := db.Exec(`INSERT INTO cursorDiskKV VALUES ('composerData:2', '{}')`); err != nil {
+			_ = tx.Rollback()
+			_ = reader.Close()
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		// Copy db and -wal to a separate read-only directory without -shm.
+		roMount := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(roMount, 0o700) })
+		dbBytes, err := os.ReadFile(roDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		walBytes, err := os.ReadFile(roDB + "-wal")
+		if err != nil || len(walBytes) == 0 {
+			t.Fatalf("expected non-empty -wal sidecar, len=%d err=%v", len(walBytes), err)
+		}
+		_ = tx.Rollback()
+		_ = reader.Close()
+		_ = db.Close()
+
+		mountDB := filepath.Join(roMount, "state.vscdb")
+		if err := os.WriteFile(mountDB, dbBytes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mountDB+"-wal", walBytes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roMount, 0o555); err != nil {
+			t.Fatal(err)
+		}
+
+		_, walStats, err := CollectWithDiagnostics(context.Background(), &CursorAdapter{}, []string{roMount}, st.BeginCollection(protocol.ToolCursor, store.ToolRoots))
+		if err != nil || walStats.ReadErrors != 1 {
+			t.Fatalf("expected ReadErrors=1 for :ro WAL sqlite db with non-empty -wal, got stats=%+v err=%v", walStats, err)
+		}
+		_, walSharedStats, err := CollectWithDiagnostics(context.Background(), &CursorAdapter{}, []string{roMount}, st.BeginCollection(protocol.ToolCursor, store.SharedRoots))
+		if err != nil || walSharedStats.ReadErrors != 0 {
+			t.Fatalf("expected ReadErrors=0 for unclaimed shared-root :ro WAL db, got stats=%+v err=%v", walSharedStats, err)
+		}
+	}
+
+	// 3. Unreadable JSON file reports ReadErrors=1 in ToolRoots, 0 when unclaimed in SharedRoots.
+	if os.Geteuid() != 0 {
+		jsonDir := t.TempDir()
+		unreadable := filepath.Join(jsonDir, "chats", "session-1.json")
+		writeFixture(t, unreadable, `{"sessionId":"s1","messages":[]}`)
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+		_, jsonStats, err := CollectWithDiagnostics(context.Background(), &GeminiCLIAdapter{}, []string{jsonDir}, st.BeginCollection(protocol.ToolGeminiCLI, store.ToolRoots))
+		if err != nil || jsonStats.ReadErrors != 1 {
+			t.Fatalf("expected ReadErrors=1 for unreadable json file, got stats=%+v err=%v", jsonStats, err)
+		}
+		_, jsonSharedStats, err := CollectWithDiagnostics(context.Background(), &GeminiCLIAdapter{}, []string{jsonDir}, st.BeginCollection(protocol.ToolGeminiCLI, store.SharedRoots))
+		if err != nil || jsonSharedStats.ReadErrors != 0 {
+			t.Fatalf("expected ReadErrors=0 for unclaimed shared-root json file, got stats=%+v err=%v", jsonSharedStats, err)
+		}
 	}
 }

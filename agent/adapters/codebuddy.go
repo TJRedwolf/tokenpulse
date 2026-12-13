@@ -92,7 +92,7 @@ func (a *CodeBuddyAdapter) Collect(ctx context.Context, roots []string, state Of
 			break
 		}
 		activeIDEDirs[msgDir] = struct{}{}
-		if rec, ok := a.collectCodeBuddyIDEConversation(msgDir, msgFiles, deviceID, state); ok {
+		if rec, ok := a.collectCodeBuddyIDEConversation(ctx, msgDir, msgFiles, deviceID, state); ok {
 			records = append(records, rec)
 		}
 	}
@@ -245,7 +245,7 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 	return out
 }
 
-func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files []string, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, msgDir string, files []string, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	var dirSig int64 = 17
 	for _, f := range files {
 		if info, err := os.Stat(f); err == nil {
@@ -281,7 +281,7 @@ func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(msgDir string, files 
 	var latestExtra *parsedExtra
 
 	for _, f := range files {
-		data, err := readFileBounded(f, maxReadFileBytes)
+		data, err := readFileBounded(ctx, state, f, maxReadFileBytes)
 		if err != nil {
 			continue
 		}

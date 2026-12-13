@@ -121,7 +121,7 @@ func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID st
 		watermark = state.GetOffset(dbPath)
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

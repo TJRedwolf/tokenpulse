@@ -67,7 +67,7 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 		if strings.HasSuffix(strings.ToLower(path), ".settings.json") {
 			activeSettings[path] = struct{}{}
-			if rec, ok := a.collectSettingsFile(path, deviceID, state); ok {
+			if rec, ok := a.collectSettingsFile(ctx, path, deviceID, state); ok {
 				records = append(records, rec)
 			}
 			continue
@@ -106,9 +106,10 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 	return records, nil
 }
 
-func (a *DroidAdapter) collectSettingsFile(path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return protocol.UsageRecordDTO{}, false
 	}
 	sig := sqliteFileSig{
@@ -128,7 +129,7 @@ func (a *DroidAdapter) collectSettingsFile(path, deviceID string, state OffsetSt
 		prevWM, hasPrev = loadSessionWatermark(state, "droid:"+path)
 	}
 
-	raw, err := readFileBounded(path, maxReadFileBytes)
+	raw, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 	if err != nil {
 		return protocol.UsageRecordDTO{}, false
 	}

@@ -116,7 +116,7 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

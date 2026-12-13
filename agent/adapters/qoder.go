@@ -199,7 +199,7 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

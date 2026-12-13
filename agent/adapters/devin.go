@@ -122,7 +122,7 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

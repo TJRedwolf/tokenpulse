@@ -745,3 +745,111 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 		t.Fatalf("unexpected log record: %+v", got[5])
 	}
 }
+
+func TestNormalizeTokenBucket(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"input", "input"},
+		{"tool", "input"},
+		{"", "input"},
+		{"output", "output"},
+		{"completion", "output"},
+		{"candidates", "output"},
+		{"reasoning", "output"},
+		{"thought", "output"},
+		{"thoughts", "output"},
+		{"cache_read", "cache_read"},
+		{"cached", "cache_read"},
+		{"cacheread", "cache_read"},
+		{"cache_read_tokens", "cache_read"},
+		{"cache_read_input_tokens", "cache_read"},
+		{"cache_creation", "cache_write"},
+		{"cache_write", "cache_write"},
+		{"cachecreation", "cache_write"},
+		{"cachewrite", "cache_write"},
+		{"cache_creation_tokens", "cache_write"},
+		{"cache_write_tokens", "cache_write"},
+		{"cache_creation_input_tokens", "cache_write"},
+	}
+	for _, tc := range cases {
+		if got := normalizeTokenBucket(tc.in); got != tc.want {
+			t.Errorf("normalizeTokenBucket(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestOTLPDistinctTokenTypesDoNotCollide(t *testing.T) {
+	for _, temporality := range []string{"DELTA", "CUMULATIVE"} {
+		t.Run(temporality, func(t *testing.T) {
+			var got []protocol.UsageRecordDTO
+			recv := New("127.0.0.1:0", "dev-1", func(recs []protocol.UsageRecordDTO) {
+				got = append(got, recs...)
+			})
+
+			point := func(tokenType string, ts, val int64) string {
+				return fmt.Sprintf(`{"startTimeUnixNano":"100","timeUnixNano":"%d","asInt":"%d","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"claude-sonnet-4"}},{"key":"type","value":{"stringValue":%q}},{"key":"session.id","value":{"stringValue":"sess-1"}}]}`, ts, val, tokenType)
+			}
+			send := func(points ...string) {
+				t.Helper()
+				payload := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeMetrics":[{"metrics":[{"name":"claude_code.token.usage","sum":{"aggregationTemporality":%q,"dataPoints":[%s]}}]}]}]}`, temporality, strings.Join(points, ","))
+				req := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(payload))
+				w := httptest.NewRecorder()
+				recv.Handler().ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+				}
+			}
+
+			send(
+				point("input", 1000, 100),
+				point("tool", 1000, 40),
+				point("cacheRead", 1000, 200),
+				point("cache_read", 1000, 25),
+				point("cacheCreation", 1000, 50),
+				point("cacheWrite", 1000, 15),
+				point("output", 1000, 60),
+				point("reasoning", 1000, 30),
+				point("thoughts", 1000, 10),
+			)
+
+			if len(got) != 9 {
+				t.Fatalf("expected 9 records, got %d: %+v", len(got), got)
+			}
+			seenKeys := make(map[string]int, len(got))
+			for i, rec := range got {
+				if prev, dup := seenKeys[rec.DedupKey]; dup {
+					t.Fatalf("records[%d] and [%d] collided on DedupKey %s", prev, i, rec.DedupKey)
+				}
+				seenKeys[rec.DedupKey] = i
+				if err := protocol.ValidateUsageRecord(rec); err != nil {
+					t.Fatalf("record[%d] invalid: %v", i, err)
+				}
+			}
+			if got[0].InputTokens != 100 || got[1].InputTokens != 40 ||
+				got[2].CacheReadTokens != 200 || got[3].CacheReadTokens != 25 ||
+				got[4].CacheWriteTokens != 50 || got[5].CacheWriteTokens != 15 ||
+				got[6].OutputTokens != 60 || got[7].OutputTokens != 30 || got[8].OutputTokens != 10 {
+				t.Fatalf("unexpected token bucket mapping: %+v", got)
+			}
+
+			if temporality == "CUMULATIVE" {
+				got = nil
+				send(
+					point("input", 2000, 150),
+					point("tool", 2000, 55),
+					point("cacheRead", 2000, 260),
+					point("output", 2000, 90),
+					point("reasoning", 2000, 45),
+				)
+				if len(got) != 5 {
+					t.Fatalf("expected 5 cumulative delta records, got %d: %+v", len(got), got)
+				}
+				if got[0].InputTokens != 50 || got[1].InputTokens != 15 || got[2].CacheReadTokens != 60 || got[3].OutputTokens != 30 || got[4].OutputTokens != 15 {
+					t.Fatalf("cumulative streams collided on watermarks: %+v", got)
+				}
+			}
+		})
+	}
+}

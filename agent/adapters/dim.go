@@ -86,7 +86,7 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

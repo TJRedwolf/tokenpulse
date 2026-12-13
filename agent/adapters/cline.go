@@ -90,9 +90,10 @@ func (m *clineUIMessage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func readClineUIMessages(path string) ([]clineUIMessage, int64, error) {
+func readClineUIMessages(ctx context.Context, state OffsetStore, path string) ([]clineUIMessage, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return nil, 0, err
 	}
 	defer f.Close()
@@ -204,7 +205,7 @@ func collectClineTaskFiles(
 			break
 		}
 		activeUI[msgFile] = struct{}{}
-		records = append(records, collectClineCLI3MessagesFile(msgFile, deviceID, state, mu, uiStates, forcedTool)...)
+		records = append(records, collectClineCLI3MessagesFile(ctx, msgFile, deviceID, state, mu, uiStates, forcedTool)...)
 	}
 
 	for _, taskDir := range taskDirs {
@@ -228,20 +229,21 @@ func collectClineTaskFiles(
 			activeUI[tf.uiMessages] = struct{}{}
 			uiInfo, uiStatErr := os.Stat(tf.uiMessages)
 			if uiStatErr != nil {
+				noteReadFailure(ctx, state, tf.uiMessages, uiStatErr)
 				continue
 			}
 			if state != nil && state.GetOffset(tf.uiMessages) == uiInfo.Size() {
 				continue
 			}
 
-			msgs, size, err := readClineUIMessages(tf.uiMessages)
+			msgs, size, err := readClineUIMessages(ctx, state, tf.uiMessages)
 			if err != nil {
 				continue
 			}
 
 			var metaModel string
 			if tf.taskMetadata != "" {
-				if metaData, err := readFileBounded(tf.taskMetadata, maxReadFileBytes); err == nil {
+				if metaData, err := readFileBounded(ctx, state, tf.taskMetadata, maxReadFileBytes); err == nil {
 					var m clineTaskMetadata
 					if json.Unmarshal(metaData, &m) == nil {
 						for _, mu := range m.ModelUsage {
@@ -323,9 +325,10 @@ func collectClineTaskFiles(
 		} else if tf.taskMetadata != "" {
 			metaInfo, metaStatErr := os.Stat(tf.taskMetadata)
 			if metaStatErr != nil {
+				noteReadFailure(ctx, state, tf.taskMetadata, metaStatErr)
 				continue
 			}
-			data, err := readFileBounded(tf.taskMetadata, maxReadFileBytes)
+			data, err := readFileBounded(ctx, state, tf.taskMetadata, maxReadFileBytes)
 			if err != nil {
 				continue
 			}
@@ -405,6 +408,7 @@ func collectClineTaskFiles(
 }
 
 func collectClineCLI3MessagesFile(
+	ctx context.Context,
 	path, deviceID string,
 	state OffsetStore,
 	mu *sync.Mutex,
@@ -413,12 +417,13 @@ func collectClineCLI3MessagesFile(
 ) []protocol.UsageRecordDTO {
 	info, err := os.Stat(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return nil
 	}
 	if state != nil && state.GetOffset(path) == info.Size() {
 		return nil
 	}
-	data, err := readFileBounded(path, maxReadFileBytes)
+	data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 	if err != nil {
 		return nil
 	}

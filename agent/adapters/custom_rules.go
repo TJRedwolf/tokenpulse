@@ -147,12 +147,13 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 			case "json":
 				info, err := os.Stat(path)
 				if err != nil {
+					noteReadFailure(ctx, state, path, err)
 					continue
 				}
 				if readerState != nil && readerState.GetOffset(path) == info.Size() {
 					continue
 				}
-				data, err := readFileBounded(path, maxReadFileBytes)
+				data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 				if err != nil {
 					continue
 				}

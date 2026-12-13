@@ -67,6 +67,9 @@ func (monitor *collectionMonitor) scanned(name string, diagnostics adapters.Scan
 	monitor.mu.Lock()
 	defer monitor.mu.Unlock()
 	tool := monitor.tools[name]
+	if tool == nil {
+		return
+	}
 	now := time.Now().UTC()
 	tool.LastScanAt = &now
 	tool.ReadErrors += diagnostics.ReadErrors

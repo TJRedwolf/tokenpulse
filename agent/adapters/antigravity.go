@@ -200,7 +200,7 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil, false
 	}

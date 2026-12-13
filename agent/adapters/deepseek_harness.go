@@ -19,7 +19,10 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const maxDSHZstdDecompressedBytes = 64 * 1024 * 1024 // 64 MiB
+const (
+	maxDSHZstdDecompressedBytes = 64 * 1024 * 1024 // 64 MiB
+	dshSignatureMinAge          = 2 * time.Second
+)
 
 type dshFileMeta struct {
 	sessionID                      string
@@ -177,7 +180,7 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 		}
 		active[path] = struct{}{}
 		fallbackModel := firstNonEmpty(streamModels[sid], streamModels[trimmedSID])
-		if rec, ok := a.collectSessionFile(path, deviceID, fallbackModel, state); ok {
+		if rec, ok := a.collectSessionFile(ctx, path, deviceID, fallbackModel, state); ok {
 			records = append(records, rec)
 		}
 	}
@@ -314,6 +317,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 
 	info, err := os.Stat(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return nil, sessionID, model, false
 	}
 	start := resumeJSONLOffset(state, path, info.Size())
@@ -352,17 +356,20 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	if isZstd {
 		f, err := os.Open(path)
 		if err != nil {
+			noteReadFailure(ctx, state, path, err)
 			return nil, sessionID, model, false
 		}
 		defer f.Close()
 		zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 		if err != nil {
+			noteReadFailure(ctx, state, path, err)
 			return nil, sessionID, model, false
 		}
 		defer zr.Close()
 		replaying = start == info.Size()
 		err = scanReader(io.LimitReader(zr, maxDSHZstdDecompressedBytes))
 		if err != nil {
+			noteReadFailure(ctx, state, path, err)
 			return fileRecs, sessionID, model, hasAssistantUsage
 		}
 		if state != nil {
@@ -377,12 +384,14 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			// Rebuild prior coverage and context once on restart, even for an idle stream.
 			f, err := os.Open(path)
 			if err != nil {
+				noteReadFailure(ctx, state, path, err)
 				return nil, sessionID, model, false
 			}
 			replaying = true
 			err = scanReader(io.LimitReader(f, start))
 			_ = f.Close()
 			if err != nil {
+				noteReadFailure(ctx, state, path, err)
 				return nil, sessionID, model, hasAssistantUsage
 			}
 			replaying = false
@@ -404,28 +413,30 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	return fileRecs, sessionID, model, hasAssistantUsage
 }
 
-func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID, fallbackModel string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, deviceID, fallbackModel string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
+		noteReadFailure(ctx, state, path, err)
 		return protocol.UsageRecordDTO{}, false
 	}
 	sig := sqliteFileSig{
 		dbSize:  info.Size(),
 		dbMtime: info.ModTime().UnixNano(),
 	}
+	cacheable := time.Since(info.ModTime()) >= dshSignatureMinAge
 
 	a.mu.Lock()
 	prevSig, hasSig := a.sigs[path]
 	prevWM, hasPrev := a.seen[path]
 	a.mu.Unlock()
-	if hasSig && prevSig == sig {
+	if cacheable && hasSig && prevSig == sig {
 		return protocol.UsageRecordDTO{}, false
 	}
 	if !hasPrev {
 		prevWM, hasPrev = loadSessionWatermark(state, "dsh:"+path)
 	}
 
-	raw, err := readFileBounded(path, maxReadFileBytes)
+	raw, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 	if err != nil {
 		return protocol.UsageRecordDTO{}, false
 	}
@@ -479,10 +490,14 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(path, deviceID, fallbackMode
 	}
 
 	a.mu.Lock()
-	if a.sigs == nil {
-		a.sigs = make(map[string]sqliteFileSig)
+	if cacheable {
+		if a.sigs == nil {
+			a.sigs = make(map[string]sqliteFileSig)
+		}
+		a.sigs[path] = sig
+	} else {
+		delete(a.sigs, path)
 	}
-	a.sigs[path] = sig
 	if a.seen == nil {
 		a.seen = make(map[string]sessionTokenWatermark)
 	}

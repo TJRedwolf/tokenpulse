@@ -103,7 +103,7 @@ func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, dbPath, tableName, d
 		}
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

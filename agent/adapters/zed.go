@@ -92,7 +92,7 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		return nil
 	}
 
-	db, err := openSQLiteReadOnly(dbPath)
+	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
 		return nil
 	}

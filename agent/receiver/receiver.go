@@ -494,8 +494,12 @@ func (receiver *Receiver) recordFromMetricPoint(checkpoint *store.Checkpoint, re
 	tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
 	sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
 	projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
-	bucket := normalizeTokenBucket(strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"])))
+	tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
+	bucket := normalizeTokenBucket(tokenType)
 	identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(point.StartTimeUnixNano), 10)}
+	if tokenType != "" && tokenType != bucket {
+		identity = append(identity, "token_type", tokenType)
+	}
 	for _, dimension := range []string{"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.response.model", "gen_ai.system", "service.name"} {
 		label := firstNonEmpty(attrs[dimension], resAttrs[dimension])
 		if label == "" || (dimension == "gen_ai.response.model" && label == model) || ((dimension == "gen_ai.system" || dimension == "service.name") && label == tool) {
@@ -566,11 +570,11 @@ func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string
 
 func normalizeTokenBucket(tokenType string) string {
 	switch tokenType {
-	case "output", "completion", "candidates":
+	case "output", "completion", "candidates", "reasoning", "thought", "thoughts":
 		return "output"
-	case "cache_read", "cached", "cache_read_input_tokens":
+	case "cache_read", "cached", "cacheread", "cache_read_tokens", "cache_read_input_tokens":
 		return "cache_read"
-	case "cache_creation", "cache_write", "cache_creation_input_tokens":
+	case "cache_creation", "cache_write", "cachecreation", "cachewrite", "cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens":
 		return "cache_write"
 	default:
 		return "input"

@@ -352,7 +352,7 @@ func verifyTarget(ctx context.Context, cli *client.Client, st *store.Store, targ
 		response, err := cli.Heartbeat(checkCtx, protocol.HeartbeatRequest{Timestamp: time.Now().UTC()})
 		cancel()
 		if err == nil {
-			if firstContact && response.DeviceID == "" {
+			if firstContact && response != nil && response.OK && response.DeviceID == "" {
 				return nil
 			}
 			return confirmHubDevice(st, cli.BaseURL(), targetHash, response)
@@ -597,6 +597,20 @@ func runAgent(parent context.Context, args []string) error {
 	var cachedActiveTools []string
 	var lastDetectAt time.Time
 	var updating atomic.Bool
+	var fatalErrMu sync.Mutex
+	var fatalErr error
+	setFatalErr := func(err error) {
+		fatalErrMu.Lock()
+		if fatalErr == nil {
+			fatalErr = err
+		}
+		fatalErrMu.Unlock()
+	}
+	getFatalErr := func() error {
+		fatalErrMu.Lock()
+		defer fatalErrMu.Unlock()
+		return fatalErr
+	}
 
 	buildHeartbeatReq := func(offline bool, tools []string) protocol.HeartbeatRequest {
 		return protocol.HeartbeatRequest{
@@ -715,6 +729,7 @@ func runAgent(parent context.Context, args []string) error {
 		if resp != nil && resp.DeviceID != "" {
 			if err := confirmHubDevice(st, cli.BaseURL(), targetHash, resp); err != nil {
 				log.Printf("device binding failed, stopping agent: %v", err)
+				setFatalErr(err)
 				stop()
 				return
 			}
@@ -876,7 +891,8 @@ func runAgent(parent context.Context, args []string) error {
 			if !waitGroupWithTimeout(&updateWg, shutdownWaitLimit) {
 				log.Printf("timed out waiting for update workers during shutdown")
 			}
-			if cfg.HubURL != "" {
+			runErr := getFatalErr()
+			if cfg.HubURL != "" && runErr == nil {
 				offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_, _ = cli.Heartbeat(offCtx, buildHeartbeatReq(true, cachedActiveTools))
 				cancel()
@@ -885,7 +901,7 @@ func runAgent(parent context.Context, args []string) error {
 				log.Printf("final state save error: %v", err)
 			}
 			log.Printf("tokenpulse-agent shutting down")
-			return nil
+			return runErr
 		case <-ticker.C:
 			periodic()
 		case <-pruneTicker.C:

@@ -134,13 +134,14 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		activeFiles[path] = struct{}{}
 		info, err := os.Stat(path)
 		if err != nil {
+			noteReadFailure(ctx, state, path, err)
 			continue
 		}
 		if state != nil && state.GetOffset(path) == info.Size() {
 			continue
 		}
 
-		data, err := readFileBounded(path, maxReadFileBytes)
+		data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 		if err != nil {
 			continue
 		}

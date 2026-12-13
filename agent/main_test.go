@@ -496,3 +496,99 @@ func TestBuildAdaptersDisabledToolsAndRedactSchemaValue(t *testing.T) {
 		t.Fatalf("unexpected redacted array: %+v", items)
 	}
 }
+
+func TestVerifyTargetFirstContactRequiresOK(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "non-ok empty json rejected", body: `{}`, wantErr: true},
+		{name: "explicit ok false rejected", body: `{"ok":false}`, wantErr: true},
+		{name: "legacy hub ok true accepted", body: `{"ok":true}`, wantErr: false},
+		{name: "modern hub ok true with device_id accepted", body: `{"ok":true,"device_id":"dev-1"}`, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+
+			st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli := client.New(srv.URL, "fixture")
+			targetHash := protocol.HashOneWay(srv.URL + "|fixture")
+			st.BindTarget(targetHash)
+			err = verifyTarget(context.Background(), cli, st, targetHash, 50*time.Millisecond, true)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("verifyTarget(%s) err=%v, wantErr=%v", tc.body, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunAgentMidRunDeviceMismatchSkipsOfflineHeartbeat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	t.Setenv("AGENT_HOST_HOME", dir)
+	t.Setenv("AGENT_SCAN_ROOTS", t.TempDir())
+	t.Setenv("TOKENPULSE_STATE_PATH", path)
+	t.Setenv("TOKENPULSE_LISTEN", "")
+
+	var offlineCount atomic.Int32
+	var hbCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tokenpulse/heartbeat" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req protocol.HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Offline {
+			offlineCount.Add(1)
+		}
+		hbCount.Add(1)
+		_ = json.NewEncoder(w).Encode(protocol.HeartbeatResponse{OK: true, DeviceID: "mismatched-device"})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHash := protocol.HashOneWay(srv.URL + "|tok-1")
+	st.BindTarget(targetHash)
+	if err := confirmHubDevice(st, srv.URL, targetHash, &protocol.HeartbeatResponse{OK: true, DeviceID: "original-device"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	runErr := runAgent(ctx, []string{"--config", filepath.Join(dir, "agent.yaml"), "--url", srv.URL, "--token", "tok-1", "--interval", "50ms"})
+	if runErr == nil {
+		t.Fatal("expected non-nil error from runAgent on mid-run device mismatch")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("expected runAgent to stop on mismatch rather than timeout: ctx.Err()=%v", ctx.Err())
+	}
+	if hbCount.Load() == 0 {
+		t.Fatal("expected at least one periodic heartbeat")
+	}
+	if offlineCount.Load() != 0 {
+		t.Fatalf("expected offline heartbeat to be skipped on device mismatch, got %d", offlineCount.Load())
+	}
+}
+
+func TestCollectionMonitorScannedIgnoresUnknownTool(t *testing.T) {
+	monitor := newCollectionMonitor([]adapters.AgentAdapter{&adapters.ClaudeCodeAdapter{}}, time.Minute)
+	monitor.scanned("unknown-tool", adapters.ScanDiagnostics{ReadErrors: 3}, true)
+	snap := monitor.snapshot(0)
+	if snap == nil || len(snap.Tools) != 1 || snap.Tools[0].Tool != protocol.ToolClaudeCode || snap.Tools[0].ReadErrors != 0 {
+		t.Fatalf("unexpected snapshot after unknown tool scan: %+v", snap)
+	}
+}

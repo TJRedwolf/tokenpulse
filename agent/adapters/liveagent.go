@@ -127,12 +127,27 @@ func readLiveAgentHeaderMeta(path string, meta *liveAgentSessionMeta) {
 
 func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var out []protocol.UsageRecordDTO
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		noteReadFailure(ctx, state, path, statErr)
+		return nil
+	}
+	startOffset := resumeJSONLOffset(state, path, info.Size())
+	if startOffset == 0 {
+		a.mu.Lock()
+		delete(a.meta, path)
+		a.mu.Unlock()
+	}
+	if startOffset == info.Size() {
+		return nil
+	}
+
 	a.mu.Lock()
 	meta, hasMeta := a.meta[path]
 	a.mu.Unlock()
 	if !hasMeta {
 		meta = liveAgentSessionMeta{sessionID: filepath.Base(filepath.Dir(path))}
-		if state != nil && state.GetOffset(path) > 0 {
+		if startOffset > 0 {
 			readLiveAgentHeaderMeta(path, &meta)
 		}
 	}
