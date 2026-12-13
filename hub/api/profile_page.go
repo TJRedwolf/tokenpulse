@@ -112,6 +112,9 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 	if err != nil {
 		return event.InternalServerError("Failed to save profile settings.", err)
 	}
+	if !page.Enabled {
+		defaultProfileActivityCache.invalidateOwner(event.App, owner)
+	}
 	return event.JSON(http.StatusOK, page)
 }
 
@@ -119,12 +122,16 @@ func handlePublicProfile(event *core.RequestEvent) error {
 	headers := event.Response.Header()
 	headers.Set("Cache-Control", "no-store")
 	headers.Set("CDN-Cache-Control", "no-store")
+	headers.Set("Cloudflare-CDN-Cache-Control", "no-store")
+	headers.Set("Pragma", "no-cache")
 	headers.Set("X-Content-Type-Options", "nosniff")
 	headers.Set("X-Robots-Tag", "noindex, nofollow")
 	headers.Set("Referrer-Policy", "no-referrer")
 	username := event.Request.PathValue("username")
 	card := event.Request.PathValue("card")
-	if !profileUsername.MatchString(username) || (card != "" && card != "stats.svg" && card != "heatmap.svg") {
+	if strings.HasSuffix(event.Request.URL.Path, "/") ||
+		!profileUsername.MatchString(username) ||
+		(card != "" && card != "stats.svg" && card != "heatmap.svg") {
 		return event.NotFoundError("Not found.", nil)
 	}
 	record, err := event.App.FindFirstRecordByData("profile_pages", "username", username)
@@ -154,7 +161,7 @@ func handlePublicProfile(event *core.RequestEvent) error {
 		}
 	}
 	if card != "" {
-		return serveProfileCard(event, record.GetString("owner"), options)
+		return serveProfileCard(event, record.GetString("owner"), options, true)
 	}
 	return serveProfilePage(event, page, options)
 }

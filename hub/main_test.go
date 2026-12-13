@@ -2,14 +2,25 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/TJRedwolf/tokenpulse/hub/api"
+	"github.com/TJRedwolf/tokenpulse/hub/migrations"
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
+	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
 )
 
@@ -189,5 +200,338 @@ func TestRunHealthcheck(t *testing.T) {
 	defer failSrv.Close()
 	if code := runHealthcheck([]string{"--url=" + failSrv.URL}); code != 1 {
 		t.Fatalf("expected exit 1 for 503 health endpoint, got %d", code)
+	}
+}
+
+func setupProfileTestMux(t *testing.T, withSPA bool) (*tests.TestApp, http.Handler) {
+	t.Helper()
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	api.Register(r, pricing.NewService(app), updates.NewService("0.2.9"))
+	if withSPA {
+		spaFS := fstest.MapFS{
+			"index.html": {Data: []byte("<html>spa</html>")},
+		}
+		r.GET("/{path...}", apis.Static(spaFS, true))
+	}
+
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatalf("BuildMux: %v", err)
+	}
+	return app, mux
+}
+
+func createProfileTestUser(t *testing.T, app *tests.TestApp, id, email string) (*core.Record, string) {
+	t.Helper()
+	usersCol, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatalf("find users collection: %v", err)
+	}
+	user := core.NewRecord(usersCol)
+	if id != "" {
+		user.Id = id
+	}
+	user.SetEmail(email)
+	user.SetRandomPassword()
+	user.Set("role", "member")
+	if err := app.Save(user); err != nil {
+		t.Fatalf("save user: %v", err)
+	}
+	token, err := user.NewAuthToken()
+	if err != nil {
+		t.Fatalf("NewAuthToken: %v", err)
+	}
+	return user, token
+}
+
+func doMuxJSON(t *testing.T, mux http.Handler, method, target, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var payload *bytes.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		payload = bytes.NewReader(raw)
+	} else {
+		payload = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, target, payload)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertPublicProfileHeaders(t *testing.T, path string, h http.Header) {
+	t.Helper()
+	expected := map[string]string{
+		"Cache-Control":                "no-store",
+		"CDN-Cache-Control":            "no-store",
+		"Cloudflare-CDN-Cache-Control": "no-store",
+		"Pragma":                       "no-cache",
+		"X-Content-Type-Options":       "nosniff",
+		"X-Robots-Tag":                 "noindex, nofollow",
+		"Referrer-Policy":              "no-referrer",
+	}
+	for key, want := range expected {
+		if got := h.Get(key); got != want {
+			t.Fatalf("%s: header %s = %q, want %q", path, key, got, want)
+		}
+	}
+}
+
+func TestPublicProfileRoutes_NoSPAFallbackAndHeaders(t *testing.T) {
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	app, mux := setupProfileTestMux(t, true)
+	_, token := createProfileTestUser(t, app, "", "demo@example.invalid")
+
+	page := protocol.ProfilePageSettings{
+		Enabled:  true,
+		Username: "demo",
+		Nickname: "Demo",
+		TimeZone: "UTC",
+		Stats:    true,
+		Heatmap:  true,
+	}
+	putRec := doMuxJSON(t, mux, http.MethodPut, "/api/tokenpulse/me/page", token, page)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/tokenpulse/me/page status = %d, body = %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Published profile page and SVG card work normally with full security/no-store headers.
+	for _, okPath := range []string{"/u/demo", "/u/demo/stats.svg"} {
+		rec := doMuxJSON(t, mux, http.MethodGet, okPath, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, body = %s", okPath, rec.Code, rec.Body.String())
+		}
+		assertPublicProfileHeaders(t, okPath, rec.Header())
+		if strings.Contains(rec.Body.String(), "<html>spa</html>") {
+			t.Fatalf("GET %s unexpectedly served SPA fallback", okPath)
+		}
+	}
+
+	// Unmatched /u paths and trailing slashes must return 404 with full headers and never serve SPA index.html.
+	for _, badPath := range []string{"/u", "/u/", "/u/unknown", "/u/demo/", "/u/demo/extra"} {
+		rec := doMuxJSON(t, mux, http.MethodGet, badPath, "", nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404 (body=%q)", badPath, rec.Code, rec.Body.String())
+		}
+		assertPublicProfileHeaders(t, badPath, rec.Header())
+		if strings.Contains(rec.Body.String(), "<html>spa</html>") {
+			t.Fatalf("GET %s leaked SPA index.html", badPath)
+		}
+	}
+
+	// Non-/u frontend routes still fall back to SPA index.html.
+	spaRec := doMuxJSON(t, mux, http.MethodGet, "/dashboard", "", nil)
+	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "<html>spa</html>") {
+		t.Fatalf("GET /dashboard status = %d, body = %q, want SPA index.html", spaRec.Code, spaRec.Body.String())
+	}
+
+	// Verify /u and /u/ share public page rate limiting and PUT /api/tokenpulse/me/page is per-user rate limited.
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "true")
+	_, rlMux := setupProfileTestMux(t, true)
+	hitPublic429 := false
+	for i := range 30 {
+		path := "/u/"
+		if i%2 == 0 {
+			path = "/u"
+		}
+		rec := doMuxJSON(t, rlMux, http.MethodGet, path, "", nil)
+		if rec.Code == http.StatusTooManyRequests {
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("GET %s 429 missing Retry-After header", path)
+			}
+			hitPublic429 = true
+			break
+		}
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404 or 429", path, rec.Code)
+		}
+	}
+	if !hitPublic429 {
+		t.Fatal("expected GET /u and GET /u/ to enforce public profile rate limiting")
+	}
+
+	rlApp, rlUserMux := setupProfileTestMux(t, false)
+	_, rlToken := createProfileTestUser(t, rlApp, "", "rl@example.invalid")
+	hitPut429 := false
+	for range 25 {
+		rec := doMuxJSON(t, rlUserMux, http.MethodPut, "/api/tokenpulse/me/page", rlToken, page)
+		if rec.Code == http.StatusTooManyRequests {
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("PUT /api/tokenpulse/me/page 429 missing Retry-After header")
+			}
+			hitPut429 = true
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT /api/tokenpulse/me/page status = %d, want 200 or 429 (body=%s)", rec.Code, rec.Body.String())
+		}
+	}
+	if !hitPut429 {
+		t.Fatal("expected PUT /api/tokenpulse/me/page to enforce per-user rate limiting")
+	}
+}
+
+func TestProfileCardCache_IsolationSingleflightAndUnpublish(t *testing.T) {
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+
+	ingestTokens := func(t *testing.T, mux http.Handler, userToken, dedupKey string, tokens int64) string {
+		t.Helper()
+		devRec := doMuxJSON(t, mux, http.MethodPost, "/api/tokenpulse/devices", userToken, protocol.CreateDeviceRequest{Name: "dev-" + dedupKey})
+		if devRec.Code != http.StatusCreated {
+			t.Fatalf("create device status = %d, body = %s", devRec.Code, devRec.Body.String())
+		}
+		var dev protocol.CreateDeviceResponse
+		if err := json.Unmarshal(devRec.Body.Bytes(), &dev); err != nil {
+			t.Fatalf("decode device: %v", err)
+		}
+		ingestRec := doMuxJSON(t, mux, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+			Records: []protocol.UsageRecordDTO{{
+				DedupKey:    dedupKey,
+				Tool:        "fixture-tool",
+				Model:       "fixture-model",
+				InputTokens: tokens,
+				RecordedAt:  time.Now().UTC(),
+			}},
+		})
+		if ingestRec.Code != http.StatusOK {
+			t.Fatalf("ingest status = %d, body = %s", ingestRec.Code, ingestRec.Body.String())
+		}
+		return dev.DeviceToken
+	}
+
+	page := protocol.ProfilePageSettings{
+		Enabled:  true,
+		Username: "demo",
+		TimeZone: "UTC",
+		Stats:    true,
+		Heatmap:  true,
+	}
+
+	// App 1: publish profile with 500 tokens and hit concurrently (singleflight + cache fill).
+	app1, mux1 := setupProfileTestMux(t, false)
+	user1, token1 := createProfileTestUser(t, app1, "", "u1@example.invalid")
+	ingestTokens(t, mux1, token1, "k1", 500)
+	if rec := doMuxJSON(t, mux1, http.MethodPut, "/api/tokenpulse/me/page", token1, page); rec.Code != http.StatusOK {
+		t.Fatalf("app1 publish status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			target := "/u/demo/stats.svg?locale=en&theme=light"
+			if idx%2 == 1 {
+				target = "/u/demo/heatmap.svg?locale=en&theme=light"
+			}
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			mux1.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errs <- "unexpected status on " + target
+				return
+			}
+			if idx%2 == 0 && !strings.Contains(rec.Body.String(), ">500<") {
+				errs <- "expected 500 tokens in stats card: " + rec.Body.String()
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+
+	// Mutate DB directly bypassing /ingest to prove public card serves from TTL cache while /me/card.svg stays live.
+	if _, err := app1.DB().NewQuery("UPDATE usage_records SET input_tokens = 750 WHERE owner = {:owner}").
+		Bind(dbx.Params{"owner": user1.Id}).Execute(); err != nil {
+		t.Fatalf("update usage_records: %v", err)
+	}
+	if _, err := app1.DB().NewQuery("UPDATE usage_hourly_rollups SET input_tokens = 750 WHERE owner = {:owner}").
+		Bind(dbx.Params{"owner": user1.Id}).Execute(); err != nil {
+		t.Fatalf("update usage_hourly_rollups: %v", err)
+	}
+	cachedRec := doMuxJSON(t, mux1, http.MethodGet, "/u/demo/stats.svg?locale=en&theme=light", "", nil)
+	if cachedRec.Code != http.StatusOK || !strings.Contains(cachedRec.Body.String(), ">500<") {
+		t.Fatalf("expected cached public stats card (500), got status=%d body=%s", cachedRec.Code, cachedRec.Body.String())
+	}
+	privateRec := doMuxJSON(t, mux1, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=en&theme=light&tz=UTC", token1, nil)
+	if privateRec.Code != http.StatusOK || !strings.Contains(privateRec.Body.String(), ">750<") {
+		t.Fatalf("expected live private card (750), got status=%d body=%s", privateRec.Code, privateRec.Body.String())
+	}
+
+	// App 2: separate core.App with the EXACT same owner ID, username, and tz must NEVER see App 1's cached value.
+	app2, mux2 := setupProfileTestMux(t, false)
+	_, token2 := createProfileTestUser(t, app2, user1.Id, "u2@example.invalid")
+	devTok2 := ingestTokens(t, mux2, token2, "k2", 999)
+	if rec := doMuxJSON(t, mux2, http.MethodPut, "/api/tokenpulse/me/page", token2, page); rec.Code != http.StatusOK {
+		t.Fatalf("app2 publish status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	app2Rec := doMuxJSON(t, mux2, http.MethodGet, "/u/demo/stats.svg?locale=en&theme=light", "", nil)
+	if app2Rec.Code != http.StatusOK || !strings.Contains(app2Rec.Body.String(), ">999<") {
+		t.Fatalf("app2 leaked cache from app1: status=%d body=%s", app2Rec.Code, app2Rec.Body.String())
+	}
+
+	// Ingesting on App 2 immediately invalidates App 2's cache entry for that owner.
+	ingestRec := doMuxJSON(t, mux2, http.MethodPost, "/api/tokenpulse/ingest", devTok2, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{{
+			DedupKey:    "k3",
+			Tool:        "fixture-tool",
+			Model:       "fixture-model",
+			InputTokens: 1,
+			RecordedAt:  time.Now().UTC(),
+		}},
+	})
+	if ingestRec.Code != http.StatusOK {
+		t.Fatalf("app2 second ingest status = %d, body = %s", ingestRec.Code, ingestRec.Body.String())
+	}
+	app2Updated := doMuxJSON(t, mux2, http.MethodGet, "/u/demo/stats.svg?locale=en&theme=light", "", nil)
+	if app2Updated.Code != http.StatusOK || !strings.Contains(app2Updated.Body.String(), ">1,000<") {
+		t.Fatalf("expected invalidated app2 card (1,000), got status=%d body=%s", app2Updated.Code, app2Updated.Body.String())
+	}
+
+	// Unpublishing App 1 must immediately return 404 (never serve cached card) and evict stale cache entry.
+	if rec := doMuxJSON(t, mux1, http.MethodDelete, "/api/tokenpulse/me/page", token1, nil); rec.Code != http.StatusOK {
+		t.Fatalf("app1 unpublish status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	for _, hiddenPath := range []string{"/u/demo", "/u/demo/stats.svg?locale=en&theme=light"} {
+		rec := doMuxJSON(t, mux1, http.MethodGet, hiddenPath, "", nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("unpublished %s status = %d, want 404", hiddenPath, rec.Code)
+		}
+		assertPublicProfileHeaders(t, hiddenPath, rec.Header())
+	}
+
+	// Re-publishing App 1 picks up fresh DB value (750) instead of stale pre-unpublish cache (500).
+	if rec := doMuxJSON(t, mux1, http.MethodPut, "/api/tokenpulse/me/page", token1, page); rec.Code != http.StatusOK {
+		t.Fatalf("app1 republish status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	repubRec := doMuxJSON(t, mux1, http.MethodGet, "/u/demo/stats.svg?locale=en&theme=light", "", nil)
+	if repubRec.Code != http.StatusOK || !strings.Contains(repubRec.Body.String(), ">750<") {
+		t.Fatalf("expected refreshed card after republish (750), got status=%d body=%s", repubRec.Code, repubRec.Body.String())
 	}
 }

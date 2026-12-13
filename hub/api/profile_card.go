@@ -7,15 +7,240 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
-const profileWindowDays = 365
+const (
+	profileWindowDays          = 365
+	profileActivityCacheTTL    = 30 * time.Second
+	profileActivityCacheMax    = 256
+	profileActivityLoadTimeout = 15 * time.Second
+)
+
+type profileActivityCacheKey struct {
+	appScope string
+	ownerID  string
+	tz       string
+	day      string
+}
+
+type profileActivityCacheEntry struct {
+	activity  profileActivity
+	expiresAt time.Time
+}
+
+type profileActivityCall struct {
+	done     chan struct{}
+	startGen uint64
+	activity profileActivity
+	err      error
+}
+
+type profileActivityCache struct {
+	mu         sync.Mutex
+	ttl        time.Duration
+	maxEntries int
+	gen        uint64
+	entries    map[profileActivityCacheKey]profileActivityCacheEntry
+	inflight   map[profileActivityCacheKey]*profileActivityCall
+}
+
+var defaultProfileActivityCache = newProfileActivityCache(profileActivityCacheTTL, profileActivityCacheMax)
+
+func newProfileActivityCache(ttl time.Duration, maxEntries int) *profileActivityCache {
+	return &profileActivityCache{
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		entries:    make(map[profileActivityCacheKey]profileActivityCacheEntry),
+		inflight:   make(map[profileActivityCacheKey]*profileActivityCall),
+	}
+}
+
+func profileCacheAppScope(app core.App) string {
+	if app == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%p", app.DataDir(), app.ConcurrentDB())
+}
+
+func (c *profileActivityCache) getOrLoad(
+	ctx context.Context,
+	app core.App,
+	ownerID, tz string,
+	now time.Time,
+	loader func(context.Context, core.App, string, time.Time) (profileActivity, error),
+) (profileActivity, error) {
+	if c == nil || c.ttl <= 0 || c.maxEntries <= 0 {
+		return loader(ctx, app, ownerID, now)
+	}
+	key := profileActivityCacheKey{
+		appScope: profileCacheAppScope(app),
+		ownerID:  ownerID,
+		tz:       tz,
+		day:      now.Format(time.DateOnly),
+	}
+	nowWall := time.Now()
+
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		if nowWall.Before(entry.expiresAt) {
+			c.mu.Unlock()
+			return entry.activity, nil
+		}
+		delete(c.entries, key)
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.activity, call.err
+		case <-ctx.Done():
+			return profileActivity{}, ctx.Err()
+		}
+	}
+	call := &profileActivityCall{
+		done:     make(chan struct{}),
+		startGen: c.gen,
+	}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	go func() {
+		defer close(call.done)
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), profileActivityLoadTimeout)
+		defer cancel()
+
+		var (
+			activity profileActivity
+			err      error
+		)
+		completed := false
+		defer func() {
+			if r := recover(); r != nil {
+				call.err = fmt.Errorf("profile activity load panic: %v", r)
+			} else if !completed {
+				call.err = fmt.Errorf("profile activity load aborted")
+			}
+			c.mu.Lock()
+			if c.inflight[key] == call {
+				delete(c.inflight, key)
+			}
+			if completed && err == nil && c.gen == call.startGen {
+				c.storeLocked(key, activity, time.Now())
+			}
+			c.mu.Unlock()
+		}()
+
+		activity, err = loader(loadCtx, app, ownerID, now)
+		call.activity = activity
+		call.err = err
+		completed = true
+	}()
+
+	select {
+	case <-call.done:
+		return call.activity, call.err
+	case <-ctx.Done():
+		return profileActivity{}, ctx.Err()
+	}
+}
+
+func (c *profileActivityCache) storeLocked(key profileActivityCacheKey, activity profileActivity, now time.Time) {
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
+		for k, entry := range c.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= c.maxEntries {
+			var (
+				oldestKey profileActivityCacheKey
+				oldestAt  time.Time
+				found     bool
+			)
+			for k, entry := range c.entries {
+				if !found || entry.expiresAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = entry.expiresAt
+					found = true
+				}
+			}
+			if !found {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = profileActivityCacheEntry{
+		activity:  activity,
+		expiresAt: now.Add(c.ttl),
+	}
+}
+
+func (c *profileActivityCache) invalidateOwner(app core.App, ownerID string) {
+	if c == nil || ownerID == "" {
+		return
+	}
+	scope := profileCacheAppScope(app)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	for k := range c.entries {
+		if k.appScope == scope && k.ownerID == ownerID {
+			delete(c.entries, k)
+		}
+	}
+	for k := range c.inflight {
+		if k.appScope == scope && k.ownerID == ownerID {
+			delete(c.inflight, k)
+		}
+	}
+}
+
+func (c *profileActivityCache) invalidateApp(app core.App) {
+	if c == nil {
+		return
+	}
+	scope := profileCacheAppScope(app)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	for k := range c.entries {
+		if k.appScope == scope {
+			delete(c.entries, k)
+		}
+	}
+	for k := range c.inflight {
+		if k.appScope == scope {
+			delete(c.inflight, k)
+		}
+	}
+}
+
+func invalidateProfileCacheAfterIngest(e *core.RequestEvent) error {
+	err := e.Next()
+	if err == nil {
+		if dev := auth.DeviceFromEvent(e); dev != nil {
+			defaultProfileActivityCache.invalidateOwner(e.App, dev.GetString("owner"))
+		}
+	}
+	return err
+}
+
+func invalidateProfileCacheAfterDeviceDelete(e *core.RequestEvent) error {
+	err := e.Next()
+	if err == nil {
+		defaultProfileActivityCache.invalidateApp(e.App)
+	}
+	return err
+}
 
 type profileActivity struct {
 	firstDay      time.Time
@@ -46,15 +271,21 @@ func handleProfileCard(event *core.RequestEvent) error {
 			return event.BadRequestError("Repeated profile card option.", nil)
 		}
 	}
-	return serveProfileCard(event, event.Auth.Id, options)
+	return serveProfileCard(event, event.Auth.Id, options, false)
 }
 
-func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery) error {
+func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery, useCache bool) error {
 	location, err := time.LoadLocation(options.TimeZone)
 	if err != nil {
 		return event.BadRequestError("Invalid IANA time zone.", nil)
 	}
-	activity, err := queryProfileActivity(event.Request.Context(), event.App, ownerID, time.Now().In(location))
+	now := time.Now().In(location)
+	var activity profileActivity
+	if useCache {
+		activity, err = defaultProfileActivityCache.getOrLoad(event.Request.Context(), event.App, ownerID, options.TimeZone, now, queryProfileActivity)
+	} else {
+		activity, err = queryProfileActivity(event.Request.Context(), event.App, ownerID, now)
+	}
 	if err != nil {
 		return event.InternalServerError("Failed to load personal activity.", err)
 	}

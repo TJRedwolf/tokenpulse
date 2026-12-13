@@ -169,7 +169,7 @@ Sign in and open the user menu → **Profile & cards**. If your Hub is private, 
 
 1. Open **Public profile**, choose an address (3–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit), and set your reporting time zone. The optional display name and bio will be public.
 2. Select **Overview**, **Activity map**, or both. Check the visitor preview, then choose **Publish profile → Confirm publication**. Profiles are independent of team sharing and the public dashboard. **You do not need to enable `TOKENPULSE_PUBLIC_READONLY`.**
-3. Copy the profile link or paste the Markdown or HTML for a card into a GitHub profile README or blog. Use a publicly reachable HTTPS domain. A reverse proxy only needs to expose the pages and images under `/u/` to visitors, not management endpoints. Replace any internal hostname in copied links.
+3. Copy the profile link or paste the Markdown or HTML for a card into a GitHub profile README or blog. Use a publicly reachable HTTPS domain. A reverse proxy only needs to expose the pages and images under `/u/` to visitors, not management endpoints; configure PocketBase Trusted Proxy headers (`Settings -> Application -> User IP proxy headers`) behind a reverse proxy so `/u/` visitors do not share the proxy's loopback IP rate-limit bucket. Replace any internal hostname in copied links.
 
 For example, with the address `demo` and the domain `pulse.example.com`:
 

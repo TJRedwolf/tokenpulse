@@ -33,6 +33,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
 
 	pageLimit := RateLimitByIP("tp_rl_public_page", 2, 20)
+	r.GET("/u", handlePublicProfile).Bind(pageLimit)
+	r.GET("/u/{$}", handlePublicProfile).Bind(pageLimit)
 	r.GET("/u/{username}", handlePublicProfile).Bind(pageLimit)
 	r.GET("/u/{username}/{card...}", handlePublicProfile).Bind(pageLimit)
 
@@ -44,7 +46,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		Bind(rateLimitByDevice("tp_rl_heartbeat", 2, 30))
 	agentGroup.POST("/ingest", handleIngest(pricingSvc)).
 		Bind(apis.BodyLimit(bodyLimitIngest)).
-		Bind(rateLimitByDevice("tp_rl_ingest", 10, 60))
+		Bind(rateLimitByDevice("tp_rl_ingest", 10, 60)).
+		BindFunc(invalidateProfileCacheAfterIngest)
 
 	// Read-only dashboard endpoints (authenticated users, or guests when TOKENPULSE_PUBLIC_READONLY=true).
 	readGroup := r.Group("/api/tokenpulse")
@@ -62,7 +65,14 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.GET("/me", handleGetProfile)
 	webGroup.PATCH("/me", handleUpdateProfile)
 	webGroup.GET("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
-	webGroup.PUT("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
+	webGroup.PUT("/me/page", handleProfilePageSettings).
+		Bind(apis.RequireAuth("users")).
+		Bind(rateLimitMiddleware("tp_rl_profile_page_put", 2, 15, func(event *core.RequestEvent) (string, bool) {
+			if event.Auth == nil {
+				return "", false
+			}
+			return event.Auth.Id, true
+		}))
 	webGroup.DELETE("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
 	webGroup.GET("/me/card.svg", handleProfileCard).
 		Bind(apis.RequireAuth("users")).
@@ -73,7 +83,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.GET("/devices/{id}/health", handleDeviceHealth)
 	webGroup.POST("/devices", handleCreateDevice)
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice)
-	webGroup.DELETE("/devices/{id}", handleDeleteDevice)
+	webGroup.DELETE("/devices/{id}", handleDeleteDevice).
+		BindFunc(invalidateProfileCacheAfterDeviceDelete)
 	webGroup.POST("/devices/{id}/rotate-token", handleRotateDeviceToken)
 	webGroup.POST("/devices/{id}/update", handleTriggerDeviceUpdate(updatesSvc))
 	webGroup.PUT("/pricing", handleUpdatePricing(pricingSvc))
