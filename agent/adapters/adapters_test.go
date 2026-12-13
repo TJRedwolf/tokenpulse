@@ -2060,7 +2060,15 @@ func TestDroidSettingsAdapterAndDelta(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("FACTORY_HOME_OVERRIDE", home)
 	settingsPath := filepath.Join(home, ".factory", "sessions", "proj-a", "sess-droid-1.settings.json")
-	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":200,"outputTokens":50,"cacheReadTokens":120,"cacheCreationTokens":30}}`)
+	stamp := time.Now()
+	writeSettings := func(input, output int) {
+		t.Helper()
+		writeFixture(t, settingsPath, fmt.Sprintf(`{"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":%d,"outputTokens":%d,"cacheReadTokens":120,"cacheCreationTokens":30}}`, input, output))
+		if err := os.Chtimes(settingsPath, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSettings(200, 50)
 
 	adapter := &DroidAdapter{}
 	det := adapter.Detect(nil)
@@ -2087,10 +2095,13 @@ func TestDroidSettingsAdapterAndDelta(t *testing.T) {
 	}
 
 	// Cumulative update yields delta only.
-	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":310,"outputTokens":85,"cacheReadTokens":120,"cacheCreationTokens":30}}`)
+	writeSettings(310, 85)
 	recs3, err := adapter.Collect(context.Background(), nil, st)
 	if err != nil || len(recs3) != 1 || recs3[0].InputTokens != 110 || recs3[0].OutputTokens != 35 {
 		t.Fatalf("expected delta (110 in, 35 out), got %+v (err=%v)", recs3, err)
+	}
+	if repeated, err := adapter.Collect(t.Context(), nil, st); err != nil || len(repeated) != 0 {
+		t.Fatalf("unexpected records after re-reading the same totals: %+v (err=%v)", repeated, err)
 	}
 }
 

@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
+
+const droidSignatureMinAge = 2 * time.Second
 
 // DroidAdapter is a read-only adapter for Factory Droid session settings
 // (~/.factory/sessions/**/*.settings.json) and legacy ~/.droid/sessions/**/*.jsonl logs.
@@ -112,12 +115,13 @@ func (a *DroidAdapter) collectSettingsFile(path, deviceID string, state OffsetSt
 		dbSize:  info.Size(),
 		dbMtime: info.ModTime().UnixNano(),
 	}
+	cacheable := time.Since(info.ModTime()) >= droidSignatureMinAge
 
 	a.mu.Lock()
 	prevSig, hasSig := a.sigs[path]
 	prevWM, hasPrev := a.seen[path]
 	a.mu.Unlock()
-	if hasSig && prevSig == sig {
+	if cacheable && hasSig && prevSig == sig {
 		return protocol.UsageRecordDTO{}, false
 	}
 	if !hasPrev {
@@ -150,10 +154,14 @@ func (a *DroidAdapter) collectSettingsFile(path, deviceID string, state OffsetSt
 	}
 
 	a.mu.Lock()
-	if a.sigs == nil {
-		a.sigs = make(map[string]sqliteFileSig)
+	if cacheable {
+		if a.sigs == nil {
+			a.sigs = make(map[string]sqliteFileSig)
+		}
+		a.sigs[path] = sig
+	} else {
+		delete(a.sigs, path)
 	}
-	a.sigs[path] = sig
 	if a.seen == nil {
 		a.seen = make(map[string]sessionTokenWatermark)
 	}
