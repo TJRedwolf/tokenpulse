@@ -156,6 +156,19 @@ func buildAdapters(cfg *config.Config) []adapters.AgentAdapter {
 	return list
 }
 
+func scanScope(roots config.ScanRootsConfig, tool string) store.ScanScope {
+	if len(roots.ByTool[tool]) > 0 {
+		return store.ToolRoots
+	}
+	if len(roots.Global) == 0 {
+		return store.DefaultRoots
+	}
+	if tool == protocol.ToolCustom {
+		return store.ToolRoots
+	}
+	return store.SharedRoots
+}
+
 func detectActiveTools(cfg *config.Config, list []adapters.AgentAdapter) ([]adapters.DetectResult, []string) {
 	var results []adapters.DetectResult
 	var active []string
@@ -427,6 +440,7 @@ func runAgent(parent context.Context, args []string) error {
 	defer stop()
 
 	adapterList := buildAdapters(cfg)
+	monitor := newCollectionMonitor(adapterList, cfg.Interval)
 
 	// File watcher for near-real-time log tailing.
 	dw, err := newDirWatcher(maxWatchedDirs)
@@ -489,7 +503,7 @@ func runAgent(parent context.Context, args []string) error {
 		}
 		flushMu.Lock()
 		defer flushMu.Unlock()
-		flushQueue(fctx, cli, st)
+		flushQueue(fctx, cli, st, monitor)
 	}
 
 	var wg sync.WaitGroup
@@ -509,20 +523,20 @@ func runAgent(parent context.Context, args []string) error {
 				}
 				roots := cfg.ScanRoots.RootsFor(a.Name())
 				// Overrides can share a file. A legacy path-only cursor cannot identify its reader.
-				scope := store.DefaultRoots
-				if len(roots) > 0 {
-					scope = store.ToolRoots
-					if len(cfg.ScanRoots.ByTool[a.Name()]) == 0 && a.Name() != protocol.ToolCustom {
-						scope = store.SharedRoots
-					}
-				}
-				checkpoint := st.BeginCollection(a.Name(), scope)
-				recs, err := a.Collect(ctx, roots, checkpoint)
+				checkpoint := st.BeginCollection(a.Name(), scanScope(cfg.ScanRoots, a.Name()))
+				recs, diagnostics, err := adapters.CollectWithDiagnostics(ctx, a, roots, checkpoint)
 				if err != nil {
+					if ctx.Err() == nil {
+						diagnostics.ReadErrors++
+						monitor.scanned(a.Name(), diagnostics, false)
+					}
 					log.Printf("adapter %s collect error: %v", a.Name(), err)
 					continue
 				}
 				enqueueCollected(ctx, st, checkpoint, cfg.HubURL != "", runFlush, triggerFlush, recs)
+				if ctx.Err() == nil {
+					monitor.scanned(a.Name(), diagnostics, len(recs) > 0)
+				}
 			}
 			if st.Dirty() {
 				if err := st.Save(); err != nil {
@@ -596,6 +610,8 @@ func runAgent(parent context.Context, args []string) error {
 			Timestamp:     time.Now().UTC(),
 			DeployMode:    deployMode,
 			CanSelfUpdate: &canSelfUpdate,
+
+			CollectionHealth: monitor.snapshot(st.QueueLen()),
 		}
 	}
 
@@ -679,6 +695,7 @@ func runAgent(parent context.Context, args []string) error {
 	sendHeartbeat := func() {
 		if lastDetectAt.IsZero() || time.Since(lastDetectAt) >= 5*time.Minute {
 			results, active := detectActiveTools(cfg, adapterList)
+			monitor.detected(results, cfg.ScanRoots)
 			cachedActiveTools = active
 			lastDetectAt = time.Now()
 			if dw != nil {
@@ -747,6 +764,7 @@ func runAgent(parent context.Context, args []string) error {
 	// Perform initial detection/watch setup before entering the event loop.
 	if dw != nil {
 		results, active := detectActiveTools(cfg, adapterList)
+		monitor.detected(results, cfg.ScanRoots)
 		cachedActiveTools = active
 		lastDetectAt = time.Now()
 		dw.refresh(results)
@@ -992,7 +1010,7 @@ func enqueueCollected(
 	}
 }
 
-func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
+func flushQueue(ctx context.Context, cli *client.Client, st *store.Store, monitor *collectionMonitor) {
 	const batchLimit = 500
 	limit := batchLimit
 	for {
@@ -1009,6 +1027,7 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 			if errors.As(err, &statusErr) {
 				switch statusErr.StatusCode {
 				case http.StatusUnauthorized, http.StatusForbidden:
+					monitor.uploaded(false)
 					log.Printf("ingest unauthorized (%d), keeping queue intact (queued=%d): %v",
 						statusErr.StatusCode, st.QueueLen(), err)
 					return
@@ -1021,14 +1040,19 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store) {
 					}
 					log.Printf("dropping non-retryable poison-pill record (status=%d): %v",
 						statusErr.StatusCode, err)
+					monitor.uploaded(false)
 					st.AckBatchToken(token, len(batch))
 					limit = batchLimit
 					continue
 				}
 			}
+			if ctx.Err() == nil {
+				monitor.uploaded(false)
+			}
 			log.Printf("ingest batch failed (queued=%d): %v", st.QueueLen(), err)
 			return
 		}
+		monitor.uploaded(resp.Accepted > 0 || resp.Duplicates > 0)
 		if resp.Rejected > 0 {
 			sample := strings.Join(resp.Errors, "; ")
 			if len(resp.Errors) > 3 {

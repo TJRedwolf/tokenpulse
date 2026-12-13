@@ -5,6 +5,7 @@ import type {
   AuthResponse,
   CreateDeviceRequest,
   CreateDeviceResponse,
+  DeviceHealthResponse,
   DeviceRecord,
   ModelPrice,
   ProfileCardQuery,
@@ -169,6 +170,13 @@ export async function fetchDevices(): Promise<DeviceRecord[]> {
   );
   if (Array.isArray(data)) return data;
   return data.devices ?? data.items ?? [];
+}
+
+export async function fetchDeviceHealth(id: string, signal: AbortSignal): Promise<DeviceHealthResponse> {
+  return request<DeviceHealthResponse>(`/api/tokenpulse/devices/${encodeURIComponent(id)}/health`, {
+    cache: 'no-store',
+    signal,
+  });
 }
 
 export async function createDevice(payload: CreateDeviceRequest): Promise<CreateDeviceResponse> {

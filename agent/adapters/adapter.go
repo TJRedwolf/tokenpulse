@@ -12,6 +12,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,6 +103,60 @@ type AgentAdapter interface {
 	Name() string
 	Detect(roots []string) DetectResult
 	Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error)
+}
+
+type ScanDiagnostics struct {
+	ReadErrors  int
+	ParseErrors *int
+}
+
+type scanDiagnosticsKey struct{}
+
+func CollectWithDiagnostics(ctx context.Context, adapter AgentAdapter, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, ScanDiagnostics, error) {
+	var diagnostics ScanDiagnostics
+	switch adapter.(type) {
+	case *ClaudeCodeAdapter, *CodexAdapter, *genericJSONLAdapter:
+		diagnostics.ParseErrors = new(int)
+	}
+	records, err := adapter.Collect(context.WithValue(ctx, scanDiagnosticsKey{}, &diagnostics), roots, state)
+	return records, diagnostics, err
+}
+
+func fileDiagnostics(ctx context.Context, state OffsetStore, path string) *ScanDiagnostics {
+	diagnostics, _ := ctx.Value(scanDiagnosticsKey{}).(*ScanDiagnostics)
+	if diagnostics == nil || ctx.Err() != nil {
+		return nil
+	}
+	if checkpoint, ok := state.(*store.Checkpoint); ok && !checkpoint.CanDiagnoseFile(path) {
+		return nil
+	}
+	return diagnostics
+}
+
+func noteReadFailure(ctx context.Context, state OffsetStore, path string, err error) {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if diagnostics := fileDiagnostics(ctx, state, path); diagnostics != nil {
+		diagnostics.ReadErrors++
+	}
+}
+
+var usageKey = regexp.MustCompile(`"(usage|token_usage|last_token_usage)"\s*:`)
+
+func noteUsageDecodeFailure(ctx context.Context, state OffsetStore, path string, line []byte, err error) {
+	diagnostics := fileDiagnostics(ctx, state, path)
+	if diagnostics == nil || diagnostics.ParseErrors == nil {
+		return
+	}
+	if mismatch, ok := err.(*json.UnmarshalTypeError); ok {
+		if !strings.Contains("."+mismatch.Field+".", ".usage.") && !strings.Contains("."+mismatch.Field+".", ".token_usage.") && !strings.Contains("."+mismatch.Field+".", ".last_token_usage.") {
+			return
+		}
+	} else if !usageKey.Match(line) {
+		return
+	}
+	(*diagnostics.ParseErrors)++
 }
 
 // DefaultAdapters returns all built-in read-only AI tool adapters.
@@ -597,6 +653,9 @@ func detectWithRoots(tool string, roots []string, defaults []string, match func(
 	for _, r := range resolved {
 		info, statErr := os.Stat(r)
 		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) && res.Error == "" {
+				res.Error = statErr.Error()
+			}
 			continue
 		}
 		res.Paths = append(res.Paths, r)
@@ -604,6 +663,9 @@ func detectWithRoots(tool string, roots []string, defaults []string, match func(
 			if _, readErr := os.ReadDir(r); readErr != nil && res.Error == "" {
 				res.Error = readErr.Error()
 			}
+		} else if !slices.Contains(files, r) {
+			res.Detected = true
+			res.Error = "cannot open log file"
 		}
 	}
 	return res
@@ -629,15 +691,22 @@ func scanJSONLIncremental(ctx context.Context, path string, state OffsetStore, r
 // handleLine when prefilter is non-nil and returns false for the trimmed line.
 // Offsets still advance past skipped complete lines.
 func scanJSONLIncrementalFiltered(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
-	c, tracked := state.(*store.Checkpoint)
-	if tracked && !c.CanReadFile(path) {
+	return scanTrackedFile(ctx, path, state, records, func() error {
+		return scanJSONLIncrementalFilteredWithLimit(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+	})
+}
+
+func scanTrackedFile(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, scan func() error) error {
+	checkpoint, tracked := state.(*store.Checkpoint)
+	if tracked && !checkpoint.CanReadFile(path) {
 		return nil
 	}
 	before := len(*records)
-	err := scanJSONLIncrementalFilteredWithLimit(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+	err := scan()
 	if tracked && len(*records) > before {
-		c.ClaimFile(path)
+		checkpoint.ClaimFile(path)
 	}
+	noteReadFailure(ctx, state, path, err)
 	return err
 }
 

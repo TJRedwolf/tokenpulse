@@ -39,6 +39,23 @@ export function formatPercent(n: number | undefined | null): string {
   return `${(n * 100).toFixed(1)}%`;
 }
 
+export function canViewDeviceHealth(userId: string | undefined, owner: string | undefined, isAdmin?: boolean): boolean {
+  return Boolean(userId && (isAdmin || owner === userId));
+}
+
+export function deviceHealthState(data: {
+  online: boolean;
+  disabled: boolean;
+  historical: boolean;
+  collection_health?: { pending_records: number; upload_failures: number };
+}) {
+  const snapshot = data.collection_health;
+  if (!snapshot) return 'unknown';
+  if (data.historical || !data.online || data.disabled) return 'historical';
+  if (snapshot.upload_failures === 0) return 'current';
+  return snapshot.pending_records > 0 ? 'backlog' : 'unconfirmed';
+}
+
 export function formatRelativeTime(
   iso: string | undefined | null,
   locale: 'zh' | 'en' = 'zh'

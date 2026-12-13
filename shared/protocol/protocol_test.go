@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
@@ -51,6 +52,37 @@ func TestMakeDedupKey(t *testing.T) {
 	}
 	if k4 == k5 {
 		t.Fatalf("MakeDedupKey collided on boundary-shifted inputs")
+	}
+}
+
+func TestValidateCollectionHealth(test *testing.T) {
+	legacy, err := json.Marshal(HeartbeatRequest{Timestamp: time.Now().UTC()})
+	if err != nil || strings.Contains(string(legacy), "collection_health") {
+		test.Fatalf("empty health must not change legacy heartbeat: %s, %v", legacy, err)
+	}
+	valid := func() *CollectionHealth {
+		return &CollectionHealth{StartedAt: time.Now().UTC(), Tools: []ToolHealth{{Tool: ToolCodex, Status: HealthUnknown}}}
+	}
+	if err := ValidateCollectionHealth(valid()); err != nil {
+		test.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*CollectionHealth){
+		"missing tools":        func(health *CollectionHealth) { health.Tools = nil },
+		"bad identifier":       func(health *CollectionHealth) { health.Tools[0].Tool = "excluded-path" },
+		"bad status":           func(health *CollectionHealth) { health.Tools[0].Status = "excluded-error" },
+		"duplicate":            func(health *CollectionHealth) { health.Tools = append(health.Tools, health.Tools[0]) },
+		"negative parse count": func(health *CollectionHealth) { health.Tools[0].ParseErrors = new(-1) },
+		"negative queue":       func(health *CollectionHealth) { health.PendingRecords = -1 },
+		"missing start":        func(health *CollectionHealth) { health.StartedAt = time.Time{} },
+		"zero timestamp":       func(health *CollectionHealth) { health.Tools[0].LastScanAt = new(time.Time) },
+		"negative interval":    func(health *CollectionHealth) { health.HeartbeatIntervalMS = -1 },
+		"interval overflow":    func(health *CollectionHealth) { health.HeartbeatIntervalMS = math.MaxInt64 },
+	} {
+		health := valid()
+		mutate(health)
+		if ValidateCollectionHealth(health) == nil {
+			test.Errorf("accepted %s", name)
+		}
 	}
 }
 

@@ -109,6 +109,9 @@ func collectClaudeStyleJSONLFile(ctx context.Context, path, deviceID, toolName s
 	}, func(line []byte, lineOffset int64) error {
 		var entry claudeLogEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
+			if entry.Message == nil || !isClaudeStreamingPartial(entry.Message.StopReason) {
+				noteUsageDecodeFailure(ctx, state, path, line, err)
+			}
 			return nil // Skip malformed line without aborting file.
 		}
 		if entry.Message == nil || entry.Message.Usage == nil {

@@ -334,6 +334,15 @@ func (c *Checkpoint) CanReadFile(path string) bool {
 	return owner == "" || owner == c.tool
 }
 
+func (checkpoint *Checkpoint) CanDiagnoseFile(path string) bool {
+	if checkpoint.scope != SharedRoots || checkpoint.claimed[path] {
+		return true
+	}
+	checkpoint.store.mu.Lock()
+	defer checkpoint.store.mu.Unlock()
+	return checkpoint.store.state.Offsets[path].Reader == checkpoint.tool
+}
+
 func (c *Checkpoint) ClaimFile(path string) {
 	if c.scope == SharedRoots {
 		if c.claimed == nil {

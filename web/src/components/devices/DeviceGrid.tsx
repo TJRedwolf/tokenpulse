@@ -10,13 +10,14 @@ import {
   Pencil,
   Plus,
   Server,
+  Stethoscope,
   Trash2,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useI18n } from '@/contexts/I18nContext';
-import { cn, formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
+import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
 import type { BreakdownItem, DeviceSummary } from '@/types/api';
 
 interface DeviceGridProps {
@@ -24,6 +25,7 @@ interface DeviceGridProps {
   byTool?: BreakdownItem[];
   selectedDeviceId?: string;
   onAddDevice: () => void;
+  onViewHealth?: (deviceId: string) => void;
   onEditDevice: (device: DeviceSummary) => void;
   onDeleteDevice: (device: DeviceSummary) => void;
   onRotateToken?: (device: DeviceSummary) => void;
@@ -58,6 +60,7 @@ export function DeviceGrid({
   byTool = [],
   selectedDeviceId,
   onAddDevice,
+  onViewHealth,
   onEditDevice,
   onDeleteDevice,
   onRotateToken,
@@ -251,6 +254,20 @@ export function DeviceGrid({
                               role="menu"
                               className="absolute right-0 top-full z-30 mt-1 w-56 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
                             >
+                              {onViewHealth && canViewDeviceHealth(currentUserId, d.owner, isAdmin) && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    onViewHealth(d.device_id);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                >
+                                  <Stethoscope className="h-3.5 w-3.5 text-muted-foreground" />
+                                  <span>{t('health.title')}</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 role="menuitem"

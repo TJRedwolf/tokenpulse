@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
+	"github.com/TJRedwolf/tokenpulse/agent/client"
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -31,6 +33,132 @@ func makeTestUsageRecords(n int) []protocol.UsageRecordDTO {
 		}
 	}
 	return recs
+}
+
+func TestCollectionMonitor(test *testing.T) {
+	list := append(adapters.DefaultAdapters(), adapters.NewCustomRulesAdapter(nil))
+	if all := newCollectionMonitor(list, time.Minute).snapshot(0); all == nil || len(all.Tools) != len(list) {
+		test.Fatal("expected a unique allowed identifier for each registered adapter")
+	}
+	monitor := newCollectionMonitor([]adapters.AgentAdapter{&adapters.ClaudeCodeAdapter{}}, 30*time.Second)
+	check := func(status string) protocol.ToolHealth {
+		test.Helper()
+		snapshot := monitor.snapshot(5)
+		if snapshot == nil || len(snapshot.Tools) != 1 || snapshot.PendingRecords != 5 || snapshot.HeartbeatIntervalMS != 30000 {
+			test.Fatalf("invalid snapshot: %+v", snapshot)
+		}
+		if snapshot.Tools[0].Status != status {
+			test.Fatalf("expected %s, got %+v", status, snapshot.Tools[0])
+		}
+		return snapshot.Tools[0]
+	}
+	check(protocol.HealthUnknown)
+	const name = protocol.ToolClaudeCode
+	roots := config.ScanRootsConfig{}
+	monitor.detected([]adapters.DetectResult{{Tool: name}}, roots)
+	check(protocol.HealthNotFound)
+	monitor.detected([]adapters.DetectResult{{Tool: name, Detected: true, Paths: []string{"excluded-path"}, Error: "excluded-error"}}, roots)
+	if unreadable := check(protocol.HealthReadError); unreadable.Readable || unreadable.ReadErrors != 1 {
+		test.Fatalf("incorrect detection failure: %+v", unreadable)
+	}
+	encoded, err := json.Marshal(monitor.snapshot(0))
+	if err != nil || strings.Contains(string(encoded), "excluded-") {
+		test.Fatal("unexpected raw diagnostic data")
+	}
+	monitor.detected([]adapters.DetectResult{{Tool: name, Detected: true, Readable: true}}, roots)
+	check(protocol.HealthUnknown)
+	clean := adapters.ScanDiagnostics{ParseErrors: new(int)}
+	monitor.scanned(name, clean, false)
+	idle := check(protocol.HealthIdle)
+	if idle.LastScanAt == nil || idle.LastCollectedAt != nil || idle.ParseErrors == nil || *idle.ParseErrors != 0 {
+		test.Fatalf("unexpected idle scan: %+v", idle)
+	}
+	invalid := adapters.ScanDiagnostics{ParseErrors: new(1)}
+	monitor.scanned(name, invalid, false)
+	check(protocol.HealthUnknown)
+	monitor.scanned(name, invalid, false)
+	check(protocol.HealthParseError)
+	monitor.scanned(name, clean, false)
+	check(protocol.HealthParseError)
+	monitor.scanned(name, clean, true)
+	success := check(protocol.HealthOK)
+	if success.LastCollectedAt == nil || *success.ParseErrors != 2 || *idle.ParseErrors != 0 {
+		test.Fatal("expected a successful collection without changing an earlier snapshot")
+	}
+	monitor.scanned(name, adapters.ScanDiagnostics{ReadErrors: 1}, false)
+	if failed := check(protocol.HealthReadError); failed.ReadErrors != 2 || !failed.LastCollectedAt.Equal(*success.LastCollectedAt) {
+		test.Fatal("read errors must not replace the last successful collection")
+	}
+	monitor.scanned(name, clean, false)
+	check(protocol.HealthIdle)
+}
+
+func TestCollectionSharedRootFailure(test *testing.T) {
+	list := []adapters.AgentAdapter{&adapters.ClaudeCodeAdapter{}, &adapters.CodexAdapter{}, adapters.NewKimiAdapter()}
+	monitor := newCollectionMonitor(list, time.Minute)
+	marker := filepath.Join(test.TempDir(), "not-a-directory")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		test.Fatal(err)
+	}
+	root := filepath.Join(marker, "logs")
+	cfg := &config.Config{ScanRoots: config.ScanRootsConfig{Global: []string{root}, ByTool: map[string][]string{protocol.ToolKimi: {root}}}}
+	results, _ := detectActiveTools(cfg, list)
+	monitor.detected(results, cfg.ScanRoots)
+	for _, adapter := range list {
+		monitor.scanned(adapter.Name(), adapters.ScanDiagnostics{}, false)
+	}
+	snapshot := monitor.snapshot(0)
+	if !snapshot.SharedRootError {
+		test.Fatal("missing shared root issue")
+	}
+	for _, tool := range snapshot.Tools {
+		if tool.Tool == protocol.ToolKimi {
+			if tool.Status != protocol.HealthReadError || tool.ReadErrors != 1 {
+				test.Fatal("explicit overrides must still report their own failures")
+			}
+		} else if tool.Status == protocol.HealthReadError || tool.ReadErrors != 0 {
+			test.Fatalf("shared root error charged to %s", tool.Tool)
+		}
+	}
+	cfg.ScanRoots.Global = []string{test.TempDir()}
+	results, _ = detectActiveTools(cfg, list)
+	monitor.detected(results, cfg.ScanRoots)
+	if monitor.snapshot(0).SharedRootError {
+		test.Fatal("shared root error not cleared on recovery")
+	}
+}
+
+func TestFlushQueueHealth(test *testing.T) {
+	state, err := store.Open(filepath.Join(test.TempDir(), "state.json"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	monitor := newCollectionMonitor(nil, time.Minute)
+	flush := func(count int, status int, response string, pending, failures int) *time.Time {
+		test.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(status)
+			fmt.Fprint(writer, response)
+		}))
+		defer server.Close()
+		state.Enqueue(makeTestUsageRecords(count))
+		flushQueue(test.Context(), client.New(server.URL, "fixture"), state, monitor)
+		snapshot := monitor.snapshot(state.QueueLen())
+		if snapshot.PendingRecords != pending || snapshot.UploadFailures != failures {
+			test.Fatalf("expected %d pending, %d failures, got %+v", pending, failures, snapshot)
+		}
+		return snapshot.LastUploadAt
+	}
+	if flush(1, http.StatusUnauthorized, "", 1, 1) != nil || flush(0, http.StatusOK, `{"rejected":1}`, 0, 2) != nil {
+		test.Fatal("failed deliveries cannot set last_upload_at")
+	}
+	confirmed := flush(1, http.StatusOK, `{"duplicates":1}`, 0, 0)
+	if confirmed == nil || flush(1, http.StatusBadRequest, "", 0, 1) != confirmed || flush(1, http.StatusOK, `{"rejected":1}`, 0, 2) != confirmed {
+		test.Fatal("duplicate confirms delivery; all-rejected batches must not change it")
+	}
+	if latest := flush(2, http.StatusOK, `{"accepted":1,"rejected":1}`, 0, 0); latest == nil || latest == confirmed {
+		test.Fatal("partial acceptance should confirm delivery")
+	}
 }
 
 func TestIdleAgentRetriesRestoredQueue(t *testing.T) {
@@ -60,8 +188,17 @@ func TestIdleAgentRetriesRestoredQueue(t *testing.T) {
 			fmt.Fprint(w, `{"accepted":1}`)
 			return
 		}
+		var request protocol.HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
 		fmt.Fprint(w, `{}`)
-		if uploads.Load() >= 2 {
+		health := request.CollectionHealth
+		if !request.Offline && uploads.Load() >= 2 && health != nil && health.LastUploadAt != nil && health.PendingRecords == 0 {
+			if health.HeartbeatIntervalMS != 50 || health.UploadFailures != 0 || protocol.ValidateCollectionHealth(health) != nil {
+				t.Error("invalid health on regular heartbeat after restored upload")
+			}
 			if saved, err := store.Open(path); err == nil && saved.QueueLen() == 0 {
 				cancel()
 			}

@@ -167,6 +167,9 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		handleLine := func(line []byte, lineOffset int64, emit bool) error {
 			var entry codexLogEntry
 			if err := json.Unmarshal(line, &entry); err != nil {
+				if emit {
+					noteUsageDecodeFailure(ctx, state, path, line, err)
+				}
 				return nil
 			}
 
@@ -287,12 +290,15 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 
 		if strings.HasSuffix(strings.ToLower(path), ".zst") {
-			_ = scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, handleLine)
+			_ = scanTrackedFile(ctx, path, state, &records, func() error {
+				return scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, handleLine)
+			})
 			continue
 		}
 
 		info, statErr := os.Stat(path)
 		if statErr != nil {
+			noteReadFailure(ctx, state, path, statErr)
 			continue
 		}
 		startOffset := resumeJSONLOffset(state, path, info.Size())
@@ -425,7 +431,11 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 			}
 		}
 		if !oversized && len(line) > 0 && (newline || next == 0) {
-			if err := handleLine(bytes.TrimSpace(line), offset, offset+n > resume); err != nil {
+			trimmed := bytes.TrimSpace(line)
+			if !newline && bytes.HasPrefix(trimmed, []byte("{")) && !json.Valid(trimmed) {
+				break
+			}
+			if err := handleLine(trimmed, offset, offset+n > resume); err != nil {
 				return err
 			}
 		}

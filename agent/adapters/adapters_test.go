@@ -71,6 +71,118 @@ func writeFixture(t *testing.T, path, content string) {
 	}
 }
 
+func TestCollectWithDiagnostics(test *testing.T) {
+	for _, sample := range []struct {
+		adapter AgentAdapter
+		prefix  string
+		suffix  string
+	}{
+		{&ClaudeCodeAdapter{}, `{"message":{"model":"fixture","usage":{"input_tokens":`, `}}}`},
+		{&CodexAdapter{}, `{"payload":{"info":{"last_token_usage":{"input_tokens":`, `}}}}`},
+		{NewKimiAdapter(), `{"model":"fixture","usage":{"input_tokens":`, `}}`},
+	} {
+		test.Run(sample.adapter.Name(), func(test *testing.T) {
+			dir := test.TempDir()
+			path := filepath.Join(dir, "wire.jsonl")
+			state := newMemStore()
+			check := func(wantRecords, wantErrors int) {
+				test.Helper()
+				records, stats, err := CollectWithDiagnostics(test.Context(), sample.adapter, []string{dir}, state)
+				if err != nil || len(records) != wantRecords || stats.ReadErrors != 0 || stats.ParseErrors == nil || *stats.ParseErrors != wantErrors {
+					test.Fatalf("records %d, diagnostics %+v, err %v", len(records), stats, err)
+				}
+			}
+			complete := strings.Join([]string{
+				`{"type":"user","message":"usage"}`,
+				`{"type":"user","message":"usage","model":false,"usage":null}`,
+				`{"event":"token","model":`,
+				`{"type":"token_count","payload":{"info":null}}`,
+				sample.prefix + "0" + sample.suffix,
+				sample.prefix + `"bad"` + sample.suffix,
+				sample.prefix,
+				"",
+			}, "\n")
+			writeFixture(test, path, complete+sample.prefix)
+			check(0, 2)
+			if state.GetOffset(path) != int64(len(complete)) {
+				test.Fatal("pending line must not advance the checkpoint")
+			}
+			check(0, 0)
+			writeFixture(test, path, complete+sample.prefix+"7"+sample.suffix+"\n")
+			check(1, 0)
+		})
+	}
+	_, stats, err := CollectWithDiagnostics(test.Context(), &CursorAdapter{}, []string{test.TempDir()}, newMemStore())
+	if err != nil || stats.ParseErrors != nil || stats.ReadErrors != 0 {
+		test.Fatalf("basic adapter reported unsupported parser diagnostics: %+v, %v", stats, err)
+	}
+}
+
+func TestDiagnosticsSharedRoot(test *testing.T) {
+	dir := test.TempDir()
+	path := filepath.Join(dir, "log.jsonl")
+	state, err := store.Open(filepath.Join(test.TempDir(), "state.json"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	check := func(adapter AgentAdapter, wantRecords, wantErrors int) {
+		test.Helper()
+		checkpoint := state.BeginCollection(adapter.Name(), store.SharedRoots)
+		records, stats, err := CollectWithDiagnostics(test.Context(), adapter, []string{dir}, checkpoint)
+		if err != nil || len(records) != wantRecords || stats.ParseErrors == nil || *stats.ParseErrors != wantErrors {
+			test.Fatalf("%s records %d, diagnostics %+v, err %v", adapter.Name(), len(records), stats, err)
+		}
+		checkpoint.Commit(records)
+	}
+	invalid := `{"model":"fixture","usage":{"input_tokens":"bad"}}` + "\n"
+	valid := `{"model":"fixture","usage":{"input_tokens":15}}` + "\n"
+	writeFixture(test, path, invalid)
+	check(NewOMPAdapter(), 0, 0)
+	writeFixture(test, path, invalid+valid)
+	check(NewOMPAdapter(), 1, 0)
+	writeFixture(test, path, invalid+valid+invalid)
+	check(&CodexAdapter{}, 0, 0)
+	check(NewOMPAdapter(), 0, 1)
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer encoder.Close()
+	archive := filepath.Join(dir, "session.jsonl.zst")
+	writeFixture(test, archive, string(encoder.EncodeAll([]byte(valid), nil)))
+	check(&CodexAdapter{}, 1, 0)
+	writeFixture(test, archive, string(encoder.EncodeAll([]byte(invalid+invalid), nil)))
+	check(&CodexAdapter{}, 0, 2)
+	check(&CodexAdapter{}, 0, 0)
+}
+
+func TestDiagnosticsCodexArchive(test *testing.T) {
+	path := filepath.Join(test.TempDir(), "session.jsonl.zst")
+	state := newMemStore()
+	check := func(wantRead, wantParse int) {
+		test.Helper()
+		_, stats, err := CollectWithDiagnostics(test.Context(), &CodexAdapter{}, []string{path}, state)
+		if err != nil || stats.ReadErrors != wantRead || stats.ParseErrors == nil || *stats.ParseErrors != wantParse {
+			test.Fatalf("archive diagnostics %+v, err %v", stats, err)
+		}
+	}
+	writeFixture(test, path, "broken")
+	check(1, 0)
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer encoder.Close()
+	malformed := `{"usage":{"input_tokens":"bad"}}` + "\n"
+	partial := `{"usage":{"input_tokens":`
+	writeFixture(test, path, string(encoder.EncodeAll([]byte(malformed+malformed+partial), nil)))
+	if err := scanCodexZstd(test.Context(), path, state, int64(len(malformed)), func([]byte, int64, bool) error { return nil }); err != nil {
+		test.Fatal(err)
+	}
+	check(0, 1)
+	check(0, 0)
+}
+
 func TestClaudeCodeAdapterAndIncrementalResume(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "proj-a", "session-1.jsonl")

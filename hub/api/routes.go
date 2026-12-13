@@ -63,6 +63,7 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 			return event.Auth.Id, true
 		}))
 	webGroup.GET("/devices", handleListDevices)
+	webGroup.GET("/devices/{id}/health", handleDeviceHealth)
 	webGroup.POST("/devices", handleCreateDevice)
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice)
 	webGroup.DELETE("/devices/{id}", handleDeleteDevice)

@@ -170,6 +170,34 @@ export interface DeviceRecord {
   update_error?: string;
 }
 
+export interface ToolHealth {
+  tool: string;
+  detected: boolean;
+  readable: boolean;
+  last_scan_at?: string;
+  last_collected_at?: string;
+  read_errors: number;
+  parse_errors?: number;
+  status: 'unknown' | 'not_found' | 'idle' | 'ok' | 'read_error' | 'parse_error';
+}
+
+export interface DeviceHealthResponse {
+  online: boolean;
+  disabled: boolean;
+  historical: boolean;
+  last_seen_at?: string;
+  received_at?: string;
+  collection_health?: {
+    started_at: string;
+    heartbeat_interval_ms?: number;
+    shared_root_error?: boolean;
+    last_upload_at?: string;
+    pending_records: number;
+    upload_failures: number;
+    tools: ToolHealth[];
+  };
+}
+
 export interface CreateDeviceRequest {
   name: string;
   group_name?: string;
