@@ -207,6 +207,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 
 		resp := protocol.HeartbeatResponse{
 			OK:         true,
+			DeviceID:   device.Id,
 			ServerTime: now,
 		}
 		if desired != "" &&

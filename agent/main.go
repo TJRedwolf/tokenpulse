@@ -318,6 +318,49 @@ func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	}
 }
 
+func confirmHubDevice(st *store.Store, hubURL, targetHash string, response *protocol.HeartbeatResponse) error {
+	if response == nil || !response.OK || strings.TrimSpace(response.DeviceID) == "" {
+		return errors.New("Hub did not confirm the device identity; upgrade the Hub before rotating the device token")
+	}
+	deviceHash := protocol.HashOneWay(hubURL + "\x00" + response.DeviceID)
+	changed, err := st.ConfirmTarget(targetHash, deviceHash)
+	if err != nil {
+		return fmt.Errorf("%w; use a separate TOKENPULSE_STATE_PATH for a new device", err)
+	}
+	if changed {
+		return st.Save()
+	}
+	return nil
+}
+
+func verifyTarget(ctx context.Context, cli *client.Client, st *store.Store, targetHash string, interval time.Duration, firstContact bool) error {
+	for {
+		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		response, err := cli.Heartbeat(checkCtx, protocol.HeartbeatRequest{Timestamp: time.Now().UTC()})
+		cancel()
+		if err == nil {
+			if firstContact && response.DeviceID == "" {
+				return nil
+			}
+			return confirmHubDevice(st, cli.BaseURL(), targetHash, response)
+		}
+		var statusErr *client.HTTPStatusError
+		if errors.As(err, &statusErr) && !statusErr.Retryable() {
+			return fmt.Errorf("device confirmation failed (HTTP %d); state kept intact, check the Hub URL and device token", statusErr.StatusCode)
+		}
+		if firstContact {
+			log.Printf("initial heartbeat unavailable; collecting offline: %v", err)
+			return ctx.Err()
+		}
+		log.Printf("waiting for Hub device confirmation before resuming collection and uploads: %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
 func runAgent(parent context.Context, args []string) error {
 	opts, err := parseCommonFlags("run", args)
 	if err != nil {
@@ -346,10 +389,24 @@ func runAgent(parent context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if cfg.HubURL != "" && cfg.Token != "" {
-		targetHash := protocol.HashOneWay(cfg.HubURL + "|" + cfg.Token)
-		if st.BindTarget(targetHash) {
-			log.Printf("hub url or device token changed; reset local offsets and queue for fresh backfill")
+	cli, err := newHubClient(cfg)
+	if err != nil {
+		return err
+	}
+	var targetHash string
+	if cfg.HubURL != "" {
+		if strings.TrimSpace(cfg.Token) == "" {
+			return errors.New("device token is required when a Hub URL is configured")
+		}
+		targetHash = protocol.HashOneWay(cfg.HubURL + "|" + cfg.Token)
+		firstContact := st.CanInitializeTarget()
+		if st.BindTarget(targetHash) || firstContact {
+			if err := verifyTarget(parent, cli, st, targetHash, cfg.Interval, firstContact); err != nil {
+				if parent.Err() != nil {
+					return nil
+				}
+				return err
+			}
 		}
 	}
 	if cfg.DeviceID != "" {
@@ -370,10 +427,6 @@ func runAgent(parent context.Context, args []string) error {
 	defer stop()
 
 	adapterList := buildAdapters(cfg)
-	cli, err := newHubClient(cfg)
-	if err != nil {
-		return err
-	}
 
 	// File watcher for near-real-time log tailing.
 	dw, err := newDirWatcher(maxWatchedDirs)
@@ -641,6 +694,13 @@ func runAgent(parent context.Context, args []string) error {
 		if err != nil {
 			log.Printf("heartbeat failed: %v", err)
 			return
+		}
+		if resp != nil && resp.DeviceID != "" {
+			if err := confirmHubDevice(st, cli.BaseURL(), targetHash, resp); err != nil {
+				log.Printf("device binding failed, stopping agent: %v", err)
+				stop()
+				return
+			}
 		}
 		if resp != nil && resp.UpdateCommand != nil {
 			cmd := *resp.UpdateCommand

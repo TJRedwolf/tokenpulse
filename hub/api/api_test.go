@@ -178,7 +178,7 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 
 	// Valid heartbeat must NOT overwrite user-customized name.
 	hbResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", aliceDev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:     aliceDev.DeviceID,
+		DeviceID:     "agent-local-id",
 		DeviceName:   "hostname-should-not-overwrite",
 		OS:           "darwin",
 		Arch:         "arm64",
@@ -188,6 +188,10 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 	})
 	if hbResp.Code != http.StatusOK {
 		t.Fatalf("heartbeat status=%d body=%s", hbResp.Code, hbResp.Body.String())
+	}
+	var heartbeat protocol.HeartbeatResponse
+	if err := json.Unmarshal(hbResp.Body.Bytes(), &heartbeat); err != nil || heartbeat.DeviceID != aliceDev.DeviceID {
+		t.Fatalf("heartbeat device=%q, want server ID %q: %v", heartbeat.DeviceID, aliceDev.DeviceID, err)
 	}
 
 	devRecord, err := env.app.FindRecordById("devices", aliceDev.DeviceID)

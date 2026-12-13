@@ -46,12 +46,13 @@ type TokenWatermark struct {
 }
 
 type persistedState struct {
-	DeviceID   string                    `json:"device_id"`
-	TargetHash string                    `json:"target_hash,omitempty"`
-	Offsets    map[string]FileOffset     `json:"offsets,omitempty"`
-	Watermarks map[string]TokenWatermark `json:"watermarks,omitempty"`
-	Queue      []protocol.UsageRecordDTO `json:"queue,omitempty"`
-	DailySent  map[string]int64          `json:"daily_sent,omitempty"`
+	DeviceID      string                    `json:"device_id"`
+	TargetHash    string                    `json:"target_hash,omitempty"`
+	HubDeviceHash string                    `json:"hub_device_hash,omitempty"`
+	Offsets       map[string]FileOffset     `json:"offsets,omitempty"`
+	Watermarks    map[string]TokenWatermark `json:"watermarks,omitempty"`
+	Queue         []protocol.UsageRecordDTO `json:"queue,omitempty"`
+	DailySent     map[string]int64          `json:"daily_sent,omitempty"`
 }
 
 // Store is a thread-safe, atomic local JSON state store for incremental file offsets,
@@ -171,36 +172,55 @@ func (s *Store) SetDeviceID(id string) {
 	}
 }
 
-// BindTarget binds the store to a one-way hash of (HubURL, DeviceToken).
-// On legacy state (empty TargetHash) it records the hash without clearing offsets.
-// If TargetHash changes (e.g. reinstalled against a new Hub or device token), it resets
-// offsets, pending queue, daily counters, and rotates DeviceID so historical logs backfill cleanly.
+func (state *persistedState) canInitializeTarget() bool {
+	return state.HubDeviceHash == "" && len(state.Queue) == 0 && len(state.DailySent) == 0 &&
+		len(state.Offsets) == 0 && len(state.Watermarks) == 0
+}
+
+func (st *Store) CanInitializeTarget() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.state.canInitializeTarget()
+}
+
 func (s *Store) BindTarget(targetHash string) bool {
 	if targetHash == "" {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.state.TargetHash == "" {
+	if s.state.TargetHash == targetHash {
+		return false
+	}
+	if s.state.TargetHash == "" || s.state.canInitializeTarget() {
 		s.state.TargetHash = targetHash
 		s.version++
 		s.dirty = true
 		return false
 	}
-	if s.state.TargetHash == targetHash {
-		return false
-	}
-	s.state.Offsets = make(map[string]FileOffset)
-	s.state.Watermarks = make(map[string]TokenWatermark)
-	s.state.Queue = nil
-	s.ackedPrefix = 0
-	s.state.DailySent = make(map[string]int64)
-	s.headSeq = 0
-	s.state.DeviceID = generateDeviceID()
-	s.state.TargetHash = targetHash
-	s.version++
-	s.dirty = true
 	return true
+}
+
+func (st *Store) ConfirmTarget(targetHash, hubDeviceHash string) (bool, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if targetHash == "" || hubDeviceHash == "" {
+		return false, errors.New("Hub did not confirm the device identity")
+	}
+	if st.state.HubDeviceHash == "" && st.state.TargetHash != targetHash {
+		return false, errors.New("previous device identity unknown; connect with the original credentials before rotating")
+	}
+	if st.state.HubDeviceHash != "" && st.state.HubDeviceHash != hubDeviceHash {
+		return false, errors.New("saved state belongs to another Hub or device")
+	}
+	if st.state.TargetHash == targetHash && st.state.HubDeviceHash == hubDeviceHash {
+		return false, nil
+	}
+	st.state.TargetHash = targetHash
+	st.state.HubDeviceHash = hubDeviceHash
+	st.version++
+	st.dirty = true
+	return true, nil
 }
 
 // GetOffset returns the stored byte/size offset for path (0 if unseen).
@@ -618,8 +638,9 @@ func (s *Store) TodaySent() int64 {
 
 func (s *Store) cloneStateLocked() persistedState {
 	snap := persistedState{
-		DeviceID:   s.state.DeviceID,
-		TargetHash: s.state.TargetHash,
+		DeviceID:      s.state.DeviceID,
+		TargetHash:    s.state.TargetHash,
+		HubDeviceHash: s.state.HubDeviceHash,
 	}
 	if len(s.state.Offsets) > 0 {
 		snap.Offsets = maps.Clone(s.state.Offsets)

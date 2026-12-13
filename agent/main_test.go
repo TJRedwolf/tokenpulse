@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -72,6 +73,156 @@ func TestIdleAgentRetriesRestoredQueue(t *testing.T) {
 	}
 	if ctx.Err() != context.Canceled || uploads.Load() != 2 {
 		t.Fatalf("idle upload attempts %d, exit %v", uploads.Load(), ctx.Err())
+	}
+}
+
+func TestAgentCorrectsFirstRejectedToken(test *testing.T) {
+	dir := test.TempDir()
+	path := filepath.Join(dir, "state.json")
+	test.Setenv("AGENT_HOST_HOME", dir)
+	test.Setenv("AGENT_SCAN_ROOTS", test.TempDir())
+	test.Setenv("TOKENPULSE_STATE_PATH", path)
+	test.Setenv("TOKENPULSE_LISTEN", "")
+	ctx, cancel := context.WithTimeout(test.Context(), 5*time.Second)
+	defer cancel()
+	var rejections, started atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") == "Bearer incorrect" {
+			rejections.Add(1)
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var heartbeat protocol.HeartbeatRequest
+		if request.URL.Path != "/api/tokenpulse/heartbeat" || json.NewDecoder(request.Body).Decode(&heartbeat) != nil {
+			test.Error("expected heartbeat before starting collection")
+			return
+		}
+		_ = json.NewEncoder(writer).Encode(protocol.HeartbeatResponse{OK: true, DeviceID: "fixture"})
+		if heartbeat.DeviceID != "" && !heartbeat.Offline {
+			started.Add(1)
+			cancel()
+		}
+	}))
+	defer server.Close()
+	run := func(token string) error {
+		return runAgent(ctx, []string{"--config", filepath.Join(dir, "agent.yaml"), "--url", server.URL, "--token", token})
+	}
+	if err := run("incorrect"); err == nil || rejections.Load() != 1 {
+		test.Fatalf("expected an initial 401 before startup: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		test.Fatalf("first rejected token must not create a persistent binding: %v", err)
+	}
+	legacy, err := store.Open(path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	legacy.BindTarget(protocol.HashOneWay(server.URL + "|incorrect"))
+	if err := legacy.Save(); err != nil {
+		test.Fatal(err)
+	}
+	if err := run("corrected"); err != nil || started.Load() != 1 {
+		test.Fatalf("correcting credentials did not start the agent: %v", err)
+	}
+	saved, err := store.Open(path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if saved.CanInitializeTarget() || saved.BindTarget(protocol.HashOneWay(server.URL+"|corrected")) || saved.DeviceID() != legacy.DeviceID() {
+		test.Fatal("corrected device binding was not persisted")
+	}
+}
+
+func TestAgentConfirmsRotationBeforeUpload(test *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		deviceID  string
+		legacy    bool
+		denied    bool
+		cancel    bool
+		canResume bool
+	}{
+		{name: "rotation", deviceID: "original", canResume: true},
+		{name: "another device", deviceID: "different"},
+		{name: "old Hub"},
+		{name: "unverified legacy binding", deviceID: "original", legacy: true},
+		{name: "invalid credentials", denied: true},
+		{name: "interrupted confirmation", cancel: true},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			dir := test.TempDir()
+			path := filepath.Join(dir, "state.json")
+			test.Setenv("AGENT_HOST_HOME", dir)
+			test.Setenv("AGENT_SCAN_ROOTS", test.TempDir())
+			test.Setenv("TOKENPULSE_STATE_PATH", path)
+			test.Setenv("TOKENPULSE_LISTEN", "")
+			state, err := store.Open(path)
+			if err != nil {
+				test.Fatal(err)
+			}
+			localID := state.DeviceID()
+			ctx, cancel := context.WithTimeout(test.Context(), 5*time.Second)
+			defer cancel()
+			var confirmed atomic.Bool
+			var uploads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case "/api/tokenpulse/heartbeat":
+					if scenario.denied {
+						writer.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					if scenario.cancel {
+						cancel()
+						return
+					}
+					confirmed.Store(scenario.canResume)
+					_ = json.NewEncoder(writer).Encode(protocol.HeartbeatResponse{OK: true, DeviceID: scenario.deviceID})
+					if uploads.Load() > 0 {
+						if saved, err := store.Open(path); err == nil && saved.QueueLen() == 0 {
+							cancel()
+						}
+					}
+				case "/api/tokenpulse/ingest":
+					uploads.Add(1)
+					var batch protocol.IngestBatchRequest
+					if !confirmed.Load() || json.NewDecoder(request.Body).Decode(&batch) != nil || batch.DeviceID != localID || len(batch.Records) != 1 {
+						test.Error("upload before confirmation or incorrect local identity/queue")
+					}
+					fmt.Fprint(writer, `{"accepted":1}`)
+				}
+			}))
+			defer server.Close()
+			priorHash := protocol.HashOneWay(server.URL + "|prior")
+			state.BindTarget(priorHash)
+			if !scenario.legacy {
+				if err := confirmHubDevice(state, server.URL, priorHash, &protocol.HeartbeatResponse{OK: true, DeviceID: "original"}); err != nil {
+					test.Fatal(err)
+				}
+			}
+			state.Enqueue(makeTestUsageRecords(1))
+			if err := state.Save(); err != nil {
+				test.Fatal(err)
+			}
+			err = runAgent(ctx, []string{"--config", filepath.Join(dir, "agent.yaml"), "--url", server.URL, "--token", "replacement", "--interval", "50ms"})
+			if ctx.Err() == context.DeadlineExceeded || (err == nil) != (scenario.canResume || scenario.cancel) {
+				test.Fatalf("unexpected exit: %v, context %v", err, ctx.Err())
+			}
+			saved, err := store.Open(path)
+			if err != nil {
+				test.Fatal(err)
+			}
+			if saved.DeviceID() != localID || saved.BindTarget(priorHash) != scenario.canResume {
+				test.Fatal("unexpected local identity or target change")
+			}
+			if scenario.canResume {
+				if uploads.Load() != 1 || saved.QueueLen() != 0 || saved.BindTarget(protocol.HashOneWay(server.URL+"|replacement")) {
+					test.Fatal("same device must resume and flush once")
+				}
+			} else if uploads.Load() != 0 || saved.QueueLen() != 1 {
+				test.Fatal("unconfirmed rotation lost or sent queued usage")
+			}
+		})
 	}
 }
 

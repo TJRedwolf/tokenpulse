@@ -249,7 +249,7 @@ export function DeviceGrid({
                           {openMenuId === d.device_id && (
                             <div
                               role="menu"
-                              className="absolute right-0 top-full z-30 mt-1 w-40 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
+                              className="absolute right-0 top-full z-30 mt-1 w-56 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
                             >
                               <button
                                 type="button"
@@ -264,18 +264,24 @@ export function DeviceGrid({
                                 <span>{t('device.edit')}</span>
                               </button>
                               {onRotateToken && (
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    onRotateToken(d);
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
-                                >
-                                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
-                                  <span>{t('device.rotateToken')}</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    aria-describedby="device-rotate-hint"
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      onRotateToken(d);
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                  >
+                                    <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
+                                    <span>{t('device.rotateToken')}</span>
+                                  </button>
+                                  <p id="device-rotate-hint" className="pb-1.5 pl-7.5 pr-2 text-[11px] text-muted-foreground">
+                                    {t('device.rotateHint')}
+                                  </p>
+                                </>
                               )}
                               {onToggleDisabled && (
                                 <button

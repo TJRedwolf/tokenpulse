@@ -91,6 +91,7 @@ type AgentUpdateCommand struct {
 // HeartbeatResponse acknowledges a device heartbeat from the hub.
 type HeartbeatResponse struct {
 	OK            bool                `json:"ok"`
+	DeviceID      string              `json:"device_id,omitempty"`
 	ServerTime    time.Time           `json:"server_time"`
 	Message       string              `json:"message,omitempty"`
 	UpdateCommand *AgentUpdateCommand `json:"update_command,omitempty"`

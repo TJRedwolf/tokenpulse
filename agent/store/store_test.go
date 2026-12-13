@@ -334,7 +334,7 @@ func TestStoreCorruptedStateRecovery(t *testing.T) {
 	}
 }
 
-func TestBindTargetResetsOnTargetChange(t *testing.T) {
+func TestBindTargetPreservesStateThroughRotation(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.json")
 
@@ -352,8 +352,8 @@ func TestBindTargetResetsOnTargetChange(t *testing.T) {
 		RecordedAt:  time.Now().UTC(),
 	}})
 	st.RecordSent(1)
+	st.SetWatermark("fixture", TokenWatermark{Total: 100})
 
-	// 1. Legacy state (empty TargetHash): first BindTarget preserves existing offsets & queue.
 	if st.BindTarget("hashA") {
 		t.Fatal("expected first BindTarget on legacy state to return false")
 	}
@@ -361,7 +361,6 @@ func TestBindTargetResetsOnTargetChange(t *testing.T) {
 		t.Fatalf("expected legacy state preserved, got offset=%d queue=%d sent=%d", st.GetOffset("/tmp/a.jsonl"), st.QueueLen(), st.TodaySent())
 	}
 
-	// 2. Same target hash: no-op.
 	if st.BindTarget("hashA") {
 		t.Fatal("expected same TargetHash to return false")
 	}
@@ -369,15 +368,20 @@ func TestBindTargetResetsOnTargetChange(t *testing.T) {
 		t.Fatalf("expected state preserved for same target")
 	}
 
-	// 3. Different target hash: resets offsets, queue, daily counters, and rotates DeviceID.
 	if !st.BindTarget("hashB") {
-		t.Fatal("expected BindTarget with new hash to return true")
+		t.Fatal("new credentials require confirmation")
 	}
-	if st.GetOffset("/tmp/a.jsonl") != 0 || st.QueueLen() != 0 || st.TodaySent() != 0 {
-		t.Fatalf("expected state cleared, got offset=%d queue=%d sent=%d", st.GetOffset("/tmp/a.jsonl"), st.QueueLen(), st.TodaySent())
+	if changed, err := st.ConfirmTarget("hashB", "device1"); changed || err == nil {
+		t.Fatal("cannot migrate unverified legacy credentials")
 	}
-	if st.DeviceID() == "" || st.DeviceID() == origDeviceID {
-		t.Fatalf("expected rotated DeviceID, got %q (orig %q)", st.DeviceID(), origDeviceID)
+	if changed, err := st.ConfirmTarget("hashA", "device1"); !changed || err != nil {
+		t.Fatalf("migrating existing credentials: %v", err)
+	}
+	if changed, err := st.ConfirmTarget("hashB", "device2"); changed || err == nil {
+		t.Fatal("different device must not inherit this state")
+	}
+	if changed, err := st.ConfirmTarget("hashB", "device1"); !changed || err != nil {
+		t.Fatalf("confirming token rotation: %v", err)
 	}
 
 	if err := st.Save(); err != nil {
@@ -389,6 +393,18 @@ func TestBindTargetResetsOnTargetChange(t *testing.T) {
 	}
 	if reloaded.BindTarget("hashB") {
 		t.Fatal("expected reloaded store to remember hashB")
+	}
+	if changed, err := reloaded.ConfirmTarget("hashB", "device1"); changed || err != nil || reloaded.Dirty() {
+		t.Fatalf("repeated heartbeat should not rewrite state: %v", err)
+	}
+	if reloaded.DeviceID() != origDeviceID || reloaded.GetOffset("/tmp/a.jsonl") != 123 || reloaded.TodaySent() != 1 {
+		t.Fatal("rotation changed the local identity, cursor or upload count")
+	}
+	if watermark, ok := reloaded.GetWatermark("fixture"); !ok || watermark.Total != 100 {
+		t.Fatal("rotation dropped a watermark")
+	}
+	if queue := reloaded.PeekBatch(1); len(queue) != 1 || queue[0].DedupKey != protocol.MakeDedupKey(reloaded.DeviceID(), "codex", "s1", "m1") {
+		t.Fatal("rotation lost queued data or changed the deduplication identity")
 	}
 }
 
@@ -415,15 +431,6 @@ func TestStoreWatermarkPersistenceAndPruning(t *testing.T) {
 	wm, ok := reloaded.GetWatermark("zed:sess-1")
 	if !ok || wm.Input != 100 || wm.Output != 50 || wm.Total != 150 {
 		t.Fatalf("unexpected reloaded watermark: ok=%v wm=%+v", ok, wm)
-	}
-
-	// Changing target clears watermarks too.
-	reloaded.BindTarget("hashA")
-	if !reloaded.BindTarget("hashB") {
-		t.Fatal("expected BindTarget to reset on target change")
-	}
-	if _, ok := reloaded.GetWatermark("zed:sess-1"); ok {
-		t.Fatal("expected watermarks cleared after target change")
 	}
 
 	// Capacity pruning keeps map bounded when exceeding maxPersistedWatermarks.
