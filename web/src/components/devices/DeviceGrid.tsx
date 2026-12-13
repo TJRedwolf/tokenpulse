@@ -440,7 +440,7 @@ export function DeviceGrid({
                           {formatTokens(d.today_tokens ?? 0)}
                         </span>{' '}
                         <span className="font-mono text-muted-foreground tabular-nums">
-                          ({formatUSD(d.today_cost_usd ?? 0)})
+                          ({d.today_cost_unavailable ? '—' : formatUSD(d.today_cost_usd ?? 0)})
                         </span>
                       </div>
                       <div className="text-right">
@@ -451,7 +451,7 @@ export function DeviceGrid({
                           {formatTokens(d.total_tokens)}
                         </span>{' '}
                         <span className="font-mono text-muted-foreground tabular-nums">
-                          ({formatUSD(d.cost_usd)})
+                          ({d.cost_unavailable ? '—' : formatUSD(d.cost_usd)})
                         </span>
                       </div>
                     </div>

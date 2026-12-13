@@ -1,16 +1,18 @@
 import { useI18n } from '@/contexts/I18nContext';
-import { formatChange } from '@/lib/trend';
+import { canCompareCosts, formatChange } from '@/lib/trend';
 import { formatPercent, formatTokens, formatUSD } from '@/lib/utils';
-import type { AnalyticsPrevious, DeviceSummary, KPISummary } from '@/types/api';
+import type { AnalyticsPrevious, DeviceSummary, KPISummary, PricingCoverage } from '@/types/api';
+import { PricingCoverageDetails } from './PricingCoverageDetails';
 
 interface KpiCardsProps {
   kpi?: KPISummary;
   devices?: DeviceSummary[];
   loading?: boolean;
   previous?: AnalyticsPrevious;
+  coverage?: PricingCoverage;
 }
 
-export function KpiCards({ kpi, devices = [], loading = false, previous }: KpiCardsProps) {
+export function KpiCards({ kpi, devices = [], loading = false, previous, coverage }: KpiCardsProps) {
   const { t } = useI18n();
 
   if (loading) {
@@ -33,6 +35,8 @@ export function KpiCards({ kpi, devices = [], loading = false, previous }: KpiCa
   const cacheRead = kpi?.cache_read_tokens ?? 0;
   const cacheWrite = kpi?.cache_write_tokens ?? 0;
   const totalCost = kpi?.total_cost_usd ?? 0;
+  const missingPrices = Boolean(coverage?.unpriced_tokens);
+  const unknownCost = totalCost === 0 && (missingPrices || Boolean(coverage?.archived_tokens));
 
   const cacheDenom = inputTokens + cacheRead + cacheWrite;
   const computedCacheRate =
@@ -112,15 +116,16 @@ export function KpiCards({ kpi, devices = [], loading = false, previous }: KpiCa
       {/* Card 2: API Equivalent Cost */}
       <div className="rounded-tr-lg bg-card p-3.5 sm:p-4 md:rounded-tr-none">
         <div className="truncate text-xs font-medium text-muted-foreground">
-          {t('kpi.apiCost')}
+          {t(missingPrices && !unknownCost ? 'kpi.partialCost' : 'kpi.apiCost')}
         </div>
         <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
-          {formatUSD(totalCost)}
+          {unknownCost ? '—' : formatUSD(totalCost)}
         </div>
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
           {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString('en-US') })}
         </div>
-        {change(formatChange(totalCost, prior?.total_cost_usd, formatUSD))}
+        {coverage && <PricingCoverageDetails coverage={coverage} />}
+        {change(canCompareCosts(coverage, previous) ? formatChange(totalCost, prior?.total_cost_usd, formatUSD) : undefined)}
       </div>
 
       {/* Card 3: Cache Hit Rate */}

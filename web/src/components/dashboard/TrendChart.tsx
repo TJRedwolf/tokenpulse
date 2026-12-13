@@ -5,15 +5,17 @@ import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/E
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { alignPeriods, formatChange, trendBuckets } from '@/lib/trend';
+import { alignPeriods, canCompareCosts, formatChange, trendBuckets } from '@/lib/trend';
 import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
-import type { AnalyticsPeriod, AnalyticsPrevious, TimeRange, TimeseriesPoint } from '@/types/api';
+import type { AnalyticsPeriod, AnalyticsPrevious, PricingCoverage, TimeRange, TimeseriesPoint } from '@/types/api';
 
 interface TrendChartProps {
   data: TimeseriesPoint[];
   range?: TimeRange;
   period?: AnalyticsPeriod;
   previous?: AnalyticsPrevious;
+  coverage?: PricingCoverage;
+  sparse?: boolean;
 }
 
 type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
@@ -31,10 +33,17 @@ function getInitialHiddenSeries(): Set<SeriesKey> {
   return new Set<SeriesKey>();
 }
 
-export function TrendChart({ data, period, previous, range }: TrendChartProps) {
-  const buckets = React.useMemo(() => trendBuckets(data, period, range), [data, period, range]);
+export function TrendChart({ data, period, previous, coverage, range, sparse }: TrendChartProps) {
+  const buckets = React.useMemo(() => trendBuckets(data, period, range, sparse), [data, period, range, sparse]);
+  const allowCost = canCompareCosts(coverage, previous);
   return previous ? (
-    <ComparisonTrend current={buckets} previous={previous} range={range} />
+    <ComparisonTrend
+      key={allowCost ? 'priced' : 'tokens'}
+      current={buckets}
+      previous={previous}
+      range={range}
+      allowCost={allowCost}
+    />
   ) : (
     <StackedTrend buckets={buckets} />
   );
@@ -42,10 +51,11 @@ export function TrendChart({ data, period, previous, range }: TrendChartProps) {
 
 type TrendBuckets = ReturnType<typeof trendBuckets>;
 
-function ComparisonTrend({ current, previous, range }: {
+function ComparisonTrend({ current, previous, range, allowCost }: {
   current: TrendBuckets;
   previous: AnalyticsPrevious;
   range?: TimeRange;
+  allowCost: boolean;
 }) {
   const { theme } = useTheme();
   const { t } = useI18n();
@@ -122,21 +132,25 @@ function ComparisonTrend({ current, previous, range }: {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           {legend(t('chart.currentPeriod'), current.length > 0, currentColor, false)}
           {legend(t('chart.previousPeriod'), previous.available, previousColor, true)}
-          <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
-            {(['total_tokens', 'cost_usd'] as const).map((key) => (
-              <button
-                type="button"
-                key={key}
-                aria-pressed={metric === key}
-                onClick={() => setMetric(key)}
-                className={cn('cursor-pointer rounded-sm px-2 py-1', metric === key
-                  ? 'bg-card font-semibold shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground')}
-              >
-                {t(key === 'total_tokens' ? 'common.tokens' : 'common.cost')}
-              </button>
-            ))}
-          </div>
+          {allowCost ? (
+            <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
+              {(['total_tokens', 'cost_usd'] as const).map((key) => (
+                <button
+                  type="button"
+                  key={key}
+                  aria-pressed={metric === key}
+                  onClick={() => setMetric(key)}
+                  className={cn('cursor-pointer rounded-sm px-2 py-1', metric === key
+                    ? 'bg-card font-semibold shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground')}
+                >
+                  {t(key === 'total_tokens' ? 'common.tokens' : 'common.cost')}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground">{t('coverage.noComparison')}</span>
+          )}
         </div>
       </CardHeader>
       <CardContent>
@@ -290,7 +304,7 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
         symbol: 'circle',
         symbolSize: 4,
         emphasis: { focus: 'series' },
-        data: seriesData.map((d) => Number(d.cost_usd.toFixed(4))),
+        data: seriesData.map((point) => point.cost_unavailable ? '-' : Number(point.cost_usd.toFixed(4))),
         lineStyle: { color: palette.cost, width: 1.75 },
         itemStyle: { color: palette.cost },
       });
@@ -323,7 +337,7 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
             );
           }
           lines.push(
-            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${escapeHtml(formatUSD(pt.cost_usd))}</b></div>`
+            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${pt.cost_unavailable ? '—' : escapeHtml(formatUSD(pt.cost_usd))}</b></div>`
           );
           return lines.join('');
         },

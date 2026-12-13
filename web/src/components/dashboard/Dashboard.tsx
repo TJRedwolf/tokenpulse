@@ -23,6 +23,7 @@ import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
 import { FilterBar } from '@/components/dashboard/FilterBar';
 import { KpiCards } from '@/components/dashboard/KpiCards';
 import { TrendChart } from '@/components/dashboard/TrendChart';
+import { UsageDetails } from '@/components/dashboard/UsageDetails';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { Button } from '@/components/ui/button';
 import {
@@ -49,7 +50,7 @@ import {
   updateDevice,
   updateProfile,
 } from '@/lib/api';
-import { buildAnalyticsParams, guestAnalyticsQuery, parseAnalyticsQuery } from '@/lib/analyticsQuery';
+import { buildAnalyticsParams, guestAnalyticsQuery, parseAnalyticsQuery, withDimension } from '@/lib/analyticsQuery';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { canViewDeviceHealth } from '@/lib/utils';
 import type {
@@ -130,6 +131,9 @@ export function Dashboard() {
   );
   const [result, setResult] = React.useState<{ query: AnalyticsQuery; data: AnalyticsResponse } | null>(null);
   const data = result?.query === query ? result.data : null;
+  const drilling = Boolean(query.project || query.session);
+  const noRetainedRecords = drilling && data?.detail?.archived && !data.detail.first_at;
+  const partialHistory = drilling && (data?.detail?.archived || data?.detail?.previous_archived);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [syncError, setSyncError] = React.useState<string | null>(null);
@@ -334,7 +338,7 @@ export function Dashboard() {
   );
 
   const handleSelectTool = React.useCallback((tool: string) => {
-    setQuery((prev) => ({ ...prev, tool: prev.tool === tool ? undefined : tool }));
+    setQuery((prev) => withDimension(prev, 'tool', prev.tool === tool ? '' : tool));
   }, []);
 
   const handleSelectModel = React.useCallback((model: string) => {
@@ -354,7 +358,7 @@ export function Dashboard() {
       setCopiedKey(null);
       setDeletedDeviceName(removedName);
       if (query.device === removedId) {
-        setQuery((prev) => ({ ...prev, device: undefined }));
+        setQuery((prev) => withDimension(prev, 'device', ''));
       } else {
         loadAnalytics();
       }
@@ -663,14 +667,23 @@ export function Dashboard() {
             </div>
           )}
 
-          <KpiCards
-            kpi={data?.kpi}
-            previous={data?.previous}
-            devices={data?.by_device}
-            loading={loading && !data}
-          />
+          {partialHistory && (
+            <p role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-400">
+              {t(noRetainedRecords ? 'filter.noRetainedRecords' : 'filter.partialHistory')}
+            </p>
+          )}
 
-          {!data && loading ? (
+          {!noRetainedRecords && (
+            <KpiCards
+              kpi={data?.kpi}
+              coverage={data?.pricing_coverage}
+              previous={partialHistory ? undefined : data?.previous}
+              devices={data?.by_device}
+              loading={loading && !data}
+            />
+          )}
+
+          {noRetainedRecords ? null : !data && loading ? (
             <div className="space-y-5">
               <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4">
                 <div className="h-4 w-40 rounded bg-muted" />
@@ -694,12 +707,17 @@ export function Dashboard() {
             </div>
           ) : (
             <>
-              <TrendChart
-                data={data?.timeseries ?? []}
-                range={query.range}
-                period={data?.period}
-                previous={data?.previous}
-              />
+              <div id="usage-trend" className="scroll-mt-20">
+                {query.session && <h2 className="mb-1.5 text-sm font-medium">{t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}</h2>}
+                <TrendChart
+                  data={data?.timeseries ?? []}
+                  range={query.range}
+                  period={data?.period}
+                  previous={partialHistory ? undefined : data?.previous}
+                  coverage={data?.pricing_coverage}
+                  sparse={Boolean(drilling && data?.detail?.archived)}
+                />
+              </div>
 
               <BreakdownCharts
                 byTool={data?.by_tool ?? []}
@@ -710,13 +728,17 @@ export function Dashboard() {
                 onSelectModel={handleSelectModel}
               />
 
-              <ActivityHeatmap
+              {isAuthenticated && user?.id && data?.detail && (
+                <UsageDetails userId={user.id} data={data} query={query} onChange={setQuery} />
+              )}
+
+              {!drilling && <ActivityHeatmap
                 data={data?.heatmap ?? []}
                 tz={query.tz}
                 hasActiveFilters={Boolean(
                   query.group || query.tag || query.owner || query.device || query.tool || query.model
                 )}
-              />
+              />}
 
               <DeviceGrid
                 devices={data?.by_device ?? []}
@@ -727,10 +749,7 @@ export function Dashboard() {
                 canAdd={isAuthenticated}
                 onViewHealth={isAuthenticated ? setHealthDeviceId : undefined}
                 onSelectDevice={(deviceId) =>
-                  setQuery((prev) => ({
-                    ...prev,
-                    device: prev.device === deviceId ? undefined : deviceId,
-                  }))
+                  setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
                 }
                 onAddDevice={() => {
                   if (isAuthenticated) setAddOpen(true);

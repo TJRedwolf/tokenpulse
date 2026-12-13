@@ -1,10 +1,18 @@
-import type { AnalyticsPeriod, TimeRange, TimeseriesPoint } from '../types/api.js';
+import type { AnalyticsPeriod, AnalyticsPrevious, PricingCoverage, TimeRange, TimeseriesPoint } from '../types/api.js';
 import { FIRST_DATE, zonedDate } from './analyticsQuery.js';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const MAX_HOURLY_BUCKETS = 4000;
+
+function hasCompletePricing(coverage?: PricingCoverage): boolean {
+  return coverage?.coverage_rate === 1 && coverage.unpriced_tokens === 0 && coverage.archived_tokens === 0;
+}
+
+export function canCompareCosts(current?: PricingCoverage, previous?: AnalyticsPrevious): boolean {
+  return !!previous?.available && hasCompletePricing(current) && hasCompletePricing(previous.pricing_coverage);
+}
 
 export function formatChange(
   current: number,
@@ -54,7 +62,8 @@ function localHourStart(ms: number, clock: Intl.DateTimeFormat): number {
 export function trendBuckets(
   data: TimeseriesPoint[],
   period?: AnalyticsPeriod,
-  range?: TimeRange
+  range?: TimeRange,
+  sparse = false
 ): TrendBucket[] {
   if (!data.length) return [];
   const hourly = period ? period.bucket === 'hour' : data[0].timestamp.length > 10;
@@ -72,7 +81,7 @@ export function trendBuckets(
   const end = hourly ? last : localDay(last);
   const maxBuckets = hourly ? MAX_HOURLY_BUCKETS : (localDay(Date.now()) - Date.parse(FIRST_DATE)) / DAY_MS + 1;
   const keys = new Set(points.keys());
-  if (period?.from && (end - start) / step < maxBuckets) {
+  if (!sparse && period?.from && (end - start) / step < maxBuckets) {
     let cursor = end;
     while (cursor >= start) {
       const bucketStart = hourly ? localHourStart(cursor, clock) : cursor;

@@ -133,6 +133,7 @@ export async function fetchAnalytics(
 ): Promise<AnalyticsResponse> {
   const params = buildAnalyticsParams(query);
   return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`, {
+    cache: 'no-store',
     signal,
   });
 }

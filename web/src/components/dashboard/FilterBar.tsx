@@ -150,6 +150,8 @@ export function FilterBar({
     query.device,
     query.tool,
     query.model,
+    query.project,
+    query.session,
   ].filter(Boolean).length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
   const resetFilters = () => onChange(clearDimensions(selection));
@@ -511,6 +513,25 @@ export function FilterBar({
       </div>
       {query.compare && (
         <p className="mt-1.5 text-xs text-muted-foreground">{compareRule()} {t('filter.exportCurrent')}</p>
+      )}
+      {(query.project || query.session) && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          {(['project', 'session'] as const).map((dimension) => {
+            const value = query[dimension];
+            if (!value) return null;
+            const count = value.split(',').length;
+            const label = value === 'unknown' ? t('details.unknown') : count > 1 ? t('filter.projectGroup', { count })
+              : t(dimension === 'project' ? 'filter.project' : 'filter.session', { hash: value.slice(0, 8) });
+            return (
+              <button key={dimension} type="button" aria-label={t('filter.remove', { label })}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-muted px-2 py-1 hover:border-border-strong"
+                onClick={() => onChange(withDimension(selection, dimension, ''))}>
+                {label}<X className="h-3 w-3" aria-hidden />
+              </button>
+            );
+          })}
+          <span className="text-muted-foreground">{t('filter.retainedOnly')}</span>
+        </div>
       )}
       {(period?.approximate || previous?.period.approximate) && (
         <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">{t('filter.approximate')}</p>

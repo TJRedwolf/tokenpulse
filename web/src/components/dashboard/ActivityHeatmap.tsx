@@ -190,7 +190,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
           return [
             `<b>${escapeHtml(date)}${weekday ? ` (${escapeHtml(weekday)})` : ''}${escapeHtml(todayBadge)}</b>`,
             `${escapeHtml(t('common.tokens'))}: ${escapeHtml(formatTokens(val))}`,
-            entry ? `${escapeHtml(t('common.cost'))}: ${escapeHtml(formatUSD(entry.cost_usd))}` : '',
+            entry ? `${escapeHtml(t('common.cost'))}: ${entry.cost_unavailable ? '—' : escapeHtml(formatUSD(entry.cost_usd))}` : '',
             entry && entry.record_count > 0
               ? `${escapeHtml(t('chart.records'))}: ${escapeHtml(entry.record_count.toLocaleString('en-US'))}`
               : '',

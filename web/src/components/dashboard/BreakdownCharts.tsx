@@ -19,6 +19,19 @@ interface BreakdownChartsProps {
 
 type BreakdownMetric = 'tokens' | 'cost';
 
+function knownCost(item: BreakdownItem): number {
+  return item.cost_unavailable ? 0 : item.cost_usd;
+}
+
+function formatSubtotal(amount: number, incomplete: boolean): string {
+  if (!incomplete) return formatUSD(amount);
+  return amount > 0 ? `≥${formatUSD(amount)}` : '—';
+}
+
+function formatItemCost(item: BreakdownItem & { partialCost?: boolean }): string {
+  return item.cost_unavailable ? '—' : formatSubtotal(item.cost_usd, !!item.partialCost);
+}
+
 const TOOL_PALETTE_DARK = [
   '#60a5fa',
   '#a78bfa',
@@ -133,15 +146,15 @@ export function BreakdownCharts({
   const totalToolValue = React.useMemo(
     () =>
       byTool.reduce(
-        (sum, item) => sum + (toolMetric === 'tokens' ? item.total_tokens : item.cost_usd),
+        (sum, item) => sum + (toolMetric === 'tokens' ? item.total_tokens : knownCost(item)),
         0
       ),
     [byTool, toolMetric]
   );
 
   const { displayTools, tailTools } = React.useMemo(() => {
-    const sorted = [...byTool].sort((a, b) =>
-      toolMetric === 'tokens' ? b.total_tokens - a.total_tokens : b.cost_usd - a.cost_usd
+    const sorted = [...byTool].sort((left, right) =>
+      toolMetric === 'tokens' ? right.total_tokens - left.total_tokens : knownCost(right) - knownCost(left)
     );
     if (sorted.length <= 1 || totalToolValue <= 0) {
       return { displayTools: sorted, tailTools: [] as BreakdownItem[] };
@@ -149,7 +162,7 @@ export function BreakdownCharts({
     const main: BreakdownItem[] = [];
     const tail: BreakdownItem[] = [];
     for (const item of sorted) {
-      const val = toolMetric === 'tokens' ? item.total_tokens : item.cost_usd;
+      const val = toolMetric === 'tokens' ? item.total_tokens : knownCost(item);
       const pct = (val / totalToolValue) * 100;
       if (pct >= 1 && main.length < 6) {
         main.push(item);
@@ -166,7 +179,9 @@ export function BreakdownCharts({
     if (tail.length === 1) {
       return { displayTools: [...main, tail[0]], tailTools: [] as BreakdownItem[] };
     }
-    const otherAgg: BreakdownItem = {
+    const otherCost = tail.reduce((sum, item) => sum + knownCost(item), 0);
+    const partialCost = tail.some((item) => item.cost_unavailable);
+    const otherAgg = {
       key: OTHER_KEY,
       label: t('chart.otherToolsCount', { count: tail.length }),
       input_tokens: tail.reduce((s, i) => s + i.input_tokens, 0),
@@ -174,7 +189,9 @@ export function BreakdownCharts({
       cache_read_tokens: tail.reduce((s, i) => s + i.cache_read_tokens, 0),
       cache_write_tokens: tail.reduce((s, i) => s + i.cache_write_tokens, 0),
       total_tokens: tail.reduce((s, i) => s + i.total_tokens, 0),
-      cost_usd: tail.reduce((s, i) => s + i.cost_usd, 0),
+      cost_usd: otherCost,
+      cost_unavailable: partialCost && otherCost === 0,
+      partialCost,
       record_count: tail.reduce((s, i) => s + i.record_count, 0),
     };
     return { displayTools: [...main, otherAgg], tailTools: tail };
@@ -190,8 +207,8 @@ export function BreakdownCharts({
 
   const sortedModels = React.useMemo(
     () =>
-      [...byModel].sort((a, b) =>
-        modelMetric === 'tokens' ? b.total_tokens - a.total_tokens : b.cost_usd - a.cost_usd
+      [...byModel].sort((left, right) =>
+        modelMetric === 'tokens' ? right.total_tokens - left.total_tokens : knownCost(right) - knownCost(left)
       ),
     [byModel, modelMetric]
   );
@@ -204,7 +221,7 @@ export function BreakdownCharts({
   const totalModelValue = React.useMemo(
     () =>
       byModel.reduce(
-        (sum, item) => sum + (modelMetric === 'tokens' ? item.total_tokens : item.cost_usd),
+        (sum, item) => sum + (modelMetric === 'tokens' ? item.total_tokens : knownCost(item)),
         0
       ),
     [byModel, modelMetric]
@@ -223,17 +240,17 @@ export function BreakdownCharts({
           const row = displayTools[item.dataIndex];
           const pct = Number.isFinite(item.percent) ? item.percent : 0;
           const tokensText = row ? formatTokens(row.total_tokens) : formatTokens(item.value);
-          const costText = row ? formatUSD(row.cost_usd) : formatUSD(item.value);
+          const costText = row ? formatItemCost(row) : '—';
           const lines = [
             `<b>${escapeHtml(item.name)}</b>`,
             `${escapeHtml(t('common.tokens'))}: ${escapeHtml(tokensText)}${toolMetric === 'tokens' ? ` (${pct}%)` : ''}`,
-            `${escapeHtml(t('common.cost'))}: ${escapeHtml(costText)}${toolMetric === 'cost' ? ` (${pct}%)` : ''}`,
+            `${escapeHtml(t('common.cost'))}: ${escapeHtml(costText)}${toolMetric === 'cost' && row && !row.cost_unavailable ? ` (${pct}%)` : ''}`,
           ];
           if (row?.key === OTHER_KEY && tailTools.length > 0) {
             const preview = tailTools
               .slice(0, 5)
               .map((tl) => {
-                const tv = toolMetric === 'tokens' ? formatTokens(tl.total_tokens) : formatUSD(tl.cost_usd);
+                const tv = toolMetric === 'tokens' ? formatTokens(tl.total_tokens) : formatItemCost(tl);
                 return `${escapeHtml(tl.label || tl.key)}: ${escapeHtml(tv)}`;
               })
               .join('<br/>');
@@ -250,6 +267,7 @@ export function BreakdownCharts({
         {
           name: 'Tool',
           type: 'pie',
+          stillShowZeroSum: false,
           radius: ['68%', '84%'],
           center: ['50%', '50%'],
           avoidLabelOverlap: true,
@@ -257,7 +275,7 @@ export function BreakdownCharts({
           label: { show: false },
           data: displayTools.map((item) => ({
             name: item.label || item.key,
-            value: toolMetric === 'tokens' ? item.total_tokens : item.cost_usd,
+            value: toolMetric === 'tokens' ? item.total_tokens : knownCost(item),
           })),
         },
       ],
@@ -280,7 +298,7 @@ export function BreakdownCharts({
   );
 
   const formattedToolTotal =
-    toolMetric === 'tokens' ? formatTokens(totalToolValue) : formatUSD(totalToolValue);
+    toolMetric === 'tokens' ? formatTokens(totalToolValue) : formatSubtotal(totalToolValue, byTool.some((item) => item.cost_unavailable));
 
   const hasSelectedInTail = Boolean(selectedTool && tailTools.some((tl) => tl.key === selectedTool));
 
@@ -324,18 +342,18 @@ export function BreakdownCharts({
                   {displayTools.map((item, idx) => {
                     const isOther = item.key === OTHER_KEY;
                     const isSelected = isOther ? hasSelectedInTail : selectedTool === item.key;
-                    const val = toolMetric === 'tokens' ? item.total_tokens : item.cost_usd;
+                    const val = toolMetric === 'tokens' ? item.total_tokens : knownCost(item);
                     const pct = totalToolValue > 0 ? (val / totalToolValue) * 100 : 0;
                     const color = toolColors[idx];
-                    const formattedVal = toolMetric === 'tokens' ? formatTokens(val) : formatUSD(val);
+                    const formattedVal = toolMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
                     const secondaryVal =
-                      toolMetric === 'tokens' ? formatUSD(item.cost_usd) : formatTokens(item.total_tokens);
+                      toolMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
                     return (
                       <button
                         key={item.key}
                         type="button"
                         aria-pressed={isOther ? showOtherDetails : isSelected}
-                        title={`${item.label || item.key} · ${formatTokens(item.total_tokens)} · ${formatUSD(item.cost_usd)}`}
+                        title={`${item.label || item.key} · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
                         onClick={() => {
                           if (isOther) {
                             setShowOtherDetails((prev) => !prev);
@@ -367,7 +385,7 @@ export function BreakdownCharts({
                           </span>
                           <span className="text-foreground">{formattedVal}</span>
                           <span className="w-10 text-right text-muted-foreground">
-                            {pct.toFixed(1)}%
+                            {toolMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
                         </span>
                       </button>
@@ -383,8 +401,7 @@ export function BreakdownCharts({
                   </div>
                   <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                     {tailTools.map((tl) => {
-                      const val = toolMetric === 'tokens' ? tl.total_tokens : tl.cost_usd;
-                      const formattedVal = toolMetric === 'tokens' ? formatTokens(val) : formatUSD(val);
+                      const formattedVal = toolMetric === 'tokens' ? formatTokens(tl.total_tokens) : formatItemCost(tl);
                       const isSelected = selectedTool === tl.key;
                       return (
                         <button
@@ -432,11 +449,11 @@ export function BreakdownCharts({
           ) : (
             <div className="space-y-2">
               {visibleModels.map((item) => {
-                const val = modelMetric === 'tokens' ? item.total_tokens : item.cost_usd;
+                const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
                 const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
-                const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatUSD(val);
+                const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
                 const secondaryVal =
-                  modelMetric === 'tokens' ? formatUSD(item.cost_usd) : formatTokens(item.total_tokens);
+                  modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
                 const { family, color: familyColor } = getModelFamily(item.key, isDark);
                 const isSelected = selectedModel === item.key;
                 return (
@@ -444,7 +461,7 @@ export function BreakdownCharts({
                     key={item.key}
                     type="button"
                     aria-pressed={isSelected}
-                    title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatUSD(item.cost_usd)}`}
+                    title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
                     onClick={() => onSelectModel?.(item.key)}
                     className={cn(
                       'group flex w-full items-stretch gap-2.5 rounded-md px-2 py-1 text-left transition-colors',
@@ -470,7 +487,7 @@ export function BreakdownCharts({
                           </span>
                           <span className="font-medium text-foreground">{formattedVal}</span>
                           <span className="w-11 text-right text-muted-foreground">
-                            {pct.toFixed(1)}%
+                            {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
                         </span>
                       </div>

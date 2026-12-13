@@ -5,9 +5,17 @@ export const CALENDAR_RANGES = [
   'today', 'yesterday', 'this_week', 'last_week', 'this_month', 'last_month',
 ] as const;
 export const FIRST_DATE = '1970-01-01';
+export const MAX_PROJECTS = 32;
 
 const RANGES = new Set<TimeRange>([...ROLLING_RANGES, ...CALENDAR_RANGES, 'custom']);
 const DIMENSIONS = ['group', 'tag', 'owner', 'device', 'tool', 'model'] as const;
+const HASH = /^[0-9a-f]{16}$/;
+
+function validProjects(value: string) {
+  if (value === 'unknown') return true;
+  const hashes = value.split(',');
+  return hashes.length <= MAX_PROJECTS && hashes.every((hash) => HASH.test(hash));
+}
 
 export function browserTimeZone(): string {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -90,6 +98,10 @@ export function parseAnalyticsQuery(search: string, now = Date.now()): Analytics
     const value = params.get(key);
     if (value) query[key] = value;
   }
+  const projects = params.getAll('project');
+  const sessions = params.getAll('session');
+  if (projects.length === 1 && validProjects(projects[0])) query.project = projects[0];
+  if (sessions.length === 1 && query.device && query.tool && HASH.test(sessions[0])) query.session = sessions[0];
   return query;
 }
 
@@ -101,8 +113,9 @@ export function withPreset(query: AnalyticsQuery, range: Exclude<TimeRange, 'cus
   return next;
 }
 
-export function withDimension(selection: AnalyticsQuery, key: typeof DIMENSIONS[number], value: string): AnalyticsQuery {
+export function withDimension(selection: AnalyticsQuery, key: typeof DIMENSIONS[number] | 'project' | 'session', value: string): AnalyticsQuery {
   const next = { ...selection };
+  if ((key === 'device' || key === 'tool') && value !== selection[key]) delete next.session;
   if (value) next[key] = value;
   else delete next[key];
   return next;
@@ -111,14 +124,18 @@ export function withDimension(selection: AnalyticsQuery, key: typeof DIMENSIONS[
 export function clearDimensions(selection: AnalyticsQuery): AnalyticsQuery {
   const next = { ...selection };
   for (const key of DIMENSIONS) delete next[key];
+  delete next.project;
+  delete next.session;
   return next;
 }
 
 export function guestAnalyticsQuery(query: AnalyticsQuery): AnalyticsQuery {
   const preset = ROLLING_RANGES.find((range) => range === query.range);
-  if (preset && !query.compare) return query;
+  if (preset && !query.compare && !query.project && !query.session) return query;
   const next = withPreset(query, preset ?? '30d');
   delete next.compare;
+  delete next.project;
+  delete next.session;
   return next;
 }
 
@@ -135,5 +152,7 @@ export function buildAnalyticsParams(query: AnalyticsQuery, target: 'url' | 'api
     const value = query[key];
     if (value) params.set(key, value);
   }
+  if (query.project && validProjects(query.project)) params.set('project', query.project);
+  if (query.session && query.device && query.tool && HASH.test(query.session)) params.set('session', query.session);
   return params;
 }

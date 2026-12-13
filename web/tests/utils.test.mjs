@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { alignPeriods, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
+import { alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
+import { groupProjects, projectAliasKey, updateProjectAliases } from '../.tmp-test/lib/projectAliases.js';
 import {
   buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, parseAnalyticsQuery, queryInZone,
   validDateRange, withDimension, withPreset, zonedDate,
@@ -20,6 +21,37 @@ describe('analytics dates and shared filters', () => {
     assert.equal(api.get('compare'), 'previous');
     api.delete('compare');
     assert.equal(buildAnalyticsParams(query, 'export').toString(), api.toString());
+  });
+
+  it('scopes session links to their device and tool and never includes local project aliases', () => {
+    const project = '0123456789abcdef,1123456789abcdef';
+    const session = 'f123456789abcdef';
+    const query = parseAnalyticsQuery(`?tz=UTC&project=${project}&alias=local&session=${session}&device=one&tool=sample`);
+    assert.deepEqual(query, { range: '30d', tz: 'UTC', project, session, device: 'one', tool: 'sample' });
+    for (const target of ['url', 'api', 'export']) {
+      const params = buildAnalyticsParams({ ...query, alias: 'local' }, target);
+      assert.equal(params.has('alias'), false);
+      assert.deepEqual(parseAnalyticsQuery(params.toString()), query);
+      const guest = buildAnalyticsParams(guestAnalyticsQuery(query), target);
+      assert.equal(guest.has('project') || guest.has('session'), false);
+    }
+    assert.equal(withDimension(query, 'device', 'two').session, undefined);
+    assert.equal(withDimension(query, 'tool', '').session, undefined);
+    assert.equal(withDimension(query, 'model', 'other').session, session);
+    assert.deepEqual(clearDimensions(query), { range: '30d', tz: 'UTC' });
+  });
+
+  it('accepts only anonymous detail identifiers in shared URLs', () => {
+    const hash = '0123456789abcdef';
+    assert.equal(parseAnalyticsQuery('?project=unknown').project, 'unknown');
+    assert.equal(parseAnalyticsQuery(`?session=${hash}`).session, undefined);
+    assert.equal(parseAnalyticsQuery(`?project=${hash}&project=unknown`).project, undefined);
+    for (const value of ['invalid/path', `${hash},unknown`, '0123456789abcdeX', Array(33).fill(hash).join(',')]) {
+      const query = parseAnalyticsQuery(`?project=${value}&session=${value}&device=test&tool=sample`);
+      assert.equal(query.project, undefined);
+      assert.equal(query.session, undefined);
+      assert.equal(buildAnalyticsParams({ ...query, project: value, session: value }).has('project'), false);
+    }
   });
 
   it('clears custom dates for presets and disables comparison for all time', () => {
@@ -191,6 +223,12 @@ describe('utils formatting helpers', () => {
 });
 
 describe('period comparisons', () => {
+  it('does not fill expired project history with zeros when only retained buckets are available', () => {
+    const period = { from: '2024-02-01T00:00:00Z', to: '2024-03-01T00:00:00Z', tz: 'UTC', bucket: 'day' };
+    const retained = [{ timestamp: '2024-02-27', total_tokens: 6 }, { timestamp: '2024-02-29', total_tokens: 0 }];
+    assert.deepEqual(trendBuckets(retained, period, 'custom', true).map((entry) => entry.point), retained);
+  });
+
   it('distinguishes missing baselines, zero, percentages and percentage points', () => {
     assert.equal(formatChange(150, undefined, formatTokens), undefined);
     assert.equal(formatChange(150, 0, formatTokens), '+150');
@@ -304,6 +342,73 @@ describe('SVG card previews', () => {
     assert.throws(() => createSvgPreviewUrl(new Blob([], { type: 'image/svg+xml' })));
     for (const type of ['', 'text/html', 'application/json', 'image/svg+xml-invalid']) {
       assert.throws(() => createSvgPreviewUrl(new Blob(['not a card'], { type })));
+    }
+  });
+});
+
+describe('local project aliases', () => {
+  const first = '0123456789abcdef';
+  const second = '1111222233334444';
+  const hidden = 'aaaabbbbccccdddd';
+  const rows = [
+    { key: 'unknown', total_tokens: 20 },
+    { key: second, total_tokens: 14 },
+    { key: first, total_tokens: 12 },
+  ];
+
+  it('merges only visible hashes, ranks their combined tokens and splits on clear', () => {
+    const aliases = updateProjectAliases({}, { [first]: ' demo ', [second]: 'demo', [hidden]: 'demo' });
+    const grouped = groupProjects(rows, aliases);
+    assert.deepEqual(grouped.map(({ hashes, tokens }) => [hashes, tokens]), [[[first, second], 26], [['unknown'], 20]]);
+    const query = { range: 'all', project: grouped[0].hashes.join(',') };
+    for (const target of ['url', 'api', 'export']) {
+      const params = buildAnalyticsParams(query, target);
+      assert.equal(params.get('project'), `${first},${second}`);
+      assert.ok(!params.toString().includes('demo'));
+    }
+    const cleared = updateProjectAliases(aliases, { [first]: '  ' });
+    assert.equal(cleared[first], undefined);
+    assert.deepEqual(groupProjects(rows, cleared).map(({ tokens }) => tokens), [20, 14, 12]);
+  });
+
+  it('isolates accounts and rejects unknown, malformed or oversized mappings', () => {
+    assert.notEqual(projectAliasKey('one'), projectAliasKey('two'));
+    const aliases = updateProjectAliases({}, {
+      unknown: 'demo', invalid: 'demo', [first]: 'x'.repeat(49), [second]: 123,
+    });
+    assert.deepEqual(aliases, {});
+    const collision = updateProjectAliases({}, { [first]: second });
+    assert.equal(groupProjects(rows, collision).length, 3);
+  });
+
+  it('limits a group to the number of projects supported by the API', () => {
+    const full = Object.fromEntries(Array.from({ length: 32 }, (_, index) => [index.toString(16).padStart(16, '0'), 'demo']));
+    assert.deepEqual(updateProjectAliases({}, full), full);
+    assert.equal(updateProjectAliases(full, { [first]: 'demo' }), null);
+    assert.equal(full[first], undefined);
+  });
+});
+
+describe('pricing coverage across periods', () => {
+  const complete = { reported_tokens: 10, estimated_tokens: 0, unpriced_tokens: 0, archived_tokens: 0, coverage_rate: 1 };
+  const previous = { available: true, kpi: { total_cost_usd: 0 }, pricing_coverage: complete };
+
+  it('permits explicitly reported zero costs and complete estimates', () => {
+    assert.equal(canCompareCosts({ ...complete, reported_tokens: 0, estimated_tokens: 10 }, previous), true);
+    assert.equal(canCompareCosts(complete, { ...previous, available: false }), false);
+    assert.equal(canCompareCosts(complete, undefined), false);
+  });
+
+  it('rejects gaps on either side, even if retained coverage rounds to 100%', () => {
+    for (const incomplete of [
+      undefined,
+      { ...complete, reported_tokens: 0, coverage_rate: null },
+      { ...complete, unpriced_tokens: 1, coverage_rate: 10 / 11 },
+      { ...complete, reported_tokens: 2 ** 54, unpriced_tokens: 1 },
+      { ...complete, archived_tokens: 2 },
+    ]) {
+      assert.equal(canCompareCosts(incomplete, previous), false);
+      assert.equal(canCompareCosts(complete, { ...previous, pricing_coverage: incomplete }), false);
     }
   });
 });

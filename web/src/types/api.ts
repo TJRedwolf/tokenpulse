@@ -45,6 +45,7 @@ export interface TimeseriesPoint {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  cost_unavailable?: boolean;
 }
 
 export interface BreakdownItem {
@@ -56,6 +57,7 @@ export interface BreakdownItem {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  cost_unavailable?: boolean;
   record_count: number;
 }
 
@@ -70,8 +72,10 @@ export interface DeviceSummary {
   disabled?: boolean;
   total_tokens: number;
   cost_usd: number;
+  cost_unavailable?: boolean;
   today_tokens?: number;
   today_cost_usd?: number;
+  today_cost_unavailable?: boolean;
   active_tools?: string[];
   group_name?: string;
   tags?: string[];
@@ -88,6 +92,7 @@ export interface HeatmapDay {
   date: string;
   total_tokens: number;
   cost_usd: number;
+  cost_unavailable?: boolean;
   record_count: number;
 }
 
@@ -121,6 +126,7 @@ export interface AnalyticsPrevious {
   kpi: KPISummary;
   timeseries: TimeseriesPoint[];
   available: boolean;
+  pricing_coverage?: PricingCoverage;
 }
 
 export interface AnalyticsResponse {
@@ -131,9 +137,41 @@ export interface AnalyticsResponse {
   by_tool: BreakdownItem[];
   by_model: BreakdownItem[];
   by_project?: BreakdownItem[];
+  by_session?: SessionUsage[];
+  detail?: UsageDetail;
   by_device: DeviceSummary[];
   heatmap: HeatmapDay[];
   filters: FilterOptions;
+  pricing_coverage?: PricingCoverage;
+}
+
+export interface SessionUsage {
+  key: string;
+  device_id: string;
+  tool: string;
+  total_tokens: number;
+  record_count: number;
+  first_at: string;
+  last_at: string;
+}
+
+export interface UsageDetail {
+  first_at?: string;
+  last_at?: string;
+  archived: boolean;
+  previous_archived?: boolean;
+  projects_truncated: boolean;
+  sessions_truncated: boolean;
+  unidentified_session_tokens: number;
+}
+
+export interface PricingCoverage {
+  reported_tokens: number;
+  estimated_tokens: number;
+  unpriced_tokens: number;
+  archived_tokens: number;
+  coverage_rate: number | null;
+  unpriced_models: Array<{ model: string; total_tokens: number }>;
 }
 
 export interface AnalyticsQuery {
@@ -148,6 +186,8 @@ export interface AnalyticsQuery {
   device?: string;
   tool?: string;
   model?: string;
+  project?: string;
+  session?: string;
 }
 
 export interface DeviceRecord {
