@@ -292,22 +292,19 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 
 		info, statErr := os.Stat(path)
-		var startOffset int64
-		if state != nil {
-			startOffset = state.GetOffset(path)
-		}
-		if statErr == nil && (startOffset < 0 || startOffset > info.Size()) {
-			startOffset = 0
-		}
-		if statErr == nil && startOffset == info.Size() {
+		if statErr != nil {
 			continue
 		}
-
+		startOffset := resumeJSONLOffset(state, path, info.Size())
 		if startOffset == 0 {
 			a.mu.Lock()
 			delete(a.metaCache, path)
 			a.mu.Unlock()
-		} else if statErr == nil && startOffset > 0 && startOffset < info.Size() {
+		}
+		if startOffset == info.Size() {
+			continue
+		}
+		if startOffset > 0 {
 			// Use cached session metadata when available; fall back to scanning [0, startOffset) once.
 			a.mu.Lock()
 			cached, ok := a.metaCache[path]

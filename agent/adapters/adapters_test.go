@@ -131,6 +131,53 @@ func TestClaudeCodeAdapterAndIncrementalResume(t *testing.T) {
 	}
 }
 
+func TestJSONLTruncateAndRefill(test *testing.T) {
+	for _, adapter := range []AgentAdapter{&ClaudeCodeAdapter{}, &CodexAdapter{}} {
+		test.Run(adapter.Name(), func(test *testing.T) {
+			parent := test.TempDir()
+			path := filepath.Join(parent, "session.jsonl")
+			state, err := store.Open(filepath.Join(test.TempDir(), "state.json"))
+			if err != nil {
+				test.Fatal(err)
+			}
+			collect := func(content string) []protocol.UsageRecordDTO {
+				test.Helper()
+				writeFixture(test, path, content)
+				checkpoint := state.BeginCollection(adapter.Name(), store.ToolRoots)
+				records, err := adapter.Collect(test.Context(), []string{parent}, checkpoint)
+				if err != nil {
+					test.Fatal(err)
+				}
+				checkpoint.Commit(records)
+				if offset := state.BeginCollection(adapter.Name(), store.ToolRoots).GetOffset(path); offset != int64(len(content)) {
+					test.Fatalf("offset = %d after reading %d bytes", offset, len(content))
+				}
+				return records
+			}
+			fixture := `{"sessionId":"session-a","message":{"id":"msg-1","model":"fixture","usage":{"input_tokens":10}}}` + "\n"
+			if adapter.Name() == protocol.ToolCodex {
+				fixture = `{"type":"session_meta","payload":{"id":"session-a","model":"fixture"}}` + "\n" +
+					`{"type":"event_msg","payload":{"info":{"last_token_usage":{"input_tokens":10},"total_token_usage":{"input_tokens":10}}}}` + "\n"
+			}
+			if initial := collect(fixture); len(initial) != 1 {
+				test.Fatalf("initial records = %d", len(initial))
+			}
+			if empty := collect(""); len(empty) != 0 {
+				test.Fatalf("empty file returned %d records", len(empty))
+			}
+			if codex, ok := adapter.(*CodexAdapter); ok {
+				if _, cached := codex.metaCache[path]; cached {
+					test.Fatal("truncated session still cached")
+				}
+			}
+			refill := strings.ReplaceAll(fixture, "session-a", "session-b")
+			if records := collect(refill); len(records) != 1 || records[0].SessionHash != protocol.HashOneWay("session-b") {
+				test.Fatalf("unexpected records after refill: %+v", records)
+			}
+		})
+	}
+}
+
 func TestCodexAdapter(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "2026", "12", "01", "rollout-1.jsonl")

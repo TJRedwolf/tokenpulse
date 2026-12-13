@@ -641,6 +641,18 @@ func scanJSONLIncrementalFiltered(ctx context.Context, path string, state Offset
 	return err
 }
 
+func resumeJSONLOffset(state OffsetStore, path string, size int64) int64 {
+	if state == nil {
+		return 0
+	}
+	offset := state.GetOffset(path)
+	if offset < 0 || offset > size {
+		state.SetOffset(path, 0)
+		return 0
+	}
+	return offset
+}
+
 func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, state OffsetStore, maxLineBytes int, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
 	if maxLineBytes <= 0 {
 		maxLineBytes = maxJSONLLineBytes
@@ -656,13 +668,7 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 		return err
 	}
 
-	var startOffset int64
-	if state != nil {
-		startOffset = state.GetOffset(path)
-	}
-	if startOffset < 0 || startOffset > info.Size() {
-		startOffset = 0
-	}
+	startOffset := resumeJSONLOffset(state, path, info.Size())
 	if startOffset == info.Size() {
 		return nil
 	}

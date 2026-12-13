@@ -316,13 +316,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	if err != nil {
 		return nil, sessionID, model, false
 	}
-	var start int64
-	if state != nil {
-		start = state.GetOffset(path)
-	}
-	if start < 0 || start > info.Size() {
-		start = 0
-	}
+	start := resumeJSONLOffset(state, path, info.Size())
 	a.mu.Lock()
 	cached, found := a.metaCache[path]
 	a.mu.Unlock()
