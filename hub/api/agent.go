@@ -102,6 +102,25 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			setClauses = append(setClauses, "active_tools = {:active_tools}")
 			params["active_tools"] = string(toolsJSON)
 		}
+		if req.CollectionHealth != nil && protocol.ValidateCollectionHealth(req.CollectionHealth) == nil {
+			sentAt := req.Timestamp
+			if sentAt.IsZero() {
+				sentAt = now
+			}
+			snapshot := storedCollectionHealth{SentAt: sentAt.UnixNano(), ReceivedAt: now, Health: req.CollectionHealth}
+			encoded, err := json.Marshal(snapshot)
+			if err != nil {
+				return e.BadRequestError("Invalid collection health payload.", nil)
+			}
+			setClauses = append(setClauses, `collection_health = CASE
+				WHEN json_extract(collection_health, '$.sent_at') = {:health_sent} THEN collection_health
+				WHEN json_extract(collection_health, '$.sent_at') > {:health_sent}
+					AND unixepoch(json_extract(collection_health, '$.received_at')) > {:health_cutoff} THEN collection_health
+				ELSE {:collection_health} END`)
+			params["health_sent"] = snapshot.SentAt
+			params["health_cutoff"] = now.Add(-onlineThreshold).Unix()
+			params["collection_health"] = string(encoded)
+		}
 		dm := device.GetString("deploy_mode")
 		if v := clampUTF8Bytes(strings.TrimSpace(req.DeployMode), maxHeartbeatShortLen); v != "" {
 			dm = v

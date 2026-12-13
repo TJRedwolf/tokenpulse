@@ -185,6 +185,7 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.TextField{Name: "arch"})
 	addFieldIfMissing(&core.TextField{Name: "agent_version"})
 	addFieldIfMissing(&core.JSONField{Name: "active_tools"})
+	addFieldIfMissing(&core.JSONField{Name: "collection_health", Hidden: true})
 	addFieldIfMissing(&core.DateField{Name: "last_seen"})
 	addFieldIfMissing(&core.BoolField{Name: "offline"})
 	addFieldIfMissing(&core.BoolField{Name: "disabled"})

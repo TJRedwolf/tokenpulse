@@ -689,6 +689,155 @@ func TestDeleteDeviceWithUsageRecords(t *testing.T) {
 	}
 }
 
+func TestDeviceHealthSnapshotsAndAccess(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(test)
+	_, owner := env.createUser(test, "owner@example.com", "member", "alpha", true)
+	_, peer := env.createUser(test, "peer@example.com", "member", "alpha", true)
+	_, admin := env.createUser(test, "admin@example.com", "admin", "", false)
+	created := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", owner, protocol.CreateDeviceRequest{Name: "workstation"})
+	var device protocol.CreateDeviceResponse
+	if err := json.Unmarshal(created.Body.Bytes(), &device); err != nil || created.Code != http.StatusCreated {
+		test.Fatalf("create device: status=%d err=%v", created.Code, err)
+	}
+	healthURL := "/api/tokenpulse/devices/" + device.DeviceID + "/health"
+	readHealth := func(token string) protocol.DeviceHealthResponse {
+		test.Helper()
+		response := env.doJSON(test, http.MethodGet, healthURL, token, nil)
+		if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+			test.Fatalf("health: status=%d headers=%v", response.Code, response.Header())
+		}
+		var result protocol.DeviceHealthResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			test.Fatal(err)
+		}
+		return result
+	}
+	heartbeat := func(payload any) {
+		test.Helper()
+		response := env.doJSON(test, http.MethodPost, "/api/tokenpulse/heartbeat", device.DeviceToken, payload)
+		if response.Code != http.StatusOK {
+			test.Fatalf("heartbeat: status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+
+	started := time.Now().UTC().Add(-time.Hour)
+	heartbeat(protocol.HeartbeatRequest{Timestamp: started})
+	if legacy := readHealth(owner); !legacy.Online || legacy.Historical || legacy.LastSeenAt == nil || legacy.CollectionHealth != nil || legacy.ReceivedAt != nil {
+		test.Fatalf("legacy heartbeat must keep diagnostics unknown: %+v", legacy)
+	}
+	sent := started.Add(time.Minute)
+	tool := map[string]any{
+		"tool": protocol.ToolCodex, "detected": true, "readable": true, "last_scan_at": sent,
+		"status": protocol.HealthParseError, "parse_errors": 3, "error": "excluded-marker",
+	}
+	health := map[string]any{
+		"started_at": started, "pending_records": 8, "upload_failures": 2,
+		"tools": []any{tool}, "paths": []string{"excluded-marker"},
+	}
+	heartbeat(map[string]any{"timestamp": sent, "collection_health": health})
+	current := readHealth(owner)
+	if current.CollectionHealth == nil || current.CollectionHealth.PendingRecords != 8 || current.ReceivedAt == nil || !current.ReceivedAt.After(sent) {
+		test.Fatalf("missing health data or Hub reception time: %+v", current)
+	}
+	if tools := current.CollectionHealth.Tools; len(tools) != 1 || tools[0].ParseErrors == nil || *tools[0].ParseErrors != 3 {
+		test.Fatalf("missing parse diagnostics: %+v", tools)
+	}
+	heartbeat(protocol.HeartbeatRequest{Timestamp: sent.Add(time.Second)})
+	if status := readHealth(owner); !status.Online || status.Historical || status.ReceivedAt == nil || !status.ReceivedAt.Equal(*current.ReceivedAt) {
+		test.Fatalf("a status check must not replace or expire the current snapshot: %+v", status)
+	}
+	record, err := env.app.FindRecordById("devices", device.DeviceID)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if strings.Contains(record.GetString("collection_health"), "excluded-marker") {
+		test.Fatal("unexpected diagnostic fields persisted")
+	}
+	if exported, err := json.Marshal(record); err != nil || bytes.Contains(exported, []byte("collection_health")) {
+		test.Fatalf("PocketBase record must hide health data: %v", err)
+	}
+	for token, status := range map[string]int{"": http.StatusUnauthorized, device.DeviceToken: http.StatusUnauthorized, peer: http.StatusForbidden} {
+		response := env.doJSON(test, http.MethodGet, healthURL, token, nil)
+		if response.Code != status || strings.Contains(response.Body.String(), "pending_records") {
+			test.Fatalf("unauthorized health request: got %d, want %d", response.Code, status)
+		}
+	}
+	for _, path := range []string{"/api/tokenpulse/devices", "/api/tokenpulse/analytics", "/api/tokenpulse/analytics/export?format=json"} {
+		for _, token := range []string{peer, ""} {
+			if token == "" && path == "/api/tokenpulse/devices" {
+				continue
+			}
+			response := env.doJSON(test, http.MethodGet, path, token, nil)
+			body := response.Body.String()
+			if response.Code != http.StatusOK || !strings.Contains(body, device.DeviceID) || strings.Contains(body, "collection_health") || strings.Contains(body, "pending_records") {
+				test.Fatalf("expected visible device without diagnostics in %s (status %d)", path, response.Code)
+			}
+		}
+	}
+
+	health["pending_records"] = 0
+	health["upload_failures"] = 0
+	heartbeat(map[string]any{"timestamp": sent, "collection_health": health})
+	heartbeat(map[string]any{"timestamp": sent.Add(-time.Second), "collection_health": health})
+	tool["tool"] = "excluded-marker"
+	heartbeat(map[string]any{"timestamp": sent.Add(time.Second), "collection_health": health})
+	heartbeat(protocol.HeartbeatRequest{Offline: true})
+	offline := readHealth(admin)
+	if offline.Online || !offline.Historical || offline.ReceivedAt == nil || !offline.ReceivedAt.Equal(*current.ReceivedAt) || offline.CollectionHealth == nil || offline.CollectionHealth.PendingRecords != 8 {
+		test.Fatalf("retry, stale, invalid or empty heartbeat changed last known health: %+v", offline)
+	}
+	ageSnapshot := func(age time.Duration) time.Time {
+		test.Helper()
+		stamp := time.Now().UTC().Add(-age)
+		_, err := env.app.DB().NewQuery(`UPDATE devices SET last_seen = {:seen},
+			collection_health = json_set(collection_health, '$.received_at', {:received}) WHERE id = {:id}`).
+			Bind(map[string]any{"id": device.DeviceID, "seen": stamp.Format("2006-01-02 15:04:05.000Z"), "received": stamp.Format(time.RFC3339Nano)}).Execute()
+		if err != nil {
+			test.Fatal(err)
+		}
+		return stamp
+	}
+	previous := ageSnapshot(100 * time.Second)
+	heartbeat(protocol.HeartbeatRequest{AgentVersion: "0.1.0", Timestamp: time.Now().UTC()})
+	stale := readHealth(owner)
+	if !stale.Online || !stale.Historical || stale.LastSeenAt == nil || !stale.LastSeenAt.After(previous) ||
+		stale.ReceivedAt == nil || !stale.ReceivedAt.Equal(previous) || stale.CollectionHealth == nil || stale.CollectionHealth.PendingRecords != 8 {
+		test.Fatalf("legacy heartbeats should keep the device online without refreshing old diagnostics: %+v", stale)
+	}
+	tool["tool"] = protocol.ToolClaudeCode
+	health["heartbeat_interval_ms"] = (2 * time.Minute).Milliseconds()
+	heartbeat(map[string]any{"timestamp": sent.Add(2 * time.Second), "collection_health": health})
+	updated := readHealth(owner)
+	if !updated.Online || updated.Historical || updated.CollectionHealth == nil || updated.CollectionHealth.PendingRecords != 0 || len(updated.CollectionHealth.Tools) != 1 || updated.CollectionHealth.Tools[0].Tool != protocol.ToolClaudeCode {
+		test.Fatalf("newer snapshot did not replace previous diagnostics: %+v", updated)
+	}
+	ageSnapshot(100 * time.Second)
+	if slow := readHealth(owner); slow.Online || !slow.Historical || slow.CollectionHealth == nil {
+		test.Fatalf("diagnostics must use the dashboard's online threshold: %+v", slow)
+	}
+	list := env.doJSON(test, http.MethodGet, "/api/tokenpulse/devices", owner, nil)
+	var devices []protocol.DeviceDTO
+	if err := json.Unmarshal(list.Body.Bytes(), &devices); err != nil || len(devices) != 1 || devices[0].Online {
+		test.Fatalf("custom interval must not affect the dashboard online threshold: %+v, %v", devices, err)
+	}
+	previous = ageSnapshot(5 * time.Minute)
+	heartbeat(protocol.HeartbeatRequest{Timestamp: time.Now().UTC()})
+	if recent := readHealth(owner); !recent.Online || recent.Historical || recent.ReceivedAt == nil || !recent.ReceivedAt.Equal(previous) {
+		test.Fatalf("status check should not expire a snapshot within three custom intervals: %+v", recent)
+	}
+	previous = ageSnapshot(7 * time.Minute)
+	heartbeat(protocol.HeartbeatRequest{AgentVersion: "0.1.0", Timestamp: time.Now().UTC()})
+	if expired := readHealth(owner); !expired.Online || !expired.Historical || expired.ReceivedAt == nil || !expired.ReceivedAt.Equal(previous) {
+		test.Fatalf("legacy heartbeat should not refresh an expired snapshot: %+v", expired)
+	}
+	heartbeat(map[string]any{"timestamp": time.Now().UTC(), "collection_health": health})
+	disabled := env.doJSON(test, http.MethodPatch, "/api/tokenpulse/devices/"+device.DeviceID, owner, map[string]bool{"disabled": true})
+	if result := readHealth(owner); disabled.Code != http.StatusOK || !result.Disabled || result.Online || !result.Historical {
+		test.Fatalf("disabled device must not report current diagnostics: %+v", result)
+	}
+}
+
 func TestHeartbeatGracefulOfflineAndRecovery(t *testing.T) {
 	env := newTestEnv(t)
 	_, aliceTok := env.createUser(t, "alice@example.com", "member", "alpha", false)

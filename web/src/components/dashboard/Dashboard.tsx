@@ -49,6 +49,7 @@ import {
   updateProfile,
 } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { canViewDeviceHealth } from '@/lib/utils';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
@@ -62,6 +63,9 @@ const AddDeviceModal = React.lazy(() =>
 );
 const EditDeviceModal = React.lazy(() =>
   import('@/components/devices/EditDeviceModal').then((m) => ({ default: m.EditDeviceModal }))
+);
+const DeviceHealthModal = React.lazy(() =>
+  import('@/components/devices/DeviceHealthModal').then((m) => ({ default: m.DeviceHealthModal }))
 );
 const PricingModal = React.lazy(() =>
   import('@/components/pricing/PricingModal').then((m) => ({ default: m.PricingModal }))
@@ -161,6 +165,7 @@ export function Dashboard() {
   const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
+  const [healthDeviceId, setHealthDeviceId] = React.useState<string | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState<string | null>(null);
@@ -188,12 +193,18 @@ export function Dashboard() {
     };
   }, [menuOpen]);
 
+  const role = (isGuest ? 'guest' : user?.role || 'member').toLowerCase();
+  const isAdmin = isAuthenticated && role === 'admin';
+  const healthDevice = healthDeviceId && isAuthenticated && data?.by_device.find(
+    (device) => device.device_id === healthDeviceId && canViewDeviceHealth(user?.id, device.owner, isAdmin)
+  );
   const anyModalOpen =
     addOpen ||
     pricingOpen ||
     updatesOpen ||
     loginModalOpen ||
     Boolean(editingDevice) ||
+    Boolean(healthDevice) ||
     Boolean(deletingDevice) ||
     Boolean(deletedDeviceName) ||
     Boolean(rotatedTokenInfo);
@@ -370,8 +381,6 @@ export function Dashboard() {
     }
   }
 
-  const role = (isGuest ? 'guest' : user?.role || 'member').toLowerCase();
-  const isAdmin = isAuthenticated && role === 'admin';
   const hasUpdates = Boolean(
     updatesInfo?.hub.update_available || (updatesInfo?.outdated_devices ?? 0) > 0
   );
@@ -689,6 +698,7 @@ export function Dashboard() {
                 currentUserId={user?.id}
                 isAdmin={isAdmin}
                 canAdd={isAuthenticated}
+                onViewHealth={isAuthenticated ? setHealthDeviceId : undefined}
                 onSelectDevice={(deviceId) =>
                   setQuery((prev) => ({
                     ...prev,
@@ -770,6 +780,14 @@ export function Dashboard() {
             open={addOpen}
             onOpenChange={setAddOpen}
             onCreated={() => loadAnalytics()}
+          />
+        )}
+
+        {healthDevice && (
+          <DeviceHealthModal
+            key={healthDevice.device_id}
+            device={healthDevice}
+            onClose={() => setHealthDeviceId(null)}
           />
         )}
 

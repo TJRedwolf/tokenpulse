@@ -83,6 +83,7 @@ func (a *genericJSONLAdapter) Collect(ctx context.Context, roots []string, state
 				} `json:"data"`
 			}
 			if err := json.Unmarshal(line, &entry); err != nil {
+				noteUsageDecodeFailure(ctx, state, path, line, err)
 				return nil
 			}
 

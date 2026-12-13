@@ -78,6 +78,8 @@ type HeartbeatRequest struct {
 	UpdateStatus        string    `json:"update_status,omitempty"`
 	UpdateError         string    `json:"update_error,omitempty"`
 	UpdateTargetVersion string    `json:"update_target_version,omitempty"`
+
+	CollectionHealth *CollectionHealth `json:"collection_health,omitempty"`
 }
 
 // AgentUpdateCommand instructs an agent to self-update to a target version.

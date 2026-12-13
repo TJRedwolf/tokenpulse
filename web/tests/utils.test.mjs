@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/shellEscape.js';
-import { formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/utils.js';
+import { canViewDeviceHealth, deviceHealthState, formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/utils.js';
 
 describe('shellEscape security helpers', () => {
   it('escapes YAML double-quoted special characters including $ interpolation', () => {
@@ -15,6 +15,41 @@ describe('shellEscape security helpers', () => {
 
   it('quotes PowerShell single-quoted strings including smart quotes and control chars', () => {
     assert.equal(quotePowerShellSingle("bob's\u2019pc\x07\nnext"), "'bob''s\u2019\u2019pc next'");
+  });
+});
+
+describe('device diagnostics', () => {
+  const current = { online: true, disabled: false, historical: false };
+  const queued = { pending_records: 5, upload_failures: 3 };
+
+  it('shows diagnostics only to the owner and signed-in admins', () => {
+    assert.equal(canViewDeviceHealth('owner', 'owner', false), true);
+    assert.equal(canViewDeviceHealth('admin', 'owner', true), true);
+    assert.equal(canViewDeviceHealth('teammate', 'owner', false), false);
+    assert.equal(canViewDeviceHealth(undefined, undefined), false);
+    assert.equal(canViewDeviceHealth(undefined, 'owner', true), false);
+  });
+
+  it('distinguishes a pending upload and an empty queue from a backlog', () => {
+    assert.equal(deviceHealthState({ ...current, collection_health: { ...queued, upload_failures: 0 } }), 'current');
+    assert.equal(deviceHealthState({ ...current, collection_health: { pending_records: 0, upload_failures: 0 } }), 'current');
+    assert.equal(deviceHealthState({ ...current, collection_health: queued }), 'backlog');
+  });
+
+  it('reports unconfirmed uploads without a backlog only for a current snapshot', () => {
+    const empty = { ...current, collection_health: { pending_records: 0, upload_failures: 3 } };
+    assert.equal(deviceHealthState(empty), 'unconfirmed');
+    assert.equal(deviceHealthState({ ...empty, historical: true }), 'historical');
+    assert.equal(deviceHealthState({ ...empty, online: false }), 'historical');
+    assert.equal(deviceHealthState({ ...empty, disabled: true }), 'historical');
+  });
+
+  it('never treats a missing or historical snapshot as a current backlog', () => {
+    assert.equal(deviceHealthState(current), 'unknown');
+    const previous = { ...current, collection_health: queued };
+    assert.equal(deviceHealthState({ ...previous, historical: true }), 'historical');
+    assert.equal(deviceHealthState({ ...previous, online: false }), 'historical');
+    assert.equal(deviceHealthState({ ...previous, disabled: true }), 'historical');
   });
 });
 

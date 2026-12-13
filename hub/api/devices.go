@@ -20,6 +20,44 @@ import (
 
 const onlineThreshold = 90 * time.Second
 
+type storedCollectionHealth struct {
+	SentAt     int64                      `json:"sent_at"`
+	ReceivedAt time.Time                  `json:"received_at"`
+	Health     *protocol.CollectionHealth `json:"health"`
+}
+
+func handleDeviceHealth(event *core.RequestEvent) error {
+	event.Response.Header().Set("Cache-Control", "no-store")
+	device, err := event.App.FindRecordById("devices", event.Request.PathValue("id"))
+	if err != nil || device == nil {
+		return event.NotFoundError("Device not found.", err)
+	}
+	if !auth.CanModifyDevice(event, device) {
+		return event.ForbiddenError("You do not have permission to view this device's health.", nil)
+	}
+
+	now := time.Now().UTC()
+	response := protocol.DeviceHealthResponse{
+		Online:   isDeviceOnline(device, now),
+		Disabled: device.GetBool("disabled"),
+	}
+	if lastSeen := device.GetDateTime("last_seen").Time().UTC(); !lastSeen.IsZero() {
+		response.LastSeenAt = &lastSeen
+	}
+	var snapshot storedCollectionHealth
+	if device.UnmarshalJSONField("collection_health", &snapshot) == nil && !snapshot.ReceivedAt.IsZero() &&
+		snapshot.Health != nil && protocol.ValidateCollectionHealth(snapshot.Health) == nil {
+		response.ReceivedAt = &snapshot.ReceivedAt
+		response.CollectionHealth = snapshot.Health
+		freshFor := 3 * 30 * time.Second
+		if snapshot.Health.HeartbeatIntervalMS > 0 {
+			freshFor = 3 * time.Duration(snapshot.Health.HeartbeatIntervalMS) * time.Millisecond
+		}
+		response.Historical = !response.Online || now.Sub(snapshot.ReceivedAt) > freshFor
+	}
+	return event.JSON(http.StatusOK, response)
+}
+
 func handleListDevices(e *core.RequestEvent) error {
 	devices, err := findVisibleDevices(e)
 	if err != nil {
