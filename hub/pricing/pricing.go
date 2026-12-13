@@ -991,6 +991,7 @@ func (s *Service) ResetManualOverride(model string) error {
 		}
 		rate := recordToRate(rec)
 		s.mu.Lock()
+		s.etag = ""
 		s.rates[model] = rate
 		s.rebuildIndexLocked()
 		s.mu.Unlock()
@@ -999,6 +1000,7 @@ func (s *Service) ResetManualOverride(model string) error {
 			return fmt.Errorf("delete manual price: %w", err)
 		}
 		s.mu.Lock()
+		s.etag = ""
 		delete(s.rates, model)
 		s.rebuildIndexLocked()
 		s.mu.Unlock()

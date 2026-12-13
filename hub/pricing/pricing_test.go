@@ -724,4 +724,18 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 	if !ok || rate.Model != "acme-model-7x" {
 		t.Fatalf("LookupRate(acme-model-7) = ok:%v model:%q, want shortest match acme-model-7x", ok, rate.Model)
 	}
+
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: rate.Model, InputCostPerToken: 0.00009}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ResetManualOverride(rate.Model); err != nil {
+		t.Fatal(err)
+	}
+	if synced, err := svc.SyncFromLiteLLM(t.Context()); err != nil || synced != 1 {
+		t.Fatalf("sync after reset: synced=%d, err=%v, want one restored price", synced, err)
+	}
+	restored, found := svc.LookupRate(rate.Model)
+	if !found || restored.Model != rate.Model || restored.IsOverride || restored.InputCostPerToken != rate.InputCostPerToken || restored.OutputCostPerToken != rate.OutputCostPerToken {
+		t.Fatalf("expected original LiteLLM rate after reset and sync, got %+v", restored)
+	}
 }
