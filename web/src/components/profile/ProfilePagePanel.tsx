@@ -1,0 +1,250 @@
+import * as React from 'react';
+import { Check, Copy, ExternalLink, Globe, Lock } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { TabsContent } from '@/components/ui/tabs';
+import { useAuth } from '@/contexts/AuthContext';
+import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
+import { browserTimeZone, queryInZone } from '@/lib/analyticsQuery';
+import { ApiError, fetchProfilePage, getStoredToken, publishProfilePage, unpublishProfilePage } from '@/lib/api';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { cn, profileCardKinds, profileShareLinks, profileUsername } from '@/lib/utils';
+import type { ProfileCardQuery, ProfilePageSettings } from '@/types/api';
+import { ProfileCardPreview } from './ProfileCardPreview';
+
+type Appearance = Pick<ProfileCardQuery, 'locale' | 'theme'>;
+
+interface PanelProps extends Appearance {
+  active: boolean;
+  saving: boolean;
+  setSaving: (value: boolean) => void;
+}
+
+const zones = (Intl as { supportedValuesOf?: (key: 'timeZone') => string[] }).supportedValuesOf?.('timeZone') ?? [];
+
+export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: PanelProps) {
+  const { t: translate } = useI18n();
+  const { token } = useAuth();
+  const zoneList = React.useId();
+  const [saved, setSaved] = React.useState<ProfilePageSettings>();
+  const [draft, setDraft] = React.useState<ProfilePageSettings>();
+  const [error, setError] = React.useState<TranslationKey>();
+  const [confirming, setConfirming] = React.useState(false);
+  const [previews, setPreviews] = React.useState({ stats: false, heatmap: false });
+  const onReadyChange = React.useCallback((kind: ProfileCardQuery['kind'], ready: boolean) => {
+    setPreviews((current) => ({ ...current, [kind]: ready }));
+    if (!ready) setConfirming(false);
+  }, []);
+
+  React.useEffect(() => {
+    if (!active) setConfirming(false);
+    if (!active || saved || error) return;
+    const controller = new AbortController();
+    fetchProfilePage(controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      const settings = { ...page, tz: page.tz || browserTimeZone() };
+      setSaved(settings);
+      setDraft(settings);
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('page.loadFailed');
+    });
+    return () => controller.abort();
+  }, [active, saved, error]);
+
+  if (!active) return null;
+  if (!saved || !draft) return (
+    <TabsContent value="page" className="py-6 text-center text-xs">
+      {error ? (
+        <div role="alert" className="space-y-2">
+          <p>{translate(error)}</p>
+          <Button size="sm" variant="outline" onClick={() => setError(undefined)}>{translate('errorBoundary.retry')}</Button>
+        </div>
+      ) : <p role="status">{translate('page.loading')}</p>}
+    </TabsContent>
+  );
+
+  const validUsername = profileUsername.test(draft.username);
+  const tz = queryInZone({ range: 'all' }, draft.tz.trim())?.tz ?? '';
+  const canPublish = validUsername && tz && (draft.stats || draft.heatmap)
+    && profileCardKinds.every((kind) => !draft[kind] || previews[kind]);
+  const renamed = saved.username && saved.username !== draft.username;
+  const changed = (Object.keys(saved) as (keyof ProfilePageSettings)[]).some((field) => saved[field] !== draft[field]);
+
+  function edit(change: Partial<ProfilePageSettings>) {
+    setDraft((current) => current && { ...current, ...change });
+    setConfirming(false);
+    setError(undefined);
+  }
+
+  async function save(publish: boolean) {
+    if (saving || !draft || (publish && (!canPublish || !confirming))) return;
+    setConfirming(false);
+    setError(undefined);
+    setSaving(true);
+    try {
+      if (!token || getStoredToken() !== token) throw new Error('Session changed');
+      const result = publish
+        ? await publishProfilePage({ ...draft, nickname: draft.nickname.trim(), bio: draft.bio.trim(), tz })
+        : await unpublishProfilePage();
+      setSaved(result);
+      setDraft(result);
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 409) setError('page.taken');
+      else if (reason instanceof ApiError && reason.status === 400) setError('page.invalid');
+      else setError('page.saveFailed');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <TabsContent value="page" className="space-y-3 text-xs leading-relaxed">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+        <p role="status" className={cn('flex items-center gap-1.5 font-medium', saved.enabled && 'text-emerald-700 dark:text-emerald-400')}>
+          {saved.enabled ? <Globe className="size-3.5" /> : <Lock className="size-3.5" />}
+          {translate(saved.enabled ? 'page.public' : 'page.private')}
+          {saved.enabled && changed && <span className="text-muted-foreground">· {translate('page.unsaved')}</span>}
+        </p>
+        {saved.enabled && (
+          <Button size="sm" variant="outline" disabled={saving} className="text-destructive" onClick={() => save(false)}>
+            {translate('page.revoke')}
+          </Button>
+        )}
+      </div>
+      {saved.enabled && (
+        <PublishedLinks key={`${saved.username}:${saved.stats}:${saved.heatmap}:${locale}:${theme}`}
+          page={saved} locale={locale} theme={theme} />
+      )}
+      <div className="grid items-start gap-4 sm:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]">
+        <fieldset disabled={saving} className="min-w-0 space-y-3">
+          <label className="block space-y-1">
+            <span className="font-medium">{translate('page.address')}</span>
+            <span className="flex items-center gap-2 font-mono">/u/
+              <Input value={draft.username} maxLength={32} autoCapitalize="none" autoComplete="off" spellCheck={false}
+                className="min-w-0" aria-invalid={Boolean(draft.username) && !validUsername}
+                onChange={(event) => edit({ username: event.target.value })} />
+            </span>
+            <span className={cn('block text-[11px]', draft.username && !validUsername ? 'text-destructive' : 'text-muted-foreground')}>
+              {translate('page.usernameHint')}
+            </span>
+          </label>
+          {renamed && <p className="text-amber-700 dark:text-amber-400">{translate('page.renameWarning')}</p>}
+          <label className="block space-y-1">
+            <span className="font-medium">{translate('page.nickname')}</span>
+            <Input autoComplete="off" value={draft.nickname} maxLength={40} onChange={(event) => edit({ nickname: event.target.value })} />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-medium">{translate('page.bio')}</span>
+            <textarea rows={2} autoComplete="off" maxLength={160} value={draft.bio} onChange={(event) => edit({ bio: event.target.value })}
+              className="block w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40" />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-medium">{translate('page.zone')}</span>
+            <Input value={draft.tz} maxLength={64} list={zoneList} autoComplete="off" spellCheck={false}
+              aria-invalid={!tz} onChange={(event) => edit({ tz: event.target.value })} />
+            <datalist id={zoneList}>
+              <option value="UTC" />
+              {zones.map((zone) => <option key={zone} value={zone} />)}
+            </datalist>
+            {!tz && <span className="text-destructive">{translate('page.zoneHint')}</span>}
+          </label>
+          <fieldset>
+            <legend className="mb-1 font-medium">{translate('page.cards')}</legend>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {profileCardKinds.map((kind) => (
+                <label key={kind} className="flex cursor-pointer items-center gap-1.5 py-1">
+                  <input type="checkbox" className="size-4 accent-emerald-600" checked={draft[kind]}
+                    onChange={(event) => edit({ [kind]: event.target.checked })} />
+                  {translate(`cards.${kind}`)}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        </fieldset>
+        <section className="min-w-0 space-y-1">
+          <h3 className="font-medium">{translate('page.preview')}</h3>
+          <div className={cn('space-y-3 rounded-xl border border-border p-3',
+            theme === 'dark' ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900')}>
+            <div className="wrap-anywhere">
+              <h4 className="text-base font-semibold"><bdi>{draft.nickname.trim() || `@${draft.username || '…'}`}</bdi></h4>
+              {draft.nickname.trim() && <p className="opacity-70">@{draft.username || '…'}</p>}
+              {draft.bio.trim() && <p dir="auto" className="mt-1 whitespace-pre-wrap">{draft.bio.trim()}</p>}
+            </div>
+            {!draft.stats && !draft.heatmap && <p className="py-8 text-center opacity-70">{translate('page.selectCards')}</p>}
+            {tz && profileCardKinds.map((kind) => draft[kind] && (
+              <ProfileCardPreview key={kind} kind={kind} theme={theme} locale={locale} tz={tz} onReadyChange={onReadyChange} />
+            ))}
+          </div>
+          <p className="text-[11px] text-muted-foreground">{translate('page.appearance')}</p>
+        </section>
+      </div>
+      <div className="space-y-2 border-t border-border pt-3">
+        <p className="text-muted-foreground">{translate('page.privacy')}</p>
+        {error && <p role="alert" className="text-destructive">{translate(error)}</p>}
+        {confirming ? (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <span className="mr-auto font-medium">{translate('page.confirmAudience')}</span>
+            <Button size="sm" variant="outline" onClick={() => setConfirming(false)}>{translate('common.cancel')}</Button>
+            <Button size="sm" disabled={saving || !canPublish} onClick={() => save(true)}>{translate('page.confirm')}</Button>
+          </div>
+        ) : (
+          <div className="flex justify-end">
+            <Button size="sm" disabled={saving || !canPublish || (saved.enabled && !changed)} onClick={() => setConfirming(true)}>
+              {translate(saving ? 'common.saving' : saved.enabled ? 'page.update' : 'page.publish')}
+            </Button>
+          </div>
+        )}
+      </div>
+    </TabsContent>
+  );
+}
+
+function PublishedLinks({ page, locale, theme }: Appearance & { page: ProfilePageSettings }) {
+  const { t: translate } = useI18n();
+  const [copied, setCopied] = React.useState<string>();
+  const [fallback, setFallback] = React.useState<string>();
+  React.useEffect(() => {
+    if (!copied) return;
+    const timeout = window.setTimeout(() => setCopied(undefined), 1800);
+    return () => window.clearTimeout(timeout);
+  }, [copied]);
+  const links = profileShareLinks(window.location.origin, page, { locale, theme });
+  if (!links) return null;
+
+  function copyButton(label: string, value: string) {
+    return (
+      <Button size="sm" variant="outline" onClick={async () => {
+        const success = await copyTextToClipboard(value);
+        setCopied(success ? value : undefined);
+        setFallback(success ? undefined : value);
+      }}>
+        {copied === value ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+        {copied === value ? translate('common.copied') : label}
+      </Button>
+    );
+  }
+
+  return (
+    <section className="space-y-1.5 rounded-lg bg-muted/60 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <a href={links.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-mono wrap-anywhere hover:underline">
+          /u/{page.username}<ExternalLink className="size-3.5 shrink-0" />
+        </a>
+        {copyButton(translate('page.copyLink'), links.link)}
+      </div>
+      {links.cards.map(({ kind, markdown, html }) => (
+        <div key={kind} className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-auto">{translate(`cards.${kind}`)}</span>
+          {copyButton('Markdown', markdown)}
+          {copyButton('HTML', html)}
+        </div>
+      ))}
+      {fallback && (
+        <label className="block">
+          {translate('page.manualCopy')}
+          <textarea readOnly className="w-full rounded-md bg-background p-2 font-mono" value={fallback} onFocus={(event) => event.target.select()} />
+        </label>
+      )}
+    </section>
+  );
+}

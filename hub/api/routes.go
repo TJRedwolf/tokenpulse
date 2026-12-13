@@ -32,6 +32,10 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		})
 	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
 
+	pageLimit := RateLimitByIP("tp_rl_public_page", 2, 20)
+	r.GET("/u/{username}", handlePublicProfile).Bind(pageLimit)
+	r.GET("/u/{username}/{card...}", handlePublicProfile).Bind(pageLimit)
+
 	// Agent endpoints authenticated via per-device Bearer token.
 	agentGroup := r.Group("/api/tokenpulse")
 	agentGroup.Bind(auth.RequireDeviceToken())
@@ -57,6 +61,9 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.Bind(apis.BodyLimit(bodyLimitSmall))
 	webGroup.GET("/me", handleGetProfile)
 	webGroup.PATCH("/me", handleUpdateProfile)
+	webGroup.GET("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
+	webGroup.PUT("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
+	webGroup.DELETE("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
 	webGroup.GET("/me/card.svg", handleProfileCard).
 		Bind(apis.RequireAuth("users")).
 		Bind(rateLimitMiddleware("tp_rl_profile_card", 2, 10, func(event *core.RequestEvent) (string, bool) {

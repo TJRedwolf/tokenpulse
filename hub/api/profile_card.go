@@ -46,14 +46,19 @@ func handleProfileCard(event *core.RequestEvent) error {
 			return event.BadRequestError("Repeated profile card option.", nil)
 		}
 	}
+	return serveProfileCard(event, event.Auth.Id, options)
+}
+
+func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery) error {
 	location, err := time.LoadLocation(options.TimeZone)
 	if err != nil {
 		return event.BadRequestError("Invalid IANA time zone.", nil)
 	}
-	activity, err := queryProfileActivity(event.Request.Context(), event.App, event.Auth.Id, time.Now().In(location))
+	activity, err := queryProfileActivity(event.Request.Context(), event.App, ownerID, time.Now().In(location))
 	if err != nil {
 		return event.InternalServerError("Failed to load personal activity.", err)
 	}
+	headers := event.Response.Header()
 	headers.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	headers.Set("X-Content-Type-Options", "nosniff")
 	return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileCard(options, activity))

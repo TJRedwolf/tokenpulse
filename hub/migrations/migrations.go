@@ -83,6 +83,9 @@ func EnsureSchema(app core.App) error {
 	if err != nil {
 		return err
 	}
+	if err := ensureProfilePagesCollection(app, usersCol.Id); err != nil {
+		return err
+	}
 	devicesCol, err := ensureDevicesCollection(app, usersCol.Id)
 	if err != nil {
 		return err
@@ -154,6 +157,40 @@ func ensureUsersFields(app core.App) (*core.Collection, error) {
 		}
 	}
 	return col, nil
+}
+
+func ensureProfilePagesCollection(app core.App, usersColID string) error {
+	col, err := app.FindCollectionByNameOrId("profile_pages")
+	if err != nil {
+		col = core.NewBaseCollection("profile_pages")
+	}
+	changed := false
+	for _, field := range []core.Field{
+		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
+		&core.TextField{Name: "username", Required: true, Max: 32},
+		&core.TextField{Name: "nickname", Max: 40},
+		&core.TextField{Name: "bio", Max: 160},
+		&core.TextField{Name: "tz", Required: true, Max: 64},
+		&core.BoolField{Name: "enabled"},
+		&core.BoolField{Name: "stats"},
+		&core.BoolField{Name: "heatmap"},
+	} {
+		if col.Fields.GetByName(field.GetName()) == nil {
+			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	for _, field := range []string{"owner", "username"} {
+		if addIndexIfMissing(col, "idx_profile_pages_"+field, true, field, "") {
+			changed = true
+		}
+	}
+	if changed {
+		if err := app.Save(col); err != nil {
+			return fmt.Errorf("save profile_pages collection: %w", err)
+		}
+	}
+	return nil
 }
 
 func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection, error) {

@@ -9,6 +9,7 @@ import type {
   DeviceRecord,
   ModelPrice,
   ProfileCardQuery,
+  ProfilePageSettings,
   PublicConfigResponse,
   RotateDeviceTokenResponse,
   SyncPricingResponse,
@@ -224,6 +225,23 @@ export function fetchProfileCard(
     { signal, headers: { Accept: 'image/svg+xml' }, cache: 'no-store', referrerPolicy: 'no-referrer' },
     (response) => response.blob()
   );
+}
+
+const profilePagePath = '/api/tokenpulse/me/page';
+
+export function fetchProfilePage(signal: AbortSignal): Promise<ProfilePageSettings> {
+  return request<ProfilePageSettings>(profilePagePath, { cache: 'no-store', signal });
+}
+
+export function publishProfilePage(settings: ProfilePageSettings): Promise<ProfilePageSettings> {
+  return request<ProfilePageSettings>(profilePagePath, {
+    method: 'PUT',
+    body: JSON.stringify({ ...settings, enabled: true }),
+  });
+}
+
+export function unpublishProfilePage(): Promise<ProfilePageSettings> {
+  return request<ProfilePageSettings>(profilePagePath, { method: 'DELETE' });
 }
 
 export async function fetchPricing(): Promise<ModelPrice[]> {

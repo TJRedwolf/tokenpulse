@@ -33,11 +33,20 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 		t.Fatalf("EnsureSchema (second): %v", err)
 	}
 
-	for _, name := range []string{"users", "devices", "usage_records", "model_prices"} {
+	for _, name := range []string{"users", "devices", "usage_records", "model_prices", "profile_pages"} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil || col == nil {
 			t.Fatalf("expected collection %q to exist, err=%v", name, err)
 		}
+	}
+
+	pages, err := app.FindCollectionByNameOrId("profile_pages")
+	if err != nil || pages.ListRule != nil || pages.ViewRule != nil || pages.CreateRule != nil || pages.UpdateRule != nil || pages.DeleteRule != nil {
+		t.Fatal("profile settings must not be exposed through the records API")
+	}
+	owner, ok := pages.Fields.GetByName("owner").(*core.RelationField)
+	if !ok || !owner.CascadeDelete || !owner.Required || pages.GetIndex("idx_profile_pages_owner") == "" || pages.GetIndex("idx_profile_pages_username") == "" {
+		t.Fatal("profile pages require an owner, cascading deletion and unique owner and username indexes")
 	}
 
 	// Verify standalone idx_usage_records_recorded_at exists and is restored idempotently on !isNew.

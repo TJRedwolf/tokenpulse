@@ -365,6 +365,16 @@ type ProfileCardQuery struct {
 	Theme    string `json:"theme"`
 }
 
+type ProfilePageSettings struct {
+	Enabled  bool   `json:"enabled"`
+	Username string `json:"username"`
+	Nickname string `json:"nickname"`
+	Bio      string `json:"bio"`
+	TimeZone string `json:"tz"`
+	Stats    bool   `json:"stats"`
+	Heatmap  bool   `json:"heatmap"`
+}
+
 // SyncPricingResponse reports the outcome of a manual LiteLLM pricing sync.
 type SyncPricingResponse struct {
 	OK         bool `json:"ok"`

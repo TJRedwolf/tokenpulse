@@ -291,6 +291,16 @@ export interface ProfileCardQuery {
   theme: 'dark' | 'light';
 }
 
+export interface ProfilePageSettings {
+  enabled: boolean;
+  username: string;
+  nickname: string;
+  bio: string;
+  tz: string;
+  stats: boolean;
+  heatmap: boolean;
+}
+
 export interface ModelPrice {
   id?: string;
   model: string;

@@ -1155,7 +1155,10 @@ func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
 	}
 }
 
-const statsCardPath = "/api/tokenpulse/me/card.svg?kind=stats&locale=en&theme=light&tz="
+const (
+	statsCardPath       = "/api/tokenpulse/me/card.svg?kind=stats&locale=en&theme=light&tz="
+	profileSettingsPath = "/api/tokenpulse/me/page"
+)
 
 func (env *testEnv) expectProfileStats(test *testing.T, token, zone, total string, active, current, longest int) string {
 	test.Helper()
@@ -1274,9 +1277,173 @@ func TestProfileCardsArePrivate(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	if response := env.doJSON(test, http.MethodGet, heatmapPath, superToken, nil); response.Code != http.StatusForbidden {
-		test.Fatalf("expected non-users collection to be rejected, got HTTP %d", response.Code)
+	for _, path := range []string{heatmapPath, profileSettingsPath} {
+		if response := env.doJSON(test, http.MethodGet, path, superToken, nil); response.Code != http.StatusForbidden {
+			test.Fatalf("expected non-users collection to be rejected at %s, got HTTP %d", path, response.Code)
+		}
 	}
+}
+
+func TestProfilePageSettings(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "page@example.invalid", "member", "", false)
+	device := env.addDeviceUsage(test, token, protocol.UsageRecordDTO{RecordedAt: time.Now().UTC(), InputTokens: 1})
+	page := protocol.ProfilePageSettings{Enabled: true, Username: "public-page", TimeZone: "UTC", Stats: true}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		for _, auth := range []string{"", device.DeviceToken} {
+			if response := env.doJSON(test, method, profileSettingsPath, auth, page); response.Code != http.StatusUnauthorized {
+				test.Fatalf("guest/device %s settings: HTTP %d", method, response.Code)
+			}
+		}
+	}
+	if response := env.doJSON(test, http.MethodPut, profileSettingsPath, token, map[string]any{
+		"enabled": true, "username": "demo", "tz": "UTC", "stats": true, "owner": "other",
+	}); response.Code != http.StatusBadRequest {
+		test.Fatalf("profile owner cannot be supplied by a client: HTTP %d", response.Code)
+	}
+	for field, change := range map[string]func(*protocol.ProfilePageSettings){
+		"disabled": func(value *protocol.ProfilePageSettings) { value.Enabled = false },
+		"no cards": func(value *protocol.ProfilePageSettings) { value.Stats = false },
+		"short":    func(value *protocol.ProfilePageSettings) { value.Username = "ab" },
+		"prefix":   func(value *protocol.ProfilePageSettings) { value.Username = "-not-valid" },
+		"long":     func(value *protocol.ProfilePageSettings) { value.Username = strings.Repeat("a", 33) },
+		"nickname": func(value *protocol.ProfilePageSettings) { value.Nickname = strings.Repeat("名", 41) },
+		"bio":      func(value *protocol.ProfilePageSettings) { value.Bio = strings.Repeat("文", 161) },
+		"timezone": func(value *protocol.ProfilePageSettings) { value.TimeZone = "Missing/Zone" },
+	} {
+		invalid := page
+		change(&invalid)
+		if response := env.doJSON(test, http.MethodPut, profileSettingsPath, token, invalid); response.Code != http.StatusBadRequest {
+			test.Errorf("invalid %s: HTTP %d", field, response.Code)
+		}
+	}
+	response := env.doJSON(test, http.MethodGet, profileSettingsPath, token, nil)
+	var settings protocol.ProfilePageSettings
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &settings) != nil || settings != (protocol.ProfilePageSettings{}) {
+		test.Fatalf("invalid publication must leave initial settings private: %s", response.Body.String())
+	}
+}
+
+func TestProfilePagePublishing(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	member, token := env.createUser(test, "publisher@example.invalid", "member", "fixture-team", true)
+	admin, peer := env.createUser(test, "other@example.invalid", "admin", "fixture-team", true)
+	midnight := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -10).Add(16 * time.Hour)
+	cost := 123.456
+	record := protocol.UsageRecordDTO{
+		RecordedAt: midnight.Add(-time.Minute), InputTokens: 1200, CostUSD: &cost,
+		ProjectHash: protocol.HashOneWay("fixture-project"), SessionHash: protocol.HashOneWay("fixture-session"),
+	}
+	device := env.addDeviceUsage(test, token, record, protocol.UsageRecordDTO{RecordedAt: midnight, CacheReadTokens: 34})
+	env.addDeviceUsage(test, peer, protocol.UsageRecordDTO{RecordedAt: midnight, InputTokens: 88})
+	page := protocol.ProfilePageSettings{
+		Enabled: true, Username: "demo_1", Nickname: "A & B", Bio: "测试 <sample>", TimeZone: "Asia/Shanghai", Stats: true,
+	}
+	settings := func(method string, body any, want protocol.ProfilePageSettings) {
+		test.Helper()
+		response := env.doJSON(test, method, profileSettingsPath, token, body)
+		var got protocol.ProfilePageSettings
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &got) != nil || got != want {
+			test.Fatalf("%s settings: HTTP %d, got %s, want %+v", method, response.Code, response.Body.String(), want)
+		}
+	}
+	read := func(path, viewer string, status int) string {
+		test.Helper()
+		response := env.doJSON(test, http.MethodGet, path, viewer, nil)
+		if response.Code != status || !strings.Contains(response.Header().Get("Cache-Control"), "no-store") {
+			test.Fatalf("%s: HTTP %d (want %d), headers: %v", path, response.Code, status, response.Header())
+		}
+		body := response.Body.String()
+		for _, private := range []string{member.Id, admin.Id, device.DeviceID, "@example.invalid", "fixture-", record.ProjectHash, record.SessionHash, "123.456", "<script"} {
+			if strings.Contains(body, private) {
+				test.Fatalf("unexpected private or executable content in %s: %q", path, private)
+			}
+		}
+		return body
+	}
+	const path = "/u/demo_1"
+	read(path, "", http.StatusNotFound)
+	settings(http.MethodPut, page, page)
+	if response := env.doJSON(test, http.MethodPut, profileSettingsPath, peer, page); response.Code != http.StatusConflict {
+		test.Fatalf("duplicate public address: HTTP %d", response.Code)
+	}
+	settings(http.MethodGet, nil, page)
+	home := read(path, "", http.StatusOK)
+	if !strings.Contains(home, "A &amp; B") || !strings.Contains(home, "测试 &lt;sample&gt;") || !strings.Contains(home, path+"/stats.svg") || strings.Contains(home, "heatmap.svg") {
+		test.Fatal("expected escaped public fields and only the selected stats card")
+	}
+	read(path+"/heatmap.svg", "", http.StatusNotFound)
+	preview := env.expectProfileStats(test, token, page.TimeZone, "1,234", 2, 0, 2)
+	for _, viewer := range []string{"", peer} {
+		if read(path+"/stats.svg?locale=en&theme=light", viewer, http.StatusOK) != preview {
+			test.Fatal("public stats must match the owner's preview regardless of viewer or team sharing")
+		}
+	}
+	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count != 3 {
+		test.Fatalf("prune published activity: %d, %v", count, err)
+	}
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{RecordedAt: midnight.Add(time.Hour), OutputTokens: 1})
+	if read(path+"/stats.svg?locale=en&theme=light", "", http.StatusOK) != env.expectProfileStats(test, token, page.TimeZone, "1,235", 2, 0, 2) {
+		test.Fatal("existing card link must reflect both archived and newly received activity")
+	}
+	for _, suffix := range []string{"?owner=" + admin.Id, "/stats.svg?tz=UTC", "/stats.svg?theme=other", "?locale=en&locale=zh"} {
+		read(path+suffix, "", http.StatusBadRequest)
+	}
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	page.Username, page.Stats, page.Heatmap, page.Bio = "demo-2", false, true, ""
+	settings(http.MethodPut, page, page)
+	read(path, "", http.StatusNotFound)
+	read(path+"/stats.svg", "", http.StatusNotFound)
+	const renamed = "/u/demo-2"
+	home = read(renamed, "", http.StatusOK)
+	if !strings.Contains(home, renamed+"/heatmap.svg") || strings.Contains(home, "stats.svg") || strings.Contains(home, "sample") {
+		test.Fatal("changed profile still contains withdrawn fields or is missing the selected heatmap")
+	}
+	read(renamed+"/stats.svg", peer, http.StatusNotFound)
+	heatmap := read(renamed+"/heatmap.svg?theme=dark", "", http.StatusOK)
+	if !strings.Contains(heatmap, "活跃 2 天") || !strings.Contains(heatmap, "#111113") || strings.Contains(heatmap, "1,235") {
+		test.Fatal("expected dark heatmap without the private stats total")
+	}
+	page.Enabled = false
+	settings(http.MethodDelete, nil, page)
+	settings(http.MethodGet, nil, page)
+	read(renamed, "", http.StatusNotFound)
+	read(renamed+"/heatmap.svg?theme=dark", "", http.StatusNotFound)
+	page.Enabled = true
+	if response := env.doJSON(test, http.MethodPut, profileSettingsPath, peer, page); response.Code != http.StatusConflict {
+		test.Fatalf("withdrawn address is still reserved: HTTP %d", response.Code)
+	}
+	page.Stats = true
+	settings(http.MethodPut, page, page)
+	read(renamed+"/stats.svg", "", http.StatusOK)
+	read(renamed+"/heatmap.svg", "", http.StatusOK)
+	page.Heatmap = false
+	settings(http.MethodPut, page, page)
+	read(renamed+"/heatmap.svg", "", http.StatusNotFound)
+	read(renamed+"/stats.svg", "", http.StatusOK)
+}
+
+func TestProfilePageRateLimit(test *testing.T) {
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "true")
+	env := newTestEnv(test)
+	for index := range 30 {
+		path := "/u/unknown"
+		if index%2 == 0 {
+			path += "/stats.svg"
+		}
+		response := env.doJSON(test, http.MethodGet, path, "", nil)
+		if response.Code == http.StatusTooManyRequests && response.Header().Get("Retry-After") != "" {
+			return
+		}
+		if response.Code != http.StatusNotFound {
+			test.Fatalf("unexpected profile response: HTTP %d", response.Code)
+		}
+	}
+	test.Fatal("expected the profile page and cards to share a per-IP limit")
 }
 
 func TestProfileCardCalendarWindow(test *testing.T) {

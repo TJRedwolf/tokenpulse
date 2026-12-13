@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import type { ProfileCardQuery, ProfilePageSettings } from '../types/api.js';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -14,6 +15,34 @@ export function createSvgPreviewUrl(blob: Blob): string {
     throw new Error('Invalid SVG response');
   }
   return URL.createObjectURL(blob);
+}
+
+export const profileUsername = /^[a-z0-9][a-z0-9_-]{2,31}$/;
+export const profileCardKinds = ['stats', 'heatmap'] as const;
+
+export function profileShareLinks(
+  origin: string,
+  page: ProfilePageSettings,
+  { locale, theme }: Pick<ProfileCardQuery, 'locale' | 'theme'>
+) {
+  if (!page.enabled || !profileUsername.test(page.username)) return null;
+  const kinds = profileCardKinds.filter((kind) => page[kind]);
+  if (!kinds.length) return null;
+  const base = new URL(`/u/${page.username}`, origin);
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') return null;
+  const params = new URLSearchParams({ locale, theme });
+  const address = `${base.origin}${base.pathname}`;
+  const link = `${address}?${params}`;
+  const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const cards = kinds.map((kind) => {
+    const image = `${address}/${kind}.svg?${params}`;
+    return {
+      kind,
+      markdown: `[![TokenPulse ${kind}](${image})](${link})`,
+      html: `<a href="${escapeAttribute(link)}"><img src="${escapeAttribute(image)}" alt="TokenPulse ${kind}"></a>`,
+    };
+  });
+  return { link, cards };
 }
 
 export function formatTokens(n: number | undefined | null): string {

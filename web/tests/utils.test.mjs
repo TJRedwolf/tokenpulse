@@ -7,7 +7,7 @@ import {
   validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
-import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/lib/utils.js';
+import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs, profileShareLinks } from '../.tmp-test/lib/utils.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -327,6 +327,30 @@ describe('period comparisons', () => {
 });
 
 describe('SVG card previews', () => {
+  const page = { enabled: true, username: 'demo_1', nickname: 'name', bio: 'bio', stats: false, heatmap: true, tz: 'Asia/Shanghai' };
+  const options = { locale: 'en', theme: 'dark' };
+
+  it('builds links only for published cards, excluding private settings and dashboard parameters', () => {
+    const links = profileShareLinks('https://hub.example.invalid/?tool=test#fragment', page, options);
+    const base = 'https://hub.example.invalid/u/demo_1';
+    assert.equal(links.link, `${base}?locale=en&theme=dark`);
+    assert.deepEqual(links.cards, [{
+      kind: 'heatmap',
+      markdown: `[![TokenPulse heatmap](${base}/heatmap.svg?locale=en&theme=dark)](${links.link})`,
+      html: `<a href="${base}?locale=en&amp;theme=dark"><img src="${base}/heatmap.svg?locale=en&amp;theme=dark" alt="TokenPulse heatmap"></a>`,
+    }]);
+    const both = profileShareLinks('http://localhost:8090', { ...page, stats: true }, { locale: 'zh', theme: 'light' });
+    assert.deepEqual(both.cards.map(({ kind }) => kind), ['stats', 'heatmap']);
+    assert.equal(both.link, 'http://localhost:8090/u/demo_1?locale=zh&theme=light');
+  });
+
+  it('does not generate links for unpublished pages, missing cards or invalid public addresses', () => {
+    for (const edit of [{ enabled: false }, { heatmap: false }, { username: '-demo' }, { username: 'a'.repeat(33) },
+      { username: 'ab' }, { username: 'demo/path' }, { username: 'demo?tz=x' }, { username: 'demo"' }]) {
+      assert.equal(profileShareLinks('https://hub.example.invalid', { ...page, ...edit }, options), null);
+    }
+  });
+
   it('keeps the Hub SVG bytes intact for preview and download', async () => {
     const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><title>统计</title></svg>');
     const url = createSvgPreviewUrl(new Blob([bytes], { type: 'image/svg+xml; charset=utf-8' }));

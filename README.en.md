@@ -21,6 +21,7 @@
 
 - **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down + group/tag/member/device/tool/model filtering), 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
 - **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable directly from the user menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
+- **[Public profiles and dynamic cards](#public-profiles-and-dynamic-cards)**: Embed personal usage stats or a yearly activity map in a GitHub profile or blog, or download static SVGs. Sharing is off by default.
 - **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest via ETag (with built-in fallback rates and manual sync trigger), and supports admin-configured custom models, overrides, and reset-to-default.
 - **Version Checks & Remote Self-Update**: Supports Hub and Agent version checks as well as binary self-update and webhook-triggered upgrades.
 - **One-Click Device Onboarding**: The Docker Hub image pre-packages `/install.sh`, `/install.ps1`, and `/downloads/{version}/{file}` (standalone binary deployments require `scripts/` and `downloads/` in the working directory); the dashboard's **Add Device** modal generates ready-to-run one-line install commands and Docker Compose snippets with the device token pre-filled.
@@ -157,6 +158,30 @@ tokenpulse-agent version                                       # Print agent ver
 - With retention enabled, All Time and the heatmap include hourly archives. Project rankings use only retained records. Archived entries use the start of the UTC hour, so usage near midnight may shift by a day in time zones with fractional-hour offsets. Manual price changes recalculate only the Hub's estimates for retained records, leaving archived and device-reported costs unchanged.
 - When pruning records, the Hub keeps per-device deduplication keys until the device is deleted. Retries do not count twice, and late arrivals still count. Hourly totals cannot reconstruct keys pruned before the upgrade.
 - OTLP `/v1/metrics` records each sample by metric stream and token category. When input, output or other categories arrive separately, record counts represent samples, not requests.
+
+---
+
+## Public profiles and dynamic cards
+
+Sign in and open the user menu → **Profile & cards**. If your Hub is private, use **Static cards → Export SVG** and upload the image to your profile repository. Static images do not update automatically or require a public profile.
+
+**For cards that update with your usage:**
+
+1. Open **Public profile**, choose an address (3–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit), and set your reporting time zone. The optional display name and bio will be public.
+2. Select **Overview**, **Activity map**, or both. Check the visitor preview, then choose **Publish profile → Confirm publication**. Profiles are independent of team sharing and the public dashboard. **You do not need to enable `TOKENPULSE_PUBLIC_READONLY`.**
+3. Copy the profile link or paste the Markdown or HTML for a card into a GitHub profile README or blog. Use a publicly reachable HTTPS domain. A reverse proxy only needs to expose the pages and images under `/u/` to visitors, not management endpoints. Replace any internal hostname in copied links.
+
+For example, with the address `demo` and the domain `pulse.example.com`:
+
+```markdown
+[![Personal usage](https://pulse.example.com/u/demo/stats.svg?locale=en)](https://pulse.example.com/u/demo?locale=en)
+[![Activity map](https://pulse.example.com/u/demo/heatmap.svg?locale=en&theme=dark)](https://pulse.example.com/u/demo?locale=en)
+```
+
+Pages and images accept `locale=zh|en` and `theme=light|dark` (defaults: Chinese and light). Anyone with the URL can view published content. Cards use only your data and your chosen time zone, regardless of dashboard filters or visitor location. They exclude account email, costs, devices, projects, sessions, and team data.
+
+- **Overview** shows all-time tokens plus active days and current and longest streaks for the last 365 calendar days. Any day with tokens counts. If today is empty, the current streak starts yesterday. **Activity map** shows relative daily usage and active days.
+- **Update or unpublish**: Deselect a card and choose **Update profile → Confirm publication**, or choose **Unpublish** to withdraw the entire profile while keeping your settings and address. The Hub checks permissions on each request and returns `404` for disabled links. After a rename, someone else may claim the old address, so update existing embeds. GitHub and other services may cache old images. Downloaded copies cannot be revoked.
 
 ---
 
