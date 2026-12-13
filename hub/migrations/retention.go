@@ -104,15 +104,23 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 			placeholders[i] = "{:" + key + "}"
 			params[key] = id
 		}
-		res, err := app.DB().
-			NewQuery("DELETE FROM usage_records WHERE id IN (" + strings.Join(placeholders, ", ") + ")").
-			WithContext(ctx).
-			Bind(params).
-			Execute()
-		if err != nil {
-			return totalDeleted, fmt.Errorf("delete expired usage_records batch: %w", err)
+		filter := " WHERE id IN (" + strings.Join(placeholders, ", ") + ")"
+		var affected int64
+		if err := app.RunInTransaction(func(txApp core.App) error {
+			if _, err := txApp.DB().NewQuery(`INSERT INTO usage_archived_keys (device, dedup_key)
+				SELECT device, dedup_key FROM usage_records` + filter + ` ON CONFLICT(device, dedup_key) DO NOTHING`).
+				WithContext(ctx).Bind(params).Execute(); err != nil {
+				return fmt.Errorf("archive dedup keys: %w", err)
+			}
+			result, err := txApp.DB().NewQuery("DELETE FROM usage_records" + filter).WithContext(ctx).Bind(params).Execute()
+			if err != nil {
+				return err
+			}
+			affected, err = result.RowsAffected()
+			return err
+		}); err != nil {
+			return totalDeleted, fmt.Errorf("prune expired usage_records batch: %w", err)
 		}
-		affected, _ := res.RowsAffected()
 		totalDeleted += affected
 		if len(ids) < retentionBatchSize {
 			break

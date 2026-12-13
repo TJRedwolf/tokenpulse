@@ -354,6 +354,11 @@ func ensureModelPricesCollection(app core.App) error {
 
 func ensureUsageHourlyRollupsTable(app core.App) error {
 	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS usage_archived_keys (
+			device TEXT NOT NULL,
+			dedup_key TEXT NOT NULL,
+			PRIMARY KEY (device, dedup_key)
+		) WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS usage_hourly_rollups (
 			bucket_hour TEXT NOT NULL,
 			device TEXT NOT NULL,

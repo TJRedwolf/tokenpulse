@@ -373,7 +373,8 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 
 		const insertSQL = `INSERT INTO usage_records
 			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, cost_reported, recorded_at)
-			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:cost_reported}, {:recorded_at})
+			SELECT {:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:cost_reported}, {:recorded_at}
+			WHERE NOT EXISTS (SELECT 1 FROM usage_archived_keys WHERE device = {:device} AND dedup_key = {:dedup_key})
 			ON CONFLICT(device, dedup_key) DO NOTHING`
 
 		const upsertRollupSQL = `INSERT INTO usage_hourly_rollups

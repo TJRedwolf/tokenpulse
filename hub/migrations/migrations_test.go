@@ -2,10 +2,10 @@ package migrations_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -329,13 +329,40 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 		t.Fatalf("expected 2 backfilled rollup rows, got %d (err=%v)", rollupRows, err)
 	}
 
+	if _, err := app.DB().NewQuery(`CREATE TRIGGER fail_retention BEFORE DELETE ON usage_records
+		BEGIN SELECT RAISE(ABORT, 'forced retention failure'); END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30)
+	if err == nil || !strings.Contains(err.Error(), "forced retention failure") || deleted != 0 {
+		t.Fatalf("forced prune failure: deleted=%d, err=%v", deleted, err)
+	}
+	var rawCount, archivedCount int
+	if err := app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records),
+		(SELECT COUNT(*) FROM usage_archived_keys)`).Row(&rawCount, &archivedCount); err != nil {
+		t.Fatal(err)
+	}
+	if rawCount != 2 || archivedCount != 0 {
+		t.Fatalf("after rollback: raw=%d archived=%d, want 2 and 0", rawCount, archivedCount)
+	}
+	if _, err := app.DB().NewQuery("DROP TRIGGER fail_retention").Execute(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Retention prune deletes only the 45-day-old raw record, keeping both rollups intact.
-	deleted, err := migrations.PruneExpiredUsageRecords(context.Background(), app, 30)
+	deleted, err = migrations.PruneExpiredUsageRecords(t.Context(), app, 30)
 	if err != nil {
 		t.Fatalf("PruneExpiredUsageRecords: %v", err)
 	}
 	if deleted != 1 {
 		t.Fatalf("expected 1 expired raw record deleted, got %d", deleted)
+	}
+	var archivedDevice, archivedKey string
+	if err := app.DB().NewQuery("SELECT COUNT(*), MIN(device), MIN(dedup_key) FROM usage_archived_keys").Row(&archivedCount, &archivedDevice, &archivedKey); err != nil {
+		t.Fatal(err)
+	}
+	if archivedCount != 1 || archivedDevice != d.Id || archivedKey != "k-a" {
+		t.Fatalf("unexpected archives: count=%d device=%s key=%s", archivedCount, archivedDevice, archivedKey)
 	}
 	var remRaw, remRollup int
 	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&remRaw)

@@ -273,10 +273,14 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 			Execute(); err != nil {
 			return err
 		}
-		_, _ = txApp.DB().
-			NewQuery("DELETE FROM usage_hourly_rollups WHERE device = {:device}").
-			Bind(dbx.Params{"device": device.Id}).
-			Execute()
+		for _, query := range []string{
+			"DELETE FROM usage_hourly_rollups WHERE device = {:device}",
+			"DELETE FROM usage_archived_keys WHERE device = {:device}",
+		} {
+			if _, err := txApp.DB().NewQuery(query).Bind(dbx.Params{"device": device.Id}).Execute(); err != nil {
+				return err
+			}
+		}
 		return txApp.Delete(device)
 	})
 	if err != nil {
