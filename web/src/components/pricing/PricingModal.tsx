@@ -320,11 +320,7 @@ export function PricingModal({
           </form>
         )}
 
-        <p className="mb-3 text-xs text-muted-foreground">
-          {locale === 'zh'
-            ? '说明：手动覆盖的价格仅对后续新上报的记录以及当前未定价的记录生效。'
-            : 'Note: Manual price overrides apply only to future records and currently unpriced records.'}
-        </p>
+        <p className="mb-3 text-xs text-muted-foreground">{t('pricing.overrideScope')}</p>
 
         {notice && <p className="mb-2 text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>}
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}

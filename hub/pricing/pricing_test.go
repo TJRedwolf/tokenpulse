@@ -358,6 +358,60 @@ func TestRecalculateModelCostsSQL(t *testing.T) {
 	}
 }
 
+func TestPricingWithPartiallyArchivedHour(test *testing.T) {
+	app, err := tests.NewTestApp(test.TempDir())
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer app.Cleanup()
+	if err := migrations.EnsureSchema(app); err != nil {
+		test.Fatal(err)
+	}
+
+	const model = "gpt-4o"
+	userID, deviceID := seedTestUserAndDevice(test, app, "partial-hour")
+	insertUsageRecord(test, app, "archived", userID, deviceID, model, 100, 10, 0, 0, 4)
+	insertUsageRecord(test, app, "estimate", userID, deviceID, model, 1_000_000, 0, 0, 0, 0)
+	reportedID := insertUsageRecord(test, app, "reported", userID, deviceID, model, 300, 30, 0, 0, 7)
+	if _, err := app.DB().NewQuery(`UPDATE usage_records SET cost_reported = (dedup_key = 'reported'),
+		recorded_at = CASE WHEN dedup_key = 'archived' THEN '2025-01-01 10:05:00.000Z' ELSE '2025-01-01 10:55:00.000Z' END`).Execute(); err != nil {
+		test.Fatal(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery("DELETE FROM usage_records WHERE recorded_at < '2025-01-01 10:30:00.000Z'").Execute(); err != nil {
+		test.Fatal(err)
+	}
+
+	checkHour := func(estimatedCost float64) {
+		test.Helper()
+		var count, input, output int64
+		var cost float64
+		if err := app.DB().NewQuery(`SELECT record_count, input_tokens, output_tokens, cost_usd
+			FROM usage_hourly_rollups WHERE bucket_hour = '2025-01-01 10:00:00Z'`).Row(&count, &input, &output, &cost); err != nil {
+			test.Fatal(err)
+		}
+		if count != 3 || input != 1_000_400 || output != 40 || math.Abs(cost-(4+7+estimatedCost)) > 1e-12 {
+			test.Fatalf("hour: count=%d input=%d output=%d cost=%g, want 3/1000400/40/%g", count, input, output, cost, 4+7+estimatedCost)
+		}
+		reported, err := app.FindRecordById("usage_records", reportedID)
+		if err != nil || reported.GetFloat("cost_usd") != 7 {
+			test.Fatalf("reported cost must stay at 7, err=%v", err)
+		}
+	}
+	service := pricing.NewService(app)
+	checkHour(0)
+	if filled, err := service.BackfillZeroCosts(); err != nil || filled != 1 {
+		test.Fatalf("backfill: filled=%d, err=%v", filled, err)
+	}
+	checkHour(service.CalculateCost(model, 1_000_000, 0, 0, 0))
+	if _, err := service.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 0.000001}); err != nil {
+		test.Fatal(err)
+	}
+	checkHour(1)
+}
+
 func TestLookupRateIndexedEquivalence(t *testing.T) {
 	app, err := tests.NewTestApp(t.TempDir())
 	if err != nil {

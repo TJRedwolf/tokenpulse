@@ -376,6 +376,13 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_owner_hour ON usage_hourly_rollups (owner, bucket_hour)`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_device_hour ON usage_hourly_rollups (device, bucket_hour)`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_hour ON usage_hourly_rollups (bucket_hour)`,
+		`CREATE TRIGGER IF NOT EXISTS usage_records_adjust_hourly_cost
+		AFTER UPDATE OF cost_usd ON usage_records WHEN NEW.cost_usd != OLD.cost_usd
+		BEGIN
+			UPDATE usage_hourly_rollups SET cost_usd = MAX(0, cost_usd + (NEW.cost_usd - OLD.cost_usd))
+			WHERE bucket_hour = substr(NEW.recorded_at, 1, 13) || ':00:00Z'
+			AND device = NEW.device AND owner = NEW.owner AND tool = NEW.tool AND model = NEW.model;
+		END`,
 	}
 	for _, stmt := range stmts {
 		if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {

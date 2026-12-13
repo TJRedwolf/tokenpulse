@@ -769,46 +769,7 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 		}
 	}
 
-	if totalAffected > 0 {
-		s.refreshRollupsForModel(model)
-	}
 	return totalAffected, nil
-}
-
-func (s *Service) refreshRollupsForModel(model string) {
-	if s.app == nil || model == "" {
-		return
-	}
-	// Best-effort sync of pre-aggregated rollups when the table exists.
-	var tbl string
-	if err := s.app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_hourly_rollups'").Row(&tbl); err != nil || tbl == "" {
-		return
-	}
-	_ = s.app.RunInTransaction(func(txApp core.App) error {
-		if _, err := txApp.DB().NewQuery("DELETE FROM usage_hourly_rollups WHERE model = {:model}").Bind(dbx.Params{"model": model}).Execute(); err != nil {
-			return err
-		}
-		_, err := txApp.DB().NewQuery(`
-			INSERT OR REPLACE INTO usage_hourly_rollups
-				(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
-			SELECT
-				substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour,
-				device,
-				owner,
-				tool,
-				model,
-				COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
-				COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
-				COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
-				COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
-				COALESCE(SUM(COALESCE(cost_usd, 0)), 0),
-				COUNT(*)
-			FROM usage_records
-			WHERE model = {:model} AND recorded_at != ''
-			GROUP BY substr(recorded_at, 1, 13), device, owner, tool, model
-		`).Bind(dbx.Params{"model": model}).Execute()
-		return err
-	})
 }
 
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
@@ -853,7 +814,9 @@ func (s *Service) RecalculateModelCosts(model string) (int, error) {
 		Model string `db:"model"`
 	}
 	var distinctRows []modelRow
-	_ = s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows)
+	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows); err != nil {
+		return 0, fmt.Errorf("query usage models for recalculation: %w", err)
+	}
 
 	targetNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(model)))
 	targets := make([]string, 0, len(distinctRows)+1)
@@ -948,7 +911,7 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	s.mu.Unlock()
 
 	if _, err := s.RecalculateModelCosts(model); err != nil {
-		log.Printf("[pricing] recalculate costs for %s failed: %v", model, err)
+		return protocol.ModelPriceDTO{}, fmt.Errorf("recalculate costs for %s: %w", model, err)
 	}
 
 	return rateToDTO(rate), nil
@@ -1007,7 +970,7 @@ func (s *Service) ResetManualOverride(model string) error {
 	}
 
 	if _, err := s.RecalculateModelCosts(model); err != nil {
-		log.Printf("[pricing] recalculate costs after reset for %s failed: %v", model, err)
+		return fmt.Errorf("recalculate costs after reset for %s: %w", model, err)
 	}
 	return nil
 }

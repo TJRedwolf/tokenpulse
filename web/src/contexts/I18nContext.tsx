@@ -211,6 +211,7 @@ const zh = {
   // PricingModal
   'pricing.title': '模型定价与手动覆盖',
   'pricing.desc': '自动同步 LiteLLM 开源定价表（单位：美元 / 百万 Token）。手动覆盖的价格在后续同步时会被保留。',
+  'pricing.overrideScope': '修改单价后，Hub 将按新价格估算后续用量，并重算留存明细中由 Hub 估算的费用。已归档的费用和设备明确上报的费用不变。',
   'pricing.searchPlaceholder': '搜索模型（如 claude-3-7-sonnet、gpt-4o、gemini-2.5）...',
   'pricing.colModel': '模型名称',
   'pricing.colInput': '输入 ($/1M)',
@@ -512,6 +513,7 @@ const en: Record<TranslationKey, string> = {
 
   'pricing.title': 'Model Pricing & Overrides',
   'pricing.desc': 'Rates synced from LiteLLM (shown in USD per 1M tokens). Manual overrides are preserved across syncs.',
+  'pricing.overrideScope': 'The Hub applies new rates to future usage and recalculates its estimates for retained usage records. Archived costs and costs reported by devices stay unchanged.',
   'pricing.searchPlaceholder': 'Search model (e.g. claude-3-7-sonnet, gpt-4o, gemini-2.5)...',
   'pricing.colModel': 'Model',
   'pricing.colInput': 'Input ($/1M)',
