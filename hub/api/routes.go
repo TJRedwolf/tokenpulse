@@ -57,6 +57,11 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.Bind(apis.BodyLimit(bodyLimitSmall))
 	webGroup.GET("/me", handleGetProfile)
 	webGroup.PATCH("/me", handleUpdateProfile)
+	webGroup.GET("/me/card.svg", handleProfileCard).
+		Bind(apis.RequireAuth("users")).
+		Bind(rateLimitMiddleware("tp_rl_profile_card", 2, 10, func(event *core.RequestEvent) (string, bool) {
+			return event.Auth.Id, true
+		}))
 	webGroup.GET("/devices", handleListDevices)
 	webGroup.POST("/devices", handleCreateDevice)
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice)

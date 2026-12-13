@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/shellEscape.js';
-import { formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs } from '../.tmp-test/utils.js';
+import { formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs, createSvgPreviewUrl } from '../.tmp-test/utils.js';
 
 describe('shellEscape security helpers', () => {
   it('escapes YAML double-quoted special characters including $ interpolation', () => {
@@ -53,5 +53,25 @@ describe('utils formatting helpers', () => {
     assert.equal(formatRelativeTime(null, 'en'), 'Never');
     assert.equal(formatRelativeTime(undefined, 'zh'), '从未');
     assert.equal(formatRelativeTime('not-a-date', 'en'), 'Unknown');
+  });
+});
+
+describe('SVG card previews', () => {
+  it('keeps the Hub SVG bytes intact for preview and download', async () => {
+    const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><title>统计</title></svg>');
+    const url = createSvgPreviewUrl(new Blob([bytes], { type: 'image/svg+xml; charset=utf-8' }));
+    try {
+      assert.ok(url.startsWith('blob:'));
+      assert.deepEqual(new Uint8Array(await (await fetch(url)).arrayBuffer()), bytes);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  });
+
+  it('rejects empty, missing or non-SVG content types', () => {
+    assert.throws(() => createSvgPreviewUrl(new Blob([], { type: 'image/svg+xml' })));
+    for (const type of ['', 'text/html', 'application/json', 'image/svg+xml-invalid']) {
+      assert.throws(() => createSvgPreviewUrl(new Blob(['not a card'], { type })));
+    }
   });
 });

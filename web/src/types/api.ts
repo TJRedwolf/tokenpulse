@@ -193,6 +193,13 @@ export interface UpdateProfileRequest {
   share_team_view?: boolean;
 }
 
+export interface ProfileCardQuery {
+  kind: 'stats' | 'heatmap';
+  tz: string;
+  locale: 'zh' | 'en';
+  theme: 'dark' | 'light';
+}
+
 export interface ModelPrice {
   id?: string;
   model: string;
