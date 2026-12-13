@@ -96,11 +96,7 @@ func TestCollectionMonitor(test *testing.T) {
 func TestCollectionSharedRootFailure(test *testing.T) {
 	list := []adapters.AgentAdapter{&adapters.ClaudeCodeAdapter{}, &adapters.CodexAdapter{}, adapters.NewKimiAdapter()}
 	monitor := newCollectionMonitor(list, time.Minute)
-	marker := filepath.Join(test.TempDir(), "not-a-directory")
-	if err := os.WriteFile(marker, nil, 0600); err != nil {
-		test.Fatal(err)
-	}
-	root := filepath.Join(marker, "logs")
+	const root = "invalid\x00root"
 	cfg := &config.Config{ScanRoots: config.ScanRootsConfig{Global: []string{root}, ByTool: map[string][]string{protocol.ToolKimi: {root}}}}
 	results, _ := detectActiveTools(cfg, list)
 	monitor.detected(results, cfg.ScanRoots)
