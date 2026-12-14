@@ -951,6 +951,15 @@ export function Dashboard() {
                         <div className="mt-6 h-56 rounded-md bg-muted/60" />
                       </div>
                     </div>
+                    {!drilling && (
+                      <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="h-4 w-44 rounded bg-muted" />
+                          <div className="h-3.5 w-48 rounded bg-muted" />
+                        </div>
+                        <div className="mt-4 h-36 rounded-md bg-muted/60" />
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -990,6 +999,21 @@ export function Dashboard() {
                       selectedOwner={query.owner}
                       onSelectOwner={handleSelectOwner}
                     />
+
+                    {!drilling && (
+                      <ActivityHeatmap
+                        data={data?.heatmap ?? []}
+                        tz={dataQuery.tz}
+                        hasActiveFilters={Boolean(
+                          dataQuery.group ||
+                            dataQuery.tag ||
+                            dataQuery.owner ||
+                            dataQuery.device ||
+                            dataQuery.tool ||
+                            dataQuery.model
+                        )}
+                      />
+                    )}
                   </>
                 )}
               </>
@@ -1027,15 +1051,6 @@ export function Dashboard() {
                       <div className="h-52 rounded-md bg-muted/60 lg:col-span-4" />
                     </div>
                   </div>
-                  {!drilling && (
-                    <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="h-4 w-44 rounded bg-muted" />
-                        <div className="h-3.5 w-48 rounded bg-muted" />
-                      </div>
-                      <div className="mt-4 h-36 rounded-md bg-muted/60" />
-                    </div>
-                  )}
                 </div>
               ) : (
                 <>
@@ -1055,21 +1070,6 @@ export function Dashboard() {
                     period={data?.period}
                     tz={dataQuery.tz}
                   />
-
-                  {!drilling && (
-                    <ActivityHeatmap
-                      data={data?.heatmap ?? []}
-                      tz={dataQuery.tz}
-                      hasActiveFilters={Boolean(
-                        dataQuery.group ||
-                          dataQuery.tag ||
-                          dataQuery.owner ||
-                          dataQuery.device ||
-                          dataQuery.tool ||
-                          dataQuery.model
-                      )}
-                    />
-                  )}
                 </>
               )
             )}
