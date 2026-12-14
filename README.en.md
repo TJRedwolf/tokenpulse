@@ -19,7 +19,7 @@
 
 ## Key Features
 
-- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts, interactive tool/model/device breakdown charts (click-to-drill-down + group/tag/member/device/tool/model filtering), 7×24 weekday & hour-of-day usage rhythm analysis, 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
+- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts (switchable between token split, by-tool, and by-model stacked views), interactive tool/model/device/member breakdown charts (click-to-drill-down + group/tag/member/device/tool/model filtering), cache & cost efficiency insights, 7×24 weekday & hour-of-day usage rhythm analysis, 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, multi-currency display conversion (USD/CNY/EUR/JPY/GBP/HKD/TWD), CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
 - **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable directly from the user menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
 - **[Public profiles and dynamic cards](#public-profiles-and-dynamic-cards)**: Embed personal usage stats or a yearly activity map in a GitHub profile or blog, or download static SVGs. Sharing is off by default.
 - **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest via ETag (with built-in fallback rates and manual sync trigger), and supports admin-configured custom models, overrides, and reset-to-default.
@@ -148,6 +148,7 @@ tokenpulse-agent version                                       # Print agent ver
 | Hub | `TOKENPULSE_RETENTION_DAYS` | Days to retain raw `usage_records` (`0` = keep forever; hourly rollups preserved) |
 | Hub | `TOKENPULSE_RATE_LIMIT` | Enable built-in API rate limiting (default `true`) |
 | Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | Override LiteLLM pricing source or disable auto-sync |
+| Hub | `TOKENPULSE_FX_RATES` | Optional display exchange rates (e.g. `CNY=7.25,EUR=0.92`, UI display only) |
 | Agent | `TOKENPULSE_DISABLED_TOOLS` | Comma-separated built-in adapter names to disable |
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | Passive OTLP/Hook receiver address and optional auth token |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | Custom CA certificate bundle or explicit HTTP proxy URL |

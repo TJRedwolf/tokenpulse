@@ -19,7 +19,7 @@
 
 ## 核心功能
 
-- **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图、工具/模型/设备分布图（支持点击图表下钻与按分组/标签/成员/设备/工具/模型筛选）、7×24 时段与星期使用节奏分析、365 天活跃热力图（按小时预聚合加速）、本地时区聚合与 CSV/JSON 报表导出，支持筛选条件 URL 同步、中英文切换及深浅主题。
+- **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图（支持按 Token 构成 / 工具 / 模型三维堆叠切换）、工具/模型/设备/团队成员分布图（支持点击图表下钻与按分组/标签/成员/设备/工具/模型筛选）、缓存与成本效率剖析、7×24 时段与星期使用节奏分析、365 天活跃热力图（按小时预聚合加速）、本地时区聚合、多币种汇率切换（USD/CNY/EUR/JPY/GBP/HKD/TWD）与 CSV/JSON 报表导出，支持筛选条件 URL 同步、中英文切换及深浅主题。
 - **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view`（可在顶栏用户菜单一键开关）共享团队汇总视图；支持设备 Token 轮换与停用/启用（不丢失历史数据）；默认锁定匿名注册（`TOKENPULSE_ALLOW_SIGNUP=false`），管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
 - **[个人主页与动态卡片](#个人主页与动态卡片)**：把个人用量统计或年度热力图嵌入 GitHub 个人主页、博客，也可只下载静态 SVG。默认不公开。
 - **自动定价与自定义覆盖**：Hub 定时增量同步 LiteLLM 模型定价清单（支持 ETag、内置国产/主流模型兜底费率与手动同步），管理员可在界面新增自定义模型、覆盖单价或恢复默认。
@@ -148,6 +148,7 @@ tokenpulse-agent version                                       # 查看探针版
 | Hub | `TOKENPULSE_RETENTION_DAYS` | 原始明细留存天数（`0` 为永久；按小时汇总表始终保留） |
 | Hub | `TOKENPULSE_RATE_LIMIT` | 启用内置限流，默认 `true` |
 | Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | 自定义 LiteLLM 定价源或关闭自动同步 |
+| Hub | `TOKENPULSE_FX_RATES` | 可选多币种默认参考汇率（如 `CNY=7.25,EUR=0.92`，仅影响看板展示） |
 | Agent | `TOKENPULSE_DISABLED_TOOLS` | 逗号分隔禁用指定内置适配器（降低资源开销） |
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | 启用 OTLP/Hook 本地接收器及可选鉴权令牌 |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | 自定义企业内网 CA 证书或 HTTP 代理 |
