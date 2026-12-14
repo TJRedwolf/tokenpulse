@@ -189,10 +189,17 @@ export function DeviceGrid({
                 ? t('device.heartbeat', { time: formatRelativeTime(d.last_seen_at, locale) })
                 : t('device.offlineSince', { time: formatRelativeTime(d.last_seen_at, locale) });
 
-              const hostMetaText =
-                [d.os, d.arch, deployLabel, formatAgentVersion(d.agent_version)]
-                  .filter(Boolean)
-                  .join(' · ') || t('device.awaitingHeartbeat');
+              const hasOpenPopover = openMenuId === d.device_id || expandedToolsId === d.device_id;
+              const displayName = d.device_name || d.device_id;
+              const offlineMutedCls =
+                !d.online && !hasOpenPopover
+                  ? 'opacity-75 grayscale-[25%] transition-[opacity,filter] group-hover:opacity-95 group-hover:grayscale-0'
+                  : '';
+
+              const hostMetaRaw = [d.os, d.arch, deployLabel, formatAgentVersion(d.agent_version)]
+                .filter(Boolean)
+                .join(' · ');
+              const hostMetaText = hostMetaRaw || '—';
 
               return (
                 <div
@@ -210,17 +217,18 @@ export function DeviceGrid({
                   }}
                   className={cn(
                     'group relative flex h-full flex-col justify-between rounded-lg border p-4 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                    hasOpenPopover && 'z-20',
                     onSelectDevice && 'cursor-pointer',
                     d.online
                       ? 'border-border/80 bg-card hover:border-border-strong/80 hover:bg-muted/35 dark:bg-background/40 dark:hover:bg-muted/25'
-                      : 'border-border/60 bg-muted/25 opacity-75 grayscale-[25%] hover:opacity-95 hover:grayscale-0 dark:bg-background/20',
+                      : 'border-border/60 bg-muted/25 hover:border-border-strong/60 dark:bg-background/20',
                     isSelected &&
                       'border-emerald-500/60 ring-1 ring-emerald-500/50 dark:border-emerald-500/50'
                   )}
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
+                      <div className={cn('flex min-w-0 items-center gap-2', offlineMutedCls)}>
                         <span
                           className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                             d.online
@@ -230,8 +238,11 @@ export function DeviceGrid({
                           title={d.online ? t('device.online') : t('device.offline')}
                         />
                         <DeviceFormIcon os={d.os} deployMode={d.deploy_mode} />
-                        <span className="truncate text-sm font-semibold text-foreground">
-                          {d.device_name || d.device_id}
+                        <span
+                          className="truncate text-sm font-semibold text-foreground"
+                          title={displayName}
+                        >
+                          {displayName}
                         </span>
                       </div>
 
@@ -245,11 +256,12 @@ export function DeviceGrid({
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-muted-foreground/80 hover:text-foreground"
-                            onClick={() =>
+                            onClick={() => {
+                              setExpandedToolsId(null);
                               setOpenMenuId((prev) =>
                                 prev === d.device_id ? null : d.device_id
-                              )
-                            }
+                              );
+                            }}
                             title={t('device.moreActions')}
                             aria-label={t('device.moreActions')}
                             aria-expanded={openMenuId === d.device_id}
@@ -261,7 +273,7 @@ export function DeviceGrid({
                           {openMenuId === d.device_id && (
                             <div
                               role="menu"
-                              className="absolute right-0 top-full z-30 mt-1 w-56 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
+                              className="absolute right-0 top-full z-20 mt-1 w-56 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
                             >
                               {onViewHealth && canViewDeviceHealth(currentUserId, d.owner, isAdmin) && (
                                 <button
@@ -271,7 +283,7 @@ export function DeviceGrid({
                                     setOpenMenuId(null);
                                     onViewHealth(d);
                                   }}
-                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                                 >
                                   <Stethoscope className="h-3.5 w-3.5 text-muted-foreground" />
                                   <span>{t('health.title')}</span>
@@ -284,7 +296,7 @@ export function DeviceGrid({
                                   setOpenMenuId(null);
                                   onEditDevice(d);
                                 }}
-                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                               >
                                 <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                                 <span>{t('device.edit')}</span>
@@ -294,17 +306,20 @@ export function DeviceGrid({
                                   <button
                                     type="button"
                                     role="menuitem"
-                                    aria-describedby="device-rotate-hint"
+                                    aria-describedby={`device-rotate-hint-${d.device_id}`}
                                     onClick={() => {
                                       setOpenMenuId(null);
                                       onRotateToken(d);
                                     }}
-                                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                                   >
                                     <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
                                     <span>{t('device.rotateToken')}</span>
                                   </button>
-                                  <p id="device-rotate-hint" className="pb-1.5 pl-7.5 pr-2 text-[11px] text-muted-foreground">
+                                  <p
+                                    id={`device-rotate-hint-${d.device_id}`}
+                                    className="pb-1.5 pl-7.5 pr-2 text-[11px] text-muted-foreground"
+                                  >
                                     {t('device.rotateHint')}
                                   </p>
                                 </>
@@ -317,7 +332,7 @@ export function DeviceGrid({
                                     setOpenMenuId(null);
                                     onToggleDisabled(d);
                                   }}
-                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                                 >
                                   {d.disabled ? (
                                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
@@ -336,7 +351,7 @@ export function DeviceGrid({
                                   setOpenMenuId(null);
                                   onDeleteDevice(d);
                                 }}
-                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
+                                className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-destructive outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                                 <span>{t('device.delete')}</span>
@@ -356,7 +371,7 @@ export function DeviceGrid({
                       d.update_status === 'applying' ||
                       d.update_status === 'restarting' ||
                       d.update_status === 'failed') && (
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <div className={cn('mt-2 flex flex-wrap items-center gap-1.5', offlineMutedCls)}>
                         {d.disabled && (
                           <Badge variant="destructive">{t('device.disabledBadge')}</Badge>
                         )}
@@ -386,10 +401,10 @@ export function DeviceGrid({
                       </div>
                     )}
 
-                    {/* Active Tools: single-line primary tools + +N overflow popover */}
+                    {/* Active Tools: wrapping primary tools + +N overflow popover */}
                     {sortedTools.length > 0 && (
                       <div data-device-popover className="relative mt-2.5">
-                        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                        <div className={cn('flex flex-wrap items-center gap-1', offlineMutedCls)}>
                           {visibleTools.map((tool) => (
                             <span
                               key={tool}
@@ -404,12 +419,13 @@ export function DeviceGrid({
                               aria-expanded={expandedToolsId === d.device_id}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setOpenMenuId(null);
                                 setExpandedToolsId((prev) =>
                                   prev === d.device_id ? null : d.device_id
                                 );
                               }}
                               title={hiddenTools.join(', ')}
-                              className="inline-flex shrink-0 items-center rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                              className="inline-flex shrink-0 cursor-pointer items-center rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                             >
                               +{hiddenTools.length}
                             </button>
@@ -419,7 +435,7 @@ export function DeviceGrid({
                         {expandedToolsId === d.device_id && hiddenTools.length > 0 && (
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            className="absolute left-0 top-full z-30 mt-1.5 w-60 rounded-lg border border-border bg-card p-2.5 text-card-foreground shadow-lg"
+                            className="absolute left-0 top-full z-20 mt-1.5 w-60 max-w-[calc(100vw-3rem)] rounded-lg border border-border bg-card p-2.5 text-card-foreground shadow-lg"
                           >
                             <div className="mb-1.5 text-[10px] font-medium text-muted-foreground">
                               {t('device.allToolsTitle')} ({sortedTools.length})
@@ -441,7 +457,7 @@ export function DeviceGrid({
                   </div>
 
                   {/* Metrics, Share Bar & Metadata */}
-                  <div className="mt-3.5 pt-1">
+                  <div className={cn('mt-3.5 pt-1', offlineMutedCls)}>
                     <div className="grid grid-cols-2 gap-2.5 text-xs">
                       <div className="min-w-0">
                         <span className="block text-[11px] text-muted-foreground">{t('device.today')}</span>
@@ -488,7 +504,7 @@ export function DeviceGrid({
                     </div>
 
                     <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
-                      <span className="truncate" title={hostMetaText}>
+                      <span className="truncate" title={hostMetaRaw || undefined}>
                         {hostMetaText}
                       </span>
                       <span className="shrink-0 font-mono tabular-nums">

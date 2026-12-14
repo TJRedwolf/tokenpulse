@@ -35,6 +35,30 @@ function generateWebhookToken(): string {
 function CopyBlock({ code }: { code: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = React.useState(false);
+  const [canScrollRight, setCanScrollRight] = React.useState(false);
+  const preRef = React.useRef<HTMLPreElement | null>(null);
+
+  const updateScrollCue = React.useCallback(() => {
+    const el = preRef.current;
+    if (!el) return;
+    setCanScrollRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
+  }, []);
+
+  React.useEffect(() => {
+    updateScrollCue();
+    const el = preRef.current;
+    if (!el) return;
+    window.addEventListener('resize', updateScrollCue);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateScrollCue);
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', updateScrollCue);
+      observer?.disconnect();
+    };
+  }, [code, updateScrollCue]);
 
   async function handleCopy() {
     if (await copyTextToClipboard(code)) {
@@ -44,12 +68,12 @@ function CopyBlock({ code }: { code: string }) {
   }
 
   return (
-    <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+    <div className="relative overflow-hidden rounded-lg border border-border bg-muted/60">
       <Button
         variant="outline"
         size="sm"
         onClick={handleCopy}
-        className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+        className="absolute right-2 top-2 z-10 h-7 bg-card/90 px-2 text-[11px] backdrop-blur-xs"
       >
         {copied ? (
           <>
@@ -63,15 +87,26 @@ function CopyBlock({ code }: { code: string }) {
           </>
         )}
       </Button>
-      <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
+      <pre
+        ref={preRef}
+        onScroll={updateScrollCue}
+        className="overflow-x-auto px-3 pt-3 pb-3.5 pr-20 text-[11px] leading-relaxed font-mono text-foreground"
+      >
         {code}
       </pre>
+      {canScrollRight && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-muted/90 via-muted/60 to-transparent"
+        />
+      )}
     </div>
   );
 }
 
 export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModalProps) {
   const { t } = useI18n();
+  const idPrefix = React.useId();
   const [name, setName] = React.useState('');
   const [groupName, setGroupName] = React.useState('');
   const [tagsInput, setTagsInput] = React.useState('');
@@ -222,7 +257,7 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
         else onOpenChange(true);
       }}
     >
-      <DialogContent className="max-w-2xl" onClose={resetAndClose}>
+      <DialogContent className="max-w-2xl pb-7" onClose={resetAndClose}>
         <DialogHeader>
           <DialogTitle>{created ? t('addDevice.createdTitle') : t('addDevice.title')}</DialogTitle>
           <DialogDescription>
@@ -233,8 +268,11 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
         {!created ? (
           <form onSubmit={handleCreate} className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">{t('addDevice.name')}</label>
+              <label htmlFor={`${idPrefix}-name`} className="mb-1 block text-xs font-medium">
+                {t('addDevice.name')}
+              </label>
               <Input
+                id={`${idPrefix}-name`}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t('addDevice.namePlaceholder')}
@@ -244,16 +282,22 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-medium">{t('addDevice.group')}</label>
+                <label htmlFor={`${idPrefix}-group`} className="mb-1 block text-xs font-medium">
+                  {t('addDevice.group')}
+                </label>
                 <Input
+                  id={`${idPrefix}-group`}
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
                   placeholder={t('addDevice.groupPlaceholder')}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium">{t('addDevice.tags')}</label>
+                <label htmlFor={`${idPrefix}-tags`} className="mb-1 block text-xs font-medium">
+                  {t('addDevice.tags')}
+                </label>
                 <Input
+                  id={`${idPrefix}-tags`}
                   value={tagsInput}
                   onChange={(e) => setTagsInput(e.target.value)}
                   placeholder={t('addDevice.tagsPlaceholder')}
@@ -273,9 +317,9 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
             </DialogFooter>
           </form>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-4 pb-1">
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
-              <div className="font-semibold text-amber-600 dark:text-amber-400">
+              <div className="font-semibold text-amber-700 dark:text-amber-400">
                 {t('addDevice.oneTimeToken', { id: created.device_id })}
               </div>
               <div className="mt-1 font-mono break-all select-all text-foreground">
@@ -310,10 +354,10 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
                     <div className="text-xs font-medium text-foreground">
                       {t('addDevice.includeWatchtower')}
                     </div>
-                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
                       {t('addDevice.includeWatchtowerPros')}
                     </div>
-                    <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                    <div className="text-[11px] text-amber-700 dark:text-amber-400">
                       {t('addDevice.includeWatchtowerCons')}
                     </div>
                   </div>

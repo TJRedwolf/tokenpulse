@@ -241,6 +241,19 @@ export function Dashboard() {
     Boolean(deletedDeviceName) ||
     Boolean(rotatedTokenInfo);
 
+  React.useEffect(() => {
+    if (anyModalOpen) {
+      setMenuOpen(false);
+    }
+  }, [anyModalOpen]);
+
+  const selectTab = React.useCallback((tab: DashboardTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined' && window.scrollY > 64) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   const abortRef = React.useRef<AbortController | null>(null);
   const updatesAbortRef = React.useRef<AbortController | null>(null);
 
@@ -283,12 +296,12 @@ export function Dashboard() {
       else if (e.key === 'End') nextIndex = NAV_TABS.length - 1;
       if (nextIndex === null) return;
       e.preventDefault();
-      setActiveTab(NAV_TABS[nextIndex].id);
+      selectTab(NAV_TABS[nextIndex].id);
       const tablist = e.currentTarget.closest('[role="tablist"]');
       const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
       buttons?.[nextIndex]?.focus();
     },
-    []
+    [selectTab]
   );
 
   const loadAnalytics = React.useCallback(
@@ -402,7 +415,7 @@ export function Dashboard() {
   }, []);
 
   const handleSelectModel = React.useCallback((model: string) => {
-    setQuery((prev) => ({ ...prev, model: prev.model === model ? undefined : model }));
+    setQuery((prev) => withDimension(prev, 'model', prev.model === model ? '' : model));
   }, []);
 
   const handleSelectOwner = React.useCallback((ownerId: string) => {
@@ -469,9 +482,9 @@ export function Dashboard() {
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-border bg-card/85 backdrop-blur-md dark:bg-background/85">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2">
+      <header className="sticky top-0 z-40 border-b border-border bg-card/85 backdrop-blur-md dark:bg-background/85">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-3 px-4 sm:px-6 md:grid md:grid-cols-[1fr_auto_1fr] md:items-center">
+          <div className="flex min-w-0 items-center gap-2 md:justify-self-start">
             <Activity className="h-4 w-4 shrink-0 text-foreground" />
             <span className="truncate text-sm font-semibold tracking-tight">TokenPulse</span>
             <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-muted-foreground">
@@ -482,7 +495,7 @@ export function Dashboard() {
           {/* Desktop Navigation Tabs */}
           <nav
             aria-label={t('nav.tabsAria')}
-            className="hidden md:flex items-center"
+            className="hidden md:flex items-center md:justify-self-center"
           >
             <div
               role="tablist"
@@ -501,7 +514,7 @@ export function Dashboard() {
                     aria-selected={isActive}
                     aria-controls={isActive ? `dashboard-tabpanel-${tab.id}` : undefined}
                     tabIndex={isActive ? 0 : -1}
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => selectTab(tab.id)}
                     onKeyDown={(e) => handleTabKeyDown(e, idx)}
                     className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-border-strong ${
                       isActive
@@ -528,13 +541,16 @@ export function Dashboard() {
             </div>
           </nav>
 
-          <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
+          <div ref={menuRef} className="relative flex shrink-0 items-center gap-1 md:justify-self-end">
             {hasUpdates && (
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setUpdatesOpen(true)}
-                className="hidden lg:inline-flex gap-1.5 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setUpdatesOpen(true);
+                }}
+                className="hidden lg:inline-flex gap-1.5 text-amber-700 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300"
                 title={t('updates.updateAvailable')}
               >
                 <ArrowUpCircle className="h-3.5 w-3.5" />
@@ -545,7 +561,10 @@ export function Dashboard() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setCurrencyOpen(true)}
+              onClick={() => {
+                setMenuOpen(false);
+                setCurrencyOpen(true);
+              }}
               className="hidden sm:inline-flex gap-1 font-mono text-xs"
               title={t('currency.title')}
             >
@@ -556,7 +575,10 @@ export function Dashboard() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setPricingOpen(true)}
+              onClick={() => {
+                setMenuOpen(false);
+                setPricingOpen(true);
+              }}
               className="hidden lg:inline-flex"
             >
               <DollarSign className="h-3.5 w-3.5" />
@@ -617,7 +639,7 @@ export function Dashboard() {
                     setMenuOpen(false);
                     setPricingOpen(true);
                   }}
-                  className="flex w-full lg:hidden items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong lg:hidden"
                 >
                   <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>{t('app.pricing')}</span>
@@ -630,7 +652,7 @@ export function Dashboard() {
                     setMenuOpen(false);
                     setUpdatesOpen(true);
                   }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   <span className="flex items-center gap-2">
                     <ArrowUpCircle className="h-3.5 w-3.5 text-muted-foreground" />
@@ -651,7 +673,7 @@ export function Dashboard() {
                     setMenuOpen(false);
                     setCurrencyOpen(true);
                   }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   <span className="flex items-center gap-2">
                     <Coins className="h-3.5 w-3.5 text-muted-foreground" />
@@ -666,7 +688,7 @@ export function Dashboard() {
                   type="button"
                   role="menuitem"
                   onClick={toggleLocale}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   <span className="flex items-center gap-2">
                     <Languages className="h-3.5 w-3.5 text-muted-foreground" />
@@ -681,7 +703,7 @@ export function Dashboard() {
                   type="button"
                   role="menuitem"
                   onClick={toggleTheme}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   <span className="flex items-center gap-2">
                     {theme === 'dark' ? (
@@ -704,7 +726,7 @@ export function Dashboard() {
                       setMenuOpen(false);
                       setCardsOpen(true);
                     }}
-                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
                     <IdCard className="h-3.5 w-3.5 text-muted-foreground" />
                     <span>{t('cards.title')}</span>
@@ -732,7 +754,7 @@ export function Dashboard() {
                         setTogglingTeamShare(false);
                       }
                     }}
-                    className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                    className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="flex items-center gap-2">
                       <Users className="h-3.5 w-3.5 text-muted-foreground" />
@@ -754,7 +776,7 @@ export function Dashboard() {
                       setMenuOpen(false);
                       setLoginModalOpen(true);
                     }}
-                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
                     <LogIn className="h-3.5 w-3.5 text-muted-foreground" />
                     <span>{t('app.adminLogin')}</span>
@@ -767,7 +789,7 @@ export function Dashboard() {
                       setMenuOpen(false);
                       logout();
                     }}
-                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-destructive hover:bg-muted cursor-pointer"
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-destructive outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
                     <LogOut className="h-3.5 w-3.5" />
                     <span>{t('app.signOut')}</span>
@@ -782,7 +804,7 @@ export function Dashboard() {
       {/* Mobile Sticky Secondary Tab Bar */}
       <nav
         aria-label={t('nav.tabsAria')}
-        className="sticky top-12 z-20 flex md:hidden border-b border-border bg-card/90 backdrop-blur-md dark:bg-background/90"
+        className="sticky top-12 z-30 flex md:hidden border-b border-border bg-card/90 backdrop-blur-md dark:bg-background/90"
       >
         <div
           role="tablist"
@@ -801,7 +823,7 @@ export function Dashboard() {
                 aria-selected={isActive}
                 aria-controls={isActive ? `dashboard-tabpanel-${tab.id}` : undefined}
                 tabIndex={isActive ? 0 : -1}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => selectTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className={`relative flex cursor-pointer items-center justify-center gap-1.5 px-2 py-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong ${
                   isActive
@@ -846,6 +868,7 @@ export function Dashboard() {
             allowCalendar={isAuthenticated}
             onChange={setQuery}
             exporting={exporting}
+            modalOpen={anyModalOpen}
             onExport={async (format) => {
               if (exporting) return;
               setExporting(true);
@@ -862,7 +885,14 @@ export function Dashboard() {
           {isGuest && query !== selection && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-2 text-xs">
               <span>{t('filter.dateLogin')}</span>
-              <Button size="sm" className="shrink-0" onClick={() => setLoginModalOpen(true)}>
+              <Button
+                size="sm"
+                className="shrink-0"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setLoginModalOpen(true);
+                }}
+              >
                 {t('login.submit')}
               </Button>
             </div>
@@ -895,7 +925,7 @@ export function Dashboard() {
                     previous={isStale || partialHistory ? undefined : data?.previous}
                     devices={data?.by_device}
                     loading={loading && !result}
-                    onOpenDevices={() => setActiveTab('devices')}
+                    onOpenDevices={() => selectTab('devices')}
                   />
                 )}
 
@@ -1042,7 +1072,7 @@ export function Dashboard() {
             )}
 
             {activeTab === 'devices' && (
-              noRetainedRecords ? null : !result && loading ? (
+              !result && loading ? (
                 <div className="rounded-lg border border-border bg-card p-4 shadow-xs dark:shadow-none sm:px-5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
@@ -1087,7 +1117,10 @@ export function Dashboard() {
                     setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
                   }
                   onAddDevice={() => {
-                    if (isAuthenticated) setAddOpen(true);
+                    if (isAuthenticated) {
+                      setMenuOpen(false);
+                      setAddOpen(true);
+                    }
                   }}
                   onEditDevice={(d) => {
                     if (isAuthenticated) setEditingDevice(d);
@@ -1146,7 +1179,7 @@ export function Dashboard() {
             {syncError && (
               <span
                 title={syncError}
-                className="text-amber-600 dark:text-amber-400"
+                className="text-amber-700 dark:text-amber-400"
               >
                 · {t('footer.syncFailed')}
               </span>

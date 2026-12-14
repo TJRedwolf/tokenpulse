@@ -22,6 +22,7 @@ interface EditDeviceModalProps {
 
 export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDeviceModalProps) {
   const { t } = useI18n();
+  const idPrefix = React.useId();
   const [name, setName] = React.useState('');
   const [groupName, setGroupName] = React.useState('');
   const [tagsInput, setTagsInput] = React.useState('');
@@ -71,8 +72,11 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div>
-            <label className="mb-1 block text-xs font-medium">{t('editDevice.name')}</label>
+            <label htmlFor={`${idPrefix}-name`} className="mb-1 block text-xs font-medium">
+              {t('editDevice.name')}
+            </label>
             <Input
+              id={`${idPrefix}-name`}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t('editDevice.namePlaceholder')}
@@ -81,8 +85,11 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">{t('editDevice.group')}</label>
+            <label htmlFor={`${idPrefix}-group`} className="mb-1 block text-xs font-medium">
+              {t('editDevice.group')}
+            </label>
             <Input
+              id={`${idPrefix}-group`}
               value={groupName}
               onChange={(e) => setGroupName(e.target.value)}
               placeholder={t('editDevice.groupPlaceholder')}
@@ -90,8 +97,11 @@ export function EditDeviceModal({ device, open, onOpenChange, onSaved }: EditDev
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">{t('editDevice.tags')}</label>
+            <label htmlFor={`${idPrefix}-tags`} className="mb-1 block text-xs font-medium">
+              {t('editDevice.tags')}
+            </label>
             <Input
+              id={`${idPrefix}-tags`}
               value={tagsInput}
               onChange={(e) => setTagsInput(e.target.value)}
               placeholder={t('editDevice.tagsPlaceholder')}

@@ -21,6 +21,7 @@ export interface FilterBarProps {
   onChange: (next: AnalyticsQuery) => void;
   onExport?: (format: 'csv' | 'json') => void;
   exporting?: boolean;
+  modalOpen?: boolean;
 }
 
 type FilterChipKey = 'group' | 'tag' | 'owner' | 'device' | 'tool' | 'model' | 'project' | 'session';
@@ -127,14 +128,40 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
 }
 
 export function FilterBar({
-  selection, query, filters, allowCalendar, period, previous, onChange, onExport, exporting,
+  selection, query, filters, allowCalendar, period, previous, onChange, onExport, exporting, modalOpen,
 }: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [popoverOpen, setPopoverOpen] = React.useState(false);
   const [exportMenuOpen, setExportMenuOpen] = React.useState(false);
+  const [rangeCanScrollRight, setRangeCanScrollRight] = React.useState(false);
   const popoverRef = React.useRef<HTMLDivElement | null>(null);
   const exportRef = React.useRef<HTMLDivElement | null>(null);
+  const rangeStripRef = React.useRef<HTMLDivElement | null>(null);
+  const drawerRef = React.useRef<HTMLDivElement | null>(null);
+  const drawerTitleId = React.useId();
+
+  const updateRangeScrollCue = React.useCallback(() => {
+    const el = rangeStripRef.current;
+    if (!el) return;
+    setRangeCanScrollRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
+  }, []);
+
+  React.useEffect(() => {
+    updateRangeScrollCue();
+    const el = rangeStripRef.current;
+    if (!el) return;
+    window.addEventListener('resize', updateRangeScrollCue);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateRangeScrollCue);
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', updateRangeScrollCue);
+      observer?.disconnect();
+    };
+  }, [updateRangeScrollCue, t]);
 
   const devices = filters?.devices ?? [];
   const tools = filters?.tools ?? [];
@@ -264,6 +291,12 @@ export function FilterBar({
   const activeSubFilterCount = activeChips.length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
   const resetFilters = () => onChange(clearDimensions(selection));
+  const resetExtraFilters = () => {
+    let next = withDimension(selection, 'group', '');
+    next = withDimension(next, 'tag', '');
+    next = withDimension(next, 'owner', '');
+    onChange(next);
+  };
   const compareDisabled = query.range === 'all';
   const compareActive = query.compare === 'previous' && !compareDisabled;
   const browserZone = browserTimeZone();
@@ -282,6 +315,14 @@ export function FilterBar({
       default: return t('filter.compareRolling');
     }
   };
+
+  React.useEffect(() => {
+    if (modalOpen) {
+      setPopoverOpen(false);
+      setExportMenuOpen(false);
+      setDrawerOpen(false);
+    }
+  }, [modalOpen]);
 
   React.useEffect(() => {
     if (!popoverOpen) return;
@@ -322,14 +363,50 @@ export function FilterBar({
   React.useEffect(() => {
     if (!drawerOpen) return;
     const prevOverflow = document.body.style.overflow;
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.style.overflow = 'hidden';
+
+    const focusablesSelector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    const rafId = window.requestAnimationFrame(() => {
+      const root = drawerRef.current;
+      if (!root) return;
+      const focusables = root.querySelectorAll<HTMLElement>(focusablesSelector);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        root.focus();
+      }
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDrawerOpen(false);
+      if (e.key === 'Escape') {
+        setDrawerOpen(false);
+        return;
+      }
+      if (e.key === 'Tab' && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(focusablesSelector)
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      window.cancelAnimationFrame(rafId);
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
+      prevActive?.focus();
     };
   }, [drawerOpen]);
 
@@ -379,25 +456,37 @@ export function FilterBar({
   );
 
   const renderRangePills = () => (
-    <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto rounded-md border border-border bg-muted p-0.5 no-scrollbar md:flex-initial md:overflow-visible">
-      {ROLLING_RANGES.map((range) => {
-        const active = query.range === range;
-        return (
-          <button
-            key={range}
-            type="button"
-            aria-pressed={active}
-            onClick={() => onChange(withPreset(query, range))}
-            className={`shrink-0 cursor-pointer whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-              active
-                ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {t(`filter.range.${range}`)}
-          </button>
-        );
-      })}
+    <div className="relative min-w-0 flex-1 overflow-hidden rounded-md border border-border bg-muted md:flex-initial md:overflow-visible">
+      <div
+        ref={rangeStripRef}
+        onScroll={updateRangeScrollCue}
+        className="flex items-center gap-0.5 overflow-x-auto p-0.5 no-scrollbar md:overflow-visible"
+      >
+        {ROLLING_RANGES.map((range) => {
+          const active = query.range === range;
+          return (
+            <button
+              key={range}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onChange(withPreset(query, range))}
+              className={`shrink-0 cursor-pointer whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong ${
+                active
+                  ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {t(`filter.range.${range}`)}
+            </button>
+          );
+        })}
+      </div>
+      {rangeCanScrollRight && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-muted via-muted/85 to-transparent md:hidden"
+        />
+      )}
     </div>
   );
 
@@ -467,7 +556,7 @@ export function FilterBar({
   const showRow2 = hasActiveSubFilters || hasMeta;
 
   return (
-    <div className="rounded-lg border border-border bg-card px-3 py-2.5 sm:px-3.5">
+    <div className="rounded-lg border border-border bg-card px-3 py-2.5 shadow-xs dark:shadow-none sm:px-3.5">
       {/* Row 1: Unified Time Controls + Compare + Dimension Filters + Export */}
       <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-x-3 md:gap-y-2">
         {/* Left: Rolling Presets + Calendar DatePicker */}
@@ -483,6 +572,7 @@ export function FilterBar({
               type="button"
               aria-pressed={compareActive}
               disabled={compareDisabled}
+              title={t('filter.compareTooltip')}
               onClick={() => onChange({ ...query, compare: compareActive ? undefined : 'previous' })}
               className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong disabled:pointer-events-none disabled:opacity-50 ${
                 compareActive
@@ -495,7 +585,7 @@ export function FilterBar({
             </button>
           )}
 
-          <div className="ml-auto flex items-center gap-1.5 md:ml-0">
+          <div className={`flex items-center gap-1.5 ${allowCalendar ? 'ml-auto md:ml-0' : ''}`}>
             {/* Wide Desktop (>=1280px): Inline core selects */}
             <div className="hidden xl:flex items-center gap-1.5">
               {renderCoreSelects(false)}
@@ -558,7 +648,7 @@ export function FilterBar({
                 <div
                   role="dialog"
                   aria-label={t('filter.drawerTitle')}
-                  className="absolute right-0 top-full z-40 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-card-foreground shadow-lg"
+                  className="absolute right-0 top-full z-30 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-card-foreground shadow-lg"
                 >
                   <div className="mb-2.5 flex items-center justify-between">
                     <span className="text-xs font-semibold">{t('filter.drawerTitle')}</span>
@@ -566,7 +656,16 @@ export function FilterBar({
                       <button
                         type="button"
                         onClick={resetFilters}
-                        className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground"
+                        className="cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong xl:hidden"
+                      >
+                        {t('filter.reset')}
+                      </button>
+                    )}
+                    {activeExtraFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={resetExtraFilters}
+                        className="hidden cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong xl:inline-flex"
                       >
                         {t('filter.reset')}
                       </button>
@@ -628,7 +727,7 @@ export function FilterBar({
                 {exportMenuOpen && (
                   <div
                     role="menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 min-w-[144px] rounded-lg border border-border bg-card p-1 text-card-foreground shadow-lg"
+                    className="absolute right-0 top-full z-30 mt-1.5 min-w-[144px] rounded-lg border border-border bg-card p-1 text-card-foreground shadow-lg"
                   >
                     <button
                       type="button"
@@ -638,7 +737,7 @@ export function FilterBar({
                         setExportMenuOpen(false);
                         onExport('csv');
                       }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong disabled:opacity-50"
                     >
                       {t('export.csv')}
                     </button>
@@ -650,7 +749,7 @@ export function FilterBar({
                         setExportMenuOpen(false);
                         onExport('json');
                       }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong disabled:opacity-50"
                     >
                       {t('export.json')}
                     </button>
@@ -673,7 +772,7 @@ export function FilterBar({
                   type="button"
                   aria-label={t('filter.remove', { label: chip.ariaLabel })}
                   onClick={() => onChange(withDimension(selection, chip.key, ''))}
-                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/70 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-strong hover:bg-muted"
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/70 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-strong hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}:</span>}
                   <span className="max-w-[180px] truncate">{chip.valueLabel}</span>
@@ -684,7 +783,7 @@ export function FilterBar({
               <button
                 type="button"
                 onClick={resetFilters}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
               >
                 <RotateCcw className="h-3 w-3" aria-hidden />
                 <span>{t('filter.reset')}</span>
@@ -693,7 +792,7 @@ export function FilterBar({
           )}
 
           {hasMeta && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums md:ml-auto">
               {period?.from && (
                 <span>
                   {t('filter.currentPeriod')} {formatPeriod(period)}
@@ -710,7 +809,7 @@ export function FilterBar({
                   <button
                     type="button"
                     disabled={!localQuery}
-                    className="cursor-pointer underline underline-offset-2 enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                    className="cursor-pointer rounded underline underline-offset-2 enabled:hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() => localQuery && onChange(localQuery)}
                   >
                     {t('filter.localZone')}
@@ -744,20 +843,24 @@ export function FilterBar({
           className="fixed inset-0 z-50 md:hidden"
           role="dialog"
           aria-modal="true"
-          aria-label={t('filter.drawerTitle')}
+          aria-labelledby={drawerTitleId}
         >
           <div
             className="fixed inset-0 bg-black/70 backdrop-blur-xs"
             onClick={() => setDrawerOpen(false)}
           />
-          <div className="fixed inset-x-0 bottom-0 z-10 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-4 pb-6 text-card-foreground shadow-xl">
+          <div
+            ref={drawerRef}
+            tabIndex={-1}
+            className="fixed inset-x-0 bottom-0 z-10 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-4 pb-6 text-card-foreground shadow-xl outline-none"
+          >
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-sm font-semibold">{t('filter.drawerTitle')}</h2>
+              <h2 id={drawerTitleId} className="text-sm font-semibold">{t('filter.drawerTitle')}</h2>
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
-                aria-label={t('common.cancel')}
-                className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                aria-label={t('common.close')}
+                className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
               >
                 <X className="h-4 w-4" aria-hidden />
               </button>
