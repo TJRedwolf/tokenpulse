@@ -7,6 +7,41 @@
 > [!NOTE]
 > This project is still in its early stages and may have bugs or rough edges. Issues and PRs are very welcome!
 
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-light.png">
+        <img src="./docs/screenshots/overview-dark.png" alt="TokenPulse Overview Dashboard" width="100%">
+      </picture>
+      <sub>Overview Dashboard (auto dark / light theme)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/analytics-dark.png" alt="TokenPulse Cache & Cost Analytics" width="100%">
+      <sub>Cache &amp; Cost Efficiency Analytics</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>More previews (Light theme / Connected devices)</summary>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/overview-light.png" alt="TokenPulse Light Theme Overview" width="100%">
+      <sub>Light Theme Overview</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/devices-dark.png" alt="TokenPulse Connected Devices" width="100%">
+      <sub>Connected Devices &amp; Active Tools</sub>
+    </td>
+  </tr>
+</table>
+
+</details>
+
 ---
 
 ## Core Principles

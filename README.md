@@ -7,6 +7,41 @@
 > [!NOTE]
 > 项目刚起步，可能存在不少问题或不完善之处，欢迎提 Issue 反馈或提交 PR 一起改进。
 
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-light.png">
+        <img src="./docs/screenshots/overview-dark.png" alt="TokenPulse 总览看板" width="100%">
+      </picture>
+      <sub>总览看板（自动适配深 / 浅色模式）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/analytics-dark.png" alt="TokenPulse 深度分析" width="100%">
+      <sub>缓存与成本效率剖析</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>更多预览（浅色总览 / 多设备卡片）</summary>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/overview-light.png" alt="TokenPulse 浅色模式总览" width="100%">
+      <sub>浅色模式总览</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/devices-dark.png" alt="TokenPulse 多设备卡片" width="100%">
+      <sub>多设备状态与工具分布</sub>
+    </td>
+  </tr>
+</table>
+
+</details>
+
 ---
 
 ## 核心设计原则
