@@ -1,6 +1,5 @@
 import * as React from 'react';
 import {
-  Activity,
   ArrowUpCircle,
   BarChart3,
   Check,
@@ -8,7 +7,6 @@ import {
   Coins,
   Container,
   Copy,
-  DollarSign,
   IdCard,
   Languages,
   LayoutDashboard,
@@ -18,6 +16,7 @@ import {
   RefreshCw,
   Server,
   Sun,
+  Tags,
   Terminal,
   User,
   Users,
@@ -32,6 +31,7 @@ import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
 import { TrendChart } from '@/components/dashboard/TrendChart';
 import { UsageRhythm } from '@/components/dashboard/UsageRhythm';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -182,6 +182,8 @@ export function Dashboard() {
     deviceName: string;
     token: string;
   } | null>(null);
+  const [rotatingDevice, setRotatingDevice] = React.useState<DeviceSummary | null>(null);
+  const [rotating, setRotating] = React.useState(false);
   const [togglingTeamShare, setTogglingTeamShare] = React.useState(false);
   const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
@@ -239,6 +241,7 @@ export function Dashboard() {
     Boolean(activeHealthDevice) ||
     Boolean(deletingDevice) ||
     Boolean(deletedDeviceName) ||
+    Boolean(rotatingDevice) ||
     Boolean(rotatedTokenInfo);
 
   React.useEffect(() => {
@@ -485,7 +488,7 @@ export function Dashboard() {
       <header className="sticky top-0 z-40 border-b border-border bg-card/85 backdrop-blur-md dark:bg-background/85">
         <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-3 px-4 sm:px-6 md:grid md:grid-cols-[1fr_auto_1fr] md:items-center">
           <div className="flex min-w-0 items-center gap-2 md:justify-self-start">
-            <Activity className="h-4 w-4 shrink-0 text-foreground" />
+            <BrandLogo className="h-5 w-5" />
             <span className="truncate text-sm font-semibold tracking-tight">TokenPulse</span>
             <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-muted-foreground">
               {roleLabel}
@@ -581,7 +584,7 @@ export function Dashboard() {
               }}
               className="hidden lg:inline-flex"
             >
-              <DollarSign className="h-3.5 w-3.5" />
+              <Tags className="h-3.5 w-3.5" />
               <span>{t('app.pricing')}</span>
             </Button>
 
@@ -641,7 +644,7 @@ export function Dashboard() {
                   }}
                   className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong lg:hidden"
                 >
-                  <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
+                  <Tags className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>{t('app.pricing')}</span>
                 </button>
 
@@ -1131,16 +1134,9 @@ export function Dashboard() {
                       setDeletingDevice(d);
                     }
                   }}
-                  onRotateToken={async (d) => {
-                    if (!isAuthenticated) return;
-                    try {
-                      const res = await rotateDeviceToken(d.device_id);
-                      setRotatedTokenInfo({
-                        deviceName: d.device_name || d.device_id,
-                        token: res.device_token,
-                      });
-                    } catch (err) {
-                      setError(err instanceof Error ? err.message : t('device.rotateFailed'));
+                  onRotateToken={(d) => {
+                    if (isAuthenticated) {
+                      setRotatingDevice(d);
                     }
                   }}
                   onToggleDisabled={async (d) => {
@@ -1429,6 +1425,65 @@ export function Dashboard() {
           </Tabs>
           <DialogFooter>
             <Button onClick={() => setDeletedDeviceName(null)}>{t('common.done')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rotate Device Token Confirmation Dialog */}
+      <Dialog
+        open={Boolean(rotatingDevice)}
+        onOpenChange={(open) => {
+          if (!open && !rotating) setRotatingDevice(null);
+        }}
+      >
+        <DialogContent
+          className="max-w-md"
+          onClose={() => {
+            if (!rotating) setRotatingDevice(null);
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{t('device.rotatePromptTitle')}</DialogTitle>
+            <DialogDescription>
+              {t('device.rotatePromptDesc', {
+                name: rotatingDevice?.device_name || rotatingDevice?.device_id || '',
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+            {t('device.rotateHint')}
+          </p>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={rotating}
+              onClick={() => setRotatingDevice(null)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              disabled={rotating}
+              onClick={async () => {
+                if (!rotatingDevice || rotating) return;
+                setRotating(true);
+                try {
+                  const res = await rotateDeviceToken(rotatingDevice.device_id);
+                  const deviceName = rotatingDevice.device_name || rotatingDevice.device_id;
+                  setRotatingDevice(null);
+                  setRotatedTokenInfo({
+                    deviceName,
+                    token: res.device_token,
+                  });
+                } catch (err) {
+                  setRotatingDevice(null);
+                  setError(err instanceof Error ? err.message : t('device.rotateFailed'));
+                } finally {
+                  setRotating(false);
+                }
+              }}
+            >
+              {t('device.rotateToken')}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

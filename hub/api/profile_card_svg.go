@@ -137,10 +137,9 @@ func (card *profileSVG) startCard(width, height int, title, rightMeta string, op
 	}
 	fmt.Fprintf(card, `<rect x="0.5" y="0.5" width="%d" height="%d" rx="16" fill="%s" stroke="%s"%s/>`,
 		width-1, height-1, bgFill, bgStroke, card.classAttr(strings.Join(bgClasses, " "), false))
-	fmt.Fprintf(card, `<path d="M24 33h6l4-10 6 20 4-10h6" stroke="%s"%s stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/>`,
-		card.accent, card.classAttr("pulse", false))
-	card.text(60, 39, 18, 700, card.ink, "ink", false, "start", "TokenPulse")
-	card.text(186, 38, 15, 600, card.ink, "ink", false, "start", title)
+	fmt.Fprintf(card, `<g transform="translate(24,21)"><rect x="1" y="1" width="22" height="22" rx="6" fill="#18181b" stroke="#3f3f46" stroke-width="1.25"/><path d="M5 12.5H8.2L10.4 7.6L13.6 16.4L15.6 12.5H19" stroke="#10b981" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" fill="none"/><circle cx="10.4" cy="7.6" r="1.3" fill="#6ee7b7"/></g>`)
+	card.text(56, 39, 18, 700, card.ink, "ink", false, "start", "TokenPulse")
+	card.text(182, 38, 15, 600, card.ink, "ink", false, "start", title)
 	card.text(width-24, 38, 14, 500, card.muted, "muted", true, "end", rightMeta)
 }
 

@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { Activity, Languages, Moon, Sun } from 'lucide-react';
+import { Languages, Moon, Sun } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -61,7 +62,7 @@ export function LoginView() {
       <Card className="w-full max-w-sm border-border bg-card shadow-none">
         <CardHeader className="space-y-1.5 text-center">
           <div className="flex items-center justify-center gap-2">
-            <Activity className="h-5 w-5 text-foreground" />
+            <BrandLogo className="h-6 w-6" />
             <CardTitle className="text-lg tracking-tight">TokenPulse</CardTitle>
           </div>
           <CardDescription>{t('login.subtitle')}</CardDescription>

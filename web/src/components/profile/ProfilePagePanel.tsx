@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { TabsContent } from '@/components/ui/tabs';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
+import { useTheme } from '@/contexts/ThemeContext';
 import { browserTimeZone, queryInZone } from '@/lib/analyticsQuery';
 import { ApiError, fetchProfilePage, getStoredToken, publishProfilePage, unpublishProfilePage } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -50,6 +51,7 @@ function normalizeProfilePage(page: ProfilePageSettings): ProfilePageSettings {
 
 export function ProfilePagePanel({ active, locale, theme, hide_border, transparent_bg, saving, setSaving }: PanelProps) {
   const { t: translate } = useI18n();
+  const { theme: appTheme } = useTheme();
   const { token } = useAuth();
   const zoneList = React.useId();
   const [saved, setSaved] = React.useState<ProfilePageSettings>();
@@ -63,20 +65,7 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
     tools: false,
     models: false,
   });
-  const [systemDark, setSystemDark] = React.useState(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-      : false
-  );
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
-    setSystemDark(media.matches);
-    media.addEventListener('change', onChange);
-    return () => media.removeEventListener('change', onChange);
-  }, []);
-  const previewDark = theme === 'dark' || (theme === 'auto' && systemDark);
+  const previewDark = theme === 'dark' || (theme === 'auto' && appTheme === 'dark');
   const onReadyChange = React.useCallback((kind: ProfileCardQuery['kind'], ready: boolean) => {
     setPreviews((current) => ({ ...current, [kind]: ready }));
     if (!ready) setConfirming(false);
@@ -309,7 +298,7 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
           <p className="text-[11px] text-muted-foreground">{translate('page.appearance')}</p>
         </section>
       </div>
-      <div className="space-y-2 border-t border-border pt-3">
+      <div className="sticky -bottom-4 -mx-4 mt-4 space-y-2 border-t border-border bg-card/95 px-4 py-3 backdrop-blur-sm sm:-bottom-6 sm:-mx-6 sm:px-6">
         <p className="text-muted-foreground">{translate('page.privacy')}</p>
         {error && <p role="alert" className="text-destructive">{translate(error)}</p>}
         {confirming ? (

@@ -78,6 +78,7 @@ var publicProfileHTML = template.Must(template.New("profile").Parse(`<!doctype h
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{{if .Nickname}}{{.Nickname}}{{else}}@{{.Username}}{{end}} · TokenPulse</title>
 <style>
 :root{color-scheme:light;--bg:#f6f8f8;--text:#18181b;--muted:#596473;--accent:#047857;--border:#dfe3e8}
@@ -107,7 +108,7 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--border);font-
 {{$zh := eq .Locale "zh"}}{{$auto := eq .Theme "auto"}}{{$light := eq .Theme "light"}}{{$dark := eq .Theme "dark"}}{{$user := .Username}}{{$locale := .Locale}}{{$theme := .Theme}}
 <main>
 <nav>
-<strong><svg width="28" height="24" viewBox="0 0 28 24" aria-hidden="true"><path d="M1 12h6l4-10 6 20 4-10h6" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/></svg>TokenPulse</strong>
+<strong><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#18181b" stroke="#3f3f46" stroke-width="1.25"/><path d="M5.5 12.5H8.5L10.6 7.8L13.4 16.2L15.4 12.5H18.5" stroke="#10b981" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="10.6" cy="7.8" r="1.25" fill="#6ee7b7"/></svg>TokenPulse</strong>
 <a href="?locale={{if $zh}}en{{else}}zh{{end}}&amp;theme={{.Theme}}">{{if $zh}}English{{else}}中文{{end}}</a>
 <span class="themes">{{if $auto}}<span class="active" aria-current="true">{{if $zh}}自动{{else}}Auto{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=auto">{{if $zh}}自动{{else}}Auto{{end}}</a>{{end}}{{if $light}}<span class="active" aria-current="true">{{if $zh}}浅色{{else}}Light{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=light">{{if $zh}}浅色{{else}}Light{{end}}</a>{{end}}{{if $dark}}<span class="active" aria-current="true">{{if $zh}}深色{{else}}Dark{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=dark">{{if $zh}}深色{{else}}Dark{{end}}</a>{{end}}</span>
 </nav>

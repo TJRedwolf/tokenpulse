@@ -3,6 +3,7 @@ import {
   Ban,
   CheckCircle2,
   Container,
+  Folder,
   KeyRound,
   Laptop,
   Monitor,
@@ -18,6 +19,8 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
+import { useTheme } from '@/contexts/ThemeContext';
+import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
 import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens } from '@/lib/utils';
 import type { BreakdownItem, DeviceSummary } from '@/types/api';
 
@@ -56,6 +59,14 @@ function DeviceFormIcon({ os, deployMode }: { os?: string; deployMode?: string }
   return <Server className={cls} />;
 }
 
+function fallbackToolColor(tool: string, palette: string[]): string {
+  let hash = 0;
+  for (let i = 0; i < tool.length; i++) {
+    hash = (hash * 31 + tool.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
 export function DeviceGrid({
   devices,
   byTool = [],
@@ -72,9 +83,11 @@ export function DeviceGrid({
   onSelectDevice,
 }: DeviceGridProps) {
   const { locale, t } = useI18n();
+  const { theme } = useTheme();
   const { formatCost } = useCurrency();
   const [openMenuId, setOpenMenuId] = React.useState<string | null>(null);
   const [expandedToolsId, setExpandedToolsId] = React.useState<string | null>(null);
+  const toolPalette = theme === 'dark' ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
 
   React.useEffect(() => {
     if (!openMenuId && !expandedToolsId) return;
@@ -105,6 +118,15 @@ export function DeviceGrid({
     }
     return map;
   }, [byTool]);
+
+  const toolColorMap = React.useMemo(() => {
+    const sorted = [...byTool].sort((a, b) => b.total_tokens - a.total_tokens);
+    const map = new Map<string, string>();
+    sorted.forEach((item, idx) => {
+      map.set(item.key, toolPalette[idx % toolPalette.length]);
+    });
+    return map;
+  }, [byTool, toolPalette]);
 
   const totalRangeTokens = React.useMemo(
     () => devices.reduce((sum, d) => sum + (d.total_tokens || 0), 0),
@@ -302,27 +324,18 @@ export function DeviceGrid({
                                 <span>{t('device.edit')}</span>
                               </button>
                               {onRotateToken && (
-                                <>
-                                  <button
-                                    type="button"
-                                    role="menuitem"
-                                    aria-describedby={`device-rotate-hint-${d.device_id}`}
-                                    onClick={() => {
-                                      setOpenMenuId(null);
-                                      onRotateToken(d);
-                                    }}
-                                    className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
-                                  >
-                                    <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
-                                    <span>{t('device.rotateToken')}</span>
-                                  </button>
-                                  <p
-                                    id={`device-rotate-hint-${d.device_id}`}
-                                    className="pb-1.5 pl-7.5 pr-2 text-[11px] text-muted-foreground"
-                                  >
-                                    {t('device.rotateHint')}
-                                  </p>
-                                </>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    onRotateToken(d);
+                                  }}
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
+                                >
+                                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
+                                  <span>{t('device.rotateToken')}</span>
+                                </button>
                               )}
                               {onToggleDisabled && (
                                 <button
@@ -392,7 +405,12 @@ export function DeviceGrid({
                             {t('device.updateStatus.failed')}
                           </Badge>
                         )}
-                        {d.group_name && <Badge variant="default">{d.group_name}</Badge>}
+                        {d.group_name && (
+                          <Badge variant="default" className="gap-1">
+                            <Folder className="h-2.5 w-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                            <span>{d.group_name}</span>
+                          </Badge>
+                        )}
                         {(d.tags ?? []).map((tag) => (
                           <Badge key={tag} variant="outline">
                             #{tag}
@@ -405,14 +423,23 @@ export function DeviceGrid({
                     {sortedTools.length > 0 && (
                       <div data-device-popover className="relative mt-2.5">
                         <div className={cn('flex flex-wrap items-center gap-1', offlineMutedCls)}>
-                          {visibleTools.map((tool) => (
-                            <span
-                              key={tool}
-                              className="inline-flex shrink-0 items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-zinc-700 whitespace-nowrap dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
-                            >
-                              {tool}
-                            </span>
-                          ))}
+                          {visibleTools.map((tool) => {
+                            const dotColor =
+                              toolColorMap.get(tool) ?? fallbackToolColor(tool, toolPalette);
+                            return (
+                              <span
+                                key={tool}
+                                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-zinc-200/80 bg-zinc-100/80 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-zinc-700 whitespace-nowrap dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-300"
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: dotColor }}
+                                  aria-hidden="true"
+                                />
+                                <span>{tool}</span>
+                              </span>
+                            );
+                          })}
                           {hiddenTools.length > 0 && (
                             <button
                               type="button"
@@ -441,14 +468,23 @@ export function DeviceGrid({
                               {t('device.allToolsTitle')} ({sortedTools.length})
                             </div>
                             <div className="flex flex-wrap gap-1">
-                              {sortedTools.map((tool) => (
-                                <span
-                                  key={tool}
-                                  className="inline-flex items-center rounded border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-zinc-300"
-                                >
-                                  {tool}
-                                </span>
-                              ))}
+                              {sortedTools.map((tool) => {
+                                const dotColor =
+                                  toolColorMap.get(tool) ?? fallbackToolColor(tool, toolPalette);
+                                return (
+                                  <span
+                                    key={tool}
+                                    className="inline-flex items-center gap-1.5 rounded border border-zinc-200/80 bg-zinc-100/80 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-300"
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                      style={{ backgroundColor: dotColor }}
+                                      aria-hidden="true"
+                                    />
+                                    <span>{tool}</span>
+                                  </span>
+                                );
+                              })}
                             </div>
                           </div>
                         )}

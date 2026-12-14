@@ -30,13 +30,13 @@ export function KpiCards({
 
   if (loading) {
     const skeletonBorders = [
-      'border-b border-r border-border md:border-b-0',
-      'border-b border-border md:border-b-0 md:border-r',
+      'border-b border-r border-border lg:border-b-0',
+      'border-b border-border lg:border-b-0 lg:border-r',
       'border-r border-border',
       '',
     ];
     return (
-      <div className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-card shadow-xs dark:shadow-none md:grid-cols-4">
+      <div className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-card shadow-xs dark:shadow-none lg:grid-cols-4">
         {skeletonBorders.map((borderCls, i) => (
           <div key={i} className={`p-4 sm:px-5 sm:py-4 ${borderCls}`}>
             <div className="h-3.5 w-20 animate-pulse rounded bg-muted" />
@@ -132,12 +132,12 @@ export function KpiCards({
   );
 
   return (
-    <div className="grid grid-cols-2 rounded-lg border border-border bg-card shadow-xs dark:shadow-none md:grid-cols-4">
+    <div className="grid grid-cols-2 rounded-lg border border-border bg-card shadow-xs dark:shadow-none lg:grid-cols-4">
       {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
       <div
         tabIndex={0}
         aria-describedby={tokenBreakdownId}
-        className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 md:rounded-bl-lg md:border-b-0"
+        className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 lg:rounded-bl-lg lg:border-b-0"
       >
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.totalTokens')}
@@ -187,7 +187,7 @@ export function KpiCards({
       </div>
 
       {/* Card 2: API Equivalent Cost */}
-      <div className="rounded-tr-lg border-b border-border p-4 sm:px-5 sm:py-4 md:rounded-tr-none md:border-b-0 md:border-r">
+      <div className="rounded-tr-lg border-b border-border p-4 sm:px-5 sm:py-4 lg:rounded-tr-none lg:border-b-0 lg:border-r">
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t(missingPrices && !unknownCost ? 'kpi.partialCost' : 'kpi.apiCost')}
         </div>
@@ -205,7 +205,7 @@ export function KpiCards({
       </div>
 
       {/* Card 3: Cache Hit Rate */}
-      <div className="rounded-bl-lg border-r border-border p-4 sm:px-5 sm:py-4 md:rounded-bl-none">
+      <div className="rounded-bl-lg border-r border-border p-4 sm:px-5 sm:py-4 lg:rounded-bl-none">
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.cacheHitRate')}
         </div>
@@ -236,12 +236,12 @@ export function KpiCards({
           type="button"
           onClick={onOpenDevices}
           title={t('kpi.viewDevices')}
-          className="group flex w-full cursor-pointer flex-col justify-start rounded-br-lg p-4 text-left outline-none transition-colors hover:bg-muted/45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 md:rounded-tr-lg"
+          className="group flex w-full cursor-pointer flex-col justify-start rounded-br-lg p-4 text-left outline-none transition-colors hover:bg-muted/45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 lg:rounded-tr-lg"
         >
           {devicesCardContent}
         </button>
       ) : (
-        <div className="rounded-br-lg p-4 sm:px-5 sm:py-4 md:rounded-tr-lg">
+        <div className="rounded-br-lg p-4 sm:px-5 sm:py-4 lg:rounded-tr-lg">
           {devicesCardContent}
         </div>
       )}
