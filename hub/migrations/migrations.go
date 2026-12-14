@@ -184,10 +184,16 @@ func ensureProfilePagesCollection(app core.App, usersColID string) error {
 		&core.TextField{Name: "username", Required: true, Min: 3, Max: 32, Pattern: usernamePattern},
 		&core.TextField{Name: "nickname", Max: 40},
 		&core.TextField{Name: "bio", Max: 160},
+		&core.TextField{Name: "website", Max: 200},
 		&core.TextField{Name: "tz", Required: true, Max: 64},
 		&core.BoolField{Name: "enabled"},
 		&core.BoolField{Name: "stats"},
 		&core.BoolField{Name: "heatmap"},
+		&core.BoolField{Name: "tools"},
+		&core.BoolField{Name: "models"},
+		&core.BoolField{Name: "trend"},
+		&core.TextField{Name: "breakdown_range", Max: 16},
+		&core.BoolField{Name: "show_cost"},
 	} {
 		if col.Fields.GetByName(field.GetName()) == nil {
 			col.Fields.Add(field)

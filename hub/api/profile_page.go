@@ -19,14 +19,51 @@ import (
 var profileUsername = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{2,31}$`)
 var errProfileNameTaken = errors.New("public profile address is already in use")
 
+func profilePageHasCards(page protocol.ProfilePageSettings) bool {
+	return page.Stats || page.Heatmap || page.Tools || page.Models || page.Trend
+}
+
+func validateProfileWebsite(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	if len(trimmed) > 200 || strings.ContainsAny(trimmed, " \t\r\n\x00\\") {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	host := parsed.Hostname()
+	if host == "" || !strings.Contains(host, ".") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
 func profilePageSettings(record *core.Record) protocol.ProfilePageSettings {
 	if record == nil {
 		return protocol.ProfilePageSettings{}
 	}
+	period := record.GetString("breakdown_range")
+	if !isValidProfileRange(period) {
+		period = "all"
+	}
 	return protocol.ProfilePageSettings{
-		Enabled: record.GetBool("enabled"), Username: record.GetString("username"),
-		Nickname: record.GetString("nickname"), Bio: record.GetString("bio"),
-		TimeZone: record.GetString("tz"), Stats: record.GetBool("stats"), Heatmap: record.GetBool("heatmap"),
+		Enabled:        record.GetBool("enabled"),
+		Username:       record.GetString("username"),
+		Nickname:       record.GetString("nickname"),
+		Bio:            record.GetString("bio"),
+		Website:        record.GetString("website"),
+		TimeZone:       record.GetString("tz"),
+		Stats:          record.GetBool("stats"),
+		Heatmap:        record.GetBool("heatmap"),
+		Tools:          record.GetBool("tools"),
+		Models:         record.GetBool("models"),
+		Trend:          record.GetBool("trend"),
+		BreakdownRange: period,
+		ShowCost:       record.GetBool("show_cost"),
 	}
 }
 
@@ -39,8 +76,14 @@ func parseProfilePage(body io.Reader) (protocol.ProfilePageSettings, error) {
 	}
 	page.Nickname = strings.TrimSpace(page.Nickname)
 	page.Bio = strings.TrimSpace(page.Bio)
-	if decoder.Decode(new(any)) != io.EOF || !page.Enabled || (!page.Stats && !page.Heatmap) ||
-		!profileUsername.MatchString(page.Username) || strings.ContainsAny(page.Nickname, "\r\n\x00") ||
+	website, validWebsite := validateProfileWebsite(page.Website)
+	page.Website = website
+	if page.BreakdownRange == "" {
+		page.BreakdownRange = "all"
+	}
+	if decoder.Decode(new(any)) != io.EOF || !page.Enabled || !profilePageHasCards(page) ||
+		!profileUsername.MatchString(page.Username) || !validWebsite || !isValidProfileRange(page.BreakdownRange) ||
+		strings.ContainsAny(page.Nickname, "\r\n\x00") ||
 		utf8.RuneCountInString(page.Nickname) > 40 || utf8.RuneCountInString(page.Bio) > 160 || strings.ContainsRune(page.Bio, 0) ||
 		page.TimeZone == "" || page.TimeZone == "Local" || len(page.TimeZone) > 64 {
 		return page, errors.New("invalid public profile settings")
@@ -95,9 +138,15 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 			record.Set("username", page.Username)
 			record.Set("nickname", page.Nickname)
 			record.Set("bio", page.Bio)
+			record.Set("website", page.Website)
 			record.Set("tz", page.TimeZone)
 			record.Set("stats", page.Stats)
 			record.Set("heatmap", page.Heatmap)
+			record.Set("tools", page.Tools)
+			record.Set("models", page.Models)
+			record.Set("trend", page.Trend)
+			record.Set("breakdown_range", page.BreakdownRange)
+			record.Set("show_cost", page.ShowCost)
 		}
 		record.Set("enabled", page.Enabled)
 		if err := app.Save(record); err != nil {
@@ -113,9 +162,26 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 		return event.InternalServerError("Failed to save profile settings.", err)
 	}
 	if !page.Enabled {
-		defaultProfileActivityCache.invalidateOwner(event.App, owner)
+		invalidateProfileCachesOwner(event.App, owner)
 	}
 	return event.JSON(http.StatusOK, page)
+}
+
+func profileCardEnabled(page protocol.ProfilePageSettings, card string) bool {
+	switch card {
+	case "stats.svg":
+		return page.Stats
+	case "heatmap.svg":
+		return page.Heatmap
+	case "tools.svg":
+		return page.Tools
+	case "models.svg":
+		return page.Models
+	case "trend.svg":
+		return page.Trend
+	default:
+		return false
+	}
 }
 
 func handlePublicProfile(event *core.RequestEvent) error {
@@ -129,9 +195,10 @@ func handlePublicProfile(event *core.RequestEvent) error {
 	headers.Set("Referrer-Policy", "no-referrer")
 	username := event.Request.PathValue("username")
 	card := event.Request.PathValue("card")
+	cardKind := strings.TrimSuffix(card, ".svg")
 	if strings.HasSuffix(event.Request.URL.Path, "/") ||
 		!profileUsername.MatchString(username) ||
-		(card != "" && card != "stats.svg" && card != "heatmap.svg") {
+		(card != "" && (!strings.HasSuffix(card, ".svg") || !isValidProfileCardKind(cardKind))) {
 		return event.NotFoundError("Not found.", nil)
 	}
 	record, err := event.App.FindFirstRecordByData("profile_pages", "username", username)
@@ -142,20 +209,39 @@ func handlePublicProfile(event *core.RequestEvent) error {
 		return event.InternalServerError("Failed to load public profile.", err)
 	}
 	page := profilePageSettings(record)
-	if !page.Enabled || (!page.Stats && !page.Heatmap) || (card == "stats.svg" && !page.Stats) || (card == "heatmap.svg" && !page.Heatmap) {
+	if !page.Enabled || !profilePageHasCards(page) || (card != "" && !profileCardEnabled(page, card)) {
 		return event.NotFoundError("Not found.", nil)
 	}
-	options := protocol.ProfileCardQuery{Kind: strings.TrimSuffix(card, ".svg"), TimeZone: page.TimeZone, Locale: "zh", Theme: "auto"}
+	options := protocol.ProfileCardQuery{
+		Kind:     cardKind,
+		TimeZone: page.TimeZone,
+		Locale:   "zh",
+		Theme:    "auto",
+		Range:    page.BreakdownRange,
+		ShowCost: page.ShowCost && cardKind == "stats",
+	}
 	params, err := url.ParseQuery(event.Request.URL.RawQuery)
 	if err != nil {
 		return event.BadRequestError("Invalid profile options.", nil)
 	}
 	for key, values := range params {
+		if len(values) != 1 {
+			return event.BadRequestError("Invalid profile options.", nil)
+		}
+		val := values[0]
 		switch {
-		case key == "locale" && len(values) == 1 && (values[0] == "zh" || values[0] == "en"):
-			options.Locale = values[0]
-		case key == "theme" && len(values) == 1 && (values[0] == "light" || values[0] == "dark" || values[0] == "auto"):
-			options.Theme = values[0]
+		case key == "locale" && (val == "zh" || val == "en"):
+			options.Locale = val
+		case key == "theme" && isValidProfileTheme(val):
+			options.Theme = val
+		case card != "" && key == "hide_border":
+			parsed, ok := parseProfileBoolParam(val)
+			if !ok {
+				return event.BadRequestError("Invalid profile options.", nil)
+			}
+			options.HideBorder = parsed
+		case card != "" && key == "bg" && val == "transparent":
+			options.TransparentBg = true
 		default:
 			return event.BadRequestError("Invalid profile options.", nil)
 		}

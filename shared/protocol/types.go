@@ -359,20 +359,30 @@ type UpdateProfileRequest struct {
 }
 
 type ProfileCardQuery struct {
-	Kind     string `json:"kind"`
-	TimeZone string `json:"tz"`
-	Locale   string `json:"locale"`
-	Theme    string `json:"theme"`
+	Kind          string `json:"kind"`
+	TimeZone      string `json:"tz"`
+	Locale        string `json:"locale"`
+	Theme         string `json:"theme"`
+	Range         string `json:"range,omitempty"`
+	ShowCost      bool   `json:"show_cost,omitempty"`
+	HideBorder    bool   `json:"hide_border,omitempty"`
+	TransparentBg bool   `json:"transparent_bg,omitempty"`
 }
 
 type ProfilePageSettings struct {
-	Enabled  bool   `json:"enabled"`
-	Username string `json:"username"`
-	Nickname string `json:"nickname"`
-	Bio      string `json:"bio"`
-	TimeZone string `json:"tz"`
-	Stats    bool   `json:"stats"`
-	Heatmap  bool   `json:"heatmap"`
+	Enabled        bool   `json:"enabled"`
+	Username       string `json:"username"`
+	Nickname       string `json:"nickname"`
+	Bio            string `json:"bio"`
+	Website        string `json:"website"`
+	TimeZone       string `json:"tz"`
+	Stats          bool   `json:"stats"`
+	Heatmap        bool   `json:"heatmap"`
+	Tools          bool   `json:"tools"`
+	Models         bool   `json:"models"`
+	Trend          bool   `json:"trend"`
+	BreakdownRange string `json:"breakdown_range"`
+	ShowCost       bool   `json:"show_cost"`
 }
 
 // SyncPricingResponse reports the outcome of a manual LiteLLM pricing sync.

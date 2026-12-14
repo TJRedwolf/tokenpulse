@@ -4,17 +4,67 @@ import (
 	"bytes"
 	"html/template"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase/core"
 )
 
+type profilePageCardView struct {
+	Kind   string
+	Height int
+	Alt    string
+}
+
+func formatWebsiteLabel(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return raw
+	}
+	label := parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/")
+	return label
+}
+
 func serveProfilePage(event *core.RequestEvent, page protocol.ProfilePageSettings, options protocol.ProfileCardQuery) error {
+	zh := options.Locale == "zh"
+	label := func(zhText, enText string) string {
+		if zh {
+			return zhText
+		}
+		return enText
+	}
+	var cards []profilePageCardView
+	if page.Stats {
+		cards = append(cards, profilePageCardView{Kind: "stats", Height: profileStatsHeight, Alt: label("个人用量统计", "Personal usage")})
+	}
+	if page.Heatmap {
+		cards = append(cards, profilePageCardView{Kind: "heatmap", Height: profileHeatmapHeight, Alt: label("365 天活跃热力图", "365-day activity")})
+	}
+	if page.Trend {
+		cards = append(cards, profilePageCardView{Kind: "trend", Height: profileTrendHeight, Alt: label("近 30 天用量趋势", "30-day usage trend")})
+	}
+	if page.Tools {
+		cards = append(cards, profilePageCardView{Kind: "tools", Height: profileBreakdownHeight, Alt: label("常用 AI 工具分布", "Top AI tools")})
+	}
+	if page.Models {
+		cards = append(cards, profilePageCardView{Kind: "models", Height: profileBreakdownHeight, Alt: label("常用模型分布", "Top AI models")})
+	}
 	view := struct {
 		Username, Nickname, Bio string
-		Stats, Heatmap          bool
+		Website, WebsiteLabel   string
+		Cards                   []profilePageCardView
 		Locale, Theme           string
-	}{page.Username, page.Nickname, page.Bio, page.Stats, page.Heatmap, options.Locale, options.Theme}
+	}{
+		Username:     page.Username,
+		Nickname:     page.Nickname,
+		Bio:          page.Bio,
+		Website:      page.Website,
+		WebsiteLabel: formatWebsiteLabel(page.Website),
+		Cards:        cards,
+		Locale:       options.Locale,
+		Theme:        options.Theme,
+	}
 	var body bytes.Buffer
 	if err := publicProfileHTML.Execute(&body, view); err != nil {
 		return event.InternalServerError("Failed to render profile.", err)
@@ -47,13 +97,14 @@ a:hover{color:var(--accent)}
 header{margin:clamp(30px,6vw,58px) 0 24px;gap:8px 14px;overflow-wrap:anywhere}
 h1{margin:0;font-size:clamp(28px,6vw,40px);letter-spacing:-.035em;line-height:1.2}
 p{width:100%;margin:0;white-space:pre-wrap;color:var(--muted)}
+.website{width:100%;font-size:14px;color:var(--muted);padding:0}
 picture,img{display:block;width:100%;height:auto;margin:auto}
 section{margin:18px 0;border-radius:16px;overflow:hidden}
 footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--border);font-size:13px;justify-content:space-between;gap:8px 16px}
 </style>
 </head>
 <body>
-{{$zh := eq .Locale "zh"}}{{$auto := eq .Theme "auto"}}{{$light := eq .Theme "light"}}{{$dark := eq .Theme "dark"}}
+{{$zh := eq .Locale "zh"}}{{$auto := eq .Theme "auto"}}{{$light := eq .Theme "light"}}{{$dark := eq .Theme "dark"}}{{$user := .Username}}{{$locale := .Locale}}{{$theme := .Theme}}
 <main>
 <nav>
 <strong><svg width="28" height="24" viewBox="0 0 28 24" aria-hidden="true"><path d="M1 12h6l4-10 6 20 4-10h6" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/></svg>TokenPulse</strong>
@@ -63,9 +114,9 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--border);font-
 <header>
 {{if .Nickname}}<h1 dir="auto">{{.Nickname}}</h1><span>@{{.Username}}</span>{{else}}<h1>@{{.Username}}</h1>{{end}}
 {{if .Bio}}<p dir="auto">{{.Bio}}</p>{{end}}
+{{if .Website}}<a class="website" href="{{.Website}}" target="_blank" rel="noopener noreferrer">{{.WebsiteLabel}}</a>{{end}}
 </header>
-{{if .Stats}}<section>{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{.Username}}/stats.svg?locale={{.Locale}}&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="/u/{{.Username}}/stats.svg?locale={{.Locale}}&amp;theme=light"><img width="760" height="240" alt="{{if $zh}}个人用量统计{{else}}Personal usage{{end}}" src="/u/{{.Username}}/stats.svg?locale={{.Locale}}&amp;theme=auto"></picture>{{else}}<img width="760" height="240" alt="{{if $zh}}个人用量统计{{else}}Personal usage{{end}}" src="/u/{{.Username}}/stats.svg?locale={{.Locale}}&amp;theme={{.Theme}}">{{end}}</section>{{end}}
-{{if .Heatmap}}<section>{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{.Username}}/heatmap.svg?locale={{.Locale}}&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="/u/{{.Username}}/heatmap.svg?locale={{.Locale}}&amp;theme=light"><img width="760" height="218" alt="{{if $zh}}365 天活跃热力图{{else}}365-day activity{{end}}" src="/u/{{.Username}}/heatmap.svg?locale={{.Locale}}&amp;theme=auto"></picture>{{else}}<img width="760" height="218" alt="{{if $zh}}365 天活跃热力图{{else}}365-day activity{{end}}" src="/u/{{.Username}}/heatmap.svg?locale={{.Locale}}&amp;theme={{.Theme}}">{{end}}</section>{{end}}
+{{range .Cards}}<section>{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=light"><img width="760" height="{{.Height}}" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=auto"></picture>{{else}}<img width="760" height="{{.Height}}" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme={{$theme}}">{{end}}</section>{{end}}
 <footer><span>{{if $zh}}数据来自作者的个人用量记录，按作者设置的时区统计。{{else}}Based on the author's personal usage in their chosen time zone.{{end}}</span><a href="https://github.com/TJRedwolf/tokenpulse" target="_blank" rel="noopener noreferrer">{{if $zh}}由 TokenPulse 驱动{{else}}Powered by TokenPulse{{end}}</a></footer>
 </main>
 </body>

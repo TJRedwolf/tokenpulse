@@ -1316,6 +1316,14 @@ func TestProfilePageSettings(test *testing.T) {
 		"long":     func(value *protocol.ProfilePageSettings) { value.Username = strings.Repeat("a", 33) },
 		"nickname": func(value *protocol.ProfilePageSettings) { value.Nickname = strings.Repeat("名", 41) },
 		"bio":      func(value *protocol.ProfilePageSettings) { value.Bio = strings.Repeat("文", 161) },
+		"httpUrl":  func(value *protocol.ProfilePageSettings) { value.Website = "http://example.com" },
+		"jsUrl":    func(value *protocol.ProfilePageSettings) { value.Website = "javascript:alert(1)" },
+		"userUrl":  func(value *protocol.ProfilePageSettings) { value.Website = "https://user:pass@example.com" },
+		"noDotUrl": func(value *protocol.ProfilePageSettings) { value.Website = "https://localhost" },
+		"longUrl": func(value *protocol.ProfilePageSettings) {
+			value.Website = "https://example.com/" + strings.Repeat("a", 190)
+		},
+		"badRange": func(value *protocol.ProfilePageSettings) { value.BreakdownRange = "7d" },
 		"timezone": func(value *protocol.ProfilePageSettings) { value.TimeZone = "Missing/Zone" },
 	} {
 		invalid := page
@@ -1346,7 +1354,7 @@ func TestProfilePagePublishing(test *testing.T) {
 	device := env.addDeviceUsage(test, token, record, protocol.UsageRecordDTO{RecordedAt: midnight, CacheReadTokens: 34})
 	env.addDeviceUsage(test, peer, protocol.UsageRecordDTO{RecordedAt: midnight, InputTokens: 88})
 	page := protocol.ProfilePageSettings{
-		Enabled: true, Username: "demo_1", Nickname: "A & B", Bio: "测试 <sample>", TimeZone: "Asia/Shanghai", Stats: true,
+		Enabled: true, Username: "demo_1", Nickname: "A & B", Bio: "测试 <sample>", TimeZone: "Asia/Shanghai", Stats: true, BreakdownRange: "all",
 	}
 	settings := func(method string, body any, want protocol.ProfilePageSettings) {
 		test.Helper()
@@ -1568,6 +1576,157 @@ func TestProfileCardAutoThemeAndLayout(test *testing.T) {
 	}
 	if !strings.Contains(resp.Body.String(), "@media (prefers-color-scheme:dark)") {
 		test.Fatal("expected authenticated auto card SVG to contain dark media query")
+	}
+}
+
+func TestProfileExtendedCardsAndOptions(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "extended@example.invalid", "member", "", false)
+
+	now := time.Now().UTC()
+	recent := now.Add(-2 * time.Hour)
+	old60d := now.AddDate(0, 0, -60)
+	cost := 123.456
+	zeroCost := 0.0
+
+	records := []protocol.UsageRecordDTO{
+		{RecordedAt: recent, Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 6000, CostUSD: &cost},
+		{RecordedAt: recent, Tool: "cursor", Model: "gpt-4o", InputTokens: 3000, CostUSD: &zeroCost},
+		{RecordedAt: recent, Tool: "codex", Model: "o3", InputTokens: 2000, CostUSD: &zeroCost},
+		{RecordedAt: recent, Tool: "gemini-cli", Model: "gemini-2.5-pro", InputTokens: 1500, CostUSD: &zeroCost},
+		{RecordedAt: recent, Tool: "opencode", Model: "deepseek-r1", InputTokens: 1000, CostUSD: &zeroCost},
+		{RecordedAt: recent, Tool: "cline", Model: "qwen3-coder", InputTokens: 500, CostUSD: &zeroCost},
+		{RecordedAt: recent, Tool: "zed", Model: "llama-4-very-long-model-identifier-extra", InputTokens: 200, CostUSD: &zeroCost},
+		{RecordedAt: old60d, Tool: "legacy-tool", Model: "legacy-model", InputTokens: 50000, CostUSD: &zeroCost},
+	}
+	env.addDeviceUsage(test, token, records...)
+
+	// Publish initially with stats + trend + tools + models, breakdown_range=30d, show_cost=false, website set.
+	page := protocol.ProfilePageSettings{
+		Enabled:        true,
+		Username:       "ext_user",
+		Nickname:       "Ext User",
+		Website:        "https://github.com/ext-user/",
+		TimeZone:       "UTC",
+		Stats:          true,
+		Trend:          true,
+		Tools:          true,
+		Models:         true,
+		BreakdownRange: "30d",
+		ShowCost:       false,
+	}
+	resp := env.doJSON(test, http.MethodPut, profileSettingsPath, token, page)
+	if resp.Code != http.StatusOK {
+		test.Fatalf("publish extended profile: HTTP %d %s", resp.Code, resp.Body.String())
+	}
+
+	// HTML profile renders website and enabled cards, omits disabled heatmap.
+	htmlResp := env.doJSON(test, http.MethodGet, "/u/ext_user?locale=en", "", nil)
+	if htmlResp.Code != http.StatusOK {
+		test.Fatalf("GET /u/ext_user: HTTP %d", htmlResp.Code)
+	}
+	htmlBody := htmlResp.Body.String()
+	for _, want := range []string{
+		`href="https://github.com/ext-user/"`,
+		`github.com/ext-user`,
+		`/u/ext_user/stats.svg`,
+		`/u/ext_user/trend.svg`,
+		`/u/ext_user/tools.svg`,
+		`/u/ext_user/models.svg`,
+	} {
+		if !strings.Contains(htmlBody, want) {
+			test.Fatalf("profile HTML missing %q", want)
+		}
+	}
+	if strings.Contains(htmlBody, "heatmap.svg") {
+		test.Fatal("disabled heatmap should not appear in profile HTML")
+	}
+	if r := env.doJSON(test, http.MethodGet, "/u/ext_user/heatmap.svg", "", nil); r.Code != http.StatusNotFound {
+		test.Fatalf("disabled heatmap route should return 404, got %d", r.Code)
+	}
+
+	// Visitors cannot override show_cost or range on public cards.
+	for _, forbidden := range []string{
+		"/u/ext_user/stats.svg?show_cost=1",
+		"/u/ext_user/tools.svg?range=all",
+		"/u/ext_user/tools.svg?bg=red",
+		"/u/ext_user/tools.svg?hide_border=maybe",
+	} {
+		if r := env.doJSON(test, http.MethodGet, forbidden, "", nil); r.Code != http.StatusBadRequest {
+			test.Fatalf("expected 400 for %s, got %d", forbidden, r.Code)
+		}
+	}
+
+	// With show_cost=false, stats.svg must NOT leak any cost.
+	statsNoCost := env.doJSON(test, http.MethodGet, "/u/ext_user/stats.svg?locale=en&theme=light", "", nil)
+	if statsNoCost.Code != http.StatusOK || strings.Contains(statsNoCost.Body.String(), "$") || strings.Contains(statsNoCost.Body.String(), "Est. cost") {
+		test.Fatalf("show_cost=false leaked cost or failed: HTTP %d", statsNoCost.Code)
+	}
+
+	// 30d tools card excludes 60d-old legacy-tool and groups 7 recent tools into Top 5 + Other.
+	tools30 := env.doJSON(test, http.MethodGet, "/u/ext_user/tools.svg?locale=en&theme=light&hide_border=1&bg=transparent", "", nil)
+	if tools30.Code != http.StatusOK {
+		test.Fatalf("tools.svg 30d: HTTP %d %s", tools30.Code, tools30.Body.String())
+	}
+	toolsSVG := tools30.Body.String()
+	for _, want := range []string{`width="760"`, `fill="none" stroke="none"`, "Last 30 days", "claude-code", "Other"} {
+		if !strings.Contains(toolsSVG, want) {
+			test.Fatalf("tools.svg missing %q", want)
+		}
+	}
+	if strings.Contains(toolsSVG, "legacy-tool") {
+		test.Fatal("30d tools card must not include 60d-old legacy-tool")
+	}
+
+	// Models card renders cleanly and trend card renders 30 bars.
+	modelsResp := env.doJSON(test, http.MethodGet, "/u/ext_user/models.svg?locale=zh", "", nil)
+	if modelsResp.Code != http.StatusOK || !strings.Contains(modelsResp.Body.String(), "claude-sonnet-4") || !strings.Contains(modelsResp.Body.String(), "其他") {
+		test.Fatalf("models.svg unexpected: HTTP %d", modelsResp.Code)
+	}
+	trendResp := env.doJSON(test, http.MethodGet, "/u/ext_user/trend.svg?locale=zh&theme=dark", "", nil)
+	var trendParsed struct {
+		Rects []struct {
+			Width int `xml:"width,attr"`
+		} `xml:"rect"`
+	}
+	if trendResp.Code != http.StatusOK || xml.Unmarshal(trendResp.Body.Bytes(), &trendParsed) != nil || len(trendParsed.Rects) != 1+30 {
+		test.Fatalf("trend.svg expected 1 background + 30 day bars, got HTTP %d rects=%d", trendResp.Code, len(trendParsed.Rects))
+	}
+
+	// Prune records older than 7 days, switch breakdown_range=all & show_cost=true -> archived legacy-tool and cost appear.
+	if _, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil {
+		test.Fatalf("prune records: %v", err)
+	}
+	page.BreakdownRange = "all"
+	page.ShowCost = true
+	if r := env.doJSON(test, http.MethodPut, profileSettingsPath, token, page); r.Code != http.StatusOK {
+		test.Fatalf("update profile to all+show_cost: HTTP %d %s", r.Code, r.Body.String())
+	}
+	toolsAll := env.doJSON(test, http.MethodGet, "/u/ext_user/tools.svg?locale=en", "", nil)
+	if toolsAll.Code != http.StatusOK || !strings.Contains(toolsAll.Body.String(), "legacy-tool") || !strings.Contains(toolsAll.Body.String(), "All time") {
+		test.Fatalf("all-time tools card should include archived legacy-tool: HTTP %d", toolsAll.Code)
+	}
+	statsWithCost := env.doJSON(test, http.MethodGet, "/u/ext_user/stats.svg?locale=en&theme=light", "", nil)
+	if statsWithCost.Code != http.StatusOK || !strings.Contains(statsWithCost.Body.String(), "Est. cost") || !strings.Contains(statsWithCost.Body.String(), "$123.46") {
+		test.Fatalf("show_cost=true stats card missing formatted cost: HTTP %d", statsWithCost.Code)
+	}
+
+	// Authenticated preview endpoint supports range/show_cost/hide_border/bg with strict validation.
+	authPreview := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&show_cost=1&hide_border=1&bg=transparent", token, nil)
+	if authPreview.Code != http.StatusOK || !strings.Contains(authPreview.Body.String(), "估算费用") || !strings.Contains(authPreview.Body.String(), `fill="none" stroke="none"`) {
+		test.Fatalf("authenticated preview options failed: HTTP %d", authPreview.Code)
+	}
+	for _, invalid := range []string{
+		"/api/tokenpulse/me/card.svg?kind=heatmap&locale=zh&theme=auto&tz=UTC&show_cost=1",
+		"/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&range=30d",
+		"/api/tokenpulse/me/card.svg?kind=tools&locale=zh&theme=auto&tz=UTC&range=7d",
+		"/api/tokenpulse/me/card.svg?kind=tools&locale=zh&theme=auto&tz=UTC&bg=white",
+	} {
+		if r := env.doJSON(test, http.MethodGet, invalid, token, nil); r.Code != http.StatusBadRequest {
+			test.Fatalf("expected 400 for invalid auth card query %s, got %d", invalid, r.Code)
+		}
 	}
 }
 
