@@ -13,6 +13,7 @@ interface AuthContextValue {
   configLoaded: boolean;
   isGuest: boolean;
   hubVersion?: string;
+  fxRates?: Record<string, number>;
   login: (identity: string, password: string) => Promise<void>;
   logout: () => void;
   patchUser: (patch: Partial<UserRecord>) => void;
@@ -34,6 +35,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [publicReadOnly, setPublicReadOnly] = React.useState(false);
   const [configLoaded, setConfigLoaded] = React.useState(false);
   const [hubVersion, setHubVersion] = React.useState<string | undefined>(undefined);
+  const [fxRates, setFxRates] = React.useState<Record<string, number> | undefined>(undefined);
   const sessionGeneration = React.useRef(0);
 
   const login = React.useCallback(async (identity: string, password: string) => {
@@ -70,6 +72,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (cancelled) return;
         setPublicReadOnly(Boolean(cfg.public_readonly));
         setHubVersion(cfg.hub_version);
+        setFxRates(cfg.fx_rates);
       })
       .catch(() => {
         if (cancelled) return;
@@ -149,6 +152,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         configLoaded,
         isGuest,
         hubVersion,
+        fxRates,
         login,
         logout,
         patchUser,

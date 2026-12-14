@@ -4,6 +4,7 @@ import {
   ArrowUpCircle,
   Check,
   ChevronDown,
+  Coins,
   Container,
   Copy,
   DollarSign,
@@ -20,8 +21,11 @@ import {
 } from 'lucide-react';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
+import { CurrencyModal } from '@/components/dashboard/CurrencyModal';
+import { EfficiencyPanel } from '@/components/dashboard/EfficiencyPanel';
 import { FilterBar } from '@/components/dashboard/FilterBar';
 import { KpiCards } from '@/components/dashboard/KpiCards';
+import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
 import { TrendChart } from '@/components/dashboard/TrendChart';
 import { UsageDetails } from '@/components/dashboard/UsageDetails';
 import { UsageRhythm } from '@/components/dashboard/UsageRhythm';
@@ -38,6 +42,7 @@ import {
 import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { usePolling } from '@/hooks/usePolling';
@@ -116,6 +121,7 @@ function syncQueryToUrl(query: AnalyticsQuery, replace: boolean) {
 
 export function Dashboard() {
   const { user, logout, patchUser, isAuthenticated, isGuest, hubVersion } = useAuth();
+  const { currency, symbol } = useCurrency();
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale, t } = useI18n();
 
@@ -148,6 +154,7 @@ export function Dashboard() {
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
+  const [currencyOpen, setCurrencyOpen] = React.useState(false);
   const [updatesOpen, setUpdatesOpen] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
   const [rotatedTokenInfo, setRotatedTokenInfo] = React.useState<{
@@ -203,6 +210,7 @@ export function Dashboard() {
   const anyModalOpen =
     addOpen ||
     pricingOpen ||
+    currencyOpen ||
     updatesOpen ||
     loginModalOpen ||
     cardsOpen ||
@@ -358,6 +366,10 @@ export function Dashboard() {
     setQuery((prev) => ({ ...prev, model: prev.model === model ? undefined : model }));
   }, []);
 
+  const handleSelectOwner = React.useCallback((ownerId: string) => {
+    setQuery((prev) => withDimension(prev, 'owner', prev.owner === ownerId ? '' : ownerId));
+  }, []);
+
   async function confirmDelete() {
     if (!deletingDevice) return;
     setDeleting(true);
@@ -434,6 +446,17 @@ export function Dashboard() {
                 <span>{t('app.updatesAvailable')}</span>
               </Button>
             )}
+
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setCurrencyOpen(true)}
+              className="hidden sm:inline-flex gap-1 font-mono text-xs"
+              title={t('currency.title')}
+            >
+              <span>{symbol}</span>
+              <span>{currency}</span>
+            </Button>
 
             <Button
               variant="ghost"
@@ -524,6 +547,24 @@ export function Dashboard() {
                       aria-hidden="true"
                     />
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setCurrencyOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Coins className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>{t('currency.menuItem')}</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {symbol} {currency}
+                  </span>
                 </button>
 
                 <button
@@ -727,6 +768,8 @@ export function Dashboard() {
                 {query.session && <h2 className="mb-1.5 text-sm font-medium">{t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}</h2>}
                 <TrendChart
                   data={data?.timeseries ?? []}
+                  toolTimeseries={data?.tool_timeseries ?? []}
+                  modelTimeseries={data?.model_timeseries ?? []}
                   range={dataQuery.range}
                   period={data?.period}
                   previous={partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous') ? undefined : data?.previous}
@@ -742,6 +785,23 @@ export function Dashboard() {
                 selectedModel={query.model}
                 onSelectTool={handleSelectTool}
                 onSelectModel={handleSelectModel}
+              />
+
+              <TeamBreakdown
+                owners={data?.by_owner ?? []}
+                selectedOwner={query.owner}
+                onSelectOwner={handleSelectOwner}
+              />
+
+              <EfficiencyPanel
+                byModel={data?.by_model ?? []}
+                byTool={data?.by_tool ?? []}
+                kpi={data?.kpi}
+                coverage={data?.pricing_coverage}
+                selectedModel={query.model}
+                selectedTool={query.tool}
+                onSelectModel={handleSelectModel}
+                onSelectTool={handleSelectTool}
               />
 
               {isAuthenticated && user?.id && data?.detail && (
@@ -848,6 +908,7 @@ export function Dashboard() {
           setHealthDevice(null);
           setEditingDevice(null);
           setPricingOpen(false);
+          setCurrencyOpen(false);
           setUpdatesOpen(false);
           setCardsOpen(false);
           setLoginModalOpen(false);
@@ -887,6 +948,13 @@ export function Dashboard() {
               onOpenChange={setPricingOpen}
               onUpdated={() => loadAnalytics()}
               canEdit={isAdmin}
+            />
+          )}
+
+          {currencyOpen && (
+            <CurrencyModal
+              open={currencyOpen}
+              onOpenChange={setCurrencyOpen}
             />
           )}
 

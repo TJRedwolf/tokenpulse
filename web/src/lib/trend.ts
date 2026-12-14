@@ -1,4 +1,11 @@
-import type { AnalyticsPeriod, AnalyticsPrevious, PricingCoverage, TimeRange, TimeseriesPoint } from '../types/api.js';
+import type {
+  AnalyticsPeriod,
+  AnalyticsPrevious,
+  DimensionSeries,
+  PricingCoverage,
+  TimeRange,
+  TimeseriesPoint,
+} from '../types/api.js';
 import { FIRST_DATE, zonedDate } from './analyticsQuery.js';
 
 const MINUTE_MS = 60_000;
@@ -118,4 +125,53 @@ export function alignPeriods(current: TrendBucket[], previous: TrendBucket[]) {
     current: currentBySlot.get(slot),
     previous: previousBySlot.get(slot),
   }));
+}
+
+export interface AlignedDimensionSeries {
+  key: string;
+  label: string;
+  values: number[];
+  unavailable: boolean[];
+  total: number;
+}
+
+export function alignDimensionSeries(
+  buckets: TrendBucket[],
+  series: DimensionSeries[],
+  metric: 'tokens' | 'cost'
+): AlignedDimensionSeries[] {
+  if (!buckets.length || !series.length) return [];
+  const timeIndex = new Map<number, number>();
+  buckets.forEach((b, idx) => {
+    const ms = Date.parse(b.point.timestamp);
+    if (Number.isFinite(ms)) {
+      timeIndex.set(ms, idx);
+    }
+  });
+
+  return series.map((item) => {
+    const values = new Array<number>(buckets.length).fill(0);
+    const unavailable = new Array<boolean>(buckets.length).fill(false);
+    let total = 0;
+    for (const pt of item.points) {
+      const idx = timeIndex.get(Date.parse(pt.timestamp));
+      if (idx === undefined) continue;
+      if (metric === 'tokens') {
+        values[idx] += pt.total_tokens;
+        total += pt.total_tokens;
+      } else if (pt.cost_unavailable) {
+        unavailable[idx] = true;
+      } else {
+        values[idx] += pt.cost_usd;
+        total += pt.cost_usd;
+      }
+    }
+    return {
+      key: item.key,
+      label: item.label || item.key,
+      values,
+      unavailable,
+      total,
+    };
+  });
 }

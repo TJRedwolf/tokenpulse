@@ -1,6 +1,7 @@
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { canCompareCosts, formatChange } from '@/lib/trend';
-import { formatPercent, formatTokens, formatUSD } from '@/lib/utils';
+import { formatPercent, formatTokens } from '@/lib/utils';
 import type { AnalyticsPrevious, DeviceSummary, KPISummary, PricingCoverage } from '@/types/api';
 import { PricingCoverageDetails } from './PricingCoverageDetails';
 
@@ -14,6 +15,7 @@ interface KpiCardsProps {
 
 export function KpiCards({ kpi, devices = [], loading = false, previous, coverage }: KpiCardsProps) {
   const { t } = useI18n();
+  const { formatCost } = useCurrency();
 
   if (loading) {
     return (
@@ -119,13 +121,13 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
           {t(missingPrices && !unknownCost ? 'kpi.partialCost' : 'kpi.apiCost')}
         </div>
         <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
-          {unknownCost ? '—' : formatUSD(totalCost)}
+          {unknownCost ? '—' : formatCost(totalCost)}
         </div>
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
           {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString('en-US') })}
         </div>
         {coverage && <PricingCoverageDetails coverage={coverage} />}
-        {change(canCompareCosts(coverage, previous) ? formatChange(totalCost, prior?.total_cost_usd, formatUSD) : undefined)}
+        {change(canCompareCosts(coverage, previous) ? formatChange(totalCost, prior?.total_cost_usd, formatCost) : undefined)}
       </div>
 
       {/* Card 3: Cache Hit Rate */}
@@ -143,7 +145,7 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
               : 'text-muted-foreground'
           }`}
         >
-          {t('kpi.estSavings', { amount: formatUSD(cacheSavings) })}
+          {t('kpi.estSavings', { amount: formatCost(cacheSavings) })}
         </div>
         {change(formatChange(
           computedCacheRate,

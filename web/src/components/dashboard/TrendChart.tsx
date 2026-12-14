@@ -3,14 +3,25 @@ import { Eye, EyeOff } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { alignPeriods, canCompareCosts, formatChange, trendBuckets } from '@/lib/trend';
-import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
-import type { AnalyticsPeriod, AnalyticsPrevious, PricingCoverage, TimeRange, TimeseriesPoint } from '@/types/api';
+import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
+import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '@/lib/trend';
+import { cn, formatPercent, formatTokens } from '@/lib/utils';
+import type {
+  AnalyticsPeriod,
+  AnalyticsPrevious,
+  DimensionSeries,
+  PricingCoverage,
+  TimeRange,
+  TimeseriesPoint,
+} from '@/types/api';
 
 interface TrendChartProps {
   data: TimeseriesPoint[];
+  toolTimeseries?: DimensionSeries[];
+  modelTimeseries?: DimensionSeries[];
   range?: TimeRange;
   period?: AnalyticsPeriod;
   previous?: AnalyticsPrevious;
@@ -19,8 +30,11 @@ interface TrendChartProps {
 }
 
 type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
+type StackMode = 'breakdown' | 'tool' | 'model';
+type DimensionMetric = 'tokens' | 'cost';
 
 const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
+const OTHER_SERIES_KEY = '__other__';
 
 function getInitialHiddenSeries(): Set<SeriesKey> {
   try {
@@ -33,7 +47,16 @@ function getInitialHiddenSeries(): Set<SeriesKey> {
   return new Set<SeriesKey>();
 }
 
-export function TrendChart({ data, period, previous, coverage, range, sparse }: TrendChartProps) {
+export function TrendChart({
+  data,
+  toolTimeseries = [],
+  modelTimeseries = [],
+  period,
+  previous,
+  coverage,
+  range,
+  sparse,
+}: TrendChartProps) {
   const buckets = React.useMemo(() => trendBuckets(data, period, range, sparse), [data, period, range, sparse]);
   const allowCost = canCompareCosts(coverage, previous);
   return previous ? (
@@ -45,7 +68,11 @@ export function TrendChart({ data, period, previous, coverage, range, sparse }: 
       allowCost={allowCost}
     />
   ) : (
-    <StackedTrend buckets={buckets} />
+    <StackedTrend
+      buckets={buckets}
+      toolTimeseries={toolTimeseries}
+      modelTimeseries={modelTimeseries}
+    />
   );
 }
 
@@ -59,6 +86,7 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
 }) {
   const { theme } = useTheme();
   const { t } = useI18n();
+  const { currency, convertCost, formatCost, formatConvertedCost } = useCurrency();
   const [metric, setMetric] = React.useState<'total_tokens' | 'cost_usd'>('total_tokens');
   const rows = React.useMemo(() => alignPeriods(
     current,
@@ -68,7 +96,8 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
   const previousColor = theme === 'dark' ? '#c4b5fd' : '#7c3aed';
   const option = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(theme === 'dark');
-    const format = metric === 'cost_usd' ? formatUSD : formatTokens;
+    const format = metric === 'cost_usd' ? formatCost : formatTokens;
+    const axisFormat = metric === 'cost_usd' ? formatConvertedCost : formatTokens;
     const formatRow = (label: string, value: string) =>
       `<div style="display:flex;justify-content:space-between;gap:12px"><span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`;
     return {
@@ -102,22 +131,26 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
       },
       yAxis: {
         type: 'value',
-        name: t(metric === 'cost_usd' ? 'chart.axisUSD' : 'chart.axisTokens'),
+        name: metric === 'cost_usd' ? t('chart.axisCost', { currency }) : t('chart.axisTokens'),
         nameTextStyle: { color: chartTheme.textColor, fontSize: 11 },
-        axisLabel: { color: chartTheme.textColor, fontSize: 11, formatter: format },
+        axisLabel: { color: chartTheme.textColor, fontSize: 11, formatter: axisFormat },
         splitLine: { lineStyle: { color: chartTheme.splitLineColor, type: 'dashed' } },
       },
       series: (['current', 'previous'] as const).map((key) => ({
         type: 'line',
         name: t(key === 'current' ? 'chart.currentPeriod' : 'chart.previousPeriod'),
-        data: rows.map((row) => row[key]?.point[metric] ?? '-'),
+        data: rows.map((row) => {
+          const raw = row[key]?.point[metric];
+          if (raw === undefined) return '-';
+          return metric === 'cost_usd' ? Number(convertCost(raw).toFixed(4)) : raw;
+        }),
         lineStyle: { type: key === 'current' ? 'solid' : 'dashed', width: 2 },
         itemStyle: { color: key === 'current' ? currentColor : previousColor },
         symbol: 'circle',
         symbolSize: 5,
       })),
     };
-  }, [theme, metric, rows, currentColor, previousColor, t]);
+  }, [theme, metric, rows, currentColor, previousColor, t, currency, convertCost, formatCost, formatConvertedCost]);
 
   const legend = (label: string, hasData: boolean, color: string, dashed: boolean) => (
     <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -166,20 +199,43 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
   );
 }
 
-function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
+function StackedTrend({
+  buckets,
+  toolTimeseries,
+  modelTimeseries,
+}: {
+  buckets: TrendBuckets;
+  toolTimeseries: DimensionSeries[];
+  modelTimeseries: DimensionSeries[];
+}) {
   const { theme } = useTheme();
   const { t } = useI18n();
+  const { currency, convertCost, formatCost, formatConvertedCost } = useCurrency();
   const isDark = theme === 'dark';
+
+  const [mode, setMode] = React.useState<StackMode>('breakdown');
+  const [dimMetric, setDimMetric] = React.useState<DimensionMetric>('tokens');
   const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(getInitialHiddenSeries);
+  const [hiddenDimKeys, setHiddenDimKeys] = React.useState<Set<string>>(() => new Set());
+
+  React.useEffect(() => {
+    setHiddenDimKeys(new Set());
+  }, [mode]);
 
   const toggleSeries = React.useCallback((key: SeriesKey) => {
     setHiddenSeries((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const toggleDimKey = React.useCallback((key: string) => {
+    setHiddenDimKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }, []);
@@ -223,24 +279,34 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
     () => [
       { key: 'input' as const, label: t('chart.series.input'), color: palette.input, isLine: false },
       { key: 'output' as const, label: t('chart.series.output'), color: palette.output, isLine: false },
-      {
-        key: 'cacheRead' as const,
-        label: t('chart.series.cacheRead'),
-        color: palette.cacheRead,
-        isLine: false,
-      },
-      {
-        key: 'cacheWrite' as const,
-        label: t('chart.series.cacheWrite'),
-        color: palette.cacheWrite,
-        isLine: false,
-      },
-      { key: 'cost' as const, label: t('chart.series.cost'), color: palette.cost, isLine: true },
+      { key: 'cacheRead' as const, label: t('chart.series.cacheRead'), color: palette.cacheRead, isLine: false },
+      { key: 'cacheWrite' as const, label: t('chart.series.cacheWrite'), color: palette.cacheWrite, isLine: false },
+      { key: 'cost' as const, label: t('chart.axisCost', { currency }), color: palette.cost, isLine: true },
     ],
-    [palette, t]
+    [palette, t, currency]
   );
 
-  const option = React.useMemo<EChartsOption>(() => {
+  const rawDimSeries = mode === 'tool' ? toolTimeseries : mode === 'model' ? modelTimeseries : [];
+  const alignedDim = React.useMemo(
+    () => (mode === 'breakdown' ? [] : alignDimensionSeries(buckets, rawDimSeries, dimMetric)),
+    [mode, buckets, rawDimSeries, dimMetric]
+  );
+
+  const dimPalette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
+  const otherColor = isDark ? '#71717a' : '#6b7280';
+
+  const dimLegendItems = React.useMemo(
+    () =>
+      alignedDim.map((item, idx) => ({
+        key: item.key,
+        label: item.key === OTHER_SERIES_KEY ? t('chart.otherTools') : item.label,
+        color: item.key === OTHER_SERIES_KEY ? otherColor : dimPalette[idx % dimPalette.length],
+        series: item,
+      })),
+    [alignedDim, dimPalette, otherColor, t]
+  );
+
+  const breakdownOption = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
     const { textColor, splitLineColor, axisLineColor, tooltipBorder } = chartTheme;
 
@@ -297,14 +363,16 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
     }
     if (!hiddenSeries.has('cost')) {
       allSeries.push({
-        name: t('chart.series.cost'),
+        name: t('chart.axisCost', { currency }),
         type: 'line',
         yAxisIndex: 1,
         smooth: false,
         symbol: 'circle',
         symbolSize: 4,
         emphasis: { focus: 'series' },
-        data: seriesData.map((point) => point.cost_unavailable ? '-' : Number(point.cost_usd.toFixed(4))),
+        data: seriesData.map((point) =>
+          point.cost_unavailable ? '-' : Number(convertCost(point.cost_usd).toFixed(4))
+        ),
         lineStyle: { color: palette.cost, width: 1.75 },
         itemStyle: { color: palette.cost },
       });
@@ -337,7 +405,7 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
             );
           }
           lines.push(
-            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${pt.cost_unavailable ? '—' : escapeHtml(formatUSD(pt.cost_usd))}</b></div>`
+            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.cost'))}</span><b>${pt.cost_unavailable ? '—' : escapeHtml(formatCost(pt.cost_usd))}</b></div>`
           );
           return lines.join('');
         },
@@ -364,77 +432,261 @@ function StackedTrend({ buckets }: { buckets: TrendBuckets }) {
         },
         {
           type: 'value',
-          name: t('chart.axisUSD'),
+          name: t('chart.axisCost', { currency }),
           nameTextStyle: { color: palette.cost, fontSize: 11 },
           splitLine: { show: false },
           axisLabel: {
             color: palette.cost,
             fontSize: 11,
-            formatter: (v: number) => `$${v.toFixed(2)}`,
+            formatter: (v: number) => formatConvertedCost(v),
           },
         },
       ],
       series: allSeries,
     };
-  }, [buckets, isDark, palette, hiddenSeries, t]);
+  }, [buckets, isDark, palette, hiddenSeries, t, currency, convertCost, formatCost, formatConvertedCost]);
+
+  const dimensionOption = React.useMemo<EChartsOption>(() => {
+    const chartTheme = getChartTheme(isDark);
+    const { textColor, splitLineColor, axisLineColor, tooltipBorder } = chartTheme;
+    const labels = buckets.map((b) => b.axisLabel);
+    const rowStyle =
+      'display:flex;justify-content:space-between;gap:16px;font-family:var(--font-mono),monospace;font-variant-numeric:tabular-nums';
+
+    const visibleItems = dimLegendItems.filter((item) => !hiddenDimKeys.has(item.key));
+
+    return {
+      tooltip: {
+        ...getTooltipBase(chartTheme),
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        formatter: (params: unknown) => {
+          const items = Array.isArray(params) ? params : [];
+          if (!items.length) return '';
+          const idx = (items[0] as { dataIndex: number }).dataIndex;
+          const display = buckets[idx];
+          if (!display) return '';
+          const rows: Array<{ label: string; color: string; val: number; unavailable: boolean }> = [];
+          let sum = 0;
+          let anyUnavailable = false;
+          for (const item of visibleItems) {
+            const val = item.series.values[idx] ?? 0;
+            const unavailable = Boolean(item.series.unavailable[idx]);
+            if (val > 0 || unavailable) {
+              rows.push({ label: item.label, color: item.color, val, unavailable });
+              sum += val;
+              if (unavailable) anyUnavailable = true;
+            }
+          }
+          rows.sort((a, b) => b.val - a.val);
+          const lines = [
+            `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
+          ];
+          for (const r of rows) {
+            const dot = `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${r.color};margin-right:6px"></span>`;
+            const valStr =
+              dimMetric === 'tokens'
+                ? formatTokens(r.val)
+                : r.unavailable && r.val === 0
+                ? '—'
+                : formatCost(r.val);
+            lines.push(
+              `<div style="${rowStyle}"><span>${dot}${escapeHtml(r.label)}</span><b>${escapeHtml(valStr)}</b></div>`
+            );
+          }
+          const totalStr =
+            dimMetric === 'tokens'
+              ? formatTokens(sum)
+              : anyUnavailable && sum === 0
+              ? '—'
+              : anyUnavailable
+              ? `≥${formatCost(sum)}`
+              : formatCost(sum);
+          lines.push(
+            `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('common.total'))}</span><b>${escapeHtml(totalStr)}</b></div>`
+          );
+          return lines.join('');
+        },
+      },
+      legend: { show: false },
+      grid: { left: 16, right: 16, top: 26, bottom: 24, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: labels,
+        axisLine: { lineStyle: { color: axisLineColor } },
+        axisLabel: { color: textColor, fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        name: dimMetric === 'tokens' ? t('chart.axisTokens') : t('chart.axisCost', { currency }),
+        nameTextStyle: { color: textColor, fontSize: 11 },
+        splitLine: { lineStyle: { color: splitLineColor, type: 'dashed' } },
+        axisLabel: {
+          color: textColor,
+          fontSize: 11,
+          formatter: (v: number) => (dimMetric === 'tokens' ? formatTokens(v) : formatConvertedCost(v)),
+        },
+      },
+      series: visibleItems.map((item) => ({
+        name: item.label,
+        type: 'bar',
+        stack: 'dimension',
+        barMaxWidth: 32,
+        emphasis: { focus: 'series' },
+        itemStyle: { color: item.color },
+        data: item.series.values.map((v) =>
+          dimMetric === 'tokens' ? v : Number(convertCost(v).toFixed(4))
+        ),
+      })),
+    };
+  }, [
+    buckets,
+    isDark,
+    dimLegendItems,
+    hiddenDimKeys,
+    dimMetric,
+    currency,
+    convertCost,
+    formatCost,
+    formatConvertedCost,
+    t,
+  ]);
+
+  const activeOption = mode === 'breakdown' ? breakdownOption : dimensionOption;
+  const hasDimCost = dimMetric === 'tokens' || alignedDim.some((s) => s.total > 0);
+  const hasDimData = mode === 'breakdown' || alignedDim.length > 0;
 
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
-        <CardTitle>{t('chart.trendTitle')}</CardTitle>
+      <CardHeader className="flex flex-col gap-2 space-y-0">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>{t('chart.trendTitle')}</CardTitle>
+            <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-[11px]">
+              {(['breakdown', 'tool', 'model'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  aria-pressed={mode === m}
+                  onClick={() => setMode(m)}
+                  className={cn(
+                    'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors',
+                    mode === m
+                      ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {t(`chart.trendMode.${m}`)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {mode !== 'breakdown' && (
+            <div className="inline-flex shrink-0 self-start rounded-md border border-border bg-muted p-0.5 text-xs sm:self-auto">
+              {(['tokens', 'cost'] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={dimMetric === k}
+                  onClick={() => setDimMetric(k)}
+                  className={cn(
+                    'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors',
+                    dimMetric === k
+                      ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {t(k === 'tokens' ? 'common.tokens' : 'common.cost')}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          {legendItems.map((item) => {
-            const isHidden = hiddenSeries.has(item.key);
-            return (
+          {mode === 'breakdown' ? (
+            <>
+              {legendItems.map((item) => {
+                const isHidden = hiddenSeries.has(item.key);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={!isHidden}
+                    onClick={() => toggleSeries(item.key)}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground transition-opacity hover:text-foreground',
+                      isHidden && 'opacity-40 line-through'
+                    )}
+                  >
+                    {item.isLine ? (
+                      <span
+                        className="inline-block h-0.5 w-3 shrink-0 rounded-full"
+                        style={{ backgroundColor: item.color }}
+                      />
+                    ) : (
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: item.color }}
+                      />
+                    )}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+
               <button
-                key={item.key}
                 type="button"
-                aria-pressed={!isHidden}
-                onClick={() => toggleSeries(item.key)}
+                aria-pressed={cacheHidden}
+                onClick={toggleCacheSeries}
                 className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground transition-opacity hover:text-foreground',
-                  isHidden && 'opacity-40 line-through'
+                  'inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                  cacheHidden
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                    : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
                 )}
               >
-                {item.isLine ? (
-                  <span
-                    className="inline-block h-0.5 w-3 shrink-0 rounded-full"
-                    style={{ backgroundColor: item.color }}
-                  />
-                ) : (
+                {cacheHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                <span>{cacheHidden ? t('chart.showCache') : t('chart.hideCache')}</span>
+              </button>
+            </>
+          ) : (
+            dimLegendItems.map((item) => {
+              const isHidden = hiddenDimKeys.has(item.key);
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-pressed={!isHidden}
+                  onClick={() => toggleDimKey(item.key)}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground transition-opacity hover:text-foreground',
+                    isHidden && 'opacity-40 line-through'
+                  )}
+                >
                   <span
                     className="inline-block h-2 w-2 shrink-0 rounded-full"
                     style={{ backgroundColor: item.color }}
                   />
-                )}
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-
-          <button
-            type="button"
-            aria-pressed={cacheHidden}
-            onClick={toggleCacheSeries}
-            className={cn(
-              'inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors',
-              cacheHidden
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
-            )}
-          >
-            {cacheHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-            <span>{cacheHidden ? t('chart.showCache') : t('chart.hideCache')}</span>
-          </button>
+                  <span className="max-w-[160px] truncate">{item.label}</span>
+                </button>
+              );
+            })
+          )}
         </div>
       </CardHeader>
       <CardContent>
-        {buckets.length === 0 ? (
+        {buckets.length === 0 || !hasDimData ? (
           <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>
+        ) : !hasDimCost ? (
+          <div className="flex h-[250px] items-center justify-center text-center text-xs text-muted-foreground">
+            {t('chart.rhythmCostUnavailable')}
+          </div>
         ) : (
-          <EChartBox option={option} height={250} ariaLabel={t('chart.trendTitle')} />
+          <EChartBox option={activeOption} height={250} ariaLabel={t('chart.trendTitle')} />
         )}
       </CardContent>
     </Card>

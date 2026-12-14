@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import {
@@ -13,7 +14,7 @@ import {
   type RhythmBucket,
   type RhythmMetric,
 } from '@/lib/rhythm';
-import { cn, formatPercent, formatTokens, formatUSD } from '@/lib/utils';
+import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type { ActivitySlot, AnalyticsPeriod } from '@/types/api';
 
 interface UsageRhythmProps {
@@ -26,26 +27,36 @@ type SideTab = 'hourly' | 'weekday';
 
 const BAND_HOURS = ['00–06', '06–12', '12–18', '18–24'] as const;
 
-function formatBucketCost(amount: number, partial: boolean, unavailable: boolean): string {
-  if (unavailable) return '—';
-  if (partial) return amount > 0 ? `≥${formatUSD(amount)}` : '—';
-  return formatUSD(amount);
-}
-
-function formatSlotCost(slot: ActivitySlot | undefined): string {
-  if (!slot) return formatUSD(0);
-  return slot.cost_unavailable ? '—' : formatUSD(slot.cost_usd);
-}
-
-function formatMetricValue(bucket: RhythmBucket, metric: RhythmMetric): string {
-  if (metric === 'tokens') return formatTokens(bucket.totalTokens);
-  return formatBucketCost(bucket.costUSD, bucket.partialCost, bucket.costUnavailable);
-}
-
 export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
+  const { formatCost } = useCurrency();
   const isDark = theme === 'dark';
+
+  const formatBucketCost = React.useCallback(
+    (amount: number, partial: boolean, unavailable: boolean): string => {
+      if (unavailable) return '—';
+      if (partial) return amount > 0 ? `≥${formatCost(amount)}` : '—';
+      return formatCost(amount);
+    },
+    [formatCost]
+  );
+
+  const formatSlotCost = React.useCallback(
+    (slot: ActivitySlot | undefined): string => {
+      if (!slot) return formatCost(0);
+      return slot.cost_unavailable ? '—' : formatCost(slot.cost_usd);
+    },
+    [formatCost]
+  );
+
+  const formatMetricValue = React.useCallback(
+    (bucket: RhythmBucket, m: RhythmMetric): string => {
+      if (m === 'tokens') return formatTokens(bucket.totalTokens);
+      return formatBucketCost(bucket.costUSD, bucket.partialCost, bucket.costUnavailable);
+    },
+    [formatBucketCost]
+  );
 
   const [metric, setMetric] = React.useState<RhythmMetric>('tokens');
   const [sideTab, setSideTab] = React.useState<SideTab>('hourly');
@@ -77,8 +88,8 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   );
 
   const formatLegendValue = React.useCallback(
-    (v: number) => (metric === 'tokens' ? formatTokens(v) : formatUSD(v)),
-    [metric]
+    (v: number) => (metric === 'tokens' ? formatTokens(v) : formatCost(v)),
+    [metric, formatCost]
   );
 
   const matrixOption = React.useMemo<EChartsOption>(() => {
@@ -190,7 +201,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         },
       ],
     };
-  }, [summary, metric, isDark, emptyCell, scaleColors, hourLabels, weekdayLabels, t]);
+  }, [summary, metric, isDark, emptyCell, scaleColors, hourLabels, weekdayLabels, t, formatSlotCost]);
 
   const hourlyOption = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
@@ -247,7 +258,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         axisLabel: {
           color: chartTheme.textColor,
           fontSize: 10,
-          formatter: (v: number) => (metric === 'tokens' ? formatTokens(v) : formatUSD(v)),
+          formatter: (v: number) => (metric === 'tokens' ? formatTokens(v) : formatCost(v)),
         },
       },
       series: [
@@ -264,7 +275,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         },
       ],
     };
-  }, [summary, metric, isDark, hourLabels, t]);
+  }, [summary, metric, isDark, hourLabels, t, formatCost, formatBucketCost]);
 
   const [t1, t2, t3] = summary.thresholds;
   const legendItems = React.useMemo(() => {
@@ -278,13 +289,13 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
       ];
     }
     return [
-      { color: emptyCell, title: formatUSD(0) },
+      { color: emptyCell, title: formatCost(0) },
       { color: scaleColors[0], title: `≤ ${formatLegendValue(t1)}` },
       { color: scaleColors[1], title: `${formatLegendValue(t1)} – ${formatLegendValue(t2)}` },
       { color: scaleColors[2], title: `${formatLegendValue(t2)} – ${formatLegendValue(t3)}` },
       { color: scaleColors[3], title: `> ${formatLegendValue(t3)}` },
     ];
-  }, [metric, emptyCell, scaleColors, t1, t2, t3, formatLegendValue]);
+  }, [metric, emptyCell, scaleColors, t1, t2, t3, formatLegendValue, formatCost]);
 
   const costMissingAll = summary.hasData && metric === 'cost' && !summary.hasKnownCost;
   const dominantBandKey = React.useMemo(() => {

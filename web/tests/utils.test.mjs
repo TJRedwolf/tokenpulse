@@ -1,10 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
+import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
 import { groupProjects, projectAliasKey, updateProjectAliases } from '../.tmp-test/lib/projectAliases.js';
 import {
   computeRhythmThresholds, formatHourRange, isShortRhythmPeriod, isoWeekdayToJsDay, summarizeRhythm,
 } from '../.tmp-test/lib/rhythm.js';
+import {
+  formatConvertedCurrency, formatCurrency, parseCustomRate, resolveCurrency,
+} from '../.tmp-test/lib/currency.js';
+import {
+  computeEfficiencyRows, sortEfficiencyRows, summarizeEfficiency,
+} from '../.tmp-test/lib/efficiency.js';
 import {
   buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, parseAnalyticsQuery, queryInZone,
   validDateRange, withDimension, withPreset, zonedDate,
@@ -562,5 +568,107 @@ describe('usage rhythm aggregation', () => {
       isShortRhythmPeriod({ from: '2026-03-02T05:00:00Z', to: '2026-03-09T04:00:00Z' }),
       false
     );
+  });
+});
+
+describe('currency conversion and formatting', () => {
+  it('resolves rate precedence: custom > server > builtin, keeping USD fixed at 1', () => {
+    assert.deepEqual(resolveCurrency('USD', { CNY: 8 }, { CNY: 7.5 }), {
+      code: 'USD', symbol: '$', rate: 1, source: 'base', zeroDecimal: false,
+    });
+    assert.equal(resolveCurrency('CNY', {}, {}).source, 'builtin');
+    const server = resolveCurrency('CNY', {}, { CNY: 7.3 });
+    assert.equal(server.source, 'server');
+    assert.equal(server.rate, 7.3);
+    const custom = resolveCurrency('CNY', { CNY: 7.1 }, { CNY: 7.3 });
+    assert.equal(custom.source, 'custom');
+    assert.equal(custom.rate, 7.1);
+  });
+
+  it('formats standard, micro-cost, negative and zero-decimal currencies cleanly', () => {
+    const cny = resolveCurrency('CNY', { CNY: 7.2 }, {});
+    const jpy = resolveCurrency('JPY', { JPY: 150 }, {});
+    assert.equal(formatCurrency(10, cny), '¥72.00');
+    assert.equal(formatCurrency(0.0005, cny), '¥0.0036');
+    assert.equal(formatCurrency(10, jpy), 'JP¥1,500');
+    assert.equal(formatConvertedCurrency(-12.5, cny), '-¥12.50');
+    assert.equal(parseCustomRate('7.25'), 7.25);
+    assert.equal(parseCustomRate('0'), null);
+    assert.equal(parseCustomRate('-5'), null);
+    assert.equal(parseCustomRate('1000001'), null);
+  });
+});
+
+describe('cache and cost efficiency metrics', () => {
+  it('computes hit rate, savings, I/O ratios, avg/record and cost per 1M with null-safe sorting', () => {
+    const rows = computeEfficiencyRows([
+      {
+        key: 'claude-sonnet-4-5',
+        input_tokens: 100_000,
+        output_tokens: 50_000,
+        cache_read_tokens: 850_000,
+        cache_write_tokens: 50_000,
+        total_tokens: 1_050_000,
+        cost_usd: 1.05,
+        cache_savings_usd: 2.295,
+        record_count: 10,
+      },
+      {
+        key: 'fixture-unpriced',
+        input_tokens: 200_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 200_000,
+        cost_usd: 0,
+        cost_unavailable: true,
+        record_count: 4,
+      },
+    ]);
+
+    assert.equal(rows[0].cacheHitRate, 0.85);
+    assert.equal(rows[0].ioRatio, 20);
+    assert.equal(rows[0].regularIoRatio, 2);
+    assert.equal(rows[0].avgTokensPerRecord, 105_000);
+    assert.ok(Math.abs(rows[0].effectiveCostPerMillion - 1.0) < 1e-9);
+
+    assert.equal(rows[1].ioRatio, null);
+    assert.equal(rows[1].avgCostPerRecord, null);
+    assert.equal(rows[1].effectiveCostPerMillion, null);
+
+    const byCostPerM = sortEfficiencyRows(rows, 'cost_per_m');
+    assert.equal(byCostPerM[0].key, 'claude-sonnet-4-5');
+    assert.equal(byCostPerM[1].key, 'fixture-unpriced');
+
+    const overview = summarizeEfficiency(rows);
+    assert.equal(overview.topSaver?.key, 'claude-sonnet-4-5');
+  });
+});
+
+describe('dimension timeseries alignment', () => {
+  it('aligns tool/model dimension series onto daily buckets, fills zeros and preserves cost_unavailable', () => {
+    const period = { from: '2025-03-10T00:00:00Z', to: '2025-03-13T00:00:00Z', tz: 'UTC', bucket: 'day', approximate: false };
+    const buckets = trendBuckets(
+      [
+        { timestamp: '2025-03-10', input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 100, cost_usd: 0.1 },
+        { timestamp: '2025-03-12', input_tokens: 200, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 200, cost_usd: 0 },
+      ],
+      period,
+      'custom'
+    );
+    const series = [
+      {
+        key: 'claude-code',
+        points: [
+          { timestamp: '2025-03-10', total_tokens: 100, cost_usd: 0.1 },
+          { timestamp: '2025-03-12', total_tokens: 200, cost_usd: 0, cost_unavailable: true },
+        ],
+      },
+    ];
+    const tokAligned = alignDimensionSeries(buckets, series, 'tokens');
+    assert.deepEqual(tokAligned[0].values, [100, 0, 200]);
+    const costAligned = alignDimensionSeries(buckets, series, 'cost');
+    assert.deepEqual(costAligned[0].values, [0.1, 0, 0]);
+    assert.deepEqual(costAligned[0].unavailable, [false, false, true]);
   });
 });

@@ -21,6 +21,7 @@ export interface PublicConfigResponse {
   public_readonly: boolean;
   hub_version?: string;
   versioned_downloads?: boolean;
+  fx_rates?: Record<string, number>;
 }
 
 export interface KPISummary {
@@ -58,6 +59,38 @@ export interface BreakdownItem {
   total_tokens: number;
   cost_usd: number;
   cost_unavailable?: boolean;
+  cache_savings_usd?: number;
+  record_count: number;
+}
+
+export interface SeriesPoint {
+  timestamp: string;
+  total_tokens: number;
+  cost_usd: number;
+  cost_unavailable?: boolean;
+}
+
+export interface DimensionSeries {
+  key: string;
+  label?: string;
+  points: SeriesPoint[];
+}
+
+export interface OwnerSummary {
+  owner_id: string;
+  owner_name: string;
+  email?: string;
+  team_group?: string;
+  device_count: number;
+  online_devices: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  cost_unavailable?: boolean;
+  cache_savings_usd?: number;
   record_count: number;
 }
 
@@ -143,8 +176,11 @@ export interface AnalyticsResponse {
   previous?: AnalyticsPrevious;
   kpi: KPISummary;
   timeseries: TimeseriesPoint[];
+  tool_timeseries?: DimensionSeries[];
+  model_timeseries?: DimensionSeries[];
   by_tool: BreakdownItem[];
   by_model: BreakdownItem[];
+  by_owner?: OwnerSummary[];
   by_project?: BreakdownItem[];
   by_session?: SessionUsage[];
   detail?: UsageDetail;

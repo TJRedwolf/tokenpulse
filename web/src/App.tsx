@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Activity } from 'lucide-react';
 import { LoginView } from '@/components/auth/LoginView';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
+import { CurrencyProvider } from '@/contexts/CurrencyContext';
 import { I18nProvider } from '@/contexts/I18nContext';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 
@@ -18,15 +19,17 @@ function LoadingScreen() {
 }
 
 function AppRouter() {
-  const { user, isAuthenticated, publicReadOnly, configLoaded } = useAuth();
+  const { user, isAuthenticated, publicReadOnly, configLoaded, fxRates } = useAuth();
   if (!isAuthenticated && !configLoaded) {
     return <LoadingScreen />;
   }
   if (isAuthenticated || publicReadOnly) {
     return (
-      <React.Suspense fallback={<LoadingScreen />}>
-        <Dashboard key={isAuthenticated ? `user:${user?.id ?? ''}` : 'guest'} />
-      </React.Suspense>
+      <CurrencyProvider serverRates={fxRates}>
+        <React.Suspense fallback={<LoadingScreen />}>
+          <Dashboard key={isAuthenticated ? `user:${user?.id ?? ''}` : 'guest'} />
+        </React.Suspense>
+      </CurrencyProvider>
     );
   }
   return <LoginView />;

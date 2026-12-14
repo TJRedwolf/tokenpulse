@@ -16,8 +16,9 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
-import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens, formatUSD } from '@/lib/utils';
+import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens } from '@/lib/utils';
 import type { BreakdownItem, DeviceSummary } from '@/types/api';
 
 interface DeviceGridProps {
@@ -71,6 +72,7 @@ export function DeviceGrid({
   onSelectDevice,
 }: DeviceGridProps) {
   const { locale, t } = useI18n();
+  const { formatCost } = useCurrency();
   const [openMenuId, setOpenMenuId] = React.useState<string | null>(null);
   const [expandedToolsId, setExpandedToolsId] = React.useState<string | null>(null);
 
@@ -440,7 +442,7 @@ export function DeviceGrid({
                           {formatTokens(d.today_tokens ?? 0)}
                         </span>{' '}
                         <span className="font-mono text-muted-foreground tabular-nums">
-                          ({d.today_cost_unavailable ? '—' : formatUSD(d.today_cost_usd ?? 0)})
+                          ({d.today_cost_unavailable ? '—' : formatCost(d.today_cost_usd ?? 0)})
                         </span>
                       </div>
                       <div className="text-right">
@@ -451,7 +453,7 @@ export function DeviceGrid({
                           {formatTokens(d.total_tokens)}
                         </span>{' '}
                         <span className="font-mono text-muted-foreground tabular-nums">
-                          ({d.cost_unavailable ? '—' : formatUSD(d.cost_usd)})
+                          ({d.cost_unavailable ? '—' : formatCost(d.cost_usd)})
                         </span>
                       </div>
                     </div>

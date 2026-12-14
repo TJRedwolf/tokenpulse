@@ -2,10 +2,11 @@ import * as React from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { zonedDate } from '@/lib/analyticsQuery';
-import { formatTokens, formatUSD } from '@/lib/utils';
+import { formatTokens } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
 interface ActivityHeatmapProps {
@@ -19,6 +20,7 @@ const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep'
 export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: ActivityHeatmapProps) {
   const { theme } = useTheme();
   const { locale, t } = useI18n();
+  const { formatCost } = useCurrency();
   const isDark = theme === 'dark';
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = React.useState(740);
@@ -190,7 +192,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
           return [
             `<b>${escapeHtml(date)}${weekday ? ` (${escapeHtml(weekday)})` : ''}${escapeHtml(todayBadge)}</b>`,
             `${escapeHtml(t('common.tokens'))}: ${escapeHtml(formatTokens(val))}`,
-            entry ? `${escapeHtml(t('common.cost'))}: ${entry.cost_unavailable ? '—' : escapeHtml(formatUSD(entry.cost_usd))}` : '',
+            entry ? `${escapeHtml(t('common.cost'))}: ${entry.cost_unavailable ? '—' : escapeHtml(formatCost(entry.cost_usd))}` : '',
             entry && entry.record_count > 0
               ? `${escapeHtml(t('chart.records'))}: ${escapeHtml(entry.record_count.toLocaleString('en-US'))}`
               : '',
@@ -263,7 +265,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
       thresholds: [t1, t2, t3] as const,
       summary: { activeDays, currentStreak, peakTokens: maxTokens },
     };
-  }, [data, todayMs, isDark, locale, t, cellSize, cellGap]);
+  }, [data, todayMs, isDark, locale, t, cellSize, cellGap, formatCost]);
 
   const [t1, t2, t3] = thresholds;
   const legendItems = [
