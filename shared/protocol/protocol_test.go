@@ -201,6 +201,16 @@ func TestCompareVersions(t *testing.T) {
 		{"1.0.0-alpha", "1.0.0-1", 1},
 		{"1.0.0-rc.1", "1.0.0-rc.1", 0},
 
+		// git-describe dev builds ahead of a tagged release
+		{"v0.3.8-7-gbea47d7", "v0.3.8", 1},
+		{"v0.3.8", "v0.3.8-7-gbea47d7", -1},
+		{"v0.3.8-7-gbea47d7", "v0.3.8-3-gf91d951-dirty", 1},
+		{"v0.3.8-3-gf91d951-dirty", "v0.3.8", 1},
+		{"v0.3.8-dirty", "v0.3.8", 0},
+		{"v0.3.9", "v0.3.8-7-gbea47d7", 1},
+		{"v0.3.8-rc.1-2-gabcdef1", "v0.3.8-rc.1", 1},
+		{"v0.3.8", "v0.3.8-rc.1-2-gabcdef1", 1},
+
 		// Invalid / dev versions are lower than any valid semver
 		{"dev", "0.0.1", -1},
 		{"0.0.1", "dev", 1},
@@ -232,6 +242,10 @@ func TestIsNewerVersion(t *testing.T) {
 		{"v1.2.0", "v1.2.0-rc.1", true},
 		{"v1.2.0-rc.2", "v1.2.0-rc.1", true},
 		{"v1.2.0-rc.1", "v1.2.0", false},
+		{"v0.3.8", "v0.3.8-7-gbea47d7", false},
+		{"v0.3.8", "v0.3.8-3-gf91d951-dirty", false},
+		{"v0.3.8", "v0.3.8-dirty", false},
+		{"v0.3.9", "v0.3.8-7-gbea47d7", true},
 	}
 
 	for _, tc := range tests {

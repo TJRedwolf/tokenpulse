@@ -6,10 +6,11 @@ import (
 )
 
 type semver struct {
-	major int
-	minor int
-	patch int
-	pre   []string
+	major      int
+	minor      int
+	patch      int
+	pre        []string
+	gitCommits int
 }
 
 // NormalizeVersion trims surrounding whitespace and a leading 'v' or 'V' prefix.
@@ -34,6 +35,8 @@ func parseSemver(v string) (semver, bool) {
 			return semver{}, false
 		}
 	}
+
+	s, gitCommits := stripGitDescribeSuffix(s)
 
 	var preParts []string
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
@@ -69,11 +72,56 @@ func parseSemver(v string) (semver, bool) {
 	}
 
 	return semver{
-		major: major,
-		minor: minor,
-		patch: patch,
-		pre:   preParts,
+		major:      major,
+		minor:      minor,
+		patch:      patch,
+		pre:        preParts,
+		gitCommits: gitCommits,
 	}, true
+}
+
+// stripGitDescribeSuffix peels a trailing git-describe suffix such as
+// "-7-gbea47d7", "-3-gf91d951-dirty", or "-dirty" so source builds ahead of a
+// tagged release are not misclassified as SemVer pre-releases older than that tag.
+func stripGitDescribeSuffix(s string) (string, int) {
+	base := s
+	if strings.HasSuffix(base, "-dirty") && len(base) > len("-dirty") {
+		base = base[:len(base)-len("-dirty")]
+	}
+
+	lastDash := strings.LastIndexByte(base, '-')
+	if lastDash <= 0 {
+		return base, 0
+	}
+	hashPart := base[lastDash+1:]
+	if len(hashPart) < 5 || (hashPart[0] != 'g' && hashPart[0] != 'G') || !isHexString(hashPart[1:]) {
+		return base, 0
+	}
+
+	beforeHash := base[:lastDash]
+	prevDash := strings.LastIndexByte(beforeHash, '-')
+	if prevDash <= 0 {
+		return base, 0
+	}
+	commits, ok := parseDigits(beforeHash[prevDash+1:])
+	if !ok || commits <= 0 {
+		return base, 0
+	}
+
+	return beforeHash[:prevDash], commits
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseDigits(s string) (int, bool) {
@@ -175,7 +223,16 @@ func CompareVersions(a, b string) int {
 		}
 		return 1
 	}
-	return comparePrerelease(va.pre, vb.pre)
+	if cmp := comparePrerelease(va.pre, vb.pre); cmp != 0 {
+		return cmp
+	}
+	if va.gitCommits < vb.gitCommits {
+		return -1
+	}
+	if va.gitCommits > vb.gitCommits {
+		return 1
+	}
+	return 0
 }
 
 // IsNewerVersion reports whether latest represents a strictly newer version than current.
