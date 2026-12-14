@@ -289,10 +289,13 @@ export function BreakdownCharts({
                     ariaLabel={t('chart.toolTitle')}
                   />
                   <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-3 text-center">
-                    <span className="font-mono text-base font-semibold tabular-nums tracking-tight text-foreground">
+                    <span
+                      title={formattedToolTotal}
+                      className="pointer-events-auto max-w-[78%] truncate font-mono text-sm font-semibold tabular-nums tracking-tight text-foreground @[500px]:text-base"
+                    >
                       {formattedToolTotal}
                     </span>
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="max-w-[68%] truncate text-[11px] text-muted-foreground">
                       {t('common.total')}
                     </span>
                   </div>
@@ -339,11 +342,11 @@ export function BreakdownCharts({
                           </span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-                          <span className="hidden text-[11px] text-muted-foreground @[480px]:inline">
+                          <span className="hidden text-[11px] text-muted-foreground @[520px]:inline">
                             {secondaryVal}
                           </span>
                           <span className="font-medium text-foreground">{formattedVal}</span>
-                          <span className="w-10 text-right text-muted-foreground">
+                          <span className="w-12 text-right text-muted-foreground">
                             {toolMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
                         </span>
@@ -445,7 +448,7 @@ export function BreakdownCharts({
                             {secondaryVal}
                           </span>
                           <span className="font-medium text-foreground">{formattedVal}</span>
-                          <span className="w-11 text-right text-muted-foreground">
+                          <span className="w-12 text-right text-muted-foreground">
                             {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
                         </span>

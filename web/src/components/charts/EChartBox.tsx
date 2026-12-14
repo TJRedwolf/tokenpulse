@@ -154,7 +154,7 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
         : {}),
     };
 
-    chart.setOption(normalizedOption, { replaceMerge: ['series'], lazyUpdate: true });
+    chart.setOption(normalizedOption, { replaceMerge: ['series', 'yAxis'], lazyUpdate: true });
     if (el && !el.matches(':hover')) {
       chart.dispatchAction({ type: 'hideTip' });
     }

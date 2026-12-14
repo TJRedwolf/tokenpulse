@@ -50,7 +50,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+      <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
         <div className="flex items-center gap-2">
           <Users className="h-4 w-4 text-muted-foreground" />
           <CardTitle>{t('team.title')}</CardTitle>
@@ -67,7 +67,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
               aria-pressed={metric === key}
               onClick={() => setMetric(key)}
               className={cn(
-                'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors',
+                'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                 metric === key
                   ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
                   : 'text-muted-foreground hover:text-foreground'
@@ -99,7 +99,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                 aria-pressed={isSelected}
                 onClick={() => onSelectOwner?.(owner.owner_id)}
                 className={cn(
-                  'group flex w-full items-stretch gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors',
+                  'group flex w-full items-stretch gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                   onSelectOwner ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
                   isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
                 )}
@@ -112,7 +112,10 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                 <div className="min-w-0 flex-1">
                   <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <span className="truncate text-xs font-medium text-foreground">
+                      <span
+                        title={owner.owner_name}
+                        className="truncate text-xs font-medium text-foreground"
+                      >
                         {owner.owner_name}
                       </span>
                       {owner.team_group && (
@@ -129,7 +132,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                         </span>
                       )}
                       {cacheRate !== null && (
-                        <span className="hidden rounded bg-emerald-500/10 px-1.5 py-0.25 font-mono text-[10px] text-emerald-600 dark:text-emerald-400 sm:inline">
+                        <span className="hidden rounded bg-emerald-500/10 px-1.5 py-0.25 font-mono text-[10px] text-emerald-700 dark:text-emerald-400 sm:inline">
                           {t('team.cacheRate', { pct: formatPercent(cacheRate) })}
                         </span>
                       )}
@@ -140,7 +143,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                         {secondaryText}
                       </span>
                       <span className="font-medium text-foreground">{primaryText}</span>
-                      <span className="w-11 text-right text-muted-foreground">
+                      <span className="w-12 text-right text-muted-foreground">
                         {metric === 'cost' && owner.cost_unavailable ? '—' : `${pct.toFixed(1)}%`}
                       </span>
                     </span>

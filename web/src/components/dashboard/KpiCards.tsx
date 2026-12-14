@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
@@ -25,6 +26,7 @@ export function KpiCards({
 }: KpiCardsProps) {
   const { t } = useI18n();
   const { formatCost } = useCurrency();
+  const tokenBreakdownId = React.useId();
 
   if (loading) {
     const skeletonBorders = [
@@ -80,6 +82,16 @@ export function KpiCards({
     </div>
   );
 
+  const tokenSubtitle = t('kpi.regularCache', {
+    regular: formatTokens(regularTokens),
+    cache: formatTokens(cacheTokens),
+  });
+  const recordsSubtitle = t('kpi.recordsCount', {
+    count: (kpi?.record_count ?? 0).toLocaleString('en-US'),
+  });
+  const savingsSubtitle = t('kpi.estSavings', { amount: formatCost(cacheSavings) });
+  const burnSubtitle = t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) });
+
   const devicesCardContent = (
     <>
       <div className="flex w-full items-center justify-between gap-2">
@@ -109,8 +121,11 @@ export function KpiCards({
           {onlineCount} / {totalDeviceCount}
         </span>
       </div>
-      <div className="mt-1 w-full font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate">
-        {t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) })}
+      <div
+        title={burnSubtitle}
+        className="mt-1 w-full font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate"
+      >
+        {burnSubtitle}
       </div>
       {change(formatChange(burnRate, prior?.burn_rate_tokens_per_hour, formatTokens), true)}
     </>
@@ -121,6 +136,7 @@ export function KpiCards({
       {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
       <div
         tabIndex={0}
+        aria-describedby={tokenBreakdownId}
         className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 md:rounded-bl-lg md:border-b-0"
       >
         <div className="truncate text-xs font-medium text-muted-foreground">
@@ -129,15 +145,19 @@ export function KpiCards({
         <div className="mt-1.5 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
           {formatTokens(totalTokens)}
         </div>
-        <div className="mt-1 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate">
-          {t('kpi.regularCache', {
-            regular: formatTokens(regularTokens),
-            cache: formatTokens(cacheTokens),
-          })}
+        <div
+          title={tokenSubtitle}
+          className="mt-1 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate"
+        >
+          {tokenSubtitle}
         </div>
         {change(formatChange(totalTokens, prior?.total_tokens, formatTokens))}
 
-        <div className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
+        <div
+          id={tokenBreakdownId}
+          role="tooltip"
+          className="pointer-events-none invisible absolute left-2 top-full z-20 mt-1.5 w-56 rounded-lg border border-border bg-card p-2.5 text-card-foreground opacity-0 shadow-lg transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+        >
           <div className="mb-1.5 border-b border-border pb-1 text-[11px] font-medium text-muted-foreground">
             {t('kpi.tokenBreakdown')}
           </div>
@@ -152,13 +172,13 @@ export function KpiCards({
             </div>
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted-foreground">{t('chart.series.cacheRead')}</span>
-              <span className="font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="font-medium text-emerald-700 dark:text-emerald-400">
                 {formatTokens(cacheRead)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted-foreground">{t('chart.series.cacheWrite')}</span>
-              <span className="font-medium text-cyan-600 dark:text-cyan-400">
+              <span className="font-medium text-cyan-700 dark:text-cyan-400">
                 {formatTokens(cacheWrite)}
               </span>
             </div>
@@ -174,8 +194,11 @@ export function KpiCards({
         <div className="mt-1.5 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
           {unknownCost ? '—' : formatCost(totalCost)}
         </div>
-        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-          {t('kpi.recordsCount', { count: (kpi?.record_count ?? 0).toLocaleString('en-US') })}
+        <div
+          title={recordsSubtitle}
+          className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums"
+        >
+          {recordsSubtitle}
         </div>
         {coverage && <PricingCoverageDetails coverage={coverage} />}
         {change(canCompareCosts(coverage, previous) ? formatChange(totalCost, prior?.total_cost_usd, formatCost) : undefined)}
@@ -190,13 +213,14 @@ export function KpiCards({
           {formatPercent(computedCacheRate)}
         </div>
         <div
+          title={savingsSubtitle}
           className={`mt-1 truncate font-mono text-[11px] tabular-nums ${
             cacheSavings > 0
-              ? 'font-medium text-emerald-600 dark:text-emerald-400'
+              ? 'font-medium text-emerald-700 dark:text-emerald-400'
               : 'text-muted-foreground'
           }`}
         >
-          {t('kpi.estSavings', { amount: formatCost(cacheSavings) })}
+          {savingsSubtitle}
         </div>
         {change(formatChange(
           computedCacheRate,

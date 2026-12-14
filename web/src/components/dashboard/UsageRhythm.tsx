@@ -33,10 +33,20 @@ const MATRIX_GRID_BOTTOM = 24;
 const MATRIX_COLS = 24;
 const MATRIX_ROWS = 7;
 
+function formatAxisTokens(v: number): string {
+  return formatTokens(v)
+    .replace(/\.0+(?=[KMB]$)/, '')
+    .replace(/(\.\d*[1-9])0+(?=[KMB]$)/, '$1');
+}
+
+function stripTrailingZeroDecimals(formatted: string): string {
+  return formatted.replace(/\.0+$/, '');
+}
+
 export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
-  const { formatCost } = useCurrency();
+  const { convertCost, formatCost, formatConvertedCost } = useCurrency();
   const isDark = theme === 'dark';
 
   const formatBucketCost = React.useCallback(
@@ -313,7 +323,10 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         axisLabel: {
           color: chartTheme.textColor,
           fontSize: 10,
-          formatter: (v: number) => (metric === 'tokens' ? formatTokens(v) : formatCost(v)),
+          formatter: (v: number) =>
+            metric === 'tokens'
+              ? formatAxisTokens(v)
+              : stripTrailingZeroDecimals(formatConvertedCost(v)),
         },
       },
       series: [
@@ -321,7 +334,10 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
           type: 'bar',
           barMaxWidth: 12,
           data: summary.byHour.map((bucket) => ({
-            value: bucket.value,
+            value:
+              metric === 'cost'
+                ? Number(convertCost(bucket.value).toFixed(4))
+                : bucket.value,
             itemStyle: {
               color: bucket.key === peakKey && bucket.value > 0 ? peakColor : normalColor,
               borderRadius: [2, 2, 0, 0],
@@ -330,7 +346,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         },
       ],
     };
-  }, [summary, metric, isDark, hourLabels, t, formatCost, formatBucketCost]);
+  }, [summary, metric, isDark, hourLabels, t, convertCost, formatConvertedCost, formatBucketCost]);
 
   const [t1, t2, t3] = summary.thresholds;
   const legendItems = React.useMemo(() => {
@@ -482,10 +498,37 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground/90">
                   <span className="truncate">{t('chart.rhythmWeekdaySplit')}</span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
-                  {summary.metricTotal > 0
-                    ? `${weekdayPct.toFixed(1)}% / ${weekendPct.toFixed(1)}%`
-                    : '—'}
+                <div
+                  className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]"
+                  title={
+                    summary.metricTotal > 0
+                      ? `${t('chart.rhythmWeekdayLabel')}: ${formatPercent(summary.weekdayGroup.share)} · ${t('chart.rhythmWeekendLabel')}: ${formatPercent(summary.weekendGroup.share)}`
+                      : undefined
+                  }
+                >
+                  {summary.metricTotal > 0 ? (
+                    <>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: weekdayBarColor }}
+                          aria-hidden="true"
+                        />
+                        <span>{weekdayPct.toFixed(1)}%</span>
+                      </span>
+                      <span className="font-normal text-muted-foreground/60">/</span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: weekendBarColor }}
+                          aria-hidden="true"
+                        />
+                        <span>{weekendPct.toFixed(1)}%</span>
+                      </span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
                 <div
                   className="mt-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-track"
@@ -522,11 +565,19 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                       {legendItems.map((item, idx) => (
                         <div key={idx} className="group relative flex items-center">
                           <span
-                            title={item.title}
-                            className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
+                            tabIndex={0}
+                            aria-label={item.title}
+                            className="h-2.5 w-2.5 rounded-[2px] border border-border/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
                             style={{ backgroundColor: item.color }}
                           />
-                          <span className="pointer-events-none invisible absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100 tabular-nums">
+                          <span
+                            className={cn(
+                              'pointer-events-none invisible absolute bottom-full z-20 mb-1.5 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 tabular-nums',
+                              idx === legendItems.length - 1
+                                ? 'right-0'
+                                : 'left-1/2 -translate-x-1/2'
+                            )}
+                          >
                             {item.title}
                           </span>
                         </div>
@@ -658,7 +709,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                               <span className="text-foreground">
                                 {formatMetricValue(bucket, metric)}
                               </span>
-                              <span className="w-10 text-right text-muted-foreground">
+                              <span className="w-12 text-right text-muted-foreground">
                                 {formatPercent(bucket.share)}
                               </span>
                             </span>

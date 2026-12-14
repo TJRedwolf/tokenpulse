@@ -6,7 +6,7 @@ import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { zonedDate } from '@/lib/analyticsQuery';
-import { formatTokens } from '@/lib/utils';
+import { cn, formatTokens } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
 interface ActivityHeatmapProps {
@@ -299,7 +299,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
             })}
           </span>
 
-          <span aria-hidden="true" className="hidden h-3 w-px bg-border/80 sm:inline-block" />
+          <span aria-hidden="true" className="hidden h-3 w-px bg-border/80 md:inline-block" />
 
           <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{t('chart.heatmapLess')}</span>
@@ -307,11 +307,19 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
               {legendItems.map((item, idx) => (
                 <div key={idx} className="group relative flex items-center">
                   <span
-                    title={item.title}
-                    className="h-2.5 w-2.5 rounded-[2px] border border-border/60"
+                    tabIndex={0}
+                    aria-label={item.title}
+                    className="h-2.5 w-2.5 rounded-[2px] border border-border/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
                     style={{ backgroundColor: item.color }}
                   />
-                  <span className="pointer-events-none invisible absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100 tabular-nums">
+                  <span
+                    className={cn(
+                      'pointer-events-none invisible absolute bottom-full z-20 mb-1.5 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 tabular-nums',
+                      idx === legendItems.length - 1
+                        ? 'right-0'
+                        : 'left-1/2 -translate-x-1/2'
+                    )}
+                  >
                     {item.title}
                   </span>
                 </div>
