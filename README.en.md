@@ -175,10 +175,22 @@ For example, with the address `demo` and the domain `pulse.example.com`:
 
 ```markdown
 [![Personal usage](https://pulse.example.com/u/demo/stats.svg?locale=en)](https://pulse.example.com/u/demo?locale=en)
-[![Activity map](https://pulse.example.com/u/demo/heatmap.svg?locale=en&theme=dark)](https://pulse.example.com/u/demo?locale=en)
+[![Activity map](https://pulse.example.com/u/demo/heatmap.svg?locale=en)](https://pulse.example.com/u/demo?locale=en)
 ```
 
-Pages and images accept `locale=zh|en` and `theme=light|dark` (defaults: Chinese and light). Anyone with the URL can view published content. Cards use only your data and your chosen time zone, regardless of dashboard filters or visitor location. They exclude account email, costs, devices, projects, sessions, and team data.
+To follow GitHub's own light/dark theme setting and adapt cleanly to container width in a GitHub profile README, copy the **GitHub / HTML** snippet from the panel:
+
+```html
+<a href="https://pulse.example.com/u/demo?locale=en">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=en&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=en&amp;theme=light">
+    <img src="https://pulse.example.com/u/demo/stats.svg?locale=en" alt="TokenPulse stats" width="100%">
+  </picture>
+</a>
+```
+
+Pages and images accept `locale=zh|en` and `theme=auto|light|dark` (defaults: Chinese and system auto theme). Both cards share a unified `760px` base width and scale proportionally. Anyone with the URL can view published content. Cards use only your data and your chosen time zone, regardless of dashboard filters or visitor location. They exclude account email, costs, devices, projects, sessions, and team data.
 
 - **Overview** shows all-time tokens plus active days and current and longest streaks for the last 365 calendar days. Any day with tokens counts. If today is empty, the current streak starts yesterday. **Activity map** shows relative daily usage and active days.
 - **Update or unpublish**: Deselect a card and choose **Update profile → Confirm publication**, or choose **Unpublish** to withdraw the entire profile while keeping your settings and address. The Hub checks permissions on each request and returns `404` for disabled links. After a rename, someone else may claim the old address, so update existing embeds. GitHub and other services may cache old images. Downloaded copies cannot be revoked.

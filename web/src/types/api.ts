@@ -284,11 +284,13 @@ export interface UpdateProfileRequest {
   share_team_view?: boolean;
 }
 
+export type ProfileCardTheme = 'auto' | 'dark' | 'light';
+
 export interface ProfileCardQuery {
   kind: 'stats' | 'heatmap';
   tz: string;
   locale: 'zh' | 'en';
-  theme: 'dark' | 'light';
+  theme: ProfileCardTheme;
 }
 
 export interface ProfilePageSettings {

@@ -337,11 +337,19 @@ describe('SVG card previews', () => {
     assert.deepEqual(links.cards, [{
       kind: 'heatmap',
       markdown: `[![TokenPulse heatmap](${base}/heatmap.svg?locale=en&theme=dark)](${links.link})`,
-      html: `<a href="${base}?locale=en&amp;theme=dark"><img src="${base}/heatmap.svg?locale=en&amp;theme=dark" alt="TokenPulse heatmap"></a>`,
+      html: `<a href="${base}?locale=en&amp;theme=dark"><img src="${base}/heatmap.svg?locale=en&amp;theme=dark" alt="TokenPulse heatmap" width="100%"></a>`,
     }]);
     const both = profileShareLinks('http://localhost:8090', { ...page, stats: true }, { locale: 'zh', theme: 'light' });
     assert.deepEqual(both.cards.map(({ kind }) => kind), ['stats', 'heatmap']);
     assert.equal(both.link, 'http://localhost:8090/u/demo_1?locale=zh&theme=light');
+
+    const auto = profileShareLinks('https://hub.example.invalid', { ...page, stats: true }, { locale: 'zh', theme: 'auto' });
+    assert.equal(auto.link, `${base}?locale=zh`);
+    assert.deepEqual(auto.cards[0], {
+      kind: 'stats',
+      markdown: `[![TokenPulse stats](${base}/stats.svg?locale=zh)](${base}?locale=zh)`,
+      html: `<a href="${base}?locale=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="${base}/stats.svg?locale=zh&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="${base}/stats.svg?locale=zh&amp;theme=light"><img src="${base}/stats.svg?locale=zh" alt="TokenPulse stats" width="100%"></picture></a>`,
+    });
   });
 
   it('does not generate links for unpublished pages, missing cards or invalid public addresses', () => {

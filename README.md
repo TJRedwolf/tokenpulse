@@ -175,10 +175,22 @@ tokenpulse-agent version                                       # 查看探针版
 
 ```markdown
 [![个人用量统计](https://pulse.example.com/u/demo/stats.svg)](https://pulse.example.com/u/demo)
-[![年度热力图](https://pulse.example.com/u/demo/heatmap.svg?locale=zh&theme=dark)](https://pulse.example.com/u/demo)
+[![年度热力图](https://pulse.example.com/u/demo/heatmap.svg?locale=zh)](https://pulse.example.com/u/demo)
 ```
 
-主页和图片均支持 `locale=zh|en`、`theme=light|dark`（默认中文、浅色）。任何知道地址的人都能查看已发布的内容。卡片只统计本人用量，不随访客时区或看板筛选变化，不包含账号邮箱、费用、设备、项目、会话或团队数据。
+如果需要在 GitHub 个人主页同时跟随 GitHub 外观（浅色/深色）与页面宽度自适应，可直接复制面板中的 **GitHub / HTML** 片段：
+
+```html
+<a href="https://pulse.example.com/u/demo?locale=zh">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=zh&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=zh&amp;theme=light">
+    <img src="https://pulse.example.com/u/demo/stats.svg?locale=zh" alt="TokenPulse stats" width="100%">
+  </picture>
+</a>
+```
+
+主页和图片均支持 `locale=zh|en`、`theme=auto|light|dark`（默认中文、自动跟随系统深浅色），两张卡片均统一为 `760px` 基准宽度并支持按比例自适应缩放。任何知道地址的人都能查看已发布的内容。卡片只统计本人用量，不随访客时区或看板筛选变化，不包含账号邮箱、费用、设备、项目、会话或团队数据。
 
 - **综合统计**：累计 Token 覆盖全部历史；活跃天数、当前和最长连续活跃天数按指定时区近 365 个自然日计算。当日 Token 大于 0 算活跃，今天尚未活跃时从昨天起算当前连续天数。**年度热力图**按天展示相对用量和活跃天数。
 - **更新与撤回**：取消勾选后点「更新主页」→「确认公开」，或点「撤回主页」关闭整个页面并保留设置和地址。Hub 每次请求都检查授权，已关闭的链接返回 `404`。改名后旧地址可被其他人使用，请及时更新嵌入链接。GitHub 等第三方可能缓存旧图，已下载的副本无法远程撤回。

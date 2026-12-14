@@ -35,16 +35,27 @@ export function profileShareLinks(
     return null;
   }
   if (base.protocol !== 'https:' && base.protocol !== 'http:') return null;
-  const params = new URLSearchParams({ locale, theme });
   const address = `${base.origin}${base.pathname}`;
-  const link = `${address}?${params}`;
+  const pageParams = theme === 'auto'
+    ? new URLSearchParams({ locale })
+    : new URLSearchParams({ locale, theme });
+  const link = `${address}?${pageParams}`;
   const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   const cards = kinds.map((kind) => {
-    const image = `${address}/${kind}.svg?${params}`;
+    const image = `${address}/${kind}.svg?${pageParams}`;
+    if (theme === 'auto') {
+      const darkImage = `${address}/${kind}.svg?${new URLSearchParams({ locale, theme: 'dark' })}`;
+      const lightImage = `${address}/${kind}.svg?${new URLSearchParams({ locale, theme: 'light' })}`;
+      return {
+        kind,
+        markdown: `[![TokenPulse ${kind}](${image})](${link})`,
+        html: `<a href="${escapeAttribute(link)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${escapeAttribute(darkImage)}"><source media="(prefers-color-scheme: light)" srcset="${escapeAttribute(lightImage)}"><img src="${escapeAttribute(image)}" alt="TokenPulse ${kind}" width="100%"></picture></a>`,
+      };
+    }
     return {
       kind,
       markdown: `[![TokenPulse ${kind}](${image})](${link})`,
-      html: `<a href="${escapeAttribute(link)}"><img src="${escapeAttribute(image)}" alt="TokenPulse ${kind}"></a>`,
+      html: `<a href="${escapeAttribute(link)}"><img src="${escapeAttribute(image)}" alt="TokenPulse ${kind}" width="100%"></a>`,
     };
   });
   return { link, cards };

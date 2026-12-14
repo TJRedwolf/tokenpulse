@@ -68,13 +68,13 @@ function CardPreview({ kind, theme, locale, tz, download, onReadyChange, onRetry
               </div>
             )}
             {url && (
-              <div className="min-w-0 overflow-x-auto">
+              <div className="min-w-0">
                 <img
                   alt={translate(`cards.${kind}`)}
                   src={url}
                   onLoad={() => setLoaded(true)}
                   onError={() => setError('cards.failed')}
-                  className={cn('mx-auto w-full', kind === 'stats' ? 'max-w-[560px]' : 'min-w-[580px]', !loaded && 'invisible')}
+                  className={cn('mx-auto block w-full max-w-[760px]', !loaded && 'invisible')}
                 />
               </div>
             )}

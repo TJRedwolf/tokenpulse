@@ -1,23 +1,27 @@
 import * as React from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { Monitor, Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useI18n } from '@/contexts/I18nContext';
-import { useTheme } from '@/contexts/ThemeContext';
+import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { browserTimeZone } from '@/lib/analyticsQuery';
 import { profileCardKinds } from '@/lib/utils';
-import type { ProfileCardQuery } from '@/types/api';
+import type { ProfileCardQuery, ProfileCardTheme } from '@/types/api';
 import { ProfileCardPreview } from './ProfileCardPreview';
 import { ProfilePagePanel } from './ProfilePagePanel';
 
+const cardThemeOptions: readonly { value: ProfileCardTheme; label: TranslationKey; icon: typeof Monitor }[] = [
+  { value: 'auto', label: 'app.themeAuto', icon: Monitor },
+  { value: 'light', label: 'app.themeLight', icon: Sun },
+  { value: 'dark', label: 'app.themeDark', icon: Moon },
+];
+
 export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boolean) => void }) {
   const { locale: dashboardLocale, t: translate } = useI18n();
-  const { theme: dashboardTheme } = useTheme();
   const [tab, setTab] = React.useState('static');
   const [saving, setSaving] = React.useState(false);
   const [locale, setLocale] = React.useState(dashboardLocale);
-  const [theme, setTheme] = React.useState(dashboardTheme);
+  const [theme, setTheme] = React.useState<ProfileCardTheme>('auto');
   const [kind, setKind] = React.useState<ProfileCardQuery['kind']>('stats');
   const close = () => { if (!saving) onOpenChange(false); };
 
@@ -34,17 +38,22 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
               <TabsTrigger value="static" disabled={saving}>{translate('cards.static')}</TabsTrigger>
               <TabsTrigger value="page" disabled={saving}>{translate('page.tab')}</TabsTrigger>
             </TabsList>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button size="sm" variant="outline" aria-label={translate('common.toggleLanguage')}
                 onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}>
                 {locale === 'zh' ? '中文' : 'EN'}
               </Button>
-              <Button size="sm" variant="outline" title={translate('common.toggleTheme')}
-                aria-label={translate('common.toggleTheme')} aria-pressed={theme === 'dark'}
-                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
-                {theme === 'dark' ? <Moon className="size-3.5" /> : <Sun className="size-3.5" />}
-                <span className="hidden sm:inline">{translate(theme === 'dark' ? 'app.themeDark' : 'app.themeLight')}</span>
-              </Button>
+              <div className="inline-flex rounded-md border border-border bg-background p-0.5" role="group" aria-label={translate('common.toggleTheme')}>
+                {cardThemeOptions.map(({ value, label, icon: Icon }) => (
+                  <Button key={value} size="sm" variant="ghost" aria-pressed={theme === value}
+                    title={translate(label)}
+                    className="h-7 gap-1 px-2 text-xs aria-pressed:bg-muted aria-pressed:text-foreground"
+                    onClick={() => setTheme(value)}>
+                    <Icon className="size-3.5" />
+                    <span className="hidden sm:inline">{translate(label)}</span>
+                  </Button>
+                ))}
+              </div>
             </div>
           </div>
           <TabsContent value="static">

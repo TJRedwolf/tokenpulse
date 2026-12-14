@@ -209,6 +209,11 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 
 	// 3. Batch ingest + dedup idempotency + validation rejection.
 	now := time.Now().UTC()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	claudeRecordedAt := now.Add(-1 * time.Hour)
+	if claudeRecordedAt.Before(todayStart) {
+		claudeRecordedAt = todayStart
+	}
 	explicitCost := 0.25
 	batch := protocol.IngestBatchRequest{
 		DeviceID: aliceDev.DeviceID,
@@ -221,7 +226,7 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 				OutputTokens:     500,
 				CacheReadTokens:  2000,
 				CacheWriteTokens: 1000,
-				RecordedAt:       now.Add(-1 * time.Hour),
+				RecordedAt:       claudeRecordedAt,
 				// CostUSD nil -> Hub computes cost
 			},
 			{
@@ -1373,8 +1378,12 @@ func TestProfilePagePublishing(test *testing.T) {
 	}
 	settings(http.MethodGet, nil, page)
 	home := read(path, "", http.StatusOK)
-	if !strings.Contains(home, "A &amp; B") || !strings.Contains(home, "测试 &lt;sample&gt;") || !strings.Contains(home, path+"/stats.svg") || strings.Contains(home, "heatmap.svg") {
-		test.Fatal("expected escaped public fields and only the selected stats card")
+	if !strings.Contains(home, `class="auto"`) || !strings.Contains(home, "<picture>") || !strings.Contains(home, "A &amp; B") || !strings.Contains(home, "测试 &lt;sample&gt;") || !strings.Contains(home, path+"/stats.svg") || strings.Contains(home, "heatmap.svg") || !strings.Contains(home, `href="https://github.com/TJRedwolf/tokenpulse"`) || !strings.Contains(home, `rel="noopener noreferrer"`) {
+		test.Fatal("expected auto-themed page with escaped public fields, footer repo link and only the selected stats card")
+	}
+	autoStats := read(path+"/stats.svg", "", http.StatusOK)
+	if !strings.Contains(autoStats, "@media (prefers-color-scheme:dark)") || !strings.Contains(autoStats, `width="760"`) || strings.Contains(autoStats, "github.com") {
+		test.Fatal("expected default public stats card to use auto theme, unified 760px width, and no repo link")
 	}
 	read(path+"/heatmap.svg", "", http.StatusNotFound)
 	preview := env.expectProfileStats(test, token, page.TimeZone, "1,234", 2, 0, 2)
@@ -1484,6 +1493,82 @@ func TestProfileCardUsesHistoricalDSTOffsets(test *testing.T) {
 		test.Fatalf("prune DST fixtures: %d, %v", count, err)
 	}
 	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+}
+
+func TestProfileCardAutoThemeAndLayout(test *testing.T) {
+	firstDay := time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)
+	activity := profileActivity{
+		firstDay:      firstDay,
+		totalTokens:   1234567890,
+		activeDays:    120,
+		currentStreak: 14,
+		longestStreak: 30,
+	}
+	activity.days[0] = 100
+	activity.days[profileWindowDays-1] = 500
+
+	for _, kind := range []string{"stats", "heatmap"} {
+		autoBytes := renderProfileCard(protocol.ProfileCardQuery{
+			Kind: kind, Locale: "zh", Theme: "auto", TimeZone: "UTC",
+		}, activity)
+		autoSVG := string(autoBytes)
+		var parsed struct {
+			XMLName             xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+			Width               string   `xml:"width,attr"`
+			ViewBox             string   `xml:"viewBox,attr"`
+			PreserveAspectRatio string   `xml:"preserveAspectRatio,attr"`
+			Texts               []struct {
+				X int `xml:"x,attr"`
+				Y int `xml:"y,attr"`
+			} `xml:"text"`
+		}
+		if err := xml.Unmarshal(autoBytes, &parsed); err != nil {
+			test.Fatalf("parse %s auto SVG: %v", kind, err)
+		}
+		if parsed.Width != "760" || !strings.HasPrefix(parsed.ViewBox, "0 0 760 ") || parsed.PreserveAspectRatio != "xMidYMid meet" {
+			test.Fatalf("%s unexpected dimensions: width=%q viewBox=%q par=%q", kind, parsed.Width, parsed.ViewBox, parsed.PreserveAspectRatio)
+		}
+		if !strings.Contains(autoSVG, "@media (prefers-color-scheme:dark)") || !strings.Contains(autoSVG, "tabular-nums") {
+			test.Fatalf("%s auto SVG missing dark media query or tabular-nums", kind)
+		}
+		if kind == "heatmap" {
+			prevX := -1000
+			for _, item := range parsed.Texts {
+				if item.Y != 72 {
+					continue
+				}
+				if item.X > profileCardWidth-profileMonthLabelRightPad {
+					test.Fatalf("heatmap month label overflows right edge: x=%d", item.X)
+				}
+				if item.X-prevX < profileMonthLabelMinGap {
+					test.Fatalf("heatmap month labels overlap: prev=%d curr=%d", prevX, item.X)
+				}
+				prevX = item.X
+			}
+		}
+
+		for _, fixed := range []string{"light", "dark"} {
+			fixedSVG := string(renderProfileCard(protocol.ProfileCardQuery{
+				Kind: kind, Locale: "en", Theme: fixed, TimeZone: "UTC",
+			}, activity))
+			if strings.Contains(fixedSVG, "@media") {
+				test.Fatalf("%s %s SVG should not emit @media rules", kind, fixed)
+			}
+		}
+	}
+
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "autocard@example.invalid", "member", "", false)
+	resp := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC", token, nil)
+	if resp.Code != http.StatusOK {
+		test.Fatalf("auto card preview failed: HTTP %d %s", resp.Code, resp.Body.String())
+	}
+	if csp := resp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "style-src 'unsafe-inline'") || !strings.Contains(csp, "default-src 'none'") {
+		test.Fatalf("unexpected SVG CSP: %q", csp)
+	}
+	if !strings.Contains(resp.Body.String(), "@media (prefers-color-scheme:dark)") {
+		test.Fatal("expected authenticated auto card SVG to contain dark media query")
+	}
 }
 
 func TestProfileCardRetainsFractionalMidnight(test *testing.T) {

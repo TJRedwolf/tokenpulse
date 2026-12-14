@@ -261,7 +261,7 @@ func handleProfileCard(event *core.RequestEvent) error {
 	}
 	if err != nil || len(params) != 4 ||
 		(options.Kind != "stats" && options.Kind != "heatmap") ||
-		(options.Theme != "light" && options.Theme != "dark") ||
+		(options.Theme != "light" && options.Theme != "dark" && options.Theme != "auto") ||
 		(options.Locale != "zh" && options.Locale != "en") ||
 		options.TimeZone == "" || options.TimeZone == "Local" || len(options.TimeZone) > 64 {
 		return event.BadRequestError("Invalid profile card options.", nil)
@@ -290,7 +290,7 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 		return event.InternalServerError("Failed to load personal activity.", err)
 	}
 	headers := event.Response.Header()
-	headers.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	headers.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	headers.Set("X-Content-Type-Options", "nosniff")
 	return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileCard(options, activity))
 }

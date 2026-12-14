@@ -31,6 +31,20 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
   const [error, setError] = React.useState<TranslationKey>();
   const [confirming, setConfirming] = React.useState(false);
   const [previews, setPreviews] = React.useState({ stats: false, heatmap: false });
+  const [systemDark, setSystemDark] = React.useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    setSystemDark(media.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  const previewDark = theme === 'dark' || (theme === 'auto' && systemDark);
   const onReadyChange = React.useCallback((kind: ProfileCardQuery['kind'], ready: boolean) => {
     setPreviews((current) => ({ ...current, [kind]: ready }));
     if (!ready) setConfirming(false);
@@ -180,7 +194,7 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
         <section className="min-w-0 space-y-1">
           <h3 className="font-medium">{translate('page.preview')}</h3>
           <div className={cn('space-y-3 rounded-xl border border-border p-3',
-            theme === 'dark' ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900')}>
+            previewDark ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900')}>
             <div className="wrap-anywhere">
               <h4 className="text-base font-semibold"><bdi>{draft.nickname.trim() || `@${draft.username || '…'}`}</bdi></h4>
               {draft.nickname.trim() && <p className="opacity-70">@{draft.username || '…'}</p>}
@@ -252,7 +266,7 @@ function PublishedLinks({ page, locale, theme }: Appearance & { page: ProfilePag
         <div key={kind} className="flex flex-wrap items-center gap-1.5">
           <span className="mr-auto">{translate(`cards.${kind}`)}</span>
           {copyButton('Markdown', markdown)}
-          {copyButton('HTML', html)}
+          {copyButton(theme === 'auto' ? 'GitHub / HTML' : 'HTML', html)}
         </div>
       ))}
       {fallback && (

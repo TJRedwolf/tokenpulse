@@ -145,7 +145,7 @@ func handlePublicProfile(event *core.RequestEvent) error {
 	if !page.Enabled || (!page.Stats && !page.Heatmap) || (card == "stats.svg" && !page.Stats) || (card == "heatmap.svg" && !page.Heatmap) {
 		return event.NotFoundError("Not found.", nil)
 	}
-	options := protocol.ProfileCardQuery{Kind: strings.TrimSuffix(card, ".svg"), TimeZone: page.TimeZone, Locale: "zh", Theme: "light"}
+	options := protocol.ProfileCardQuery{Kind: strings.TrimSuffix(card, ".svg"), TimeZone: page.TimeZone, Locale: "zh", Theme: "auto"}
 	params, err := url.ParseQuery(event.Request.URL.RawQuery)
 	if err != nil {
 		return event.BadRequestError("Invalid profile options.", nil)
@@ -154,7 +154,7 @@ func handlePublicProfile(event *core.RequestEvent) error {
 		switch {
 		case key == "locale" && len(values) == 1 && (values[0] == "zh" || values[0] == "en"):
 			options.Locale = values[0]
-		case key == "theme" && len(values) == 1 && (values[0] == "light" || values[0] == "dark"):
+		case key == "theme" && len(values) == 1 && (values[0] == "light" || values[0] == "dark" || values[0] == "auto"):
 			options.Theme = values[0]
 		default:
 			return event.BadRequestError("Invalid profile options.", nil)
