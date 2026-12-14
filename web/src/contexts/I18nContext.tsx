@@ -51,6 +51,12 @@ const zh = {
   'app.uninstallDocker': 'Docker 卸载',
   'app.uninstallBinary': '二进制卸载',
 
+  // Navigation
+  'nav.overview': '总览',
+  'nav.analytics': '深度分析',
+  'nav.devices': '设备',
+  'nav.tabsAria': '看板视图切换',
+
   // Login
   'login.subtitle': '登录以查看 AI 编程工具 Token 用量监控',
   'login.modalTitle': '管理员登录',
@@ -118,6 +124,12 @@ const zh = {
   'filter.reset': '重置',
   'filter.apply': '完成',
   'filter.drawerTitle': '筛选条件',
+  'filter.chip.group': '分组',
+  'filter.chip.tag': '标签',
+  'filter.chip.owner': '成员',
+  'filter.chip.device': '设备',
+  'filter.chip.tool': '工具',
+  'filter.chip.model': '模型',
 
   // KPI Cards
   'kpi.totalTokens': '总 Token 消耗',
@@ -147,6 +159,7 @@ const zh = {
   'kpi.rateChange': '速率较上期 {value}',
   'kpi.points': '{value} 个百分点',
   'kpi.insufficient': '数据不足，无法比较',
+  'kpi.viewDevices': '查看设备',
 
   // TrendChart
   'chart.trendTitle': 'Token 与费用趋势',
@@ -477,6 +490,7 @@ const zh = {
   // Phase 3 additions
   'filter.allTags': '全部标签',
   'filter.tagAria': '按标签筛选',
+  'export.label': '导出',
   'export.csv': '导出 CSV',
   'export.json': '导出 JSON',
   'export.failed': '导出报表失败',
@@ -602,6 +616,11 @@ const en: Record<TranslationKey, string> = {
   'app.uninstallDocker': 'Docker Uninstall',
   'app.uninstallBinary': 'Binary Uninstall',
 
+  'nav.overview': 'Overview',
+  'nav.analytics': 'Analytics',
+  'nav.devices': 'Devices',
+  'nav.tabsAria': 'Dashboard sections',
+
   'login.subtitle': 'Sign in to view AI coding token telemetry',
   'login.modalTitle': 'Admin Sign In',
   'login.modalDesc': 'Sign in to manage devices, override model pricing, or switch account view.',
@@ -667,6 +686,12 @@ const en: Record<TranslationKey, string> = {
   'filter.reset': 'Reset',
   'filter.apply': 'Done',
   'filter.drawerTitle': 'Filters',
+  'filter.chip.group': 'Group',
+  'filter.chip.tag': 'Tag',
+  'filter.chip.owner': 'Member',
+  'filter.chip.device': 'Device',
+  'filter.chip.tool': 'Tool',
+  'filter.chip.model': 'Model',
 
   'kpi.totalTokens': 'Total Tokens',
   'kpi.inOut': 'In {in} · Out {out}',
@@ -695,6 +720,7 @@ const en: Record<TranslationKey, string> = {
   'kpi.rateChange': 'Rate vs. prior {value}',
   'kpi.points': '{value} pp',
   'kpi.insufficient': 'Not enough data to compare',
+  'kpi.viewDevices': 'View devices',
 
   'chart.trendTitle': 'Token & Cost Trend',
   'chart.compareTitle': 'Period comparison',
@@ -1010,6 +1036,7 @@ const en: Record<TranslationKey, string> = {
 
   'filter.allTags': 'All Tags',
   'filter.tagAria': 'Filter by tag',
+  'export.label': 'Export',
   'export.csv': 'Export CSV',
   'export.json': 'Export JSON',
   'export.failed': 'Failed to export report',

@@ -1,3 +1,4 @@
+import { ArrowUpRight } from 'lucide-react';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { canCompareCosts, formatChange } from '@/lib/trend';
@@ -11,19 +12,33 @@ interface KpiCardsProps {
   loading?: boolean;
   previous?: AnalyticsPrevious;
   coverage?: PricingCoverage;
+  onOpenDevices?: () => void;
 }
 
-export function KpiCards({ kpi, devices = [], loading = false, previous, coverage }: KpiCardsProps) {
+export function KpiCards({
+  kpi,
+  devices = [],
+  loading = false,
+  previous,
+  coverage,
+  onOpenDevices,
+}: KpiCardsProps) {
   const { t } = useI18n();
   const { formatCost } = useCurrency();
 
   if (loading) {
+    const skeletonBorders = [
+      'border-b border-r border-border md:border-b-0',
+      'border-b border-border md:border-b-0 md:border-r',
+      'border-r border-border',
+      '',
+    ];
     return (
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-4">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="bg-card p-3.5 sm:p-4">
+      <div className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-card shadow-xs dark:shadow-none md:grid-cols-4">
+        {skeletonBorders.map((borderCls, i) => (
+          <div key={i} className={`p-4 sm:px-5 sm:py-4 ${borderCls}`}>
             <div className="h-3.5 w-20 animate-pulse rounded bg-muted" />
-            <div className="mt-2.5 h-7 w-24 animate-pulse rounded bg-muted" />
+            <div className="mt-2.5 h-7 w-24 animate-pulse rounded bg-muted lg:h-8" />
             <div className="mt-2 h-3 w-32 animate-pulse rounded bg-muted" />
           </div>
         ))}
@@ -65,20 +80,56 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
     </div>
   );
 
+  const devicesCardContent = (
+    <>
+      <div className="flex w-full items-center justify-between gap-2">
+        <div className="min-w-0 truncate text-xs font-medium text-muted-foreground">
+          {t('kpi.onlineDevicesBurn')}
+        </div>
+        {onOpenDevices && (
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-muted-foreground/75 transition-colors group-hover:text-foreground group-focus-visible:text-foreground">
+            <span className="sr-only xl:not-sr-only">{t('kpi.viewDevices')}</span>
+            <ArrowUpRight
+              className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+              aria-hidden="true"
+            />
+          </span>
+        )}
+      </div>
+      <div className="mt-1.5 flex items-center gap-2 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            onlineCount > 0
+              ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.55)]'
+              : 'bg-zinc-400 dark:bg-zinc-600'
+          }`}
+          aria-hidden="true"
+        />
+        <span>
+          {onlineCount} / {totalDeviceCount}
+        </span>
+      </div>
+      <div className="mt-1 w-full font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate">
+        {t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) })}
+      </div>
+      {change(formatChange(burnRate, prior?.burn_rate_tokens_per_hour, formatTokens), true)}
+    </>
+  );
+
   return (
-    <div className="grid grid-cols-2 gap-px rounded-lg border border-border bg-border shadow-xs dark:shadow-none md:grid-cols-4">
+    <div className="grid grid-cols-2 rounded-lg border border-border bg-card shadow-xs dark:shadow-none md:grid-cols-4">
       {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
       <div
         tabIndex={0}
-        className="group relative rounded-tl-lg bg-card p-3.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:p-4 md:rounded-bl-lg"
+        className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 md:rounded-bl-lg md:border-b-0"
       >
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.totalTokens')}
         </div>
-        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
           {formatTokens(totalTokens)}
         </div>
-        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+        <div className="mt-1 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate">
           {t('kpi.regularCache', {
             regular: formatTokens(regularTokens),
             cache: formatTokens(cacheTokens),
@@ -116,11 +167,11 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
       </div>
 
       {/* Card 2: API Equivalent Cost */}
-      <div className="rounded-tr-lg bg-card p-3.5 sm:p-4 md:rounded-tr-none">
+      <div className="rounded-tr-lg border-b border-border p-4 sm:px-5 sm:py-4 md:rounded-tr-none md:border-b-0 md:border-r">
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t(missingPrices && !unknownCost ? 'kpi.partialCost' : 'kpi.apiCost')}
         </div>
-        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
           {unknownCost ? '—' : formatCost(totalCost)}
         </div>
         <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -131,11 +182,11 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
       </div>
 
       {/* Card 3: Cache Hit Rate */}
-      <div className="rounded-bl-lg bg-card p-3.5 sm:p-4 md:rounded-bl-none">
+      <div className="rounded-bl-lg border-r border-border p-4 sm:px-5 sm:py-4 md:rounded-bl-none">
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.cacheHitRate')}
         </div>
-        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
+        <div className="mt-1.5 font-mono text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl lg:text-[26px] lg:leading-8">
           {formatPercent(computedCacheRate)}
         </div>
         <div
@@ -156,28 +207,20 @@ export function KpiCards({ kpi, devices = [], loading = false, previous, coverag
       </div>
 
       {/* Card 4: Online Devices / Burn Rate */}
-      <div className="rounded-br-lg bg-card p-3.5 sm:p-4 md:rounded-tr-lg">
-        <div className="truncate text-xs font-medium text-muted-foreground">
-          {t('kpi.onlineDevicesBurn')}
+      {onOpenDevices ? (
+        <button
+          type="button"
+          onClick={onOpenDevices}
+          title={t('kpi.viewDevices')}
+          className="group flex w-full cursor-pointer flex-col justify-start rounded-br-lg p-4 text-left outline-none transition-colors hover:bg-muted/45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 md:rounded-tr-lg"
+        >
+          {devicesCardContent}
+        </button>
+      ) : (
+        <div className="rounded-br-lg p-4 sm:px-5 sm:py-4 md:rounded-tr-lg">
+          {devicesCardContent}
         </div>
-        <div className="mt-1.5 flex items-center gap-2 font-mono text-xl font-bold tracking-tight tabular-nums sm:text-2xl">
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              onlineCount > 0
-                ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.55)]'
-                : 'bg-zinc-400 dark:bg-zinc-600'
-            }`}
-            aria-hidden="true"
-          />
-          <span>
-            {onlineCount} / {totalDeviceCount}
-          </span>
-        </div>
-        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-          {t('kpi.burnRateAvg', { rate: formatTokens(Math.round(burnRate)) })}
-        </div>
-        {change(formatChange(burnRate, prior?.burn_rate_tokens_per_hour, formatTokens), true)}
-      </div>
+      )}
     </div>
   );
 }

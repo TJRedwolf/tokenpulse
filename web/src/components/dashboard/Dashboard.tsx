@@ -2,6 +2,7 @@ import * as React from 'react';
 import {
   Activity,
   ArrowUpCircle,
+  BarChart3,
   Check,
   ChevronDown,
   Coins,
@@ -10,10 +11,12 @@ import {
   DollarSign,
   IdCard,
   Languages,
+  LayoutDashboard,
   LogIn,
   LogOut,
   Moon,
   RefreshCw,
+  Server,
   Sun,
   Terminal,
   User,
@@ -104,12 +107,30 @@ function getInitialRefreshInterval(): number {
   return 30_000;
 }
 
+type DashboardTab = 'overview' | 'analytics' | 'devices';
+
+const NAV_TABS = [
+  { id: 'overview', labelKey: 'nav.overview', icon: LayoutDashboard },
+  { id: 'analytics', labelKey: 'nav.analytics', icon: BarChart3 },
+  { id: 'devices', labelKey: 'nav.devices', icon: Server },
+] as const;
+
 function parseQueryFromUrl(): AnalyticsQuery {
   return parseAnalyticsQuery(typeof window === 'undefined' ? '' : window.location.search);
 }
 
-function syncQueryToUrl(query: AnalyticsQuery, replace: boolean) {
-  const qs = buildAnalyticsParams(query, 'url').toString();
+function parseTabFromUrl(): DashboardTab {
+  if (typeof window === 'undefined') return 'overview';
+  const tab = new URLSearchParams(window.location.search).get('tab');
+  return tab === 'analytics' || tab === 'devices' ? tab : 'overview';
+}
+
+function syncUrl(query: AnalyticsQuery, tab: DashboardTab, replace: boolean) {
+  const params = buildAnalyticsParams(query, 'url');
+  if (tab !== 'overview') {
+    params.set('tab', tab);
+  }
+  const qs = params.toString();
   const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
   const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (nextUrl !== currentUrl) {
@@ -130,6 +151,7 @@ export function Dashboard() {
   }, [t]);
 
   const [selection, setQuery] = React.useState<AnalyticsQuery>(parseQueryFromUrl);
+  const [activeTab, setActiveTab] = React.useState<DashboardTab>(parseTabFromUrl);
   const restoringUrl = React.useRef(true);
   const query = React.useMemo(
     () => (isGuest ? guestAnalyticsQuery(selection) : selection),
@@ -223,9 +245,9 @@ export function Dashboard() {
   const updatesAbortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
-    syncQueryToUrl(selection, restoringUrl.current);
+    syncUrl(selection, activeTab, restoringUrl.current);
     restoringUrl.current = false;
-  }, [selection]);
+  }, [selection, activeTab]);
 
   React.useEffect(() => {
     try {
@@ -246,10 +268,28 @@ export function Dashboard() {
     const onPopState = () => {
       restoringUrl.current = true;
       setQuery(parseQueryFromUrl());
+      setActiveTab(parseTabFromUrl());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  const handleTabKeyDown = React.useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+      let nextIndex: number | null = null;
+      if (e.key === 'ArrowRight') nextIndex = (index + 1) % NAV_TABS.length;
+      else if (e.key === 'ArrowLeft') nextIndex = (index - 1 + NAV_TABS.length) % NAV_TABS.length;
+      else if (e.key === 'Home') nextIndex = 0;
+      else if (e.key === 'End') nextIndex = NAV_TABS.length - 1;
+      if (nextIndex === null) return;
+      e.preventDefault();
+      setActiveTab(NAV_TABS[nextIndex].id);
+      const tablist = e.currentTarget.closest('[role="tablist"]');
+      const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+      buttons?.[nextIndex]?.focus();
+    },
+    []
+  );
 
   const loadAnalytics = React.useCallback(
     async (options?: { silent?: boolean }) => {
@@ -418,12 +458,19 @@ export function Dashboard() {
   const lastSyncText = lastSyncedAt
     ? lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : '';
+  const deviceCounts = React.useMemo(() => {
+    if (!data) return null;
+    const total = data.by_device.length;
+    const online = data.by_device.filter((d) => d.online).length;
+    return { online, total };
+  }, [data]);
+  const activeTabMeta = NAV_TABS.find((tab) => tab.id === activeTab) ?? NAV_TABS[0];
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-border bg-card/85 backdrop-blur-md dark:bg-background/85">
-        <div className="mx-auto flex h-12 max-w-7xl items-center justify-between px-4 sm:px-6">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-foreground" />
             <span className="truncate text-sm font-semibold tracking-tight">TokenPulse</span>
@@ -432,13 +479,62 @@ export function Dashboard() {
             </span>
           </div>
 
-          <div ref={menuRef} className="relative flex items-center gap-1">
+          {/* Desktop Navigation Tabs */}
+          <nav
+            aria-label={t('nav.tabsAria')}
+            className="hidden md:flex items-center"
+          >
+            <div
+              role="tablist"
+              aria-label={t('nav.tabsAria')}
+              className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5"
+            >
+              {NAV_TABS.map((tab, idx) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    id={`dashboard-tab-desktop-${tab.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    aria-controls={isActive ? `dashboard-tabpanel-${tab.id}` : undefined}
+                    tabIndex={isActive ? 0 : -1}
+                    onClick={() => setActiveTab(tab.id)}
+                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-border-strong ${
+                      isActive
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t(tab.labelKey)}</span>
+                    {tab.id === 'devices' && deviceCounts !== null && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                          isActive
+                            ? 'bg-muted text-foreground'
+                            : 'bg-background/70 text-muted-foreground'
+                        }`}
+                      >
+                        {deviceCounts.online}/{deviceCounts.total}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+
+          <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
             {hasUpdates && (
               <Button
                 variant="ghost"
                 size="sm"
                 onClick={() => setUpdatesOpen(true)}
-                className="hidden sm:inline-flex gap-1.5 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+                className="hidden lg:inline-flex gap-1.5 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
                 title={t('updates.updateAvailable')}
               >
                 <ArrowUpCircle className="h-3.5 w-3.5" />
@@ -461,7 +557,7 @@ export function Dashboard() {
               variant="ghost"
               size="sm"
               onClick={() => setPricingOpen(true)}
-              className="hidden sm:inline-flex"
+              className="hidden lg:inline-flex"
             >
               <DollarSign className="h-3.5 w-3.5" />
               <span>{t('app.pricing')}</span>
@@ -492,7 +588,7 @@ export function Dashboard() {
               <ChevronDown className="h-3 w-3 text-muted-foreground" />
               {hasUpdates && (
                 <span
-                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-amber-500 sm:hidden"
+                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-amber-500 lg:hidden"
                   aria-hidden="true"
                 />
               )}
@@ -521,7 +617,7 @@ export function Dashboard() {
                     setMenuOpen(false);
                     setPricingOpen(true);
                   }}
-                  className="flex w-full sm:hidden items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+                  className="flex w-full lg:hidden items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
                 >
                   <DollarSign className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>{t('app.pricing')}</span>
@@ -683,8 +779,63 @@ export function Dashboard() {
         </div>
       </header>
 
+      {/* Mobile Sticky Secondary Tab Bar */}
+      <nav
+        aria-label={t('nav.tabsAria')}
+        className="sticky top-12 z-20 flex md:hidden border-b border-border bg-card/90 backdrop-blur-md dark:bg-background/90"
+      >
+        <div
+          role="tablist"
+          aria-label={t('nav.tabsAria')}
+          className="mx-auto grid w-full max-w-[1440px] grid-cols-3 px-2"
+        >
+          {NAV_TABS.map((tab, idx) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                id={`dashboard-tab-mobile-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                aria-controls={isActive ? `dashboard-tabpanel-${tab.id}` : undefined}
+                tabIndex={isActive ? 0 : -1}
+                onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                className={`relative flex cursor-pointer items-center justify-center gap-1.5 px-2 py-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong ${
+                  isActive
+                    ? 'text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{t(tab.labelKey)}</span>
+                {tab.id === 'devices' && deviceCounts !== null && (
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                      isActive
+                        ? 'bg-muted text-foreground'
+                        : 'bg-muted/70 text-muted-foreground'
+                    }`}
+                  >
+                    {deviceCounts.online}/{deviceCounts.total}
+                  </span>
+                )}
+                {isActive && (
+                  <span
+                    className="absolute inset-x-3 bottom-0 h-0.5 rounded-full bg-foreground"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl space-y-4 px-4 pb-8 pt-3 sm:px-6">
+      <main className="mx-auto max-w-[1440px] space-y-4 px-4 pb-8 pt-3 sm:px-6">
         <ErrorBoundary onReset={() => loadAnalytics()}>
           <FilterBar
             selection={selection}
@@ -729,141 +880,249 @@ export function Dashboard() {
             </p>
           )}
 
-          {!noRetainedRecords && (
-            <KpiCards
-              kpi={data?.kpi}
-              coverage={data?.pricing_coverage}
-              previous={isStale || partialHistory ? undefined : data?.previous}
-              devices={data?.by_device}
-              loading={loading && !result}
-            />
-          )}
-
-          {noRetainedRecords ? null : !result && loading ? (
-            <div className="space-y-5">
-              <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4">
-                <div className="h-4 w-40 rounded bg-muted" />
-                <div className="mt-2 h-3 w-64 rounded bg-muted" />
-                <div className="mt-6 h-52 rounded bg-muted/60" />
-              </div>
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <div className="h-[300px] animate-pulse rounded-lg border border-border bg-card p-4">
-                  <div className="h-4 w-32 rounded bg-muted" />
-                  <div className="mt-6 h-48 rounded bg-muted/60" />
-                </div>
-                <div className="h-[300px] animate-pulse rounded-lg border border-border bg-card p-4">
-                  <div className="h-4 w-32 rounded bg-muted" />
-                  <div className="mt-6 h-48 rounded bg-muted/60" />
-                </div>
-              </div>
-              <div className="h-[200px] animate-pulse rounded-lg border border-border bg-card p-4">
-                <div className="h-4 w-44 rounded bg-muted" />
-                <div className="mt-6 h-28 rounded bg-muted/60" />
-              </div>
-            </div>
-          ) : (
-            <>
-              <div id="usage-trend" className="scroll-mt-20">
-                {query.session && <h2 className="mb-1.5 text-sm font-medium">{t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}</h2>}
-                <TrendChart
-                  data={data?.timeseries ?? []}
-                  toolTimeseries={data?.tool_timeseries ?? []}
-                  modelTimeseries={data?.model_timeseries ?? []}
-                  range={dataQuery.range}
-                  period={data?.period}
-                  previous={partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous') ? undefined : data?.previous}
-                  coverage={data?.pricing_coverage}
-                  sparse={Boolean(dataDrilling && data?.detail?.archived)}
-                />
-              </div>
-
-              <BreakdownCharts
-                byTool={data?.by_tool ?? []}
-                byModel={data?.by_model ?? []}
-                selectedTool={query.tool}
-                selectedModel={query.model}
-                onSelectTool={handleSelectTool}
-                onSelectModel={handleSelectModel}
-              />
-
-              <TeamBreakdown
-                owners={data?.by_owner ?? []}
-                selectedOwner={query.owner}
-                onSelectOwner={handleSelectOwner}
-              />
-
-              <EfficiencyPanel
-                byModel={data?.by_model ?? []}
-                byTool={data?.by_tool ?? []}
-                kpi={data?.kpi}
-                coverage={data?.pricing_coverage}
-                selectedModel={query.model}
-                selectedTool={query.tool}
-                onSelectModel={handleSelectModel}
-                onSelectTool={handleSelectTool}
-              />
-
-              <UsageRhythm
-                data={data?.activity_rhythm ?? []}
-                period={data?.period}
-                tz={dataQuery.tz}
-              />
-
-              {!drilling && <ActivityHeatmap
-                data={data?.heatmap ?? []}
-                tz={dataQuery.tz}
-                hasActiveFilters={Boolean(
-                  dataQuery.group || dataQuery.tag || dataQuery.owner || dataQuery.device || dataQuery.tool || dataQuery.model
+          <div
+            role="tabpanel"
+            id={`dashboard-tabpanel-${activeTab}`}
+            aria-label={t(activeTabMeta.labelKey)}
+            className="space-y-4"
+          >
+            {activeTab === 'overview' && (
+              <>
+                {!noRetainedRecords && (
+                  <KpiCards
+                    kpi={data?.kpi}
+                    coverage={data?.pricing_coverage}
+                    previous={isStale || partialHistory ? undefined : data?.previous}
+                    devices={data?.by_device}
+                    loading={loading && !result}
+                    onOpenDevices={() => setActiveTab('devices')}
+                  />
                 )}
-              />}
 
-              <DeviceGrid
-                devices={data?.by_device ?? []}
-                byTool={data?.by_tool ?? []}
-                selectedDeviceId={query.device}
-                currentUserId={user?.id}
-                isAdmin={isAdmin}
-                canAdd={isAuthenticated}
-                onViewHealth={isAuthenticated ? setHealthDevice : undefined}
-                onSelectDevice={(deviceId) =>
-                  setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
-                }
-                onAddDevice={() => {
-                  if (isAuthenticated) setAddOpen(true);
-                }}
-                onEditDevice={(d) => {
-                  if (isAuthenticated) setEditingDevice(d);
-                }}
-                onDeleteDevice={(d) => {
-                  if (isAuthenticated) {
-                    setDeleteError(null);
-                    setDeletingDevice(d);
+                {noRetainedRecords ? null : !result && loading ? (
+                  <div className="space-y-4">
+                    <div className="rounded-lg border border-border bg-card p-4 sm:px-5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="h-4 w-40 animate-pulse rounded bg-muted" />
+                        <div className="h-7 w-44 animate-pulse rounded-md bg-muted" />
+                      </div>
+                      <div className="mt-4 h-[280px] animate-pulse rounded-md bg-muted/60" />
+                    </div>
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                      <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5 lg:col-span-5">
+                        <div className="h-4 w-32 rounded bg-muted" />
+                        <div className="mt-6 h-56 rounded-md bg-muted/60" />
+                      </div>
+                      <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5 lg:col-span-7">
+                        <div className="h-4 w-32 rounded bg-muted" />
+                        <div className="mt-6 h-56 rounded-md bg-muted/60" />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div id="usage-trend" className="scroll-mt-24 md:scroll-mt-16">
+                      {query.session && (
+                        <h2 className="mb-1.5 text-sm font-medium">
+                          {t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}
+                        </h2>
+                      )}
+                      <TrendChart
+                        data={data?.timeseries ?? []}
+                        toolTimeseries={data?.tool_timeseries ?? []}
+                        modelTimeseries={data?.model_timeseries ?? []}
+                        range={dataQuery.range}
+                        period={data?.period}
+                        previous={
+                          partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous')
+                            ? undefined
+                            : data?.previous
+                        }
+                        coverage={data?.pricing_coverage}
+                        sparse={Boolean(dataDrilling && data?.detail?.archived)}
+                      />
+                    </div>
+
+                    <BreakdownCharts
+                      byTool={data?.by_tool ?? []}
+                      byModel={data?.by_model ?? []}
+                      selectedTool={query.tool}
+                      selectedModel={query.model}
+                      onSelectTool={handleSelectTool}
+                      onSelectModel={handleSelectModel}
+                    />
+
+                    <TeamBreakdown
+                      owners={data?.by_owner ?? []}
+                      selectedOwner={query.owner}
+                      onSelectOwner={handleSelectOwner}
+                    />
+                  </>
+                )}
+              </>
+            )}
+
+            {activeTab === 'analytics' && (
+              noRetainedRecords ? null : !result && loading ? (
+                <div className="space-y-4">
+                  <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="h-4 w-40 rounded bg-muted" />
+                      <div className="h-7 w-36 rounded-md bg-muted" />
+                    </div>
+                    <div className="mt-4 grid grid-cols-2 gap-3 rounded-lg bg-muted/40 p-3 md:grid-cols-4">
+                      {Array.from({ length: 4 }).map((_, i) => (
+                        <div key={i} className="space-y-1.5">
+                          <div className="h-3 w-20 rounded bg-muted" />
+                          <div className="h-5 w-16 rounded bg-muted" />
+                        </div>
+                      ))}
+                    </div>
+                    <div className="mt-4 space-y-2.5">
+                      {Array.from({ length: 4 }).map((_, i) => (
+                        <div key={i} className="h-8 rounded bg-muted/50" />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="h-4 w-36 rounded bg-muted" />
+                      <div className="h-7 w-32 rounded-md bg-muted" />
+                    </div>
+                    <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
+                      <div className="h-52 rounded-md bg-muted/60 lg:col-span-8" />
+                      <div className="h-52 rounded-md bg-muted/60 lg:col-span-4" />
+                    </div>
+                  </div>
+                  {!drilling && (
+                    <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="h-4 w-44 rounded bg-muted" />
+                        <div className="h-3.5 w-48 rounded bg-muted" />
+                      </div>
+                      <div className="mt-4 h-36 rounded-md bg-muted/60" />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <EfficiencyPanel
+                    byModel={data?.by_model ?? []}
+                    byTool={data?.by_tool ?? []}
+                    kpi={data?.kpi}
+                    coverage={data?.pricing_coverage}
+                    selectedModel={query.model}
+                    selectedTool={query.tool}
+                    onSelectModel={handleSelectModel}
+                    onSelectTool={handleSelectTool}
+                  />
+
+                  <UsageRhythm
+                    data={data?.activity_rhythm ?? []}
+                    period={data?.period}
+                    tz={dataQuery.tz}
+                  />
+
+                  {!drilling && (
+                    <ActivityHeatmap
+                      data={data?.heatmap ?? []}
+                      tz={dataQuery.tz}
+                      hasActiveFilters={Boolean(
+                        dataQuery.group ||
+                          dataQuery.tag ||
+                          dataQuery.owner ||
+                          dataQuery.device ||
+                          dataQuery.tool ||
+                          dataQuery.model
+                      )}
+                    />
+                  )}
+                </>
+              )
+            )}
+
+            {activeTab === 'devices' && (
+              noRetainedRecords ? null : !result && loading ? (
+                <div className="rounded-lg border border-border bg-card p-4 shadow-xs dark:shadow-none sm:px-5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <div className="h-4 w-28 animate-pulse rounded bg-muted" />
+                      <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
+                    </div>
+                    <div className="h-8 w-28 animate-pulse rounded-md bg-muted" />
+                  </div>
+                  <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className="animate-pulse rounded-lg border border-border bg-background/50 p-4"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="h-4 w-28 rounded bg-muted" />
+                          <div className="h-5 w-14 rounded-full bg-muted" />
+                        </div>
+                        <div className="mt-3 grid grid-cols-2 gap-2">
+                          <div className="h-10 rounded bg-muted/60" />
+                          <div className="h-10 rounded bg-muted/60" />
+                        </div>
+                        <div className="mt-3 h-3 w-3/4 rounded bg-muted/50" />
+                        <div className="mt-3 flex gap-1.5">
+                          <div className="h-5 w-16 rounded bg-muted/60" />
+                          <div className="h-5 w-14 rounded bg-muted/60" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <DeviceGrid
+                  devices={data?.by_device ?? []}
+                  byTool={data?.by_tool ?? []}
+                  selectedDeviceId={query.device}
+                  currentUserId={user?.id}
+                  isAdmin={isAdmin}
+                  canAdd={isAuthenticated}
+                  onViewHealth={isAuthenticated ? setHealthDevice : undefined}
+                  onSelectDevice={(deviceId) =>
+                    setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
                   }
-                }}
-                onRotateToken={async (d) => {
-                  if (!isAuthenticated) return;
-                  try {
-                    const res = await rotateDeviceToken(d.device_id);
-                    setRotatedTokenInfo({
-                      deviceName: d.device_name || d.device_id,
-                      token: res.device_token,
-                    });
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : t('device.rotateFailed'));
-                  }
-                }}
-                onToggleDisabled={async (d) => {
-                  if (!isAuthenticated) return;
-                  try {
-                    await updateDevice(d.device_id, { disabled: !d.disabled });
-                    loadAnalytics();
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : t('device.toggleFailed'));
-                  }
-                }}
-              />
-            </>
-          )}
+                  onAddDevice={() => {
+                    if (isAuthenticated) setAddOpen(true);
+                  }}
+                  onEditDevice={(d) => {
+                    if (isAuthenticated) setEditingDevice(d);
+                  }}
+                  onDeleteDevice={(d) => {
+                    if (isAuthenticated) {
+                      setDeleteError(null);
+                      setDeletingDevice(d);
+                    }
+                  }}
+                  onRotateToken={async (d) => {
+                    if (!isAuthenticated) return;
+                    try {
+                      const res = await rotateDeviceToken(d.device_id);
+                      setRotatedTokenInfo({
+                        deviceName: d.device_name || d.device_id,
+                        token: res.device_token,
+                      });
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : t('device.rotateFailed'));
+                    }
+                  }}
+                  onToggleDisabled={async (d) => {
+                    if (!isAuthenticated) return;
+                    try {
+                      await updateDevice(d.device_id, { disabled: !d.disabled });
+                      loadAnalytics();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : t('device.toggleFailed'));
+                    }
+                  }}
+                />
+              )
+            )}
+          </div>
         </ErrorBoundary>
 
         <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-4 font-mono text-[11px] text-muted-foreground">
