@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { CalendarDays, ChevronDown, Download, Filter, RotateCcw, X } from 'lucide-react';
+import { CalendarDays, ChevronDown, Download, Filter, GitCompareArrows, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -11,7 +11,7 @@ import {
 } from '@/lib/analyticsQuery';
 import type { AnalyticsPeriod, AnalyticsPrevious, AnalyticsQuery, FilterOptions } from '@/types/api';
 
-interface FilterBarProps {
+export interface FilterBarProps {
   selection: AnalyticsQuery;
   query: AnalyticsQuery;
   filters?: FilterOptions;
@@ -21,6 +21,15 @@ interface FilterBarProps {
   onChange: (next: AnalyticsQuery) => void;
   onExport?: (format: 'csv' | 'json') => void;
   exporting?: boolean;
+}
+
+type FilterChipKey = 'group' | 'tag' | 'owner' | 'device' | 'tool' | 'model' | 'project' | 'session';
+
+interface FilterChip {
+  key: FilterChipKey;
+  prefix?: string;
+  valueLabel: string;
+  ariaLabel: string;
 }
 
 function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChange'>) {
@@ -38,15 +47,16 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
         variant={active ? 'default' : 'outline'}
         aria-haspopup="dialog"
         aria-expanded={open}
+        className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
         onClick={() => {
           setFrom(query.from ?? today);
           setTo(query.to ?? today);
           setOpen(true);
         }}
       >
-        <CalendarDays className="h-3.5 w-3.5" />
-        {active ? t(`filter.range.${query.range}`) : t('filter.range.custom')}
-        <ChevronDown className="h-3.5 w-3.5" />
+        <CalendarDays className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        <span>{active ? t(`filter.range.${query.range}`) : t('filter.range.custom')}</span>
+        <ChevronDown className="h-3 w-3 shrink-0 opacity-75" aria-hidden />
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent
@@ -59,7 +69,10 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
           </DialogHeader>
           <div className="mb-4 grid grid-cols-2 gap-2">
             {CALENDAR_RANGES.map((range) => (
-              <Button key={range} size="sm" variant={range === query.range ? 'default' : 'outline'}
+              <Button
+                key={range}
+                size="sm"
+                variant={range === query.range ? 'default' : 'outline'}
                 onClick={() => {
                   onChange(withPreset(query, range));
                   setOpen(false);
@@ -78,13 +91,27 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
             <div className="grid gap-2 min-[370px]:grid-cols-2">
               <label className="min-w-0 space-y-1 text-xs">
                 <span>{t('filter.from')}</span>
-                <Input type="date" className="min-w-0 px-2" min={FIRST_DATE} max={today} required
-                  value={from} onChange={(event) => setFrom(event.target.value)} />
+                <Input
+                  type="date"
+                  className="min-w-0 px-2"
+                  min={FIRST_DATE}
+                  max={today}
+                  required
+                  value={from}
+                  onChange={(event) => setFrom(event.target.value)}
+                />
               </label>
               <label className="min-w-0 space-y-1 text-xs">
                 <span>{t('filter.to')}</span>
-                <Input type="date" className="min-w-0 px-2" min={from || FIRST_DATE} max={today} required
-                  value={to} onChange={(event) => setTo(event.target.value)} />
+                <Input
+                  type="date"
+                  className="min-w-0 px-2"
+                  min={from || FIRST_DATE}
+                  max={today}
+                  required
+                  value={to}
+                  onChange={(event) => setTo(event.target.value)}
+                />
               </label>
             </div>
             {!valid && <p role="alert" className="mt-2 text-xs text-destructive">{t('filter.invalidDates')}</p>}
@@ -105,7 +132,9 @@ export function FilterBar({
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [popoverOpen, setPopoverOpen] = React.useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = React.useState(false);
   const popoverRef = React.useRef<HTMLDivElement | null>(null);
+  const exportRef = React.useRef<HTMLDivElement | null>(null);
 
   const devices = filters?.devices ?? [];
   const tools = filters?.tools ?? [];
@@ -139,25 +168,108 @@ export function FilterBar({
     }
   }
 
+  const deviceNameMap = new Map<string, string>();
+  for (const d of devices) {
+    deviceNameMap.set(d.device_id, d.device_name || d.device_id);
+  }
+
   const showGroup = groups.length > 0 || Boolean(query.group);
   const showTag = tags.length > 0 || Boolean(query.tag);
   const showOwner = ownerMap.size > 1 || Boolean(query.owner);
+  const hasExtraDimensions = showGroup || showTag || showOwner;
 
-  const activeSubFilterCount = [
-    query.group,
-    query.tag,
-    query.owner,
-    query.device,
-    query.tool,
-    query.model,
-    query.project,
-    query.session,
-  ].filter(Boolean).length;
+  const activeExtraFilterCount = [query.group, query.tag, query.owner].filter(Boolean).length;
+
+  const activeChips: FilterChip[] = [];
+  if (query.group) {
+    const prefix = t('filter.chip.group');
+    activeChips.push({
+      key: 'group',
+      prefix,
+      valueLabel: query.group,
+      ariaLabel: `${prefix}: ${query.group}`,
+    });
+  }
+  if (query.tag) {
+    const prefix = t('filter.chip.tag');
+    const valueLabel = `#${query.tag}`;
+    activeChips.push({
+      key: 'tag',
+      prefix,
+      valueLabel,
+      ariaLabel: `${prefix}: ${valueLabel}`,
+    });
+  }
+  if (query.owner) {
+    const prefix = t('filter.chip.owner');
+    const valueLabel = ownerMap.get(query.owner) ?? query.owner;
+    activeChips.push({
+      key: 'owner',
+      prefix,
+      valueLabel,
+      ariaLabel: `${prefix}: ${valueLabel}`,
+    });
+  }
+  if (query.device) {
+    const prefix = t('filter.chip.device');
+    const valueLabel = deviceNameMap.get(query.device) ?? query.device;
+    activeChips.push({
+      key: 'device',
+      prefix,
+      valueLabel,
+      ariaLabel: `${prefix}: ${valueLabel}`,
+    });
+  }
+  if (query.tool) {
+    const prefix = t('filter.chip.tool');
+    activeChips.push({
+      key: 'tool',
+      prefix,
+      valueLabel: query.tool,
+      ariaLabel: `${prefix}: ${query.tool}`,
+    });
+  }
+  if (query.model) {
+    const prefix = t('filter.chip.model');
+    activeChips.push({
+      key: 'model',
+      prefix,
+      valueLabel: query.model,
+      ariaLabel: `${prefix}: ${query.model}`,
+    });
+  }
+  if (query.project) {
+    const count = query.project.split(',').length;
+    const label =
+      query.project === 'unknown'
+        ? t('details.unknown')
+        : count > 1
+          ? t('filter.projectGroup', { count })
+          : t('filter.project', { hash: query.project.slice(0, 8) });
+    activeChips.push({
+      key: 'project',
+      valueLabel: label,
+      ariaLabel: label,
+    });
+  }
+  if (query.session) {
+    const label = t('filter.session', { hash: query.session.slice(0, 8) });
+    activeChips.push({
+      key: 'session',
+      valueLabel: label,
+      ariaLabel: label,
+    });
+  }
+
+  const activeSubFilterCount = activeChips.length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
   const resetFilters = () => onChange(clearDimensions(selection));
+  const compareDisabled = query.range === 'all';
+  const compareActive = query.compare === 'previous' && !compareDisabled;
   const browserZone = browserTimeZone();
   const zoneSource = allowCalendar ? selection : query;
   const localQuery = zoneSource.tz === browserZone ? zoneSource : queryInZone(zoneSource, browserZone);
+
   const compareRule = () => {
     switch (query.range) {
       case 'today': return t('filter.compareDay');
@@ -188,6 +300,24 @@ export function FilterBar({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [popoverOpen]);
+
+  React.useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   React.useEffect(() => {
     if (!drawerOpen) return;
@@ -248,12 +378,8 @@ export function FilterBar({
     query.model
   );
 
-  const renderRangePills = (scrollable?: boolean) => (
-    <div
-      className={`flex items-center gap-1 rounded-md border border-border bg-muted p-0.5 ${
-        scrollable ? 'min-w-0 flex-1 overflow-x-auto no-scrollbar' : ''
-      }`}
-    >
+  const renderRangePills = () => (
+    <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto rounded-md border border-border bg-muted p-0.5 no-scrollbar md:flex-initial md:overflow-visible">
       {ROLLING_RANGES.map((range) => {
         const active = query.range === range;
         return (
@@ -262,7 +388,7 @@ export function FilterBar({
             type="button"
             aria-pressed={active}
             onClick={() => onChange(withPreset(query, range))}
-            className={`shrink-0 whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+            className={`shrink-0 cursor-pointer whitespace-nowrap rounded-sm px-2.5 py-1 text-xs font-medium transition-colors ${
               active
                 ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
                 : 'text-muted-foreground hover:text-foreground'
@@ -275,7 +401,7 @@ export function FilterBar({
     </div>
   );
 
-  const renderSelects = (fullWidth?: boolean) => (
+  const renderExtraSelects = (fullWidth?: boolean) => (
     <>
       {showGroup && (
         <Select
@@ -283,7 +409,7 @@ export function FilterBar({
           value={query.group ?? ''}
           onValueChange={(val) => onChange(withDimension(selection, 'group', val))}
           options={groupOptions}
-          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+          wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[152px]'}
         />
       )}
 
@@ -293,7 +419,7 @@ export function FilterBar({
           value={query.tag ?? ''}
           onValueChange={(val) => onChange(withDimension(selection, 'tag', val))}
           options={tagOptions}
-          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[140px]'}
+          wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[144px]'}
         />
       )}
 
@@ -303,16 +429,20 @@ export function FilterBar({
           value={query.owner ?? ''}
           onValueChange={(val) => onChange(withDimension(selection, 'owner', val))}
           options={memberOptions}
-          wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+          wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[152px]'}
         />
       )}
+    </>
+  );
 
+  const renderCoreSelects = (fullWidth?: boolean) => (
+    <>
       <Select
         aria-label={t('filter.deviceAria')}
         value={query.device ?? ''}
         onValueChange={(val) => onChange(withDimension(selection, 'device', val))}
         options={deviceOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
       />
 
       <Select
@@ -320,7 +450,7 @@ export function FilterBar({
         value={query.tool ?? ''}
         onValueChange={(val) => onChange(withDimension(selection, 'tool', val))}
         options={toolOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
       />
 
       <Select
@@ -328,214 +458,284 @@ export function FilterBar({
         value={query.model ?? ''}
         onValueChange={(val) => onChange(withDimension(selection, 'model', val))}
         options={modelOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'max-w-[160px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
       />
     </>
   );
 
+  const hasMeta = Boolean(period?.from || previous || query.tz);
+  const showRow2 = hasActiveSubFilters || hasMeta;
+
   return (
-    <div className="border-b border-border pb-3">
-      {/* Wide Desktop Toolbar (>=1280px) */}
-      <div className="hidden xl:flex items-center justify-between gap-3">
-        {renderRangePills(false)}
-
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {renderSelects(false)}
-
-          {hasActiveSubFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={resetFilters}
-              className="h-8 px-2 text-xs text-muted-foreground"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {t('filter.reset')}
-            </Button>
-          )}
-
-          {onExport && (
-            <div className="inline-flex items-center gap-1">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={exporting}
-                onClick={() => onExport('csv')}
-                className="h-8 bg-card px-2 text-xs"
-                title={t('export.csv')}
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>CSV</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={exporting}
-                onClick={() => onExport('json')}
-                className="h-8 bg-card px-2 text-xs"
-                title={t('export.json')}
-              >
-                <span>JSON</span>
-              </Button>
-            </div>
-          )}
+    <div className="rounded-lg border border-border bg-card px-3 py-2.5 sm:px-3.5">
+      {/* Row 1: Unified Time Controls + Compare + Dimension Filters + Export */}
+      <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-x-3 md:gap-y-2">
+        {/* Left: Rolling Presets + Calendar DatePicker */}
+        <div className="flex min-w-0 items-center gap-1.5">
+          {renderRangePills()}
+          {allowCalendar && <DatePicker query={query} onChange={onChange} />}
         </div>
-      </div>
 
-      {/* Medium Desktop Toolbar (768px - 1279px, prevents crushing at 1024-1280px) */}
-      <div className="hidden md:flex xl:hidden items-center justify-between gap-3">
-        {renderRangePills(false)}
-
-        <div ref={popoverRef} className="relative flex items-center gap-2">
-          {hasActiveSubFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={resetFilters}
-              className="h-8 px-2 text-xs text-muted-foreground"
+        {/* Right: Compare Toggle + Dimension Controls + Export Menu */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 md:ml-auto md:justify-end md:gap-2">
+          {allowCalendar && (
+            <button
+              type="button"
+              aria-pressed={compareActive}
+              disabled={compareDisabled}
+              onClick={() => onChange({ ...query, compare: compareActive ? undefined : 'previous' })}
+              className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong disabled:pointer-events-none disabled:opacity-50 ${
+                compareActive
+                  ? 'border-emerald-600/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:border-emerald-400/35 dark:bg-emerald-400/10 dark:text-emerald-400'
+                  : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {t('filter.reset')}
-            </Button>
+              <GitCompareArrows className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span>{t('filter.compare')}</span>
+            </button>
           )}
 
-          {onExport && (
-            <div className="inline-flex items-center gap-1">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={exporting}
-                onClick={() => onExport('csv')}
-                className="h-8 bg-card px-2 text-xs"
-                title={t('export.csv')}
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>CSV</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={exporting}
-                onClick={() => onExport('json')}
-                className="h-8 bg-card px-2 text-xs"
-                title={t('export.json')}
-              >
-                <span>JSON</span>
-              </Button>
+          <div className="ml-auto flex items-center gap-1.5 md:ml-0">
+            {/* Wide Desktop (>=1280px): Inline core selects */}
+            <div className="hidden xl:flex items-center gap-1.5">
+              {renderCoreSelects(false)}
             </div>
-          )}
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setPopoverOpen((prev) => !prev)}
-            aria-expanded={popoverOpen}
-            className="h-8 shrink-0 gap-1.5 bg-card px-2.5 text-xs"
-          >
-            <Filter className="h-3.5 w-3.5" />
-            <span>{t('filter.label')}</span>
-            {activeSubFilterCount > 0 && (
-              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
-                {activeSubFilterCount}
-              </span>
-            )}
-          </Button>
+            {/* Medium & Wide Desktop Popover (all dimensions on md..xl; extra dimensions on xl+) */}
+            <div
+              ref={popoverRef}
+              className={`relative hidden md:block ${hasExtraDimensions ? '' : 'xl:hidden'}`}
+            >
+              {/* md..xl Filter trigger */}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setPopoverOpen((prev) => !prev);
+                }}
+                aria-haspopup="dialog"
+                aria-expanded={popoverOpen}
+                className={`h-8 shrink-0 gap-1.5 px-2.5 text-xs xl:hidden ${
+                  activeSubFilterCount > 0 ? 'border-border-strong bg-muted/60 text-foreground' : ''
+                }`}
+              >
+                <Filter className="h-3.5 w-3.5" aria-hidden />
+                <span>{t('filter.label')}</span>
+                {activeSubFilterCount > 0 && (
+                  <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                    {activeSubFilterCount}
+                  </span>
+                )}
+              </Button>
 
-          {popoverOpen && (
-            <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-card-foreground shadow-lg">
-              <div className="mb-2.5 flex items-center justify-between">
-                <span className="text-xs font-semibold">{t('filter.drawerTitle')}</span>
-                {hasActiveSubFilters && (
-                  <button
-                    type="button"
-                    onClick={resetFilters}
-                    className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+              {/* xl+ Extra Filters trigger (only when optional dimensions exist) */}
+              {hasExtraDimensions && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    setPopoverOpen((prev) => !prev);
+                  }}
+                  aria-haspopup="dialog"
+                  aria-expanded={popoverOpen}
+                  className={`hidden h-8 shrink-0 gap-1.5 px-2.5 text-xs xl:inline-flex ${
+                    activeExtraFilterCount > 0 ? 'border-border-strong bg-muted/60 text-foreground' : ''
+                  }`}
+                >
+                  <Filter className="h-3.5 w-3.5" aria-hidden />
+                  <span>{t('filter.label')}</span>
+                  {activeExtraFilterCount > 0 && (
+                    <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                      {activeExtraFilterCount}
+                    </span>
+                  )}
+                </Button>
+              )}
+
+              {popoverOpen && (
+                <div
+                  role="dialog"
+                  aria-label={t('filter.drawerTitle')}
+                  className="absolute right-0 top-full z-40 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-card-foreground shadow-lg"
+                >
+                  <div className="mb-2.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold">{t('filter.drawerTitle')}</span>
+                    {hasActiveSubFilters && (
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        {t('filter.reset')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    {hasExtraDimensions && renderExtraSelects(true)}
+                    <div className="space-y-2 xl:hidden">
+                      {renderCoreSelects(true)}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Mobile (<768px): Bottom Sheet Drawer trigger */}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setExportMenuOpen(false);
+                setDrawerOpen(true);
+              }}
+              aria-haspopup="dialog"
+              aria-expanded={drawerOpen}
+              className={`h-8 shrink-0 gap-1.5 px-2.5 text-xs md:hidden ${
+                activeSubFilterCount > 0 ? 'border-border-strong bg-muted/60 text-foreground' : ''
+              }`}
+            >
+              <Filter className="h-3.5 w-3.5" aria-hidden />
+              <span>{t('filter.label')}</span>
+              {activeSubFilterCount > 0 && (
+                <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                  {activeSubFilterCount}
+                </span>
+              )}
+            </Button>
+
+            {/* Unified Export Dropdown (all breakpoints) */}
+            {onExport && (
+              <div ref={exportRef} className="relative">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={exporting}
+                  aria-haspopup="menu"
+                  aria-expanded={exportMenuOpen}
+                  onClick={() => {
+                    setPopoverOpen(false);
+                    setExportMenuOpen((prev) => !prev);
+                  }}
+                  className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  <span>{t('export.label')}</span>
+                  <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden />
+                </Button>
+
+                {exportMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 min-w-[144px] rounded-lg border border-border bg-card p-1 text-card-foreground shadow-lg"
                   >
-                    {t('filter.reset')}
-                  </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={exporting}
+                      onClick={() => {
+                        setExportMenuOpen(false);
+                        onExport('csv');
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                    >
+                      {t('export.csv')}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={exporting}
+                      onClick={() => {
+                        setExportMenuOpen(false);
+                        onExport('json');
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                    >
+                      {t('export.json')}
+                    </button>
+                  </div>
                 )}
               </div>
-              <div className="space-y-2">{renderSelects(true)}</div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Row 2: Active Filter Chips + Compact Period / Timezone Metadata */}
+      {showRow2 && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-border/60 pt-2">
+          {hasActiveSubFilters && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeChips.map((chip) => (
+                <button
+                  key={chip.key}
+                  type="button"
+                  aria-label={t('filter.remove', { label: chip.ariaLabel })}
+                  onClick={() => onChange(withDimension(selection, chip.key, ''))}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/70 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-strong hover:bg-muted"
+                >
+                  {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}:</span>}
+                  <span className="max-w-[180px] truncate">{chip.valueLabel}</span>
+                  <X className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden />
+                <span>{t('filter.reset')}</span>
+              </button>
+            </div>
+          )}
+
+          {hasMeta && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+              {period?.from && (
+                <span>
+                  {t('filter.currentPeriod')} {formatPeriod(period)}
+                </span>
+              )}
+              {previous && (
+                <span>
+                  {t('filter.previousPeriod')} {formatPeriod(previous.period)}
+                </span>
+              )}
+              {query.tz && <span>{query.tz}</span>}
+              {query.tz && query.tz !== browserZone && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!localQuery}
+                    className="cursor-pointer underline underline-offset-2 enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => localQuery && onChange(localQuery)}
+                  >
+                    {t('filter.localZone')}
+                  </button>
+                  {!localQuery && (
+                    <span>{t('filter.localZoneDates', { today: zonedDate(Date.now(), browserZone) })}</span>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
-      </div>
+      )}
 
-      {/* Mobile Toolbar (<768px) */}
-      <div className="flex md:hidden items-center gap-2">
-        {renderRangePills(true)}
-
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => setDrawerOpen(true)}
-          className="h-8 shrink-0 gap-1.5 bg-card px-2.5 text-xs"
-        >
-          <Filter className="h-3.5 w-3.5" />
-          <span>{t('filter.label')}</span>
-          {activeSubFilterCount > 0 && (
-            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
-              {activeSubFilterCount}
-            </span>
-          )}
-        </Button>
-      </div>
-
-      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-        {allowCalendar && (
-          <>
-            <DatePicker query={query} onChange={onChange} />
-            <label className="flex cursor-pointer items-center gap-1.5 has-disabled:cursor-default has-disabled:opacity-50">
-              <input type="checkbox" className="accent-primary" disabled={query.range === 'all'}
-                checked={query.compare === 'previous'}
-                onChange={(event) => onChange({ ...query, compare: event.target.checked ? 'previous' : undefined })}
-              />
-              {t('filter.compare')}
-            </label>
-          </>
-        )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground tabular-nums">
-          {period?.from && <span>{t('filter.currentPeriod')} {formatPeriod(period)}</span>}
-          {previous && <span>{t('filter.previousPeriod')} {formatPeriod(previous.period)}</span>}
-          <span>{query.tz}</span>
-          {query.tz !== browserZone && (
-            <>
-              <button type="button" disabled={!localQuery}
-                className="cursor-pointer underline underline-offset-2 enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                onClick={() => localQuery && onChange(localQuery)}>
-                {t('filter.localZone')}
-              </button>
-              {!localQuery && (
-                <span>{t('filter.localZoneDates', { today: zonedDate(Date.now(), browserZone) })}</span>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-      {query.compare && (
-        <p className="mt-1.5 text-xs text-muted-foreground">{compareRule()} {t('filter.exportCurrent')}</p>
+      {/* Contextual Notices */}
+      {compareActive && (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          {compareRule()} {t('filter.exportCurrent')}
+        </p>
       )}
       {(query.project || query.session) && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-          {(['project', 'session'] as const).map((dimension) => {
-            const value = query[dimension];
-            if (!value) return null;
-            const count = value.split(',').length;
-            const label = value === 'unknown' ? t('details.unknown') : count > 1 ? t('filter.projectGroup', { count })
-              : t(dimension === 'project' ? 'filter.project' : 'filter.session', { hash: value.slice(0, 8) });
-            return (
-              <button key={dimension} type="button" aria-label={t('filter.remove', { label })}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-muted px-2 py-1 hover:border-border-strong"
-                onClick={() => onChange(withDimension(selection, dimension, ''))}>
-                {label}<X className="h-3 w-3" aria-hidden />
-              </button>
-            );
-          })}
-          <span className="text-muted-foreground">{t('filter.retainedOnly')}</span>
-        </div>
+        <p className="mt-1.5 text-[11px] text-muted-foreground">{t('filter.retainedOnly')}</p>
       )}
       {(period?.approximate || previous?.period.approximate) && (
-        <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">{t('filter.approximate')}</p>
+        <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-400">{t('filter.approximate')}</p>
       )}
 
       {/* Mobile Bottom Sheet Drawer */}
@@ -556,14 +756,17 @@ export function FilterBar({
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
-                aria-label="Close"
-                className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+                aria-label={t('common.cancel')}
+                className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" aria-hidden />
               </button>
             </div>
 
-            <div className="space-y-2.5">{renderSelects(true)}</div>
+            <div className="space-y-2.5">
+              {hasExtraDimensions && renderExtraSelects(true)}
+              {renderCoreSelects(true)}
+            </div>
 
             <div className="mt-5 flex items-center gap-2">
               <Button
@@ -573,7 +776,7 @@ export function FilterBar({
                 disabled={!hasActiveSubFilters}
                 className="flex-1"
               >
-                <RotateCcw className="h-3.5 w-3.5" />
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
                 {t('filter.reset')}
               </Button>
               <Button
