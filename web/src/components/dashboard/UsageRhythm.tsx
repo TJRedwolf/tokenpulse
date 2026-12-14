@@ -26,6 +26,12 @@ interface UsageRhythmProps {
 type SideTab = 'hourly' | 'weekday';
 
 const BAND_HOURS = ['00–06', '06–12', '12–18', '18–24'] as const;
+const MATRIX_GRID_LEFT = 40;
+const MATRIX_GRID_RIGHT = 8;
+const MATRIX_GRID_TOP = 6;
+const MATRIX_GRID_BOTTOM = 24;
+const MATRIX_COLS = 24;
+const MATRIX_ROWS = 7;
 
 export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   const { theme } = useTheme();
@@ -60,6 +66,50 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
 
   const [metric, setMetric] = React.useState<RhythmMetric>('tokens');
   const [sideTab, setSideTab] = React.useState<SideTab>('hourly');
+  const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = React.useState(680);
+  const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
+
+  const updateScrollEdge = React.useCallback(() => {
+    if (!scrollEl) return;
+    const maxScroll = scrollEl.scrollWidth - scrollEl.clientWidth;
+    if (maxScroll <= 2) {
+      setScrollEdge({ left: false, right: false });
+      return;
+    }
+    setScrollEdge({
+      left: scrollEl.scrollLeft > 4,
+      right: scrollEl.scrollLeft < maxScroll - 4,
+    });
+  }, [scrollEl]);
+
+  React.useEffect(() => {
+    if (!scrollEl) return;
+    const updateWidth = () => {
+      if (scrollEl.clientWidth > 0) {
+        setContainerWidth(scrollEl.clientWidth);
+      }
+      updateScrollEdge();
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(scrollEl);
+    return () => ro.disconnect();
+  }, [scrollEl, updateScrollEdge]);
+
+  const cellSize = Math.min(
+    28,
+    Math.max(18, Math.floor((containerWidth - MATRIX_GRID_LEFT - MATRIX_GRID_RIGHT) / MATRIX_COLS))
+  );
+  const cellGap = cellSize >= 22 ? 3 : 2;
+  const gridWidth = MATRIX_COLS * cellSize;
+  const gridHeight = MATRIX_ROWS * cellSize;
+  const innerWidth = MATRIX_GRID_LEFT + gridWidth + MATRIX_GRID_RIGHT;
+  const chartHeight = MATRIX_GRID_TOP + gridHeight + MATRIX_GRID_BOTTOM;
+
+  React.useEffect(() => {
+    updateScrollEdge();
+  }, [innerWidth, data, updateScrollEdge]);
 
   const summary = React.useMemo(() => summarizeRhythm(data, metric), [data, metric]);
   const shortPeriod = React.useMemo(() => isShortRhythmPeriod(period), [period]);
@@ -145,7 +195,12 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
           return lines.join('<br/>');
         },
       },
-      grid: { left: 42, right: 8, top: 8, bottom: 24 },
+      grid: {
+        left: MATRIX_GRID_LEFT,
+        top: MATRIX_GRID_TOP,
+        width: gridWidth,
+        height: gridHeight,
+      },
       xAxis: {
         type: 'category',
         data: hourLabels,
@@ -189,7 +244,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
           data: matrixData,
           itemStyle: {
             borderRadius: 3,
-            borderWidth: 2,
+            borderWidth: cellGap,
             borderColor: chartTheme.surfaceBg,
           },
           emphasis: {
@@ -201,7 +256,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         },
       ],
     };
-  }, [summary, metric, isDark, emptyCell, scaleColors, hourLabels, weekdayLabels, t, formatSlotCost]);
+  }, [summary, metric, isDark, emptyCell, scaleColors, hourLabels, weekdayLabels, t, formatSlotCost, gridWidth, gridHeight, cellGap]);
 
   const hourlyOption = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
@@ -480,11 +535,33 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                     <span>{t('chart.heatmapMore')}</span>
                   </div>
                 </div>
-                <EChartBox
-                  option={matrixOption}
-                  height={216}
-                  ariaLabel={t('chart.rhythmMatrixTitle')}
-                />
+                <div className="relative">
+                  {scrollEdge.left && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-card to-transparent"
+                    />
+                  )}
+                  {scrollEdge.right && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card to-transparent"
+                    />
+                  )}
+                  <div
+                    ref={setScrollEl}
+                    onScroll={updateScrollEdge}
+                    className="overflow-x-auto no-scrollbar"
+                  >
+                    <div className="mx-auto" style={{ width: innerWidth }}>
+                      <EChartBox
+                        option={matrixOption}
+                        height={chartHeight}
+                        ariaLabel={t('chart.rhythmMatrixTitle')}
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div className="min-w-0 lg:col-span-4 lg:border-l lg:border-border lg:pl-4">
