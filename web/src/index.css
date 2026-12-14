@@ -11,6 +11,7 @@
   --color-muted-foreground: var(--muted-fg);
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
+  --color-ring: var(--ring);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-fg);
   --color-accent: var(--accent);
@@ -29,9 +30,10 @@
   --card: #ffffff;
   --card-fg: #09090b;
   --muted: #e9ebef;
-  --muted-fg: #6b7280;
+  --muted-fg: #52525b;
   --border: rgba(0, 0, 0, 0.09);
   --border-strong: rgba(0, 0, 0, 0.16);
+  --ring: rgba(9, 9, 11, 0.35);
   --primary: #09090b;
   --primary-fg: #fafafa;
   --accent: #e9ebef;
@@ -55,6 +57,7 @@
   --muted-fg: #a1a1aa;
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
+  --ring: rgba(250, 250, 250, 0.35);
   --primary: #fafafa;
   --primary-fg: #09090b;
   --accent: #18181b;

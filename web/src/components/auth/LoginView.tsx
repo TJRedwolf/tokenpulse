@@ -15,6 +15,9 @@ export function LoginView() {
   const [password, setPassword] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const idPrefix = React.useId();
+  const identityId = `${idPrefix}-identity`;
+  const passwordId = `${idPrefix}-password`;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -67,8 +70,11 @@ export function LoginView() {
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">{t('login.identity')}</label>
+              <label htmlFor={identityId} className="mb-1 block text-xs font-medium">
+                {t('login.identity')}
+              </label>
               <Input
+                id={identityId}
                 value={identity}
                 onChange={(e) => setIdentity(e.target.value)}
                 placeholder={t('login.identityPlaceholder')}
@@ -78,8 +84,11 @@ export function LoginView() {
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium">{t('login.password')}</label>
+              <label htmlFor={passwordId} className="mb-1 block text-xs font-medium">
+                {t('login.password')}
+              </label>
               <Input
+                id={passwordId}
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

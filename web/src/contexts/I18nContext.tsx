@@ -15,6 +15,7 @@ const zh = {
   'common.copy': '复制',
   'common.copied': '已复制',
   'common.done': '完成',
+  'common.close': '关闭',
   'common.total': '总计',
   'common.menu': '菜单',
   'common.toggleTheme': '切换明暗主题',
@@ -89,6 +90,7 @@ const zh = {
   'filter.invalidDates': '请选择有效的起止日期，结束日期不能晚于今天。',
   'filter.applyDates': '应用',
   'filter.compare': '对比上一周期',
+  'filter.compareTooltip': '对比上一周期',
   'filter.currentPeriod': '本期',
   'filter.previousPeriod': '上期',
   'filter.localZone': '切回本地时区',
@@ -169,6 +171,7 @@ const zh = {
   'chart.difference': '变化',
   'chart.noPeriodData': '{period}无记录',
   'chart.trendEmpty': '当前筛选条件下暂无时序数据。',
+  'chart.trendCostUnavailable': '当前筛选区间暂无可用费用数据，请切换至 Token 视图或检查模型定价',
   'chart.axisTokens': 'Tokens',
   'chart.axisUSD': '费用 (USD)',
   'chart.axisCost': '费用 ({currency})',
@@ -425,6 +428,9 @@ const zh = {
   'pricing.loadFailed': '加载定价失败',
   'pricing.saveFailed': '保存覆盖单价失败',
   'pricing.invalidPrice': '请输入有效的非负数字单价',
+  'pricing.showingCount': '显示 {visible} / {total} 条',
+  'pricing.showMore': '显示更多',
+  'pricing.cancelEdit': '取消编辑',
 
   // UpdatesModal
   'updates.title': '更新中心',
@@ -582,6 +588,7 @@ const en: Record<TranslationKey, string> = {
   'common.copy': 'Copy',
   'common.copied': 'Copied',
   'common.done': 'Done',
+  'common.close': 'Close',
   'common.total': 'Total',
   'common.menu': 'Menu',
   'common.toggleTheme': 'Toggle theme',
@@ -650,7 +657,8 @@ const en: Record<TranslationKey, string> = {
   'filter.to': 'End date (inclusive)',
   'filter.invalidDates': 'Choose a valid date range ending no later than today.',
   'filter.applyDates': 'Apply',
-  'filter.compare': 'Compare to previous period',
+  'filter.compare': 'Compare',
+  'filter.compareTooltip': 'Compare to previous period',
   'filter.currentPeriod': 'Current',
   'filter.previousPeriod': 'Previous',
   'filter.localZone': 'Use local time zone',
@@ -729,6 +737,7 @@ const en: Record<TranslationKey, string> = {
   'chart.difference': 'Change',
   'chart.noPeriodData': '{period} period: no records',
   'chart.trendEmpty': 'No timeseries data for the selected filters.',
+  'chart.trendCostUnavailable': 'No cost data available for the current selection. Switch to Tokens view or check model pricing.',
   'chart.axisTokens': 'Tokens',
   'chart.axisUSD': 'USD',
   'chart.axisCost': 'Cost ({currency})',
@@ -975,6 +984,9 @@ const en: Record<TranslationKey, string> = {
   'pricing.loadFailed': 'Failed to load pricing',
   'pricing.saveFailed': 'Failed to save override',
   'pricing.invalidPrice': 'Please enter valid non-negative numbers for all price fields',
+  'pricing.showingCount': 'Showing {visible} / {total}',
+  'pricing.showMore': 'Show more',
+  'pricing.cancelEdit': 'Cancel edit',
 
   'updates.title': 'Update Center',
   'updates.desc': 'Check Hub and agent versions, review release notes, and trigger remote self-updates.',
@@ -1129,8 +1141,12 @@ const I18nContext = React.createContext<I18nContextValue | null>(null);
 
 function getInitialLocale(): Locale {
   if (typeof window !== 'undefined') {
-    const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (stored === 'zh' || stored === 'en') return stored;
+    try {
+      const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+      if (stored === 'zh' || stored === 'en') return stored;
+    } catch {
+      // ignore storage errors in restricted environments
+    }
   }
   return 'zh';
 }
@@ -1141,7 +1157,11 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
     document.title = DICTS[locale]['app.title'];
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+      // ignore storage errors in restricted environments
+    }
   }, [locale]);
 
   const setLocale = React.useCallback((next: Locale) => setLocaleState(next), []);

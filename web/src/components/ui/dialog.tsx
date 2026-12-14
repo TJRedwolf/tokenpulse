@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { useI18n } from '@/contexts/I18nContext';
 import { cn } from '@/lib/utils';
 
 interface DialogProps {
@@ -101,8 +102,10 @@ export function DialogContent({
   className,
   children,
   onClose,
+  closeLabel,
   ...props
-}: React.HTMLAttributes<HTMLDivElement> & { onClose?: () => void }) {
+}: React.HTMLAttributes<HTMLDivElement> & { onClose?: () => void; closeLabel?: string }) {
+  const { t } = useI18n();
   return (
     <div
       className={cn(
@@ -115,8 +118,8 @@ export function DialogContent({
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close"
-          className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+          aria-label={closeLabel ?? t('common.close')}
+          className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
         >
           <X className="h-4 w-4" />
         </button>

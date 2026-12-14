@@ -9,8 +9,8 @@ const variantClasses: Record<NonNullable<BadgeProps['variant']>, string> = {
   default: 'border-border bg-muted/60 text-foreground',
   secondary: 'border-border bg-transparent text-muted-foreground',
   outline: 'border-border bg-transparent text-muted-foreground',
-  success: 'border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-  warning: 'border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400',
+  success: 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  warning: 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400',
   destructive: 'border-red-500/25 bg-red-500/10 text-red-600 dark:text-red-400',
 };
 
