@@ -284,13 +284,19 @@ export interface UpdateProfileRequest {
   share_team_view?: boolean;
 }
 
+export type ProfileCardKind = 'stats' | 'heatmap' | 'trend' | 'tools' | 'models';
 export type ProfileCardTheme = 'auto' | 'dark' | 'light';
+export type ProfileCardRange = 'all' | '365d' | '30d';
 
 export interface ProfileCardQuery {
-  kind: 'stats' | 'heatmap';
+  kind: ProfileCardKind;
   tz: string;
   locale: 'zh' | 'en';
   theme: ProfileCardTheme;
+  range?: ProfileCardRange;
+  show_cost?: boolean;
+  hide_border?: boolean;
+  transparent_bg?: boolean;
 }
 
 export interface ProfilePageSettings {
@@ -298,9 +304,15 @@ export interface ProfilePageSettings {
   username: string;
   nickname: string;
   bio: string;
+  website: string;
   tz: string;
   stats: boolean;
   heatmap: boolean;
+  tools: boolean;
+  models: boolean;
+  trend: boolean;
+  breakdown_range: ProfileCardRange;
+  show_cost: boolean;
 }
 
 export interface ModelPrice {

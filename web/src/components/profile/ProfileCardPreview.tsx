@@ -14,11 +14,24 @@ type PreviewProps = ProfileCardQuery & {
 
 export function ProfileCardPreview(props: PreviewProps) {
   const [revision, setRevision] = React.useState(0);
-  const { kind, theme, locale, tz } = props;
-  return <CardPreview key={`${kind}:${theme}:${locale}:${tz}:${revision}`} {...props} onRetry={() => setRevision((value) => value + 1)} />;
+  const { kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg } = props;
+  const cacheKey = `${kind}:${theme}:${locale}:${tz}:${range ?? ''}:${show_cost ? 1 : 0}:${hide_border ? 1 : 0}:${transparent_bg ? 1 : 0}:${revision}`;
+  return <CardPreview key={cacheKey} {...props} onRetry={() => setRevision((value) => value + 1)} />;
 }
 
-function CardPreview({ kind, theme, locale, tz, download, onReadyChange, onRetry }: PreviewProps & { onRetry: () => void }) {
+function CardPreview({
+  kind,
+  theme,
+  locale,
+  tz,
+  range,
+  show_cost,
+  hide_border,
+  transparent_bg,
+  download,
+  onReadyChange,
+  onRetry,
+}: PreviewProps & { onRetry: () => void }) {
   const { t: translate } = useI18n();
   const [url, setUrl] = React.useState<string>();
   const [loaded, setLoaded] = React.useState(false);
@@ -27,7 +40,7 @@ function CardPreview({ kind, theme, locale, tz, download, onReadyChange, onRetry
   React.useEffect(() => {
     const controller = new AbortController();
     let objectUrl: string | undefined;
-    fetchProfileCard({ kind, theme, locale, tz }, controller.signal)
+    fetchProfileCard({ kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg }, controller.signal)
       .then((blob) => {
         if (controller.signal.aborted) return;
         objectUrl = createSvgPreviewUrl(blob);
@@ -41,7 +54,7 @@ function CardPreview({ kind, theme, locale, tz, download, onReadyChange, onRetry
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [kind, theme, locale, tz]);
+  }, [kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg]);
 
   const ready = loaded && !error;
   React.useLayoutEffect(() => {

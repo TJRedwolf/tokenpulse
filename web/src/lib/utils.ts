@@ -18,12 +18,44 @@ export function createSvgPreviewUrl(blob: Blob): string {
 }
 
 export const profileUsername = /^[a-z0-9][a-z0-9_-]{2,31}$/;
-export const profileCardKinds = ['stats', 'heatmap'] as const;
+export const profileCardKinds = ['stats', 'heatmap', 'trend', 'tools', 'models'] as const;
+export const profileCardRanges = ['all', '365d', '30d'] as const;
+
+export function isValidProfileWebsite(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 200 || /[\s\x00\\]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname;
+    if (!host || !host.includes('.') || host.startsWith('.') || host.endsWith('.')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatProfileWebsiteLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return trimmed;
+  }
+}
 
 export function profileShareLinks(
   origin: string,
   page: ProfilePageSettings,
-  { locale, theme }: Pick<ProfileCardQuery, 'locale' | 'theme'>
+  {
+    locale,
+    theme,
+    hide_border,
+    transparent_bg,
+  }: Pick<ProfileCardQuery, 'locale' | 'theme' | 'hide_border' | 'transparent_bg'>
 ) {
   if (!page.enabled || !profileUsername.test(page.username)) return null;
   const kinds = profileCardKinds.filter((kind) => page[kind]);
@@ -40,18 +72,26 @@ export function profileShareLinks(
     ? new URLSearchParams({ locale })
     : new URLSearchParams({ locale, theme });
   const link = `${address}?${pageParams}`;
+  const buildCardUrl = (kind: string, cardTheme?: 'dark' | 'light') => {
+    const params = new URLSearchParams({ locale });
+    if (cardTheme) params.set('theme', cardTheme);
+    if (hide_border) params.set('hide_border', '1');
+    if (transparent_bg) params.set('bg', 'transparent');
+    return `${address}/${kind}.svg?${params}`;
+  };
   const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   const cards = kinds.map((kind) => {
-    const image = `${address}/${kind}.svg?${pageParams}`;
     if (theme === 'auto') {
-      const darkImage = `${address}/${kind}.svg?${new URLSearchParams({ locale, theme: 'dark' })}`;
-      const lightImage = `${address}/${kind}.svg?${new URLSearchParams({ locale, theme: 'light' })}`;
+      const autoImage = buildCardUrl(kind);
+      const darkImage = buildCardUrl(kind, 'dark');
+      const lightImage = buildCardUrl(kind, 'light');
       return {
         kind,
-        markdown: `[![TokenPulse ${kind}](${image})](${link})`,
-        html: `<a href="${escapeAttribute(link)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${escapeAttribute(darkImage)}"><source media="(prefers-color-scheme: light)" srcset="${escapeAttribute(lightImage)}"><img src="${escapeAttribute(image)}" alt="TokenPulse ${kind}" width="100%"></picture></a>`,
+        markdown: `[![TokenPulse ${kind}](${autoImage})](${link})`,
+        html: `<a href="${escapeAttribute(link)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${escapeAttribute(darkImage)}"><source media="(prefers-color-scheme: light)" srcset="${escapeAttribute(lightImage)}"><img src="${escapeAttribute(autoImage)}" alt="TokenPulse ${kind}" width="100%"></picture></a>`,
       };
     }
+    const image = buildCardUrl(kind, theme);
     return {
       kind,
       markdown: `[![TokenPulse ${kind}](${image})](${link})`,

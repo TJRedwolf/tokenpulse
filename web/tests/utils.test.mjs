@@ -7,7 +7,7 @@ import {
   validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
-import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatRelativeTime, formatTokens, formatUSD, localDayAsUtcMs, profileShareLinks } from '../.tmp-test/lib/utils.js';
+import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidProfileWebsite, localDayAsUtcMs, profileShareLinks } from '../.tmp-test/lib/utils.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -327,7 +327,11 @@ describe('period comparisons', () => {
 });
 
 describe('SVG card previews', () => {
-  const page = { enabled: true, username: 'demo_1', nickname: 'name', bio: 'bio', stats: false, heatmap: true, tz: 'Asia/Shanghai' };
+  const page = {
+    enabled: true, username: 'demo_1', nickname: 'name', bio: 'bio', website: '',
+    stats: false, heatmap: true, tools: false, models: false, trend: false,
+    breakdown_range: 'all', show_cost: false, tz: 'Asia/Shanghai',
+  };
   const options = { locale: 'en', theme: 'dark' };
 
   it('builds links only for published cards, excluding private settings and dashboard parameters', () => {
@@ -339,17 +343,26 @@ describe('SVG card previews', () => {
       markdown: `[![TokenPulse heatmap](${base}/heatmap.svg?locale=en&theme=dark)](${links.link})`,
       html: `<a href="${base}?locale=en&amp;theme=dark"><img src="${base}/heatmap.svg?locale=en&amp;theme=dark" alt="TokenPulse heatmap" width="100%"></a>`,
     }]);
-    const both = profileShareLinks('http://localhost:8090', { ...page, stats: true }, { locale: 'zh', theme: 'light' });
-    assert.deepEqual(both.cards.map(({ kind }) => kind), ['stats', 'heatmap']);
-    assert.equal(both.link, 'http://localhost:8090/u/demo_1?locale=zh&theme=light');
+    const allCards = profileShareLinks('http://localhost:8090', { ...page, stats: true, trend: true, tools: true, models: true }, { locale: 'zh', theme: 'light' });
+    assert.deepEqual(allCards.cards.map(({ kind }) => kind), ['stats', 'heatmap', 'trend', 'tools', 'models']);
+    assert.equal(allCards.link, 'http://localhost:8090/u/demo_1?locale=zh&theme=light');
 
-    const auto = profileShareLinks('https://hub.example.invalid', { ...page, stats: true }, { locale: 'zh', theme: 'auto' });
+    const auto = profileShareLinks('https://hub.example.invalid', { ...page, stats: true }, { locale: 'zh', theme: 'auto', hide_border: true, transparent_bg: true });
     assert.equal(auto.link, `${base}?locale=zh`);
     assert.deepEqual(auto.cards[0], {
       kind: 'stats',
-      markdown: `[![TokenPulse stats](${base}/stats.svg?locale=zh)](${base}?locale=zh)`,
-      html: `<a href="${base}?locale=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="${base}/stats.svg?locale=zh&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="${base}/stats.svg?locale=zh&amp;theme=light"><img src="${base}/stats.svg?locale=zh" alt="TokenPulse stats" width="100%"></picture></a>`,
+      markdown: `[![TokenPulse stats](${base}/stats.svg?locale=zh&hide_border=1&bg=transparent)](${base}?locale=zh)`,
+      html: `<a href="${base}?locale=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="${base}/stats.svg?locale=zh&amp;theme=dark&amp;hide_border=1&amp;bg=transparent"><source media="(prefers-color-scheme: light)" srcset="${base}/stats.svg?locale=zh&amp;theme=light&amp;hide_border=1&amp;bg=transparent"><img src="${base}/stats.svg?locale=zh&amp;hide_border=1&amp;bg=transparent" alt="TokenPulse stats" width="100%"></picture></a>`,
     });
+  });
+
+  it('validates and formats optional public profile website URLs strictly to https', () => {
+    assert.equal(isValidProfileWebsite(''), true);
+    assert.equal(isValidProfileWebsite('https://github.com/demo/'), true);
+    assert.equal(formatProfileWebsiteLabel('https://github.com/demo/'), 'github.com/demo');
+    for (const invalid of ['http://github.com/demo', 'javascript:alert(1)', 'https://user:pass@github.com', 'https://localhost', 'https://example.com/' + 'a'.repeat(190)]) {
+      assert.equal(isValidProfileWebsite(invalid), false);
+    }
   });
 
   it('does not generate links for unpublished pages, missing cards or invalid public addresses', () => {

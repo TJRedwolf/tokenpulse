@@ -216,10 +216,22 @@ export async function updateProfile(payload: UpdateProfileRequest): Promise<User
 }
 
 export function fetchProfileCard(
-  { kind, tz, locale, theme }: ProfileCardQuery,
+  { kind, tz, locale, theme, range, show_cost, hide_border, transparent_bg }: ProfileCardQuery,
   signal: AbortSignal
 ): Promise<Blob> {
   const params = new URLSearchParams({ kind, tz, locale, theme });
+  if ((kind === 'tools' || kind === 'models') && range) {
+    params.set('range', range);
+  }
+  if (kind === 'stats' && show_cost) {
+    params.set('show_cost', '1');
+  }
+  if (hide_border) {
+    params.set('hide_border', '1');
+  }
+  if (transparent_bg) {
+    params.set('bg', 'transparent');
+  }
   return request<Blob>(
     `/api/tokenpulse/me/card.svg?${params}`,
     { signal, headers: { Accept: 'image/svg+xml' }, cache: 'no-store', referrerPolicy: 'no-referrer' },

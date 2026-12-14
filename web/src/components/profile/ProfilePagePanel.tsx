@@ -8,11 +8,19 @@ import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { browserTimeZone, queryInZone } from '@/lib/analyticsQuery';
 import { ApiError, fetchProfilePage, getStoredToken, publishProfilePage, unpublishProfilePage } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { cn, profileCardKinds, profileShareLinks, profileUsername } from '@/lib/utils';
-import type { ProfileCardQuery, ProfilePageSettings } from '@/types/api';
+import {
+  cn,
+  formatProfileWebsiteLabel,
+  isValidProfileWebsite,
+  profileCardKinds,
+  profileCardRanges,
+  profileShareLinks,
+  profileUsername,
+} from '@/lib/utils';
+import type { ProfileCardKind, ProfileCardQuery, ProfilePageSettings } from '@/types/api';
 import { ProfileCardPreview } from './ProfileCardPreview';
 
-type Appearance = Pick<ProfileCardQuery, 'locale' | 'theme'>;
+type Appearance = Pick<ProfileCardQuery, 'locale' | 'theme' | 'hide_border' | 'transparent_bg'>;
 
 interface PanelProps extends Appearance {
   active: boolean;
@@ -22,7 +30,25 @@ interface PanelProps extends Appearance {
 
 const zones = (Intl as { supportedValuesOf?: (key: 'timeZone') => string[] }).supportedValuesOf?.('timeZone') ?? [];
 
-export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: PanelProps) {
+function normalizeProfilePage(page: ProfilePageSettings): ProfilePageSettings {
+  return {
+    enabled: Boolean(page.enabled),
+    username: page.username ?? '',
+    nickname: page.nickname ?? '',
+    bio: page.bio ?? '',
+    website: page.website ?? '',
+    tz: page.tz || browserTimeZone(),
+    stats: Boolean(page.stats),
+    heatmap: Boolean(page.heatmap),
+    tools: Boolean(page.tools),
+    models: Boolean(page.models),
+    trend: Boolean(page.trend),
+    breakdown_range: page.breakdown_range === '365d' || page.breakdown_range === '30d' ? page.breakdown_range : 'all',
+    show_cost: Boolean(page.show_cost),
+  };
+}
+
+export function ProfilePagePanel({ active, locale, theme, hide_border, transparent_bg, saving, setSaving }: PanelProps) {
   const { t: translate } = useI18n();
   const { token } = useAuth();
   const zoneList = React.useId();
@@ -30,7 +56,13 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
   const [draft, setDraft] = React.useState<ProfilePageSettings>();
   const [error, setError] = React.useState<TranslationKey>();
   const [confirming, setConfirming] = React.useState(false);
-  const [previews, setPreviews] = React.useState({ stats: false, heatmap: false });
+  const [previews, setPreviews] = React.useState<Record<ProfileCardKind, boolean>>({
+    stats: false,
+    heatmap: false,
+    trend: false,
+    tools: false,
+    models: false,
+  });
   const [systemDark, setSystemDark] = React.useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -56,7 +88,7 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
     const controller = new AbortController();
     fetchProfilePage(controller.signal).then((page) => {
       if (controller.signal.aborted) return;
-      const settings = { ...page, tz: page.tz || browserTimeZone() };
+      const settings = normalizeProfilePage(page);
       setSaved(settings);
       setDraft(settings);
     }).catch(() => {
@@ -78,8 +110,11 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
   );
 
   const validUsername = profileUsername.test(draft.username);
+  const validWebsite = isValidProfileWebsite(draft.website);
   const tz = queryInZone({ range: 'all' }, draft.tz.trim())?.tz ?? '';
-  const canPublish = validUsername && tz && (draft.stats || draft.heatmap)
+  const hasAnyCard = profileCardKinds.some((kind) => draft[kind]);
+  const hasBreakdown = draft.tools || draft.models;
+  const canPublish = validUsername && validWebsite && tz && hasAnyCard
     && profileCardKinds.every((kind) => !draft[kind] || previews[kind]);
   const renamed = saved.username && saved.username !== draft.username;
   const savedTz = queryInZone({ range: 'all' }, saved.tz.trim())?.tz ?? saved.tz.trim();
@@ -87,12 +122,14 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
     ...saved,
     nickname: saved.nickname.trim(),
     bio: saved.bio.trim(),
+    website: saved.website.trim(),
     tz: savedTz,
   };
   const normalizedDraft: ProfilePageSettings = {
     ...draft,
     nickname: draft.nickname.trim(),
     bio: draft.bio.trim(),
+    website: draft.website.trim(),
     tz: tz || draft.tz.trim(),
   };
   const changed = (Object.keys(normalizedSaved) as (keyof ProfilePageSettings)[]).some(
@@ -113,9 +150,15 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
     try {
       if (!token || getStoredToken() !== token) throw new Error('Session changed');
       const result = publish
-        ? await publishProfilePage({ ...draft, nickname: draft.nickname.trim(), bio: draft.bio.trim(), tz })
+        ? await publishProfilePage({
+          ...draft,
+          nickname: draft.nickname.trim(),
+          bio: draft.bio.trim(),
+          website: draft.website.trim(),
+          tz,
+        })
         : await unpublishProfilePage();
-      const settings = { ...result, tz: result.tz || browserTimeZone() };
+      const settings = normalizeProfilePage(result);
       setSaved(settings);
       setDraft(settings);
     } catch (reason) {
@@ -142,8 +185,14 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
         )}
       </div>
       {saved.enabled && (
-        <PublishedLinks key={`${saved.username}:${saved.stats}:${saved.heatmap}:${locale}:${theme}`}
-          page={saved} locale={locale} theme={theme} />
+        <PublishedLinks
+          key={`${saved.username}:${saved.stats}:${saved.heatmap}:${saved.trend}:${saved.tools}:${saved.models}:${locale}:${theme}:${hide_border ? 1 : 0}:${transparent_bg ? 1 : 0}`}
+          page={saved}
+          locale={locale}
+          theme={theme}
+          hide_border={hide_border}
+          transparent_bg={transparent_bg}
+        />
       )}
       <div className="grid items-start gap-4 sm:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]">
         <fieldset disabled={saving} className="min-w-0 space-y-3">
@@ -169,6 +218,16 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
               className="block w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40" />
           </label>
           <label className="block space-y-1">
+            <span className="font-medium">{translate('page.website')}</span>
+            <Input type="url" autoComplete="off" spellCheck={false} maxLength={200}
+              placeholder="https://github.com/username"
+              value={draft.website} aria-invalid={Boolean(draft.website.trim()) && !validWebsite}
+              onChange={(event) => edit({ website: event.target.value })} />
+            {draft.website.trim() && !validWebsite && (
+              <span className="block text-[11px] text-destructive">{translate('page.websiteHint')}</span>
+            )}
+          </label>
+          <label className="block space-y-1">
             <span className="font-medium">{translate('page.zone')}</span>
             <Input value={draft.tz} maxLength={64} list={zoneList} autoComplete="off" spellCheck={false}
               aria-invalid={!tz} onChange={(event) => edit({ tz: event.target.value })} />
@@ -180,9 +239,9 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
           </label>
           <fieldset>
             <legend className="mb-1 font-medium">{translate('page.cards')}</legend>
-            <div className="flex flex-wrap gap-x-4 gap-y-2">
+            <div className="flex flex-wrap gap-x-4 gap-y-1.5">
               {profileCardKinds.map((kind) => (
-                <label key={kind} className="flex cursor-pointer items-center gap-1.5 py-1">
+                <label key={kind} className="flex cursor-pointer items-center gap-1.5 py-0.5">
                   <input type="checkbox" className="size-4 accent-emerald-600" checked={draft[kind]}
                     onChange={(event) => edit({ [kind]: event.target.checked })} />
                   {translate(`cards.${kind}`)}
@@ -190,6 +249,32 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
               ))}
             </div>
           </fieldset>
+          {hasBreakdown && (
+            <div className="space-y-1">
+              <span className="block font-medium">{translate('page.breakdownRange')}</span>
+              <div className="inline-flex rounded-md border border-border bg-background p-0.5" role="group" aria-label={translate('page.breakdownRange')}>
+                {profileCardRanges.map((period) => (
+                  <Button key={period} type="button" size="sm" variant="ghost" aria-pressed={draft.breakdown_range === period}
+                    className="h-7 px-2 text-xs aria-pressed:bg-muted aria-pressed:text-foreground"
+                    onClick={() => edit({ breakdown_range: period })}>
+                    {translate(`cards.range.${period}`)}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
+          {draft.stats && (
+            <div className="space-y-1 rounded-md border border-border/80 bg-muted/40 p-2">
+              <label className="flex cursor-pointer items-center gap-1.5 font-medium">
+                <input type="checkbox" className="size-4 accent-emerald-600" checked={draft.show_cost}
+                  onChange={(event) => edit({ show_cost: event.target.checked })} />
+                {translate('page.showCost')}
+              </label>
+              <p className={cn('text-[11px]', draft.show_cost ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground')}>
+                {translate('page.showCostHint')}
+              </p>
+            </div>
+          )}
         </fieldset>
         <section className="min-w-0 space-y-1">
           <h3 className="font-medium">{translate('page.preview')}</h3>
@@ -199,10 +284,26 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
               <h4 className="text-base font-semibold"><bdi>{draft.nickname.trim() || `@${draft.username || '…'}`}</bdi></h4>
               {draft.nickname.trim() && <p className="opacity-70">@{draft.username || '…'}</p>}
               {draft.bio.trim() && <p dir="auto" className="mt-1 whitespace-pre-wrap">{draft.bio.trim()}</p>}
+              {draft.website.trim() && validWebsite && (
+                <p className="mt-1 truncate text-[11px] underline underline-offset-4 opacity-75">
+                  {formatProfileWebsiteLabel(draft.website)}
+                </p>
+              )}
             </div>
-            {!draft.stats && !draft.heatmap && <p className="py-8 text-center opacity-70">{translate('page.selectCards')}</p>}
+            {!hasAnyCard && <p className="py-8 text-center opacity-70">{translate('page.selectCards')}</p>}
             {tz && profileCardKinds.map((kind) => draft[kind] && (
-              <ProfileCardPreview key={kind} kind={kind} theme={theme} locale={locale} tz={tz} onReadyChange={onReadyChange} />
+              <ProfileCardPreview
+                key={kind}
+                kind={kind}
+                theme={theme}
+                locale={locale}
+                tz={tz}
+                range={kind === 'tools' || kind === 'models' ? draft.breakdown_range : undefined}
+                show_cost={kind === 'stats' && draft.show_cost}
+                hide_border={hide_border}
+                transparent_bg={transparent_bg}
+                onReadyChange={onReadyChange}
+              />
             ))}
           </div>
           <p className="text-[11px] text-muted-foreground">{translate('page.appearance')}</p>
@@ -213,7 +314,9 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
         {error && <p role="alert" className="text-destructive">{translate(error)}</p>}
         {confirming ? (
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <span className="mr-auto font-medium">{translate('page.confirmAudience')}</span>
+            <span className={cn('mr-auto font-medium', draft.stats && draft.show_cost && 'text-amber-700 dark:text-amber-400')}>
+              {translate(draft.stats && draft.show_cost ? 'page.confirmAudienceWithCost' : 'page.confirmAudience')}
+            </span>
             <Button size="sm" variant="outline" onClick={() => setConfirming(false)}>{translate('common.cancel')}</Button>
             <Button size="sm" disabled={saving || !canPublish} onClick={() => save(true)}>{translate('page.confirm')}</Button>
           </div>
@@ -229,7 +332,7 @@ export function ProfilePagePanel({ active, locale, theme, saving, setSaving }: P
   );
 }
 
-function PublishedLinks({ page, locale, theme }: Appearance & { page: ProfilePageSettings }) {
+function PublishedLinks({ page, locale, theme, hide_border, transparent_bg }: Appearance & { page: ProfilePageSettings }) {
   const { t: translate } = useI18n();
   const [copied, setCopied] = React.useState<string>();
   const [fallback, setFallback] = React.useState<string>();
@@ -238,7 +341,7 @@ function PublishedLinks({ page, locale, theme }: Appearance & { page: ProfilePag
     const timeout = window.setTimeout(() => setCopied(undefined), 1800);
     return () => window.clearTimeout(timeout);
   }, [copied]);
-  const links = profileShareLinks(window.location.origin, page, { locale, theme });
+  const links = profileShareLinks(window.location.origin, page, { locale, theme, hide_border, transparent_bg });
   if (!links) return null;
 
   function copyButton(label: string, value: string) {

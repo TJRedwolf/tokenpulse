@@ -5,8 +5,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { browserTimeZone } from '@/lib/analyticsQuery';
-import { profileCardKinds } from '@/lib/utils';
-import type { ProfileCardQuery, ProfileCardTheme } from '@/types/api';
+import { profileCardKinds, profileCardRanges } from '@/lib/utils';
+import type { ProfileCardKind, ProfileCardRange, ProfileCardTheme } from '@/types/api';
 import { ProfileCardPreview } from './ProfileCardPreview';
 import { ProfilePagePanel } from './ProfilePagePanel';
 
@@ -22,8 +22,14 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
   const [saving, setSaving] = React.useState(false);
   const [locale, setLocale] = React.useState(dashboardLocale);
   const [theme, setTheme] = React.useState<ProfileCardTheme>('auto');
-  const [kind, setKind] = React.useState<ProfileCardQuery['kind']>('stats');
+  const [hideBorder, setHideBorder] = React.useState(false);
+  const [transparentBg, setTransparentBg] = React.useState(false);
+  const [kind, setKind] = React.useState<ProfileCardKind>('stats');
+  const [staticRange, setStaticRange] = React.useState<ProfileCardRange>('all');
+  const [staticShowCost, setStaticShowCost] = React.useState(false);
   const close = () => { if (!saving) onOpenChange(false); };
+
+  const isBreakdown = kind === 'tools' || kind === 'models';
 
   return (
     <Dialog open onOpenChange={close}>
@@ -54,20 +60,68 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
                   </Button>
                 ))}
               </div>
+              <Button size="sm" variant="outline" aria-pressed={hideBorder}
+                className="h-8 px-2 text-xs aria-pressed:border-primary aria-pressed:bg-muted aria-pressed:text-foreground"
+                onClick={() => setHideBorder((value) => !value)}>
+                {translate('cards.hideBorder')}
+              </Button>
+              <Button size="sm" variant="outline" aria-pressed={transparentBg}
+                className="h-8 px-2 text-xs aria-pressed:border-primary aria-pressed:bg-muted aria-pressed:text-foreground"
+                onClick={() => setTransparentBg((value) => !value)}>
+                {translate('cards.transparentBg')}
+              </Button>
             </div>
           </div>
           <TabsContent value="static">
-            <div className="mb-2 flex gap-1" role="group" aria-label={translate('cards.static')}>
-              {profileCardKinds.map((option) => (
-                <Button key={option} size="sm" variant="ghost" aria-pressed={kind === option}
-                  onClick={() => setKind(option)} className="aria-pressed:bg-muted aria-pressed:text-foreground">
-                  {translate(`cards.${option}`)}
-                </Button>
-              ))}
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1" role="group" aria-label={translate('cards.static')}>
+                {profileCardKinds.map((option) => (
+                  <Button key={option} size="sm" variant="ghost" aria-pressed={kind === option}
+                    onClick={() => setKind(option)} className="aria-pressed:bg-muted aria-pressed:text-foreground">
+                    {translate(`cards.${option}`)}
+                  </Button>
+                ))}
+              </div>
+              {kind === 'stats' && (
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                  <input type="checkbox" className="size-3.5 accent-emerald-600" checked={staticShowCost}
+                    onChange={(event) => setStaticShowCost(event.target.checked)} />
+                  {translate('cards.showCost')}
+                </label>
+              )}
+              {isBreakdown && (
+                <div className="inline-flex rounded-md border border-border bg-background p-0.5" role="group" aria-label={translate('cards.range')}>
+                  {profileCardRanges.map((period) => (
+                    <Button key={period} size="sm" variant="ghost" aria-pressed={staticRange === period}
+                      className="h-7 px-2 text-xs aria-pressed:bg-muted aria-pressed:text-foreground"
+                      onClick={() => setStaticRange(period)}>
+                      {translate(`cards.range.${period}`)}
+                    </Button>
+                  ))}
+                </div>
+              )}
             </div>
-            <ProfileCardPreview kind={kind} theme={theme} locale={locale} tz={browserTimeZone()} download />
+            <ProfileCardPreview
+              kind={kind}
+              theme={theme}
+              locale={locale}
+              tz={browserTimeZone()}
+              range={isBreakdown ? staticRange : undefined}
+              show_cost={kind === 'stats' && staticShowCost}
+              hide_border={hideBorder}
+              transparent_bg={transparentBg}
+              download
+            />
           </TabsContent>
-          <ProfilePagePanel active={tab === 'page'} theme={theme} locale={locale} saving={saving} setSaving={setSaving} />
+          <ProfilePagePanel
+            active={tab === 'page'}
+            theme={theme}
+            locale={locale}
+            hide_border={hideBorder}
+            transparent_bg={transparentBg}
+            saving={saving}
+            setSaving={setSaving}
+          />
         </Tabs>
       </DialogContent>
     </Dialog>
