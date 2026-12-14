@@ -27,7 +27,6 @@ import { FilterBar } from '@/components/dashboard/FilterBar';
 import { KpiCards } from '@/components/dashboard/KpiCards';
 import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
 import { TrendChart } from '@/components/dashboard/TrendChart';
-import { UsageDetails } from '@/components/dashboard/UsageDetails';
 import { UsageRhythm } from '@/components/dashboard/UsageRhythm';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { Button } from '@/components/ui/button';
@@ -803,10 +802,6 @@ export function Dashboard() {
                 onSelectModel={handleSelectModel}
                 onSelectTool={handleSelectTool}
               />
-
-              {isAuthenticated && user?.id && data?.detail && (
-                <UsageDetails userId={user.id} data={data} query={query} onChange={setQuery} />
-              )}
 
               <UsageRhythm
                 data={data?.activity_rhythm ?? []}
