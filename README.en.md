@@ -167,8 +167,8 @@ Sign in and open the user menu → **Profile & cards**. If your Hub is private, 
 
 **For cards that update with your usage:**
 
-1. Open **Public profile**, choose an address (3–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit), and set your reporting time zone. The optional display name and bio will be public.
-2. Select **Overview**, **Activity map**, or both. Check the visitor preview, then choose **Publish profile → Confirm publication**. Profiles are independent of team sharing and the public dashboard. **You do not need to enable `TOKENPULSE_PUBLIC_READONLY`.**
+1. Open **Public profile**, choose an address (3–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit), and set your reporting time zone. Optional display name, bio, and `https://` website / GitHub link will be public.
+2. Select any combination of cards: **Overview** (`stats.svg`), **Activity map** (`heatmap.svg`), **30d trend** (`trend.svg`), **Top tools** (`tools.svg`), and **Top models** (`models.svg`). You can pick a fixed period (`All time` / `Last 365 days` / `Last 30 days`) for tools/models, and optionally opt in to showing estimated USD cost on the Overview card (off by default, requires explicit confirmation). Check the visitor preview, then choose **Publish profile → Confirm publication**. Profiles are independent of team sharing and the public dashboard. **You do not need to enable `TOKENPULSE_PUBLIC_READONLY`.**
 3. Copy the profile link or paste the Markdown or HTML for a card into a GitHub profile README or blog. Use a publicly reachable HTTPS domain. A reverse proxy only needs to expose the pages and images under `/u/` to visitors, not management endpoints; configure PocketBase Trusted Proxy headers (`Settings -> Application -> User IP proxy headers`) behind a reverse proxy so `/u/` visitors do not share the proxy's loopback IP rate-limit bucket. Replace any internal hostname in copied links.
 
 For example, with the address `demo` and the domain `pulse.example.com`:
@@ -176,6 +176,7 @@ For example, with the address `demo` and the domain `pulse.example.com`:
 ```markdown
 [![Personal usage](https://pulse.example.com/u/demo/stats.svg?locale=en)](https://pulse.example.com/u/demo?locale=en)
 [![Activity map](https://pulse.example.com/u/demo/heatmap.svg?locale=en)](https://pulse.example.com/u/demo?locale=en)
+[![Top tools](https://pulse.example.com/u/demo/tools.svg?locale=en&hide_border=1&bg=transparent)](https://pulse.example.com/u/demo?locale=en)
 ```
 
 To follow GitHub's own light/dark theme setting and adapt cleanly to container width in a GitHub profile README, copy the **GitHub / HTML** snippet from the panel:
@@ -190,9 +191,9 @@ To follow GitHub's own light/dark theme setting and adapt cleanly to container w
 </a>
 ```
 
-Pages and images accept `locale=zh|en` and `theme=auto|light|dark` (defaults: Chinese and system auto theme). Both cards share a unified `760px` base width and scale proportionally. Anyone with the URL can view published content. Cards use only your data and your chosen time zone, regardless of dashboard filters or visitor location. They exclude account email, costs, devices, projects, sessions, and team data.
+Pages and images accept `locale=zh|en` and `theme=auto|light|dark` (defaults: Chinese and system auto theme), and cards additionally accept `hide_border=1` and `bg=transparent`. All cards share a unified `760px` base width and scale proportionally. Anyone with the URL can view published content. Cards use only your data and your chosen time zone/period, regardless of dashboard filters or visitor location. They exclude account email, devices, projects, sessions, and team data (estimated cost is hidden by default unless explicitly opted in).
 
-- **Overview** shows all-time tokens plus active days and current and longest streaks for the last 365 calendar days. Any day with tokens counts. If today is empty, the current streak starts yesterday. **Activity map** shows relative daily usage and active days.
+- **Card metrics**: **Overview** shows all-time tokens plus active days and current/longest streaks for the last 365 calendar days (any day with tokens counts; if today is empty, the current streak starts yesterday). **Activity map** and **30d trend** show daily usage patterns; **Top tools** and **Top models** show top shares for your chosen period.
 - **Update or unpublish**: Deselect a card and choose **Update profile → Confirm publication**, or choose **Unpublish** to withdraw the entire profile while keeping your settings and address. The Hub checks permissions on each request and returns `404` for disabled links. After a rename, someone else may claim the old address, so update existing embeds. GitHub and other services may cache old images. Downloaded copies cannot be revoked.
 
 ---
