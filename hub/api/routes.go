@@ -1,7 +1,11 @@
 package api
 
 import (
+	"math"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -25,11 +29,15 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		if updatesSvc != nil {
 			hubVersion = updatesSvc.CurrentVersion()
 		}
-		return e.JSON(http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"public_readonly":     auth.IsPublicReadOnly(),
 			"hub_version":         hubVersion,
 			"versioned_downloads": true,
-		})
+		}
+		if fxRates := parseFXRatesEnv(os.Getenv("TOKENPULSE_FX_RATES")); len(fxRates) > 0 {
+			payload["fx_rates"] = fxRates
+		}
+		return e.JSON(http.StatusOK, payload)
 	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
 
 	pageLimit := RateLimitByIP("tp_rl_public_page", 2, 20)
@@ -94,4 +102,44 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.POST("/updates/check", handleCheckUpdates(updatesSvc))
 	webGroup.POST("/updates/hub", handleTriggerHubUpdate(updatesSvc))
 	webGroup.POST("/updates/agents", handleTriggerAgentsUpdate(updatesSvc))
+}
+
+var allowedFXCurrencies = map[string]struct{}{
+	"CNY": {},
+	"EUR": {},
+	"JPY": {},
+	"GBP": {},
+	"HKD": {},
+	"TWD": {},
+}
+
+func parseFXRatesEnv(raw string) map[string]float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]float64)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		code, valStr, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		code = strings.ToUpper(strings.TrimSpace(code))
+		if _, allowed := allowedFXCurrencies[code]; !allowed {
+			continue
+		}
+		rate, err := strconv.ParseFloat(strings.TrimSpace(valStr), 64)
+		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 || rate > 1_000_000 {
+			continue
+		}
+		out[code] = rate
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

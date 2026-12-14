@@ -269,12 +269,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	// Build device summaries (both filtered ByDevice and FilterOptions.Devices).
 	byDevice := make([]protocol.DeviceSummary, 0, len(devices))
 	allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
+	devsByOwner := make(map[string]ownerDeviceCounts, len(users))
 	for _, d := range devices {
-		ownerRec := userByID[d.GetString("owner")]
+		ownerID := d.GetString("owner")
+		ownerRec := userByID[ownerID]
 		summary := buildDeviceSummary(d, ownerRec, now, isGuest, selected.byDevice[d.Id], todayByDev[d.Id])
 		allFilterDevices = append(allFilterDevices, summary)
 
-		if ownerFilter != "" && d.GetString("owner") != ownerFilter {
+		if ownerFilter != "" && ownerID != ownerFilter {
 			continue
 		}
 		if deviceFilter != "" && d.Id != deviceFilter {
@@ -288,6 +290,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 		}
 		if summary.Online {
 			selected.kpi.ActiveDevices++
+		}
+		if ownerID != "" {
+			c := devsByOwner[ownerID]
+			c.total++
+			if summary.Online {
+				c.online++
+			}
+			devsByOwner[ownerID] = c
 		}
 		byDevice = append(byDevice, summary)
 	}
@@ -308,18 +318,25 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	if activityRhythm == nil {
 		activityRhythm = []protocol.ActivitySlot{}
 	}
+	var byOwner []protocol.OwnerSummary
+	if includeExportJSON {
+		byOwner = buildOwnerSummaries(users, devsByOwner, selected.byOwner, ownerFilter, groupFilter, tagFilter, deviceFilter, isGuest)
+	}
 
 	response := protocol.AnalyticsResponse{
-		Period:         selected.period,
-		Previous:       previous,
-		KPI:            selected.kpi,
-		Timeseries:     selected.timeseries,
-		ByTool:         selected.byTool,
-		ByModel:        mergeModelBreakdown(selected.byModel),
-		ByProject:      selected.byProject,
-		ByDevice:       byDevice,
-		Heatmap:        heatmap,
-		ActivityRhythm: activityRhythm,
+		Period:          selected.period,
+		Previous:        previous,
+		KPI:             selected.kpi,
+		Timeseries:      selected.timeseries,
+		ToolTimeseries:  selected.toolTimeseries,
+		ModelTimeseries: selected.modelTimeseries,
+		ByTool:          selected.byTool,
+		ByModel:         mergeModelBreakdown(selected.byModel),
+		ByOwner:         byOwner,
+		ByProject:       selected.byProject,
+		ByDevice:        byDevice,
+		Heatmap:         heatmap,
+		ActivityRhythm:  activityRhythm,
 		Filters: protocol.FilterOptions{
 			Tools:   tools,
 			Models:  models,
@@ -349,12 +366,15 @@ type analyticsScope struct {
 }
 
 type periodStats struct {
-	period                     protocol.AnalyticsPeriod
-	kpi                        protocol.KPISummary
-	timeseries                 []protocol.TimeseriesPoint
-	byTool, byModel, byProject []protocol.BreakdownItem
-	byDevice                   map[string]deviceAggRow
-	activityRhythm             []protocol.ActivitySlot
+	period                              protocol.AnalyticsPeriod
+	kpi                                 protocol.KPISummary
+	timeseries                          []protocol.TimeseriesPoint
+	toolTimeseries, modelTimeseries     []protocol.DimensionSeries
+	topTools, topModels                 map[string]struct{}
+	hasOtherTool, hasOtherModel         bool
+	byTool, byModel, byOwner, byProject []protocol.BreakdownItem
+	byDevice                            map[string]deviceAggRow
+	activityRhythm                      []protocol.ActivitySlot
 }
 
 func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWindow, breakdowns bool) (periodStats, error) {
@@ -405,8 +425,31 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	}
 	var rhythmExpr string
 	if breakdowns && scope.rhythm {
+		stats.byOwner, err = queryBreakdown(ctx, scope.app, source, "owner", where, params)
+		if err != nil {
+			return stats, err
+		}
 		rhythmExpr, _ = bucketWindow.rhythmSlotSQL()
 		stats.activityRhythm, err = queryActivityRhythm(ctx, scope.app, source, where, params, rhythmExpr)
+		if err != nil {
+			return stats, err
+		}
+		toolKeys := make([]string, 0, len(stats.byTool))
+		for _, item := range stats.byTool {
+			toolKeys = append(toolKeys, item.Key)
+		}
+		stats.topTools, stats.hasOtherTool = selectTopSeriesKeys(toolKeys)
+		stats.toolTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "tool", where, params, bucketExpr, toolKeys, stats.topTools, stats.hasOtherTool, false)
+		if err != nil {
+			return stats, err
+		}
+		mergedModels := mergeModelBreakdown(stats.byModel)
+		modelKeys := make([]string, 0, len(mergedModels))
+		for _, item := range mergedModels {
+			modelKeys = append(modelKeys, item.Key)
+		}
+		stats.topModels, stats.hasOtherModel = selectTopSeriesKeys(modelKeys)
+		stats.modelTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "model", where, params, bucketExpr, modelKeys, stats.topModels, stats.hasOtherModel, true)
 		if err != nil {
 			return stats, err
 		}
@@ -419,9 +462,12 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		return stats, err
 	}
 	kpi := &stats.kpi
-	for _, model := range stats.byModel {
+	for index := range stats.byModel {
+		model := &stats.byModel[index]
 		if scope.pricing != nil && model.CacheReadTokens > 0 {
-			kpi.CacheSavingsUSD += scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
+			savings := scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
+			model.CacheSavingsUSD = savings
+			kpi.CacheSavingsUSD += savings
 		}
 		kpi.InputTokens += model.InputTokens
 		kpi.OutputTokens += model.OutputTokens
@@ -430,6 +476,18 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		kpi.TotalTokens += model.TotalTokens
 		kpi.TotalCostUSD += model.CostUSD
 		kpi.RecordCount += model.RecordCount
+	}
+	if breakdowns && scope.pricing != nil && kpi.CacheReadTokens > 0 {
+		toolSavings, ownerSavings, err := queryCacheReadSavings(ctx, scope.app, scope.pricing, source, where, params)
+		if err != nil {
+			return stats, err
+		}
+		for i := range stats.byTool {
+			stats.byTool[i].CacheSavingsUSD = toolSavings[stats.byTool[i].Key]
+		}
+		for i := range stats.byOwner {
+			stats.byOwner[i].CacheSavingsUSD = ownerSavings[stats.byOwner[i].Key]
+		}
 	}
 	if denom := kpi.InputTokens + kpi.CacheReadTokens + kpi.CacheWriteTokens; denom > 0 {
 		kpi.CacheHitRate = float64(kpi.CacheReadTokens) / float64(denom)
@@ -988,7 +1046,7 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 	var keyExpr string
 	order := "total_tokens DESC, key ASC"
 	switch field {
-	case "tool", "model":
+	case "tool", "model", "owner":
 		keyExpr = fmt.Sprintf("CASE WHEN %s = '' THEN 'unknown' ELSE %s END", field, field)
 	case "project_hash":
 		keyExpr = projectKeySQL
@@ -1175,6 +1233,7 @@ func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownIte
 		acc.TotalTokens += item.TotalTokens
 		acc.CostUSD += item.CostUSD
 		acc.CostUnavailable = acc.CostUSD == 0 && (acc.CostUnavailable || item.CostUnavailable)
+		acc.CacheSavingsUSD += item.CacheSavingsUSD
 		acc.RecordCount += item.RecordCount
 		grouped[key] = acc
 	}
@@ -1205,6 +1264,7 @@ type fallbackCost struct {
 	Project          string  `db:"project_key"`
 	Model            string  `db:"model"`
 	Tool             string  `db:"tool"`
+	Owner            string  `db:"owner"`
 	DeviceID         string  `db:"device_id"`
 	Bucket           string  `db:"bucket"`
 	Slot             int     `db:"slot"`
@@ -1236,6 +1296,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	query := fmt.Sprintf(`SELECT
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
 		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
+		CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner,
 		device AS device_id,
 		%s AS bucket,
 		%s AS project_key,
@@ -1247,7 +1308,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
 	WHERE %s AND cost_usd <= 0
-	GROUP BY model, tool, device_id, bucket, project_key, slot, cost_reported`, bucketExpr, projectExpr, rhythmSelect, where)
+	GROUP BY model, tool, owner, device_id, bucket, project_key, slot, cost_reported`, bucketExpr, projectExpr, rhythmSelect, where)
 	var rows []fallbackCost
 	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
@@ -1270,8 +1331,9 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 	if err != nil || (len(rows) == 0 && !scope.archived) {
 		return err
 	}
-	models, tools, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}
+	models, tools, owners, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}, costAdjustments{}
 	devices, points, rhythmSlots := costAdjustments{}, costAdjustments{}, costAdjustments{}
+	toolSeriesAdj, modelSeriesAdj := costAdjustments{}, costAdjustments{}
 	for _, row := range rows {
 		models.add(row.Model, row)
 		points.add(row.Bucket, row)
@@ -1279,23 +1341,322 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 			tools.add(row.Tool, row)
 			devices.add(row.DeviceID, row)
 		}
+		if len(stats.byOwner) > 0 {
+			owners.add(row.Owner, row)
+		}
 		if row.Project != "" {
 			projects.add(row.Project, row)
 		}
 		if slotExpr != "" && row.Slot >= 0 {
 			rhythmSlots.add(strconv.Itoa(row.Slot), row)
 		}
+		if len(stats.toolTimeseries) > 0 {
+			tKey := resolveSeriesKey(row.Tool, false, stats.topTools, stats.hasOtherTool)
+			toolSeriesAdj.add(tKey+"\x00"+row.Bucket, row)
+		}
+		if len(stats.modelTimeseries) > 0 {
+			mKey := resolveSeriesKey(row.Model, true, stats.topModels, stats.hasOtherModel)
+			modelSeriesAdj.add(mKey+"\x00"+row.Bucket, row)
+		}
 	}
 	models.applyBreakdown(stats.byModel, scope.archived)
 	tools.applyBreakdown(stats.byTool, scope.archived)
+	owners.applyBreakdown(stats.byOwner, scope.archived)
 	projects.applyBreakdown(stats.byProject, false)
 	devices.applyDevices(stats.byDevice, scope.archived)
 	if len(stats.activityRhythm) > 0 {
 		rhythmSlots.applyActivityRhythm(stats.activityRhythm, scope.archived)
+	}
+	if len(stats.toolTimeseries) > 0 {
+		toolSeriesAdj.applyDimensionSeries(stats.toolTimeseries, scope.archived)
+	}
+	if len(stats.modelTimeseries) > 0 {
+		modelSeriesAdj.applyDimensionSeries(stats.modelTimeseries, scope.archived)
 	}
 	for index := range stats.timeseries {
 		point := &stats.timeseries[index]
 		point.CostUSD, point.CostUnavailable = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)
 	}
 	return nil
+}
+
+const (
+	maxTrendSeries = 6
+	otherSeriesKey = "__other__"
+)
+
+func selectTopSeriesKeys(ranked []string) (map[string]struct{}, bool) {
+	if len(ranked) <= maxTrendSeries+1 {
+		top := make(map[string]struct{}, len(ranked))
+		for _, k := range ranked {
+			top[k] = struct{}{}
+		}
+		return top, false
+	}
+	top := make(map[string]struct{}, maxTrendSeries)
+	for _, k := range ranked[:maxTrendSeries] {
+		top[k] = struct{}{}
+	}
+	return top, true
+}
+
+func resolveSeriesKey(raw string, canonicalize bool, top map[string]struct{}, hasOther bool) string {
+	key := strings.TrimSpace(raw)
+	if canonicalize {
+		key = canonicalModelName(key)
+	}
+	if key == "" {
+		key = "unknown"
+	}
+	if _, ok := top[key]; ok {
+		return key
+	}
+	if hasOther {
+		return otherSeriesKey
+	}
+	return key
+}
+
+func queryDimensionTimeseries(
+	ctx context.Context,
+	app core.App,
+	source, field, rangeWhere string,
+	rangeParams dbx.Params,
+	bucketExpr string,
+	ranked []string,
+	top map[string]struct{},
+	hasOther bool,
+	canonicalize bool,
+) ([]protocol.DimensionSeries, error) {
+	if len(ranked) == 0 {
+		return nil, nil
+	}
+	if field != "tool" && field != "model" {
+		return nil, fmt.Errorf("unsupported timeseries dimension %q", field)
+	}
+	type row struct {
+		Timestamp   string  `db:"timestamp"`
+		Key         string  `db:"key"`
+		TotalTokens int64   `db:"total_tokens"`
+		CostUSD     float64 `db:"cost_usd"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		%s AS timestamp,
+		CASE WHEN %s = '' THEN 'unknown' ELSE %s END AS key,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd
+	FROM %s
+	WHERE %s
+	GROUP BY timestamp, key
+	ORDER BY timestamp ASC`, bucketExpr, field, field, source, rangeWhere)
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	byKey := make(map[string]map[string]*protocol.SeriesPoint, len(top)+1)
+	for _, r := range rows {
+		sKey := resolveSeriesKey(r.Key, canonicalize, top, hasOther)
+		pts := byKey[sKey]
+		if pts == nil {
+			pts = make(map[string]*protocol.SeriesPoint)
+			byKey[sKey] = pts
+		}
+		pt := pts[r.Timestamp]
+		if pt == nil {
+			pt = &protocol.SeriesPoint{Timestamp: r.Timestamp}
+			pts[r.Timestamp] = pt
+		}
+		pt.TotalTokens += r.TotalTokens
+		pt.CostUSD += r.CostUSD
+	}
+
+	orderedKeys := make([]string, 0, len(top)+1)
+	for _, k := range ranked {
+		if _, ok := top[k]; ok {
+			if _, present := byKey[k]; present {
+				orderedKeys = append(orderedKeys, k)
+			}
+		}
+	}
+	if hasOther {
+		if _, present := byKey[otherSeriesKey]; present {
+			orderedKeys = append(orderedKeys, otherSeriesKey)
+		}
+	}
+
+	out := make([]protocol.DimensionSeries, 0, len(orderedKeys))
+	for _, k := range orderedKeys {
+		ptMap := byKey[k]
+		pts := make([]protocol.SeriesPoint, 0, len(ptMap))
+		for _, pt := range ptMap {
+			pts = append(pts, *pt)
+		}
+		sort.Slice(pts, func(i, j int) bool {
+			return pts[i].Timestamp < pts[j].Timestamp
+		})
+		label := k
+		if k == otherSeriesKey {
+			label = ""
+		}
+		out = append(out, protocol.DimensionSeries{
+			Key:    k,
+			Label:  label,
+			Points: pts,
+		})
+	}
+	return out, nil
+}
+
+func queryCacheReadSavings(ctx context.Context, app core.App, pricingSvc *pricing.Service, source, rangeWhere string, rangeParams dbx.Params) (map[string]float64, map[string]float64, error) {
+	type row struct {
+		Tool            string `db:"tool"`
+		Owner           string `db:"owner"`
+		Model           string `db:"model"`
+		CacheReadTokens int64  `db:"cache_read_tokens"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
+		CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner,
+		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens
+	FROM %s
+	WHERE %s AND cache_read_tokens > 0
+	GROUP BY tool, owner, model`, source, rangeWhere)
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
+		return nil, nil, err
+	}
+	toolSavings := make(map[string]float64)
+	ownerSavings := make(map[string]float64)
+	for _, r := range rows {
+		if r.CacheReadTokens <= 0 {
+			continue
+		}
+		s := pricingSvc.CalculateCacheSavings(r.Model, r.CacheReadTokens)
+		if s > 0 {
+			toolSavings[r.Tool] += s
+			ownerSavings[r.Owner] += s
+		}
+	}
+	return toolSavings, ownerSavings, nil
+}
+
+type ownerDeviceCounts struct {
+	total  int
+	online int
+}
+
+func buildOwnerSummaries(
+	users []*core.Record,
+	devsByOwner map[string]ownerDeviceCounts,
+	ownerBreakdowns []protocol.BreakdownItem,
+	ownerFilter, groupFilter, tagFilter, deviceFilter string,
+	isGuest bool,
+) []protocol.OwnerSummary {
+	usageByOwner := make(map[string]protocol.BreakdownItem, len(ownerBreakdowns))
+	for _, item := range ownerBreakdowns {
+		usageByOwner[item.Key] = item
+	}
+
+	out := make([]protocol.OwnerSummary, 0, len(users))
+	seen := make(map[string]struct{}, len(users))
+	hasDeviceScopedFilter := tagFilter != "" || deviceFilter != ""
+
+	for _, u := range users {
+		if ownerFilter != "" && u.Id != ownerFilter {
+			continue
+		}
+		usage, hasUsage := usageByOwner[u.Id]
+		dc := devsByOwner[u.Id]
+		if groupFilter != "" && !matchesGroup(nil, u, groupFilter) && !hasUsage && dc.total == 0 {
+			continue
+		}
+		if hasDeviceScopedFilter && !hasUsage && dc.total == 0 {
+			continue
+		}
+		if !hasUsage && dc.total == 0 && len(users) > 1 && ownerFilter == "" {
+			// Skip completely empty accounts with neither usage nor devices.
+			continue
+		}
+		seen[u.Id] = struct{}{}
+
+		email := u.GetString("email")
+		name := strings.TrimSpace(u.GetString("name"))
+		if isGuest {
+			email = ""
+			if name == "" {
+				if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
+					name = uname
+				}
+			}
+			if name == "" {
+				name = "Member"
+			}
+		} else if name == "" {
+			name = email
+			if name == "" {
+				name = u.Id
+			}
+		}
+
+		out = append(out, protocol.OwnerSummary{
+			OwnerID:          u.Id,
+			OwnerName:        name,
+			Email:            email,
+			TeamGroup:        u.GetString("team_group"),
+			DeviceCount:      dc.total,
+			OnlineDevices:    dc.online,
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+			TotalTokens:      usage.TotalTokens,
+			CostUSD:          usage.CostUSD,
+			CostUnavailable:  usage.CostUnavailable,
+			CacheSavingsUSD:  usage.CacheSavingsUSD,
+			RecordCount:      usage.RecordCount,
+		})
+	}
+
+	// Preserve any historical usage rows whose user record was removed.
+	for ownerID, usage := range usageByOwner {
+		if _, ok := seen[ownerID]; ok || usage.TotalTokens == 0 {
+			continue
+		}
+		if ownerFilter != "" && ownerID != ownerFilter {
+			continue
+		}
+		name := ownerID
+		if isGuest {
+			name = "Member"
+		}
+		out = append(out, protocol.OwnerSummary{
+			OwnerID:          ownerID,
+			OwnerName:        name,
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+			TotalTokens:      usage.TotalTokens,
+			CostUSD:          usage.CostUSD,
+			CostUnavailable:  usage.CostUnavailable,
+			CacheSavingsUSD:  usage.CacheSavingsUSD,
+			RecordCount:      usage.RecordCount,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalTokens != out[j].TotalTokens {
+			return out[i].TotalTokens > out[j].TotalTokens
+		}
+		if out[i].OwnerName != out[j].OwnerName {
+			return out[i].OwnerName < out[j].OwnerName
+		}
+		return out[i].OwnerID < out[j].OwnerID
+	})
+	return out
 }

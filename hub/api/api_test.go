@@ -3772,3 +3772,177 @@ func TestAnalyticsActivityRhythm(t *testing.T) {
 		t.Fatalf("archived Kolkata rhythm: approximate=%v slots=%+v", archivedIST.Period.Approximate, archivedIST.ActivityRhythm)
 	}
 }
+
+func TestAnalyticsEfficiencyAndDimensionTimeseries(t *testing.T) {
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "eff@example.com", "member", "", false)
+
+	day1 := time.Date(2025, 3, 10, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2025, 3, 11, 10, 0, 0, 0, time.UTC)
+
+	// 8 distinct tools so Top 6 + __other__ kicks in (tools 7 and 8 fold into __other__).
+	// Also test canonical model merging + cache read savings + unpriced fallback cost_unavailable.
+	env.addDeviceUsage(t, tok,
+		protocol.UsageRecordDTO{Tool: "tool-1", Model: "claude-sonnet-4-5-20250929", InputTokens: 100_000, OutputTokens: 10_000, CacheReadTokens: 1_000_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-1", Model: "anthropic/claude-sonnet-4-5-20250929", InputTokens: 50_000, OutputTokens: 5_000, CacheReadTokens: 500_000, RecordedAt: day2},
+		protocol.UsageRecordDTO{Tool: "tool-2", Model: "gpt-4o", InputTokens: 900_000, OutputTokens: 100_000, CacheReadTokens: 1_000_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-3", Model: "gemini-2.5-pro", InputTokens: 800_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-4", Model: "deepseek-chat", InputTokens: 700_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-5", Model: "qwen3-coder", InputTokens: 600_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-6", Model: "glm-4.5", InputTokens: 500_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-7", Model: "kimi-k2", InputTokens: 200_000, RecordedAt: day1},
+		protocol.UsageRecordDTO{Tool: "tool-8", Model: "fixture-unpriced-tail", InputTokens: 100_000, RecordedAt: day2},
+	)
+
+	// Force gpt-4o record cost_usd=0 to verify fallback pricing propagates to tool_timeseries & model_timeseries.
+	if _, err := env.app.DB().NewQuery("UPDATE usage_records SET cost_usd = 0, cost_reported = 0 WHERE model = 'gpt-4o'").Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=custom&from=2025-03-10&to=2025-03-11&tz=UTC", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analytics status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out protocol.AnalyticsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Per-model and per-tool cache savings must sum to KPI.CacheSavingsUSD.
+	if out.KPI.CacheSavingsUSD <= 0 {
+		t.Fatalf("expected positive KPI.CacheSavingsUSD, got %v", out.KPI.CacheSavingsUSD)
+	}
+	var sumModelSavings, sumToolSavings float64
+	for _, m := range out.ByModel {
+		sumModelSavings += m.CacheSavingsUSD
+	}
+	for _, tl := range out.ByTool {
+		sumToolSavings += tl.CacheSavingsUSD
+	}
+	if math.Abs(sumModelSavings-out.KPI.CacheSavingsUSD) > 1e-6 {
+		t.Fatalf("sum(ByModel.CacheSavingsUSD)=%v != KPI=%v", sumModelSavings, out.KPI.CacheSavingsUSD)
+	}
+	if math.Abs(sumToolSavings-out.KPI.CacheSavingsUSD) > 1e-6 {
+		t.Fatalf("sum(ByTool.CacheSavingsUSD)=%v != KPI=%v", sumToolSavings, out.KPI.CacheSavingsUSD)
+	}
+
+	// 2. tool_timeseries must have Top 6 + __other__ (= 7 series).
+	if len(out.ToolTimeseries) != 7 || out.ToolTimeseries[6].Key != otherSeriesKey {
+		t.Fatalf("expected 7 tool series ending in __other__, got %+v", out.ToolTimeseries)
+	}
+	otherTool := out.ToolTimeseries[6]
+	if len(otherTool.Points) != 2 || otherTool.Points[0].TotalTokens != 200_000 || otherTool.Points[1].TotalTokens != 100_000 || !otherTool.Points[1].CostUnavailable {
+		t.Fatalf("unexpected __other__ tool series points: %+v", otherTool.Points)
+	}
+	// tool-2 (gpt-4o) must receive fallback cost > 0 in tool_timeseries.
+	var foundTool2 bool
+	for _, s := range out.ToolTimeseries {
+		if s.Key == "tool-2" {
+			foundTool2 = true
+			if len(s.Points) != 1 || s.Points[0].CostUSD <= 0 || s.Points[0].CostUnavailable {
+				t.Fatalf("tool-2 fallback cost missing in tool_timeseries: %+v", s.Points)
+			}
+		}
+	}
+	if !foundTool2 {
+		t.Fatalf("tool-2 not found in tool_timeseries")
+	}
+
+	// 3. model_timeseries must merge canonical anthropic/claude-sonnet-4-5-20250929 and claude-sonnet-4-5-20250929 into 1 series with 2 days.
+	if len(out.ModelTimeseries) != 7 || out.ModelTimeseries[6].Key != otherSeriesKey {
+		t.Fatalf("expected 7 model series ending in __other__, got %d", len(out.ModelTimeseries))
+	}
+	var mergedClaude *protocol.DimensionSeries
+	for i := range out.ModelTimeseries {
+		if strings.Contains(out.ModelTimeseries[i].Key, "claude-sonnet-4-5") {
+			mergedClaude = &out.ModelTimeseries[i]
+			break
+		}
+	}
+	if mergedClaude == nil || len(mergedClaude.Points) != 2 {
+		t.Fatalf("expected merged claude model series with 2 daily points, got %+v", mergedClaude)
+	}
+}
+
+func TestAnalyticsByOwnerAndGuestRedaction(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	aliceRec, aliceTok := env.createUser(t, "alice-team@example.com", "member", "core", true)
+	bobRec, bobTok := env.createUser(t, "bob-team@example.com", "member", "core", true)
+	aliceRec.Set("name", "Alice Chen")
+	if err := env.app.Save(aliceRec); err != nil {
+		t.Fatal(err)
+	}
+	bobRec.Set("name", "")
+	if err := env.app.Save(bobRec); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Add(-2 * time.Minute)
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "claude-sonnet-4-5-20250929",
+		InputTokens: 200_000, OutputTokens: 20_000, CacheReadTokens: 400_000, RecordedAt: now,
+	})
+	env.addDeviceUsage(t, bobTok, protocol.UsageRecordDTO{
+		Tool: "codex", Model: "gpt-4o",
+		InputTokens: 100_000, OutputTokens: 10_000, RecordedAt: now,
+	})
+
+	// Authenticated team view sees both members, email, device count, and per-owner cache savings.
+	teamRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC", aliceTok, nil)
+	if teamRec.Code != http.StatusOK {
+		t.Fatalf("team analytics status=%d body=%s", teamRec.Code, teamRec.Body.String())
+	}
+	var team protocol.AnalyticsResponse
+	if err := json.Unmarshal(teamRec.Body.Bytes(), &team); err != nil {
+		t.Fatal(err)
+	}
+	if len(team.ByOwner) != 2 {
+		t.Fatalf("expected 2 owners in team view, got %+v", team.ByOwner)
+	}
+	if team.ByOwner[0].OwnerID != aliceRec.Id || team.ByOwner[0].Email != "alice-team@example.com" || team.ByOwner[0].DeviceCount != 1 || team.ByOwner[0].CacheSavingsUSD <= 0 {
+		t.Fatalf("unexpected Alice owner summary: %+v", team.ByOwner[0])
+	}
+	if team.ByOwner[1].OwnerID != bobRec.Id || team.ByOwner[1].TotalTokens != 110_000 || team.ByOwner[1].DeviceCount != 1 {
+		t.Fatalf("unexpected Bob owner summary: %+v", team.ByOwner[1])
+	}
+
+	// Guest mode must strictly redact emails while preserving device counts and aggregates.
+	guestRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC", "", nil)
+	if guestRec.Code != http.StatusOK {
+		t.Fatalf("guest analytics status=%d body=%s", guestRec.Code, guestRec.Body.String())
+	}
+	if strings.Contains(guestRec.Body.String(), "alice-team@example.com") || strings.Contains(guestRec.Body.String(), "bob-team@example.com") {
+		t.Fatalf("guest analytics leaked member email: %s", guestRec.Body.String())
+	}
+	var guest protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestRec.Body.Bytes(), &guest); err != nil {
+		t.Fatal(err)
+	}
+	if len(guest.ByOwner) != 2 || guest.ByOwner[0].DeviceCount != 1 || guest.ByOwner[1].DeviceCount != 1 {
+		t.Fatalf("guest by_owner device counts missing: %+v", guest.ByOwner)
+	}
+	for _, o := range guest.ByOwner {
+		if o.Email != "" || strings.Contains(o.OwnerName, "@") {
+			t.Fatalf("guest by_owner leaked email: %+v", o)
+		}
+	}
+}
+
+func TestPublicConfigFXRates(t *testing.T) {
+	t.Setenv("TOKENPULSE_FX_RATES", "cny=7.28, EUR=0.91, USD=99, BOGUS=5, JPY=-1, GBP=abc, HKD=7.8")
+	env := newTestEnv(t)
+	rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public-config status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cfg struct {
+		FXRates map[string]float64 `json:"fx_rates"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.FXRates) != 3 || cfg.FXRates["CNY"] != 7.28 || cfg.FXRates["EUR"] != 0.91 || cfg.FXRates["HKD"] != 7.8 {
+		t.Fatalf("unexpected fx_rates: %+v", cfg.FXRates)
+	}
+}

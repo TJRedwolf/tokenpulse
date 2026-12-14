@@ -54,6 +54,16 @@ func (adjustments costAdjustments) applyActivityRhythm(slots []protocol.Activity
 	}
 }
 
+func (adjustments costAdjustments) applyDimensionSeries(series []protocol.DimensionSeries, archived bool) {
+	for i := range series {
+		s := &series[i]
+		for j := range s.Points {
+			pt := &s.Points[j]
+			pt.CostUSD, pt.CostUnavailable = adjustments[s.Key+"\x00"+pt.Timestamp].apply(pt.CostUSD, pt.TotalTokens, archived)
+		}
+	}
+}
+
 func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window analyticsWindow, totalTokens int64) (*protocol.PricingCoverage, error) {
 	coverage := &protocol.PricingCoverage{UnpricedModels: []protocol.UnpricedModel{}}
 	if totalTokens == 0 {
