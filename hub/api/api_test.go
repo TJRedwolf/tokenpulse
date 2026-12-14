@@ -3634,3 +3634,141 @@ func TestHeartbeatCorruptCollectionHealthAndOutOfRangeTimestamp(t *testing.T) {
 		t.Fatalf("expected year-1960 timestamp to clamp to now and update health: err=%v snap=%+v", err, snap)
 	}
 }
+
+func TestAnalyticsActivityRhythm(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "rhythm@example.com", "member", "", false)
+
+	zero := 0.0
+	// 2024-11-02 is Saturday; 2024-11-03 is Sunday (US DST fall-back at 06:00Z); 2024-11-04 is Monday.
+	env.addDeviceUsage(t, tok,
+		// Sat 23:30Z -> UTC(Sat=5,23), Shanghai(Sun=6,07), NY(Sat=5,19 EDT)
+		protocol.UsageRecordDTO{
+			Tool:        "claude-code",
+			Model:       "gpt-4o",
+			InputTokens: 1_000_000,
+			RecordedAt:  time.Date(2024, 11, 2, 23, 30, 0, 0, time.UTC),
+		},
+		// Sun 05:30Z -> NY(Sun=6,01 EDT); Sun 06:30Z -> NY(Sun=6,01 EST) (same local hour across DST fall-back)
+		protocol.UsageRecordDTO{
+			Tool:        "codex",
+			Model:       "fixture-rhythm-unpriced",
+			InputTokens: 100,
+			RecordedAt:  time.Date(2024, 11, 3, 5, 30, 0, 0, time.UTC),
+		},
+		protocol.UsageRecordDTO{
+			Tool:        "codex",
+			Model:       "fixture-rhythm-zero-reported",
+			InputTokens: 200,
+			CostUSD:     &zero,
+			RecordedAt:  time.Date(2024, 11, 3, 6, 30, 0, 0, time.UTC),
+		},
+		// Sun 22:30Z -> UTC(Sun=6,22), Shanghai(Mon=0,06), NY(Sun=6,17 EST)
+		protocol.UsageRecordDTO{
+			Tool:        "claude-code",
+			Model:       "fixture-rhythm-unpriced",
+			InputTokens: 300,
+			RecordedAt:  time.Date(2024, 11, 3, 22, 30, 0, 0, time.UTC),
+		},
+		// Mon 18:45Z -> Kolkata(+05:30) = Tue 00:15 (Tue=1, 00)
+		protocol.UsageRecordDTO{
+			Tool:        "claude-code",
+			Model:       "fixture-rhythm-zero-reported",
+			InputTokens: 400,
+			CostUSD:     &zero,
+			RecordedAt:  time.Date(2024, 11, 4, 18, 45, 0, 0, time.UTC),
+		},
+	)
+
+	// Force gpt-4o record cost_usd=0 in DB to verify fallback pricing populates slot CostUSD.
+	if _, err := env.app.DB().NewQuery("UPDATE usage_records SET cost_usd = 0, cost_reported = 0 WHERE model = 'gpt-4o'").Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(path, authToken string) protocol.AnalyticsResponse {
+		t.Helper()
+		rec := env.doJSON(t, http.MethodGet, path, authToken, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var out protocol.AnalyticsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	findSlot := func(slots []protocol.ActivitySlot, weekday, hour int) (protocol.ActivitySlot, bool) {
+		for _, s := range slots {
+			if s.Weekday == weekday && s.Hour == hour {
+				return s, true
+			}
+		}
+		return protocol.ActivitySlot{}, false
+	}
+
+	// 1. Asia/Shanghai (+08:00): Sun 22:30Z shifts to Monday 06:00; Sat 23:30Z shifts to Sunday 07:00 with fallback cost.
+	sh := read("/api/tokenpulse/analytics?range=custom&from=2024-11-01&to=2024-11-06&tz=Asia%2FShanghai", tok)
+	if len(sh.ActivityRhythm) != 5 {
+		t.Fatalf("shanghai slots = %+v, want 5", sh.ActivityRhythm)
+	}
+	if slot, ok := findSlot(sh.ActivityRhythm, 0, 6); !ok || slot.TotalTokens != 300 || !slot.CostUnavailable || slot.RecordCount != 1 {
+		t.Fatalf("shanghai Mon 06:00 slot = %+v (ok=%v), want tokens=300 cost_unavailable=true", slot, ok)
+	}
+	if slot, ok := findSlot(sh.ActivityRhythm, 6, 7); !ok || slot.TotalTokens != 1_000_000 || slot.CostUSD <= 0 || slot.CostUnavailable {
+		t.Fatalf("shanghai Sun 07:00 slot = %+v (ok=%v), want fallback cost > 0", slot, ok)
+	}
+	if slot, ok := findSlot(sh.ActivityRhythm, 6, 14); !ok || slot.TotalTokens != 200 || slot.CostUSD != 0 || slot.CostUnavailable {
+		t.Fatalf("shanghai Sun 14:00 reported-zero slot = %+v (ok=%v), want cost=0 cost_unavailable=false", slot, ok)
+	}
+
+	// 2. America/New_York DST fall-back: 05:30Z (EDT) and 06:30Z (EST) both land in Sunday 01:00.
+	ny := read("/api/tokenpulse/analytics?range=custom&from=2024-11-01&to=2024-11-06&tz=America%2FNew_York", tok)
+	if slot, ok := findSlot(ny.ActivityRhythm, 6, 1); !ok || slot.TotalTokens != 300 || slot.RecordCount != 2 || !slot.CostUnavailable {
+		t.Fatalf("NY DST Sun 01:00 slot = %+v (ok=%v), want combined tokens=300 records=2 cost_unavailable=true", slot, ok)
+	}
+	if slot, ok := findSlot(ny.ActivityRhythm, 5, 19); !ok || slot.TotalTokens != 1_000_000 || slot.CostUSD <= 0 {
+		t.Fatalf("NY Sat 19:00 EDT slot = %+v (ok=%v)", slot, ok)
+	}
+	if slot, ok := findSlot(ny.ActivityRhythm, 6, 17); !ok || slot.TotalTokens != 300 {
+		t.Fatalf("NY Sun 17:00 EST slot = %+v (ok=%v)", slot, ok)
+	}
+
+	// 3. Non-whole-hour timezone Asia/Kolkata (+05:30): Mon 18:45Z -> Tue 00:15 (weekday=1, hour=0).
+	ist := read("/api/tokenpulse/analytics?range=custom&from=2024-11-01&to=2024-11-06&tz=Asia%2FKolkata", tok)
+	if slot, ok := findSlot(ist.ActivityRhythm, 1, 0); !ok || slot.TotalTokens != 400 || slot.CostUnavailable {
+		t.Fatalf("Kolkata Tue 00:00 slot = %+v (ok=%v), want tokens=400 cost_unavailable=false", slot, ok)
+	}
+
+	// 4. Dimension filter + Guest mode + JSON/CSV export.
+	filtered := read("/api/tokenpulse/analytics?range=all&tz=UTC&tool=codex", tok)
+	if len(filtered.ActivityRhythm) != 2 || filtered.KPI.TotalTokens != 300 {
+		t.Fatalf("filtered codex rhythm = %+v", filtered.ActivityRhythm)
+	}
+	guest := read("/api/tokenpulse/analytics?range=all&tz=UTC", "")
+	if len(guest.ActivityRhythm) != 5 {
+		t.Fatalf("guest rhythm = %+v, want 5 slots", guest.ActivityRhythm)
+	}
+	exported := read("/api/tokenpulse/analytics/export?range=all&tz=UTC&format=json", tok)
+	if len(exported.ActivityRhythm) != 5 {
+		t.Fatalf("json export rhythm = %+v, want 5 slots", exported.ActivityRhythm)
+	}
+	csvRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=all&tz=UTC&format=csv", tok, nil)
+	if csvRec.Code != http.StatusOK || !strings.HasPrefix(csvRec.Body.String(), "\xef\xbb\xbfsection,key,") {
+		t.Fatalf("csv export failed: status=%d", csvRec.Code)
+	}
+
+	// 5. Archived hourly rollups + non-whole-hour timezone fallback.
+	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 30); err != nil || deleted != 5 {
+		t.Fatalf("prune usage records: deleted=%d err=%v", deleted, err)
+	}
+	archived := read("/api/tokenpulse/analytics?range=all&tz=UTC", tok)
+	if !archived.Period.Approximate || len(archived.ActivityRhythm) != 5 {
+		t.Fatalf("archived UTC rhythm: approximate=%v slots=%+v", archived.Period.Approximate, archived.ActivityRhythm)
+	}
+	archivedIST := read("/api/tokenpulse/analytics?range=all&tz=Asia%2FKolkata", tok)
+	if !archivedIST.Period.Approximate || len(archivedIST.ActivityRhythm) == 0 {
+		t.Fatalf("archived Kolkata rhythm: approximate=%v slots=%+v", archivedIST.Period.Approximate, archivedIST.ActivityRhythm)
+	}
+}

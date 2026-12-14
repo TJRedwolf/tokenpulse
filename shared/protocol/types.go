@@ -141,6 +141,7 @@ type AnalyticsResponse struct {
 	Detail          *UsageDetail       `json:"detail,omitempty"`
 	ByDevice        []DeviceSummary    `json:"by_device"`
 	Heatmap         []HeatmapDay       `json:"heatmap"`
+	ActivityRhythm  []ActivitySlot     `json:"activity_rhythm"`
 	Filters         FilterOptions      `json:"filters"`
 	PricingCoverage *PricingCoverage   `json:"pricing_coverage,omitempty"`
 }
@@ -267,6 +268,17 @@ type DeviceSummary struct {
 // HeatmapDay represents daily activity totals for a calendar heatmap.
 type HeatmapDay struct {
 	Date            string  `json:"date"`
+	TotalTokens     int64   `json:"total_tokens"`
+	CostUSD         float64 `json:"cost_usd"`
+	CostUnavailable bool    `json:"cost_unavailable,omitempty"`
+	RecordCount     int64   `json:"record_count"`
+}
+
+// ActivitySlot represents aggregated usage for a local weekday and hour-of-day (7x24 matrix).
+// Weekday uses ISO order (0=Monday .. 6=Sunday); Hour is 0..23 in the query's resolved timezone.
+type ActivitySlot struct {
+	Weekday         int     `json:"weekday"`
+	Hour            int     `json:"hour"`
 	TotalTokens     int64   `json:"total_tokens"`
 	CostUSD         float64 `json:"cost_usd"`
 	CostUnavailable bool    `json:"cost_unavailable,omitempty"`

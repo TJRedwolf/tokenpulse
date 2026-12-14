@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
 import { groupProjects, projectAliasKey, updateProjectAliases } from '../.tmp-test/lib/projectAliases.js';
 import {
+  computeRhythmThresholds, formatHourRange, isShortRhythmPeriod, isoWeekdayToJsDay, summarizeRhythm,
+} from '../.tmp-test/lib/rhythm.js';
+import {
   buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, parseAnalyticsQuery, queryInZone,
   validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
@@ -461,5 +464,103 @@ describe('pricing coverage across periods', () => {
       assert.equal(canCompareCosts(incomplete, previous), false);
       assert.equal(canCompareCosts(complete, { ...previous, pricing_coverage: incomplete }), false);
     }
+  });
+});
+
+describe('usage rhythm aggregation', () => {
+  it('handles empty input and ISO-to-JS weekday mapping cleanly', () => {
+    const empty = summarizeRhythm([], 'tokens');
+    assert.equal(empty.hasData, false);
+    assert.equal(empty.peakSlot, null);
+    assert.equal(empty.peakHour, null);
+    assert.equal(empty.peakWeekday, null);
+    assert.equal(empty.byHour.length, 24);
+    assert.equal(empty.byWeekday.length, 7);
+    assert.equal(empty.timeBands.length, 4);
+
+    assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(isoWeekdayToJsDay), [1, 2, 3, 4, 5, 6, 0]);
+    assert.equal(formatHourRange(0), '00:00–01:00');
+    assert.equal(formatHourRange(23), '23:00–24:00');
+  });
+
+  it('aggregates 24h profile, weekdays, time bands, weekday/weekend split and peaks accurately', () => {
+    const slots = [
+      // Mon 09:00 (Morning, Weekday)
+      { weekday: 0, hour: 9, total_tokens: 1000, cost_usd: 0.1, record_count: 2 },
+      // Wed 14:00 (Afternoon, Weekday - peak slot)
+      { weekday: 2, hour: 14, total_tokens: 5000, cost_usd: 0.5, record_count: 5 },
+      // Wed 21:00 (Evening, Weekday)
+      { weekday: 2, hour: 21, total_tokens: 2000, cost_usd: 0.2, record_count: 3 },
+      // Sun 14:00 (Afternoon, Weekend - combines with Wed 14:00 for hour 14 total=7000)
+      { weekday: 6, hour: 14, total_tokens: 2000, cost_usd: 1.2, record_count: 4 },
+      // Invalid out-of-range slots must be ignored
+      { weekday: 7, hour: 10, total_tokens: 99999, cost_usd: 99, record_count: 1 },
+      { weekday: 1, hour: 24, total_tokens: 99999, cost_usd: 99, record_count: 1 },
+    ];
+
+    const byTokens = summarizeRhythm(slots, 'tokens');
+    assert.equal(byTokens.hasData, true);
+    assert.equal(byTokens.totalTokens, 10000);
+    assert.equal(byTokens.totalRecords, 14);
+    assert.deepEqual({ w: byTokens.peakSlot?.weekday, h: byTokens.peakSlot?.hour }, { w: 2, h: 14 });
+    assert.equal(byTokens.peakHour?.key, 14);
+    assert.equal(byTokens.peakHour?.totalTokens, 7000);
+    assert.equal(byTokens.peakWeekday?.key, 2);
+    assert.equal(byTokens.peakWeekday?.totalTokens, 7000);
+    assert.equal(byTokens.weekdayGroup.totalTokens, 8000);
+    assert.equal(byTokens.weekendGroup.totalTokens, 2000);
+    assert.ok(Math.abs(byTokens.weekdayGroup.share - 0.8) < 1e-9);
+    assert.ok(Math.abs(byTokens.weekendGroup.share - 0.2) < 1e-9);
+    assert.deepEqual(
+      byTokens.timeBands.map((b) => b.totalTokens),
+      [0, 1000, 7000, 2000]
+    );
+
+    // Switching metric to cost changes peak slot to Sun 14:00 ($1.20) and peak weekday to Sun ($1.20)
+    const byCost = summarizeRhythm(slots, 'cost');
+    assert.deepEqual({ w: byCost.peakSlot?.weekday, h: byCost.peakSlot?.hour }, { w: 6, h: 14 });
+    assert.equal(byCost.peakWeekday?.key, 6);
+    assert.ok(Math.abs(byCost.totalCostUSD - 2.0) < 1e-9);
+    assert.ok(Math.abs(byCost.weekendGroup.share - 0.6) < 1e-9);
+  });
+
+  it('propagates cost_unavailable and produces monotonic micro-cost thresholds', () => {
+    const unpricedOnly = summarizeRhythm(
+      [{ weekday: 1, hour: 10, total_tokens: 500, cost_usd: 0, cost_unavailable: true, record_count: 1 }],
+      'cost'
+    );
+    assert.equal(unpricedOnly.hasData, true);
+    assert.equal(unpricedOnly.hasKnownCost, false);
+    assert.equal(unpricedOnly.hasPartialCost, true);
+    assert.equal(unpricedOnly.byHour[10].costUnavailable, true);
+
+    const mixed = summarizeRhythm(
+      [
+        { weekday: 1, hour: 10, total_tokens: 500, cost_usd: 0, cost_unavailable: true, record_count: 1 },
+        { weekday: 2, hour: 10, total_tokens: 500, cost_usd: 0.05, cost_unavailable: false, record_count: 1 },
+      ],
+      'cost'
+    );
+    assert.equal(mixed.hasKnownCost, true);
+    assert.equal(mixed.byHour[10].partialCost, true);
+    assert.equal(mixed.byHour[10].costUnavailable, false);
+    assert.ok(Math.abs(mixed.byHour[10].costUSD - 0.05) < 1e-9);
+
+    const [t1, t2, t3] = computeRhythmThresholds([0.001, 0.004, 0.012, 0.05, 0.25], 'cost');
+    assert.ok(t1 > 0 && t2 > t1 && t3 > t2);
+  });
+
+  it('detects short periods (< 7 days) while tolerating 23h DST spring-forward weeks', () => {
+    assert.equal(isShortRhythmPeriod(undefined), false);
+    assert.equal(isShortRhythmPeriod({ to: '2026-03-10T00:00:00Z' }), false);
+    assert.equal(
+      isShortRhythmPeriod({ from: '2026-03-09T00:00:00Z', to: '2026-03-10T00:00:00Z' }),
+      true
+    );
+    // 167 hours (7 calendar days across a 23h spring-forward DST day) should not be flagged as short
+    assert.equal(
+      isShortRhythmPeriod({ from: '2026-03-02T05:00:00Z', to: '2026-03-09T04:00:00Z' }),
+      false
+    );
   });
 });

@@ -219,7 +219,9 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 
 	baseScope := analyticsScope{app: e.App, pricing: pricingSvc, where: dimWhere, params: dimParams, archived: hasArchive, now: now}
 	scope := baseScope
-	scope.rankings = !isGuest && (!export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json"))
+	includeExportJSON := !export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")
+	scope.rankings = !isGuest && includeExportJSON
+	scope.rhythm = includeExportJSON
 	if drilldown.active() {
 		scope = drilldown.retainedScope(scope)
 		rollupsReady = false
@@ -302,16 +304,22 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 
 	ownerOptions := buildOwnerFilterOptions(users, isGuest)
 
+	activityRhythm := selected.activityRhythm
+	if activityRhythm == nil {
+		activityRhythm = []protocol.ActivitySlot{}
+	}
+
 	response := protocol.AnalyticsResponse{
-		Period:     selected.period,
-		Previous:   previous,
-		KPI:        selected.kpi,
-		Timeseries: selected.timeseries,
-		ByTool:     selected.byTool,
-		ByModel:    mergeModelBreakdown(selected.byModel),
-		ByProject:  selected.byProject,
-		ByDevice:   byDevice,
-		Heatmap:    heatmap,
+		Period:         selected.period,
+		Previous:       previous,
+		KPI:            selected.kpi,
+		Timeseries:     selected.timeseries,
+		ByTool:         selected.byTool,
+		ByModel:        mergeModelBreakdown(selected.byModel),
+		ByProject:      selected.byProject,
+		ByDevice:       byDevice,
+		Heatmap:        heatmap,
+		ActivityRhythm: activityRhythm,
 		Filters: protocol.FilterOptions{
 			Tools:   tools,
 			Models:  models,
@@ -336,6 +344,7 @@ type analyticsScope struct {
 	params   dbx.Params
 	archived bool
 	rankings bool
+	rhythm   bool
 	now      time.Time
 }
 
@@ -345,6 +354,7 @@ type periodStats struct {
 	timeseries                 []protocol.TimeseriesPoint
 	byTool, byModel, byProject []protocol.BreakdownItem
 	byDevice                   map[string]deviceAggRow
+	activityRhythm             []protocol.ActivitySlot
 }
 
 func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWindow, breakdowns bool) (periodStats, error) {
@@ -393,11 +403,19 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 			}
 		}
 	}
+	var rhythmExpr string
+	if breakdowns && scope.rhythm {
+		rhythmExpr, _ = bucketWindow.rhythmSlotSQL()
+		stats.activityRhythm, err = queryActivityRhythm(ctx, scope.app, source, where, params, rhythmExpr)
+		if err != nil {
+			return stats, err
+		}
+	}
 	stats.timeseries, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
 	if err != nil {
 		return stats, err
 	}
-	if err := scope.applyZeroCostFallback(ctx, window, bucketExpr, &stats); err != nil {
+	if err := scope.applyZeroCostFallback(ctx, window, bucketExpr, rhythmExpr, &stats); err != nil {
 		return stats, err
 	}
 	kpi := &stats.kpi
@@ -521,12 +539,13 @@ func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.Owne
 
 func emptyAnalyticsResponse(current analyticsWindow, prior *analyticsWindow, guest bool) protocol.AnalyticsResponse {
 	resp := protocol.AnalyticsResponse{
-		Period:     current.metadata(),
-		Timeseries: []protocol.TimeseriesPoint{},
-		ByTool:     []protocol.BreakdownItem{},
-		ByModel:    []protocol.BreakdownItem{},
-		ByDevice:   []protocol.DeviceSummary{},
-		Heatmap:    []protocol.HeatmapDay{},
+		Period:         current.metadata(),
+		Timeseries:     []protocol.TimeseriesPoint{},
+		ByTool:         []protocol.BreakdownItem{},
+		ByModel:        []protocol.BreakdownItem{},
+		ByDevice:       []protocol.DeviceSummary{},
+		Heatmap:        []protocol.HeatmapDay{},
+		ActivityRhythm: []protocol.ActivitySlot{},
 		Filters: protocol.FilterOptions{
 			Tools:   []string{},
 			Models:  []string{},
@@ -918,7 +937,7 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 	if err := scope.app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, nil, err
 	}
-	fallback, err := scope.fallbackCosts(ctx, window, dateExpr, false)
+	fallback, err := scope.fallbackCosts(ctx, window, dateExpr, "", false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1016,6 +1035,42 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 			TotalTokens:      r.TotalTokens,
 			CostUSD:          r.CostUSD,
 			RecordCount:      r.RecordCount,
+		})
+	}
+	return out, nil
+}
+
+func queryActivityRhythm(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params, slotExpr string) ([]protocol.ActivitySlot, error) {
+	type row struct {
+		Slot        int     `db:"slot"`
+		TotalTokens int64   `db:"total_tokens"`
+		CostUSD     float64 `db:"cost_usd"`
+		RecordCount int64   `db:"record_count"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		%s AS slot,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
+		COALESCE(SUM(cost_usd), 0) AS cost_usd,
+		SUM(record_count) AS record_count
+	FROM %s
+	WHERE %s
+	GROUP BY slot
+	ORDER BY slot ASC`, slotExpr, source, rangeWhere)
+	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.ActivitySlot, 0, len(rows))
+	for _, r := range rows {
+		if r.Slot < 0 || r.Slot >= 168 {
+			continue
+		}
+		out = append(out, protocol.ActivitySlot{
+			Weekday:     r.Slot / 24,
+			Hour:        r.Slot % 24,
+			TotalTokens: r.TotalTokens,
+			CostUSD:     r.CostUSD,
+			RecordCount: r.RecordCount,
 		})
 	}
 	return out, nil
@@ -1152,6 +1207,7 @@ type fallbackCost struct {
 	Tool             string  `db:"tool"`
 	DeviceID         string  `db:"device_id"`
 	Bucket           string  `db:"bucket"`
+	Slot             int     `db:"slot"`
 	InputTokens      int64   `db:"input_tokens"`
 	OutputTokens     int64   `db:"output_tokens"`
 	CacheReadTokens  int64   `db:"cache_read_tokens"`
@@ -1161,7 +1217,7 @@ type fallbackCost struct {
 	CostUSD          float64 `db:"-"`
 }
 
-func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr string, groupProjects bool) ([]fallbackCost, error) {
+func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, groupProjects bool) ([]fallbackCost, error) {
 	if scope.pricing == nil {
 		return nil, nil
 	}
@@ -1169,6 +1225,10 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	projectExpr := `''`
 	if groupProjects {
 		projectExpr = projectKeySQL
+	}
+	rhythmSelect := `-1`
+	if slotExpr != "" {
+		rhythmSelect = slotExpr
 	}
 	if !scope.archived {
 		where += ` AND cost_reported = 0`
@@ -1179,6 +1239,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		device AS device_id,
 		%s AS bucket,
 		%s AS project_key,
+		%s AS slot,
 		cost_reported,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -1186,7 +1247,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
 	WHERE %s AND cost_usd <= 0
-	GROUP BY model, tool, device_id, bucket, project_key, cost_reported`, bucketExpr, projectExpr, where)
+	GROUP BY model, tool, device_id, bucket, project_key, slot, cost_reported`, bucketExpr, projectExpr, rhythmSelect, where)
 	var rows []fallbackCost
 	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
@@ -1204,13 +1265,13 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	return rows, nil
 }
 
-func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window analyticsWindow, bucketExpr string, stats *periodStats) error {
-	rows, err := scope.fallbackCosts(ctx, window, bucketExpr, len(stats.byProject) > 0)
+func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, stats *periodStats) error {
+	rows, err := scope.fallbackCosts(ctx, window, bucketExpr, slotExpr, len(stats.byProject) > 0)
 	if err != nil || (len(rows) == 0 && !scope.archived) {
 		return err
 	}
 	models, tools, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}
-	devices, points := costAdjustments{}, costAdjustments{}
+	devices, points, rhythmSlots := costAdjustments{}, costAdjustments{}, costAdjustments{}
 	for _, row := range rows {
 		models.add(row.Model, row)
 		points.add(row.Bucket, row)
@@ -1221,11 +1282,17 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 		if row.Project != "" {
 			projects.add(row.Project, row)
 		}
+		if slotExpr != "" && row.Slot >= 0 {
+			rhythmSlots.add(strconv.Itoa(row.Slot), row)
+		}
 	}
 	models.applyBreakdown(stats.byModel, scope.archived)
 	tools.applyBreakdown(stats.byTool, scope.archived)
 	projects.applyBreakdown(stats.byProject, false)
 	devices.applyDevices(stats.byDevice, scope.archived)
+	if len(stats.activityRhythm) > 0 {
+		rhythmSlots.applyActivityRhythm(stats.activityRhythm, scope.archived)
+	}
 	for index := range stats.timeseries {
 		point := &stats.timeseries[index]
 		point.CostUSD, point.CostUnavailable = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)

@@ -79,7 +79,7 @@ func localTimeOn(day, clock time.Time, location *time.Location) time.Time {
 	}
 }
 
-func (window analyticsWindow) bucketSQL() (string, bool) {
+func (window analyticsWindow) zonedCaseSQL(exprFor func(shifted string, zoneStart time.Time, offset int) string) (string, bool) {
 	start := window.from
 	if start.IsZero() {
 		start = time.Unix(0, 0).UTC()
@@ -95,13 +95,7 @@ func (window analyticsWindow) bucketSQL() (string, bool) {
 		if offset != 0 {
 			shifted = fmt.Sprintf("datetime(recorded_at, '%+d seconds')", offset)
 		}
-		expression := "substr(" + shifted + ", 1, 10)"
-		if window.hourly {
-			expression = fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%MZ', substr(%s, 1, 13) || ':00:00', '%+d seconds')", shifted, -offset)
-			if !zoneStart.IsZero() && zoneStart.Minute() != 0 {
-				expression = fmt.Sprintf("MAX('%s', %s)", zoneStart.UTC().Format("2006-01-02T15:04Z"), expression)
-			}
-		}
+		expression := exprFor(shifted, zoneStart, offset)
 		if zoneEnd.IsZero() || window.to.IsZero() || !zoneEnd.Before(window.to) || !zoneEnd.After(cursor) {
 			if pieces.Len() == 0 {
 				return expression, wholeHours
@@ -111,6 +105,25 @@ func (window analyticsWindow) bucketSQL() (string, bool) {
 		fmt.Fprintf(&pieces, "WHEN recorded_at < '%s' THEN %s ", zoneEnd.UTC().Format(sqliteTimeLayout), expression)
 		cursor = zoneEnd.UTC()
 	}
+}
+
+func (window analyticsWindow) bucketSQL() (string, bool) {
+	return window.zonedCaseSQL(func(shifted string, zoneStart time.Time, offset int) string {
+		if !window.hourly {
+			return "substr(" + shifted + ", 1, 10)"
+		}
+		expression := fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%MZ', substr(%s, 1, 13) || ':00:00', '%+d seconds')", shifted, -offset)
+		if !zoneStart.IsZero() && zoneStart.Minute() != 0 {
+			expression = fmt.Sprintf("MAX('%s', %s)", zoneStart.UTC().Format("2006-01-02T15:04Z"), expression)
+		}
+		return expression
+	})
+}
+
+func (window analyticsWindow) rhythmSlotSQL() (string, bool) {
+	return window.zonedCaseSQL(func(shifted string, _ time.Time, _ int) string {
+		return fmt.Sprintf("((CAST(strftime('%%w', %s) AS INTEGER) + 6) %% 7) * 24 + CAST(strftime('%%H', %s) AS INTEGER)", shifted, shifted)
+	})
 }
 
 func resolveAnalyticsPeriods(query url.Values, now time.Time) (analyticsWindow, *analyticsWindow, error) {

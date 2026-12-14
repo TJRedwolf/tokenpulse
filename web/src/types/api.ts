@@ -96,6 +96,15 @@ export interface HeatmapDay {
   record_count: number;
 }
 
+export interface ActivitySlot {
+  weekday: number; // 0=Mon .. 6=Sun
+  hour: number; // 0..23
+  total_tokens: number;
+  cost_usd: number;
+  cost_unavailable?: boolean;
+  record_count: number;
+}
+
 export interface OwnerOption {
   id: string;
   label?: string;
@@ -141,6 +150,7 @@ export interface AnalyticsResponse {
   detail?: UsageDetail;
   by_device: DeviceSummary[];
   heatmap: HeatmapDay[];
+  activity_rhythm?: ActivitySlot[];
   filters: FilterOptions;
   pricing_coverage?: PricingCoverage;
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -42,6 +43,14 @@ func (adjustments costAdjustments) applyDevices(devices map[string]deviceAggRow,
 	for key, device := range devices {
 		device.CostUSD, device.CostUnavailable = adjustments[key].apply(device.CostUSD, device.TotalTokens, archived)
 		devices[key] = device
+	}
+}
+
+func (adjustments costAdjustments) applyActivityRhythm(slots []protocol.ActivitySlot, archived bool) {
+	for index := range slots {
+		slot := &slots[index]
+		key := strconv.Itoa(slot.Weekday*24 + slot.Hour)
+		slot.CostUSD, slot.CostUnavailable = adjustments[key].apply(slot.CostUSD, slot.TotalTokens, archived)
 	}
 }
 
