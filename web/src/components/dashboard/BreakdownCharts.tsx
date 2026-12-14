@@ -263,8 +263,8 @@ export function BreakdownCharts({
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <Card className="lg:col-span-5">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+      <Card className="flex flex-col lg:col-span-5">
+        <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
           <CardTitle>{t('chart.toolTitle')}</CardTitle>
           <MetricToggle
             metric={toolMetric}
@@ -273,15 +273,15 @@ export function BreakdownCharts({
             costLabel={t('common.cost')}
           />
         </CardHeader>
-        <CardContent className="@container">
+        <CardContent className="@container flex-1">
           {byTool.length === 0 ? (
-            <div className="flex h-[240px] items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.toolEmpty')}
             </div>
           ) : (
-            <div className="space-y-3">
-              <div className="flex flex-col items-center gap-4 @[440px]:flex-row @[440px]:items-center">
-                <div className="relative h-[156px] w-[156px] shrink-0 @[440px]:h-[168px] @[440px]:w-[168px]">
+            <div className="space-y-3.5">
+              <div className="flex flex-col items-center gap-4 @[440px]:flex-row @[440px]:items-center @[440px]:gap-5">
+                <div className="relative h-[156px] w-[156px] shrink-0 @[440px]:h-[172px] @[440px]:w-[172px] @[500px]:h-[180px] @[500px]:w-[180px]">
                   <EChartBox
                     option={toolOption}
                     height="100%"
@@ -297,7 +297,7 @@ export function BreakdownCharts({
                     </span>
                   </div>
                 </div>
-                <div className="w-full min-w-0 flex-1 space-y-1">
+                <div className="w-full min-w-0 flex-1 space-y-1.5">
                   {displayTools.map((item, idx) => {
                     const isOther = item.key === OTHER_KEY;
                     const isSelected = isOther ? hasSelectedInTail : selectedTool === item.key;
@@ -321,7 +321,7 @@ export function BreakdownCharts({
                           }
                         }}
                         className={cn(
-                          'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors',
+                          'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                           isOther || onSelectTool
                             ? 'cursor-pointer hover:bg-muted/70'
                             : 'cursor-default',
@@ -334,7 +334,7 @@ export function BreakdownCharts({
                             className="h-2 w-2 shrink-0 rounded-full"
                             style={{ backgroundColor: color }}
                           />
-                          <span className="break-words font-medium text-foreground">
+                          <span className="truncate font-medium text-foreground">
                             {item.label || item.key}
                           </span>
                         </span>
@@ -342,7 +342,7 @@ export function BreakdownCharts({
                           <span className="hidden text-[11px] text-muted-foreground @[480px]:inline">
                             {secondaryVal}
                           </span>
-                          <span className="text-foreground">{formattedVal}</span>
+                          <span className="font-medium text-foreground">{formattedVal}</span>
                           <span className="w-10 text-right text-muted-foreground">
                             {toolMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
@@ -354,7 +354,7 @@ export function BreakdownCharts({
               </div>
 
               {(showOtherDetails || hasSelectedInTail) && tailTools.length > 0 && (
-                <div className="rounded-md border border-border bg-muted/40 p-2">
+                <div className="rounded-lg border border-border/60 bg-muted/35 p-2.5 dark:bg-muted/45">
                   <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium text-muted-foreground">
                     <span>{t('chart.otherToolsCount', { count: tailTools.length })}</span>
                   </div>
@@ -369,8 +369,8 @@ export function BreakdownCharts({
                           aria-pressed={isSelected}
                           onClick={() => onSelectTool?.(tl.key)}
                           className={cn(
-                            'flex items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[11px] hover:bg-muted cursor-pointer',
-                            isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40'
+                            'flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong cursor-pointer',
+                            isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
                           )}
                         >
                           <span className="truncate font-medium text-foreground">
@@ -390,8 +390,8 @@ export function BreakdownCharts({
         </CardContent>
       </Card>
 
-      <Card className="lg:col-span-7">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+      <Card className="flex flex-col lg:col-span-7">
+        <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <MetricToggle
             metric={modelMetric}
@@ -400,13 +400,13 @@ export function BreakdownCharts({
             costLabel={t('common.cost')}
           />
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex-1">
           {byModel.length === 0 ? (
-            <div className="flex h-[240px] items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.modelEmpty')}
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               {visibleModels.map((item) => {
                 const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
                 const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -423,7 +423,7 @@ export function BreakdownCharts({
                     title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
                     onClick={() => onSelectModel?.(item.key)}
                     className={cn(
-                      'group flex w-full items-stretch gap-2.5 rounded-md px-2 py-1 text-left transition-colors',
+                      'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                       onSelectModel ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
                       isSelected &&
                         'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
@@ -436,7 +436,7 @@ export function BreakdownCharts({
                       aria-hidden="true"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="mb-1 flex items-baseline justify-between gap-3">
+                      <div className="mb-1.5 flex items-baseline justify-between gap-3">
                         <span className="truncate font-mono text-xs text-foreground">
                           {item.label || item.key}
                         </span>
@@ -452,7 +452,7 @@ export function BreakdownCharts({
                       </div>
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
                         <div
-                          className="h-full rounded-full transition-all"
+                          className="h-full rounded-full transition-all group-hover:opacity-100"
                           style={{
                             width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
                             backgroundColor: familyColor,
@@ -469,7 +469,7 @@ export function BreakdownCharts({
                 <button
                   type="button"
                   onClick={() => setShowAllModels((prev) => !prev)}
-                  className="mt-1 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                  className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
                 >
                   {showAllModels ? (
                     <>

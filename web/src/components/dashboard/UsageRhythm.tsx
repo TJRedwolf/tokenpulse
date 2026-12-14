@@ -98,7 +98,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   }, [scrollEl, updateScrollEdge]);
 
   const cellSize = Math.min(
-    28,
+    32,
     Math.max(18, Math.floor((containerWidth - MATRIX_GRID_LEFT - MATRIX_GRID_RIGHT) / MATRIX_COLS))
   );
   const cellGap = cellSize >= 22 ? 3 : 2;
@@ -391,7 +391,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
 
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+      <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t('chart.rhythmTitle')}</CardTitle>
           {displayTz && (
@@ -440,13 +440,13 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Insight Strip */}
-            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border md:grid-cols-4">
-              <div className="bg-card/80 px-3 py-2.5">
-                <div className="truncate text-[11px] text-muted-foreground">
+            {/* Embedded Insight Strip */}
+            <div className="grid grid-cols-2 overflow-hidden rounded-lg border border-border/60 bg-muted/35 dark:bg-muted/45 md:grid-cols-4">
+              <div className="border-b border-r border-border/50 px-3.5 py-2.5 md:border-b-0">
+                <div className="truncate text-[11px] font-medium text-muted-foreground/90">
                   {t('chart.rhythmPeakSlot')}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-sm">
+                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-[13px]">
                   {peakSlotLabel}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -454,11 +454,11 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
               </div>
 
-              <div className="bg-card/80 px-3 py-2.5">
-                <div className="truncate text-[11px] text-muted-foreground">
+              <div className="border-b border-border/50 px-3.5 py-2.5 md:border-b-0 md:border-r">
+                <div className="truncate text-[11px] font-medium text-muted-foreground/90">
                   {t('chart.rhythmPeakHour')}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-sm">
+                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-[13px]">
                   {peakHourLabel}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -466,11 +466,11 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
               </div>
 
-              <div className="bg-card/80 px-3 py-2.5">
-                <div className="truncate text-[11px] text-muted-foreground">
+              <div className="border-r border-border/50 px-3.5 py-2.5">
+                <div className="truncate text-[11px] font-medium text-muted-foreground/90">
                   {t('chart.rhythmPeakWeekday')}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-sm">
+                <div className="mt-0.5 truncate font-mono text-xs font-semibold text-foreground sm:text-[13px]">
                   {peakWeekdayLabel}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -478,11 +478,11 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
               </div>
 
-              <div className="bg-card/80 px-3 py-2.5">
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <div className="px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground/90">
                   <span className="truncate">{t('chart.rhythmWeekdaySplit')}</span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-sm">
+                <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
                   {summary.metricTotal > 0
                     ? `${weekdayPct.toFixed(1)}% / ${weekendPct.toFixed(1)}%`
                     : '—'}
@@ -510,9 +510,9 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
             </div>
 
             {/* Matrix + Right Profile */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
               <div className="min-w-0 lg:col-span-8">
-                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground">
                     {t('chart.rhythmMatrixTitle')}
                   </span>
@@ -564,8 +564,8 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
               </div>
 
-              <div className="min-w-0 lg:col-span-4 lg:border-l lg:border-border lg:pl-4">
-                <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0 lg:col-span-4 lg:border-l lg:border-border/60 lg:pl-5">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
                   <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-[11px]">
                     {(['hourly', 'weekday'] as const).map((tab) => (
                       <button
@@ -596,10 +596,10 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
 
                 {sideTab === 'hourly' ? (
-                  <div className="space-y-2.5">
+                  <div className="space-y-3">
                     <EChartBox
                       option={hourlyOption}
-                      height={146}
+                      height={156}
                       ariaLabel={t('chart.rhythmHourlyAria')}
                     />
                     <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-2">
@@ -610,10 +610,10 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                             key={band.key}
                             title={`${t(`chart.rhythmBand.${band.key}` as TranslationKey)} (${BAND_HOURS[band.key]}) · ${formatMetricValue(band, metric)}`}
                             className={cn(
-                              'rounded-md border px-2 py-1 text-[11px]',
+                              'rounded-md border px-2.5 py-1.5 text-[11px]',
                               isDominant
                                 ? 'border-emerald-500/40 bg-emerald-500/10'
-                                : 'border-border bg-muted/30'
+                                : 'border-border/60 bg-muted/30'
                             )}
                           >
                             <div className="flex items-center justify-between gap-1">
@@ -638,7 +638,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-2 pt-0.5">
+                  <div className="space-y-2.5 pt-0.5">
                     {summary.byWeekday.map((bucket) => {
                       const isWeekend = bucket.key >= 5;
                       const pct = bucket.share * 100;

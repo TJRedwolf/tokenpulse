@@ -160,22 +160,25 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
   );
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+      <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <CardTitle>{t('chart.compareTitle')}</CardTitle>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
           {legend(t('chart.currentPeriod'), current.length > 0, currentColor, false)}
           {legend(t('chart.previousPeriod'), previous.available, previousColor, true)}
           {allowCost ? (
-            <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
+            <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-xs">
               {(['total_tokens', 'cost_usd'] as const).map((key) => (
                 <button
                   type="button"
                   key={key}
                   aria-pressed={metric === key}
                   onClick={() => setMetric(key)}
-                  className={cn('cursor-pointer rounded-sm px-2 py-1', metric === key
-                    ? 'bg-card font-semibold shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground')}
+                  className={cn(
+                    'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors',
+                    metric === key
+                      ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
                 >
                   {t(key === 'total_tokens' ? 'common.tokens' : 'common.cost')}
                 </button>
@@ -188,9 +191,9 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
       </CardHeader>
       <CardContent>
         {rows.length > 0 ? (
-          <EChartBox option={option} height={250} ariaLabel={t('chart.compareTitle')} />
+          <EChartBox option={option} height={280} ariaLabel={t('chart.compareTitle')} />
         ) : (
-          <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
+          <div className="flex h-[280px] items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>
         )}
@@ -558,9 +561,9 @@ function StackedTrend({
 
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
+      <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <CardTitle>{t('chart.trendTitle')}</CardTitle>
             <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-[11px]">
               {(['breakdown', 'tool', 'model'] as const).map((m) => (
@@ -583,7 +586,7 @@ function StackedTrend({
           </div>
 
           {mode !== 'breakdown' && (
-            <div className="inline-flex shrink-0 self-start rounded-md border border-border bg-muted p-0.5 text-xs sm:self-auto">
+            <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-xs">
               {(['tokens', 'cost'] as const).map((k) => (
                 <button
                   key={k}
@@ -604,7 +607,7 @@ function StackedTrend({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
           {mode === 'breakdown' ? (
             <>
               {legendItems.map((item) => {
@@ -641,7 +644,7 @@ function StackedTrend({
                 aria-pressed={cacheHidden}
                 onClick={toggleCacheSeries}
                 className={cn(
-                  'inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                  'inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors sm:ml-auto',
                   cacheHidden
                     ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                     : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -678,15 +681,15 @@ function StackedTrend({
       </CardHeader>
       <CardContent>
         {buckets.length === 0 || !hasDimData ? (
-          <div className="flex h-[250px] items-center justify-center text-xs text-muted-foreground">
+          <div className="flex h-[280px] items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>
         ) : !hasDimCost ? (
-          <div className="flex h-[250px] items-center justify-center text-center text-xs text-muted-foreground">
+          <div className="flex h-[280px] items-center justify-center text-center text-xs text-muted-foreground">
             {t('chart.rhythmCostUnavailable')}
           </div>
         ) : (
-          <EChartBox option={activeOption} height={250} ariaLabel={t('chart.trendTitle')} />
+          <EChartBox option={activeOption} height={280} ariaLabel={t('chart.trendTitle')} />
         )}
       </CardContent>
     </Card>

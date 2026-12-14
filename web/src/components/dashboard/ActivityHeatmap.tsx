@@ -59,7 +59,8 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
 
   const cellSize = Math.min(24, Math.max(13, Math.floor((containerWidth - 44) / 53)));
   const cellGap = cellSize >= 17 ? 3 : 2;
-  const innerWidth = Math.max(containerWidth, 32 + 53 * cellSize + 12);
+  const cellRadius = cellSize >= 18 ? 3 : 2;
+  const innerWidth = 32 + 53 * cellSize + 12;
   const chartHeight = 24 + 7 * cellSize + 8;
 
   const hasScrolledRef = React.useRef(false);
@@ -220,7 +221,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
         cellSize: [cellSize, cellSize],
         range,
         itemStyle: {
-          borderRadius: 2,
+          borderRadius: cellRadius,
           borderWidth: cellGap,
           borderColor,
           color: empty,
@@ -250,7 +251,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
           coordinateSystem: 'calendar',
           data: seriesData,
           itemStyle: {
-            borderRadius: 2,
+            borderRadius: cellRadius,
             borderWidth: cellGap,
             borderColor,
           },
@@ -265,7 +266,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
       thresholds: [t1, t2, t3] as const,
       summary: { activeDays, currentStreak, peakTokens: maxTokens },
     };
-  }, [data, todayMs, isDark, locale, t, cellSize, cellGap, formatCost]);
+  }, [data, todayMs, isDark, locale, t, cellSize, cellGap, cellRadius, formatCost]);
 
   const [t1, t2, t3] = thresholds;
   const legendItems = [
@@ -278,7 +279,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
 
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+      <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 md:flex-row md:items-center md:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>{t('chart.heatmapTitle')}</CardTitle>
           <span
@@ -289,7 +290,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end">
+        <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1.5 md:justify-end">
           <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
             {t('chart.heatmapSummary', {
               active: summary.activeDays,
@@ -297,6 +298,8 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
               peak: formatTokens(summary.peakTokens),
             })}
           </span>
+
+          <span aria-hidden="true" className="hidden h-3 w-px bg-border/80 sm:inline-block" />
 
           <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{t('chart.heatmapLess')}</span>
@@ -337,7 +340,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
             onScroll={updateScrollEdge}
             className="overflow-x-auto no-scrollbar"
           >
-            <div style={{ width: innerWidth }}>
+            <div className="mx-auto" style={{ width: innerWidth }}>
               <EChartBox option={option} height={chartHeight} ariaLabel={t('chart.heatmapTitle')} />
             </div>
           </div>

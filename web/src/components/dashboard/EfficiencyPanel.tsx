@@ -88,8 +88,8 @@ export function EfficiencyPanel({
 
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
+      <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2.5">
           <CardTitle>{t('efficiency.title')}</CardTitle>
           <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-[11px]">
             {(['model', 'tool'] as const).map((key) => (
@@ -114,7 +114,7 @@ export function EfficiencyPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 self-start sm:self-auto">
           <span className="text-[11px] text-muted-foreground">{t('efficiency.sortBy')}</span>
           <Select
             aria-label={t('efficiency.sortBy')}
@@ -127,45 +127,45 @@ export function EfficiencyPanel({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {/* Summary Strip */}
-        <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border md:grid-cols-4">
-          <div className="bg-card/80 px-3 py-2.5">
-            <div className="truncate text-[11px] text-muted-foreground">
+        {/* Embedded Summary Strip */}
+        <div className="grid grid-cols-2 overflow-hidden rounded-lg border border-border/60 bg-muted/35 dark:bg-muted/45 md:grid-cols-4">
+          <div className="border-b border-r border-border/50 px-3.5 py-2.5 md:border-b-0">
+            <div className="truncate text-[11px] font-medium text-muted-foreground/90">
               {t('efficiency.costPerMillion')}
             </div>
-            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-sm">
+            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
               {overview.effectiveCostPerMillion !== null
                 ? `${formatCost(overview.effectiveCostPerMillion)} / 1M`
                 : '—'}
             </div>
           </div>
 
-          <div className="bg-card/80 px-3 py-2.5">
-            <div className="truncate text-[11px] text-muted-foreground">
+          <div className="border-b border-border/50 px-3.5 py-2.5 md:border-b-0 md:border-r">
+            <div className="truncate text-[11px] font-medium text-muted-foreground/90">
               {t('efficiency.ioRatio')}
             </div>
-            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-sm">
+            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
               {formatRatio(overview.overallIoRatio)}
             </div>
           </div>
 
-          <div className="bg-card/80 px-3 py-2.5">
-            <div className="truncate text-[11px] text-muted-foreground" title={t('efficiency.avgPerRecordHint')}>
+          <div className="border-r border-border/50 px-3.5 py-2.5">
+            <div className="truncate text-[11px] font-medium text-muted-foreground/90" title={t('efficiency.avgPerRecordHint')}>
               {t('efficiency.avgPerRecord')}
             </div>
-            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-sm">
+            <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
               {overview.avgTokensPerRecord > 0
                 ? `${formatTokens(Math.round(overview.avgTokensPerRecord))} tok`
                 : '—'}
             </div>
           </div>
 
-          <div className="bg-card/80 px-3 py-2.5">
-            <div className="truncate text-[11px] text-muted-foreground">
+          <div className="px-3.5 py-2.5">
+            <div className="truncate text-[11px] font-medium text-muted-foreground/90">
               {t('efficiency.topSaver')}
             </div>
             <div
-              className="mt-0.5 truncate font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400 sm:text-sm"
+              className="mt-0.5 truncate font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400 sm:text-[13px]"
               title={overview.topSaver ? `${overview.topSaver.label} · ${formatCost(overview.topSaver.cacheSavingsUSD)}` : undefined}
             >
               {overview.topSaver
@@ -184,23 +184,24 @@ export function EfficiencyPanel({
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-border text-[11px] font-medium text-muted-foreground">
-                  <th className="py-2 pr-3 font-medium">
+                <tr className="border-b border-border/80 bg-muted/25 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                  <th className="py-2 pl-2.5 pr-3 font-medium">
                     {t(tab === 'model' ? 'efficiency.colModel' : 'efficiency.colTool')}
                   </th>
-                  <th className="px-2 py-2 font-medium">{t('efficiency.colCacheRate')}</th>
-                  <th className="px-2 py-2 text-right font-medium">{t('efficiency.colSavings')}</th>
-                  <th className="px-2 py-2 text-right font-medium">{t('efficiency.colIoRatio')}</th>
-                  <th className="px-2 py-2 text-right font-medium" title={t('efficiency.avgPerRecordHint')}>
+                  <th className="px-3 py-2 font-medium">{t('efficiency.colCacheRate')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('efficiency.colSavings')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('efficiency.colIoRatio')}</th>
+                  <th className="px-3 py-2 text-right font-medium" title={t('efficiency.avgPerRecordHint')}>
                     {t('efficiency.colAvgRecord')}
                   </th>
-                  <th className="py-2 pl-2 text-right font-medium">{t('efficiency.colCostPerM')}</th>
+                  <th className="py-2 pl-3 pr-2.5 text-right font-medium">{t('efficiency.colCostPerM')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border/60 font-mono tabular-nums">
+              <tbody className="divide-y divide-border/50 font-mono tabular-nums">
                 {visibleRows.map((row) => {
                   const isSelected =
                     tab === 'model' ? selectedModel === row.key : selectedTool === row.key;
+                  const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
                   const onClick =
                     tab === 'model'
                       ? () => onSelectModel?.(row.key)
@@ -214,11 +215,12 @@ export function EfficiencyPanel({
                       key={row.key}
                       onClick={onClick}
                       className={cn(
-                        'cursor-pointer transition-colors hover:bg-muted/50',
+                        'transition-colors',
+                        canSelect ? 'cursor-pointer hover:bg-muted/45' : 'cursor-default',
                         isSelected && 'bg-emerald-500/10 hover:bg-emerald-500/15'
                       )}
                     >
-                      <td className="max-w-[240px] py-2 pr-3 font-sans">
+                      <td className="max-w-[220px] py-2.5 pl-2.5 pr-3 font-sans sm:max-w-[280px] lg:max-w-[380px]">
                         <div className="flex items-center gap-2">
                           {familyColor && (
                             <span
@@ -233,10 +235,10 @@ export function EfficiencyPanel({
                         </div>
                       </td>
 
-                      <td className="w-36 px-2 py-2">
+                      <td className="w-40 px-3 py-2.5 lg:w-48">
                         {row.cacheHitRate !== null ? (
-                          <div className="flex items-center gap-2">
-                            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-track">
+                          <div className="flex items-center gap-2.5">
+                            <div className="h-1.5 w-16 overflow-hidden rounded-full bg-track lg:w-20">
                               <div
                                 className="h-full rounded-full bg-emerald-500/80"
                                 style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
@@ -251,7 +253,7 @@ export function EfficiencyPanel({
                         )}
                       </td>
 
-                      <td className="px-2 py-2 text-right">
+                      <td className="px-3 py-2.5 text-right">
                         {row.cacheSavingsUSD > 0 ? (
                           <span className="font-medium text-emerald-600 dark:text-emerald-400">
                             {formatCost(row.cacheSavingsUSD)}
@@ -262,7 +264,7 @@ export function EfficiencyPanel({
                       </td>
 
                       <td
-                        className="px-2 py-2 text-right text-foreground"
+                        className="px-3 py-2.5 text-right text-foreground"
                         title={
                           row.regularIoRatio !== null
                             ? t('efficiency.regularIoTooltip', { ratio: formatRatio(row.regularIoRatio) })
@@ -272,7 +274,7 @@ export function EfficiencyPanel({
                         {formatRatio(row.ioRatio)}
                       </td>
 
-                      <td className="px-2 py-2 text-right">
+                      <td className="px-3 py-2.5 text-right">
                         <div className="text-foreground">
                           {row.recordCount > 0 ? formatTokens(Math.round(row.avgTokensPerRecord)) : '—'}
                         </div>
@@ -283,7 +285,7 @@ export function EfficiencyPanel({
                         )}
                       </td>
 
-                      <td className="py-2 pl-2 text-right text-foreground">
+                      <td className="py-2.5 pl-3 pr-2.5 text-right text-foreground">
                         {row.effectiveCostPerMillion !== null
                           ? formatCost(row.effectiveCostPerMillion)
                           : '—'}
@@ -298,7 +300,7 @@ export function EfficiencyPanel({
               <button
                 type="button"
                 onClick={() => setShowAll((prev) => !prev)}
-                className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
               >
                 {showAll ? (
                   <>

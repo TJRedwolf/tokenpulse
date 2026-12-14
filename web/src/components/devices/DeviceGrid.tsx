@@ -116,12 +116,12 @@ export function DeviceGrid({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
-        <div>
-          <CardTitle className="text-base">{t('device.title')}</CardTitle>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>{t('device.title')}</CardTitle>
+          <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
             {t('device.summary', { online: onlineCount, total: devices.length })}
-          </p>
+          </span>
         </div>
         {canAdd && (
           <Button
@@ -137,10 +137,12 @@ export function DeviceGrid({
       </CardHeader>
       <CardContent>
         {devices.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-10 text-center">
-            <Server className="mb-2 h-8 w-8 text-muted-foreground/60" />
-            <p className="text-sm font-medium">{t('device.emptyTitle')}</p>
-            <p className="mb-3 mt-1 text-xs text-muted-foreground">
+          <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border/80 bg-muted/20 px-4 py-12 text-center">
+            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-border/70 bg-card text-muted-foreground">
+              <Server className="h-5 w-5" />
+            </div>
+            <p className="text-sm font-medium text-foreground">{t('device.emptyTitle')}</p>
+            <p className="mb-4 mt-1 max-w-sm text-xs text-muted-foreground">
               {t('device.emptyDesc')}
             </p>
             {canAdd && (
@@ -156,7 +158,7 @@ export function DeviceGrid({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {devices.map((d) => {
               const canManage =
                 !enforcePermissions ||
@@ -187,6 +189,11 @@ export function DeviceGrid({
                 ? t('device.heartbeat', { time: formatRelativeTime(d.last_seen_at, locale) })
                 : t('device.offlineSince', { time: formatRelativeTime(d.last_seen_at, locale) });
 
+              const hostMetaText =
+                [d.os, d.arch, deployLabel, formatAgentVersion(d.agent_version)]
+                  .filter(Boolean)
+                  .join(' · ') || t('device.awaitingHeartbeat');
+
               return (
                 <div
                   key={d.device_id}
@@ -205,8 +212,8 @@ export function DeviceGrid({
                     'group relative flex h-full flex-col justify-between rounded-lg border p-4 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                     onSelectDevice && 'cursor-pointer',
                     d.online
-                      ? 'border-border bg-card hover:bg-muted/40 dark:bg-background/40 dark:hover:bg-muted/30'
-                      : 'border-border/70 bg-zinc-50/80 opacity-70 grayscale-[30%] hover:opacity-95 hover:grayscale-0 dark:bg-background/20',
+                      ? 'border-border/80 bg-card hover:border-border-strong/80 hover:bg-muted/35 dark:bg-background/40 dark:hover:bg-muted/25'
+                      : 'border-border/60 bg-muted/25 opacity-75 grayscale-[25%] hover:opacity-95 hover:grayscale-0 dark:bg-background/20',
                     isSelected &&
                       'border-emerald-500/60 ring-1 ring-emerald-500/50 dark:border-emerald-500/50'
                   )}
@@ -434,27 +441,31 @@ export function DeviceGrid({
                   </div>
 
                   {/* Metrics, Share Bar & Metadata */}
-                  <div className="mt-4 pt-2">
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div>
-                        <span className="block text-muted-foreground">{t('device.today')}</span>
-                        <span className="font-mono font-semibold tabular-nums">
-                          {formatTokens(d.today_tokens ?? 0)}
-                        </span>{' '}
-                        <span className="font-mono text-muted-foreground tabular-nums">
-                          ({d.today_cost_unavailable ? '—' : formatCost(d.today_cost_usd ?? 0)})
-                        </span>
+                  <div className="mt-3.5 pt-1">
+                    <div className="grid grid-cols-2 gap-2.5 text-xs">
+                      <div className="min-w-0">
+                        <span className="block text-[11px] text-muted-foreground">{t('device.today')}</span>
+                        <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 font-mono tabular-nums">
+                          <span className="font-semibold text-foreground">
+                            {formatTokens(d.today_tokens ?? 0)}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            ({d.today_cost_unavailable ? '—' : formatCost(d.today_cost_usd ?? 0)})
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-right">
-                        <span className="block text-muted-foreground">
+                      <div className="min-w-0 text-right">
+                        <span className="block text-[11px] text-muted-foreground">
                           {t('device.rangeTotal')}
                         </span>
-                        <span className="font-mono font-semibold tabular-nums">
-                          {formatTokens(d.total_tokens)}
-                        </span>{' '}
-                        <span className="font-mono text-muted-foreground tabular-nums">
-                          ({d.cost_unavailable ? '—' : formatCost(d.cost_usd)})
-                        </span>
+                        <div className="mt-0.5 flex flex-wrap items-baseline justify-end gap-x-1 font-mono tabular-nums">
+                          <span className="font-semibold text-foreground">
+                            {formatTokens(d.total_tokens)}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            ({d.cost_unavailable ? '—' : formatCost(d.cost_usd)})
+                          </span>
+                        </div>
                       </div>
                     </div>
 
@@ -463,7 +474,7 @@ export function DeviceGrid({
                       className="mt-2.5 space-y-1"
                       title={t('device.usageShare', { pct: `${sharePct.toFixed(1)}%` })}
                     >
-                      <div className="flex items-center justify-end text-[10px] font-mono text-muted-foreground tabular-nums">
+                      <div className="flex items-center justify-end font-mono text-[10px] text-muted-foreground tabular-nums">
                         <span>{t('device.shareLabel', { pct: `${sharePct.toFixed(1)}%` })}</span>
                       </div>
                       <div className="h-1 w-full overflow-hidden rounded-full bg-track">
@@ -476,13 +487,11 @@ export function DeviceGrid({
                       </div>
                     </div>
 
-                    <div className="mt-2.5 flex items-center justify-between border-t border-zinc-200/80 pt-2.5 text-[11px] text-muted-foreground dark:border-border">
-                      <span className="truncate">
-                        {[d.os, d.arch, deployLabel, formatAgentVersion(d.agent_version)]
-                          .filter(Boolean)
-                          .join(' · ') || t('device.awaitingHeartbeat')}
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
+                      <span className="truncate" title={hostMetaText}>
+                        {hostMetaText}
                       </span>
-                      <span className="ml-2 shrink-0 font-mono tabular-nums">
+                      <span className="shrink-0 font-mono tabular-nums">
                         {timeStatusText}
                       </span>
                     </div>
