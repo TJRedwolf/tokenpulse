@@ -33,6 +33,7 @@ import {
   triggerDeviceUpdate,
   triggerHubUpdate,
 } from '@/lib/api';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { formatRelativeTime } from '@/lib/utils';
 import type { DeviceSummary, UpdatesResponse } from '@/types/api';
 
@@ -148,8 +149,8 @@ function formatVersionLabel(v?: string): string {
 
 /**
  * Pure-React safe Markdown renderer (never uses dangerouslySetInnerHTML).
- * Supports headings (##/###), bullet lists (-/*), blockquotes (>),
- * inline code (`...`), bold (**...**), and http/https links ([label](url)).
+ * Supports headings (##/###), horizontal rules (---, ***, ___), bullet/ordered lists (-, *, 1.),
+ * blockquotes (>), fenced code blocks, inline code (`...`), bold (**...**), and http/https links ([label](url)).
  */
 function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
@@ -291,6 +292,13 @@ function SafeMarkdown({ content }: { content: string }) {
 
     if (inCodeBlock) {
       codeLines.push(rawLine);
+      return;
+    }
+
+    if (/^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(trimmed)) {
+      flushList(`l-before-hr-${i}`);
+      flushQuote(`q-before-hr-${i}`);
+      blocks.push(<hr key={`hr-${i}`} className="my-2 border-border" />);
       return;
     }
 
@@ -671,12 +679,9 @@ export function UpdatesModal({
   }
 
   async function copyCommand(key: string, cmd: string) {
-    try {
-      await navigator.clipboard.writeText(cmd);
+    if (await copyTextToClipboard(cmd)) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      // ignore clipboard errors
     }
   }
 
@@ -738,13 +743,13 @@ export function UpdatesModal({
           )}
 
           {updatesInfo?.check_error && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
               {updatesInfo.check_error}
             </div>
           )}
 
           {actionMsg && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-400">
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
               {actionMsg}
             </div>
           )}
@@ -876,7 +881,7 @@ export function UpdatesModal({
                       >
                         {copiedKey === 'hub-docker' ? (
                           <>
-                            <Check className="h-3 w-3 text-emerald-500" />
+                            <Check className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
                             {t('common.copied')}
                           </>
                         ) : (
@@ -1055,7 +1060,7 @@ export function UpdatesModal({
                                       >
                                         {copiedKey === key ? (
                                           <>
-                                            <Check className="h-3 w-3 text-emerald-500" />
+                                            <Check className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
                                             {t('common.copied')}
                                           </>
                                         ) : (

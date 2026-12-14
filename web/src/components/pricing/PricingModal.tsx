@@ -37,7 +37,7 @@ export function PricingModal({
   onUpdated,
   canEdit = true,
 }: PricingModalProps) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const [prices, setPrices] = React.useState<ModelPrice[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState('');
@@ -58,7 +58,7 @@ export function PricingModal({
   const [newInPerM, setNewInPerM] = React.useState('');
   const [newOutPerM, setNewOutPerM] = React.useState('');
   const [newCacheReadPerM, setNewCacheReadPerM] = React.useState('');
-  const [newCacheWritePerM, setNewCacheWritePerM] = React.useState('0');
+  const [newCacheWritePerM, setNewCacheWritePerM] = React.useState('');
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -206,7 +206,7 @@ export function PricingModal({
       setNewInPerM('');
       setNewOutPerM('');
       setNewCacheReadPerM('');
-      setNewCacheWritePerM('0');
+      setNewCacheWritePerM('');
       await load();
       onUpdated?.();
     } catch (err) {
@@ -274,19 +274,21 @@ export function PricingModal({
         {canEdit && addingNew && (
           <form
             onSubmit={handleAddCustomModel}
-            className="mb-3 grid grid-cols-2 gap-2 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-6"
+            className="mb-3 grid grid-cols-2 gap-2 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-5"
           >
             <Input
               value={newModelName}
               onChange={(e) => setNewModelName(e.target.value)}
               placeholder={t('pricing.addModelPlaceholder')}
-              className="col-span-2 h-8 text-xs font-mono"
+              aria-label={t('pricing.colModel')}
+              className="col-span-2 h-8 text-xs font-mono sm:col-span-5"
               required
             />
             <Input
               value={newInPerM}
               onChange={(e) => setNewInPerM(e.target.value)}
               placeholder={t('pricing.colInput')}
+              aria-label={t('pricing.colInput')}
               className="h-8 text-xs"
               required
             />
@@ -294,6 +296,7 @@ export function PricingModal({
               value={newOutPerM}
               onChange={(e) => setNewOutPerM(e.target.value)}
               placeholder={t('pricing.colOutput')}
+              aria-label={t('pricing.colOutput')}
               className="h-8 text-xs"
               required
             />
@@ -301,9 +304,17 @@ export function PricingModal({
               value={newCacheReadPerM}
               onChange={(e) => setNewCacheReadPerM(e.target.value)}
               placeholder={t('pricing.colCacheRead')}
+              aria-label={t('pricing.colCacheRead')}
               className="h-8 text-xs"
             />
-            <div className="flex items-center gap-1">
+            <Input
+              value={newCacheWritePerM}
+              onChange={(e) => setNewCacheWritePerM(e.target.value)}
+              placeholder={t('pricing.colCacheWrite')}
+              aria-label={t('pricing.colCacheWrite')}
+              className="h-8 text-xs"
+            />
+            <div className="col-span-2 flex items-center gap-1 sm:col-span-1">
               <Button type="submit" size="sm" className="h-8 flex-1 text-xs" disabled={saving}>
                 {t('common.save')}
               </Button>
@@ -313,6 +324,8 @@ export function PricingModal({
                 size="icon"
                 className="h-8 w-8"
                 onClick={() => setAddingNew(false)}
+                title={t('common.cancel')}
+                aria-label={t('common.cancel')}
               >
                 <X className="h-3.5 w-3.5" />
               </Button>
@@ -322,21 +335,21 @@ export function PricingModal({
 
         <p className="mb-3 text-xs text-muted-foreground">{t('pricing.overrideScope')}</p>
 
-        {notice && <p className="mb-2 text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>}
+        {notice && <p className="mb-2 text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
         <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-muted text-muted-foreground">
+          <table className="w-full min-w-[680px] text-left text-xs">
+            <thead className="sticky top-0 z-10 bg-muted text-muted-foreground">
               <tr>
-                <th className="px-3 py-2 font-medium">{t('pricing.colModel')}</th>
-                <th className="px-3 py-2 font-medium">{t('pricing.colInput')}</th>
-                <th className="px-3 py-2 font-medium">{t('pricing.colOutput')}</th>
-                <th className="px-3 py-2 font-medium">{t('pricing.colCacheRead')}</th>
-                <th className="px-3 py-2 font-medium">{t('pricing.colCacheWrite')}</th>
-                <th className="px-3 py-2 font-medium">{t('pricing.colSource')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colModel')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colInput')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colOutput')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colCacheRead')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colCacheWrite')}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colSource')}</th>
                 {canEdit && (
-                  <th className="px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
                 )}
               </tr>
             </thead>
@@ -364,6 +377,7 @@ export function PricingModal({
                           <Input
                             value={inPerM}
                             onChange={(e) => setInPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colInput')}`}
                             className="h-7 w-20 text-xs"
                           />
                         ) : (
@@ -375,6 +389,7 @@ export function PricingModal({
                           <Input
                             value={outPerM}
                             onChange={(e) => setOutPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colOutput')}`}
                             className="h-7 w-20 text-xs"
                           />
                         ) : (
@@ -387,6 +402,7 @@ export function PricingModal({
                             value={cacheReadPerM}
                             placeholder={t('pricing.cacheEstimate')}
                             onChange={(e) => setCacheReadPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colCacheRead')}`}
                             className="h-7 w-20 text-xs"
                           />
                         ) : (
@@ -400,6 +416,7 @@ export function PricingModal({
                           <Input
                             value={cacheWritePerM}
                             onChange={(e) => setCacheWritePerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colCacheWrite')}`}
                             className="h-7 w-20 text-xs"
                           />
                         ) : (
@@ -420,7 +437,7 @@ export function PricingModal({
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                className="h-7 w-7 text-emerald-500"
+                                className="h-7 w-7 text-emerald-700 dark:text-emerald-400"
                                 disabled={saving}
                                 onClick={() => saveEdit(p.model)}
                                 title={t('common.save')}
@@ -433,8 +450,8 @@ export function PricingModal({
                                 variant="ghost"
                                 className="h-7 w-7"
                                 onClick={() => setEditingModel(null)}
-                                title={t('common.cancel')}
-                                aria-label={t('common.cancel')}
+                                title={t('pricing.cancelEdit')}
+                                aria-label={t('pricing.cancelEdit')}
                               >
                                 <X className="h-3.5 w-3.5" />
                               </Button>
@@ -479,9 +496,10 @@ export function PricingModal({
         {filtered.length > 0 && (
           <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
             <span>
-              {locale === 'zh'
-                ? `显示 ${visibleItems.length} / ${filtered.length} 条`
-                : `Showing ${visibleItems.length} / ${filtered.length}`}
+              {t('pricing.showingCount', {
+                visible: visibleItems.length,
+                total: filtered.length,
+              })}
             </span>
             {hasMore && (
               <Button
@@ -489,7 +507,7 @@ export function PricingModal({
                 size="sm"
                 onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
               >
-                {locale === 'zh' ? '显示更多' : 'Show more'}
+                {t('pricing.showMore')}
               </Button>
             )}
           </div>
