@@ -199,37 +199,37 @@ tokenpulse-agent version                                       # 查看探针版
 
 ## 个人主页与动态卡片
 
-登录后打开右上角用户菜单 → **个人主页与卡片**。如果 Hub 只在内网使用，选「静态卡片」→「导出 SVG」，将图片上传至个人主页仓库即可。静态图片不会自动更新，无需发布主页。
+登录后打开右上角用户菜单 → **个人主页与卡片**。如果 Hub 只在内网使用，选「静态卡片」即可实时预览并一键 **导出 SVG**、**导出 2x PNG** 或 **复制 SVG 源码**，将图片上传至个人主页仓库即可。静态图片不会自动更新，无需发布主页。
 
 **想让卡片随用量更新？**
 
 1. 切换到「公开主页」，填写公开地址（3–32 位小写字母、数字、`_` 或 `-`，以字母或数字开头），设置统计时区。昵称、简介和个人网站 / GitHub 链接（仅支持 `https://`）选填，填写后会公开。
-2. 按需勾选要公开的动态卡片：**综合统计**（`stats.svg`）、**年度热力图**（`heatmap.svg`）、**30 天趋势**（`trend.svg`）、**常用工具**（`tools.svg`）、**常用模型**（`models.svg`）；勾选工具或模型时可固定统计周期（全部时间 / 近 365 天 / 近 30 天），勾选综合统计时可按需开启「公开估算费用」（默认关闭，开启需二次确认）。检查访客预览，点击「发布主页」→「确认公开」。发布与团队共享、全站只读看板相互独立，**不需要开启 `TOKENPULSE_PUBLIC_READONLY`**。
+2. 按需勾选要公开的动态卡片：**综合总览**（`overview.svg`，一图整合核心指标、30 天趋势、Token 构成、常用工具与年度热力图）、**综合统计**（`stats.svg`，含 Token 构成与缓存命中率）、**年度热力图**（`heatmap.svg`）、**30 天趋势**（`trend.svg`，含 7 日均线与刻度）、**常用工具**（`tools.svg`）、**常用模型**（`models.svg`）以及 **轻量徽章**（`badge.svg`，可多选累计 Token / 近 30 天 / 连续天数 / 年度活跃）；勾选总览、工具或模型时可固定统计周期（全部时间 / 近 365 天 / 近 30 天），勾选统计或总览时可按需开启「公开估算费用」（默认关闭，开启需二次确认）。上方所选主题、皮肤、强调色、紧凑与无边框/透明背景配置会随主页一并保存为公开默认外观。检查访客预览，点击「发布主页」→「确认公开」。发布与团队共享、全站只读看板相互独立，**不需要开启 `TOKENPULSE_PUBLIC_READONLY`**。
 3. 复制主页链接，或将卡片的 Markdown / HTML 粘贴到 GitHub 个人主页 README 或博客中。使用外部平台能访问的 HTTPS 域名；如果使用反向代理，只需对访客开放 `/u/` 下的主页和图片，不要公开管理接口，并在 PocketBase 后台配置可信代理头（`Settings -> Application -> User IP proxy headers`），避免所有 `/u/` 访客共享代理回环 IP 的限流配额。若从内网地址复制，请替换为对外域名。
 
 例如，公开地址为 `demo`，Hub 域名为 `pulse.example.com`：
 
 ```markdown
-[![个人用量统计](https://pulse.example.com/u/demo/stats.svg)](https://pulse.example.com/u/demo)
-[![年度热力图](https://pulse.example.com/u/demo/heatmap.svg?locale=zh)](https://pulse.example.com/u/demo)
+[![TokenPulse badge](https://pulse.example.com/u/demo/badge.svg?locale=zh&metric=tokens)](https://pulse.example.com/u/demo)
+[![综合用量总览](https://pulse.example.com/u/demo/overview.svg?locale=zh&skin=github)](https://pulse.example.com/u/demo)
 [![常用工具](https://pulse.example.com/u/demo/tools.svg?locale=zh&hide_border=1&bg=transparent)](https://pulse.example.com/u/demo)
 ```
 
 如果需要在 GitHub 个人主页同时跟随 GitHub 外观（浅色/深色）与页面宽度自适应，可直接复制面板中的 **GitHub / HTML** 片段：
 
 ```html
-<a href="https://pulse.example.com/u/demo?locale=zh">
+<a href="https://pulse.example.com/u/demo?locale=zh&amp;skin=github">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=zh&amp;theme=dark">
-    <source media="(prefers-color-scheme: light)" srcset="https://pulse.example.com/u/demo/stats.svg?locale=zh&amp;theme=light">
-    <img src="https://pulse.example.com/u/demo/stats.svg?locale=zh" alt="TokenPulse stats" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="https://pulse.example.com/u/demo/overview.svg?locale=zh&amp;theme=dark&amp;skin=github">
+    <source media="(prefers-color-scheme: light)" srcset="https://pulse.example.com/u/demo/overview.svg?locale=zh&amp;theme=light&amp;skin=github">
+    <img src="https://pulse.example.com/u/demo/overview.svg?locale=zh&amp;skin=github" alt="TokenPulse overview" width="100%">
   </picture>
 </a>
 ```
 
-主页和图片均支持 `locale=zh|en`、`theme=auto|light|dark`（默认中文、自动跟随系统深浅色），图片还支持可选外观参数 `hide_border=1`（无边框）与 `bg=transparent`（透明背景）；所有卡片均统一为 `760px` 基准宽度并支持按比例自适应缩放。任何知道地址的人都能查看已发布的内容。卡片只统计本人用量，不随访客时区或看板筛选变化，不包含账号邮箱、设备、项目、会话或团队数据（估算费用默认不公开，仅在作者显式勾选后于综合统计卡展示）。
+主页和图片均支持 `locale=zh|en`、`theme=auto|light|dark` 与 6 套浅/深双模皮肤 `skin=default|github|tokyo|dracula|nord|catppuccin`（默认中文、自动跟随系统深浅色、`default` 翡翠皮肤）；图片还支持可选外观参数 `accent=<6位hex>`（自定义强调色并自动派生色阶）、`compact=1`（紧凑布局）、`hide_border=1`（无边框）与 `bg=transparent`（透明背景），`badge.svg` 额外支持 `metric=tokens|30d|streak|active`。所有常规卡片均统一为 `760px` 基准宽度并支持按比例自适应缩放（工具/模型卡片按条目数自适应高度），徽章按内容动态计算自然宽度。任何知道地址的人都能查看已发布的内容。卡片只统计本人用量，不随访客时区或看板筛选变化，不包含账号邮箱、设备、项目、会话或团队数据（估算费用默认不公开，仅在作者显式勾选后于综合统计与总览卡展示）。
 
-- **统计口径**：**综合统计**累计 Token 覆盖全部历史，活跃天数、当前和最长连续活跃天数按指定时区近 365 个自然日计算（当日 Token 大于 0 算活跃，今天尚未活跃时从昨天起算当前连续天数）；**年度热力图**与 **30 天趋势**按天展示用量节奏；**常用工具**与**常用模型**按作者固定的统计周期展示 Top 分布。
+- **统计口径**：**综合总览 / 综合统计**累计 Token 与 Token 构成/缓存命中率覆盖全部历史，活跃天数、当前和最长连续活跃天数按指定时区近 365 个自然日计算（当日 Token 大于 0 算活跃，今天尚未活跃时从昨天起算当前连续天数）；**年度热力图**与 **30 天趋势**按天展示用量节奏；**常用工具**与**常用模型**按作者固定的统计周期展示 Top 分布；**轻量徽章**仅展示非敏感用量或活跃指标。
 - **更新与撤回**：取消勾选后点「更新主页」→「确认公开」，或点「撤回主页」关闭整个页面并保留设置和地址。Hub 每次请求都检查授权，已关闭的链接返回 `404`。改名后旧地址可被其他人使用，请及时更新嵌入链接。GitHub 等第三方可能缓存旧图，已下载的副本无法远程撤回。
 
 ---

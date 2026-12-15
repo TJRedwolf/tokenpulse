@@ -84,7 +84,7 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.DELETE("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
 	webGroup.GET("/me/card.svg", handleProfileCard).
 		Bind(apis.RequireAuth("users")).
-		Bind(rateLimitMiddleware("tp_rl_profile_card", 2, 10, func(event *core.RequestEvent) (string, bool) {
+		Bind(rateLimitMiddleware("tp_rl_profile_card", 15, 50, func(event *core.RequestEvent) (string, bool) {
 			return event.Auth.Id, true
 		}))
 	webGroup.GET("/devices", handleListDevices)

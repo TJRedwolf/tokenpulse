@@ -330,15 +330,21 @@ export interface UpdateProfileRequest {
   share_team_view?: boolean;
 }
 
-export type ProfileCardKind = 'stats' | 'heatmap' | 'trend' | 'tools' | 'models';
+export type ProfileCardKind = 'overview' | 'stats' | 'heatmap' | 'trend' | 'tools' | 'models' | 'badge';
 export type ProfileCardTheme = 'auto' | 'dark' | 'light';
+export type ProfileCardSkin = 'default' | 'github' | 'tokyo' | 'dracula' | 'nord' | 'catppuccin';
 export type ProfileCardRange = 'all' | '365d' | '30d';
+export type ProfileBadgeMetric = 'tokens' | '30d' | 'streak' | 'active';
 
 export interface ProfileCardQuery {
   kind: ProfileCardKind;
   tz: string;
   locale: 'zh' | 'en';
   theme: ProfileCardTheme;
+  skin?: ProfileCardSkin;
+  accent?: string;
+  compact?: boolean;
+  metric?: ProfileBadgeMetric;
   range?: ProfileCardRange;
   show_cost?: boolean;
   hide_border?: boolean;
@@ -352,13 +358,22 @@ export interface ProfilePageSettings {
   bio: string;
   website: string;
   tz: string;
+  overview: boolean;
   stats: boolean;
   heatmap: boolean;
   tools: boolean;
   models: boolean;
   trend: boolean;
+  badge: boolean;
+  badge_metrics?: ProfileBadgeMetric[];
   breakdown_range: ProfileCardRange;
   show_cost: boolean;
+  theme?: ProfileCardTheme | '';
+  skin?: ProfileCardSkin | '';
+  accent?: string;
+  compact?: boolean;
+  hide_border?: boolean;
+  transparent_bg?: boolean;
 }
 
 export interface ModelPrice {

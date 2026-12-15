@@ -11,27 +11,68 @@ import { ApiError, fetchProfilePage, getStoredToken, publishProfilePage, unpubli
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   cn,
+  defaultProfileBadgeMetrics,
   formatProfileWebsiteLabel,
   isValidProfileWebsite,
+  normalizeBadgeMetrics,
+  normalizeHexAccent,
+  profileBadgeMetrics,
   profileCardKinds,
   profileCardRanges,
+  profileCardSkins,
   profileShareLinks,
   profileUsername,
 } from '@/lib/utils';
-import type { ProfileCardKind, ProfileCardQuery, ProfilePageSettings } from '@/types/api';
+import type {
+  ProfileBadgeMetric,
+  ProfileCardQuery,
+  ProfileCardSkin,
+  ProfileCardTheme,
+  ProfilePageSettings,
+} from '@/types/api';
 import { ProfileCardPreview } from './ProfileCardPreview';
 
-type Appearance = Pick<ProfileCardQuery, 'locale' | 'theme' | 'hide_border' | 'transparent_bg'>;
+export interface PageAppearanceDefaults {
+  theme: ProfileCardTheme;
+  skin: ProfileCardSkin;
+  accent: string;
+  compact: boolean;
+  hide_border: boolean;
+  transparent_bg: boolean;
+}
+
+type Appearance = Pick<
+  ProfileCardQuery,
+  'locale' | 'theme' | 'skin' | 'accent' | 'compact' | 'hide_border' | 'transparent_bg'
+>;
 
 interface PanelProps extends Appearance {
   active: boolean;
+  validAccent: boolean;
   saving: boolean;
   setSaving: (value: boolean) => void;
+  onSyncAppearance: (defaults: PageAppearanceDefaults) => void;
 }
 
 const zones = (Intl as { supportedValuesOf?: (key: 'timeZone') => string[] }).supportedValuesOf?.('timeZone') ?? [];
 
+function isCardSkin(value: string | undefined): value is ProfileCardSkin {
+  return Boolean(value && (profileCardSkins as readonly string[]).includes(value));
+}
+
+function normalizeTheme(value: string | undefined): ProfileCardTheme {
+  return value === 'light' || value === 'dark' ? value : 'auto';
+}
+
+function normalizeSkin(value: string | undefined): ProfileCardSkin {
+  return isCardSkin(value) ? value : 'default';
+}
+
 function normalizeProfilePage(page: ProfilePageSettings): ProfilePageSettings {
+  const badge = Boolean(page.badge);
+  const metrics = badge
+    ? normalizeBadgeMetrics(page.badge_metrics)
+    : [];
   return {
     enabled: Boolean(page.enabled),
     username: page.username ?? '',
@@ -39,17 +80,67 @@ function normalizeProfilePage(page: ProfilePageSettings): ProfilePageSettings {
     bio: page.bio ?? '',
     website: page.website ?? '',
     tz: page.tz || browserTimeZone(),
+    overview: Boolean(page.overview),
     stats: Boolean(page.stats),
     heatmap: Boolean(page.heatmap),
     tools: Boolean(page.tools),
     models: Boolean(page.models),
     trend: Boolean(page.trend),
+    badge,
+    badge_metrics: badge ? (metrics.length ? metrics : [...defaultProfileBadgeMetrics]) : [],
     breakdown_range: page.breakdown_range === '365d' || page.breakdown_range === '30d' ? page.breakdown_range : 'all',
     show_cost: Boolean(page.show_cost),
+    theme: normalizeTheme(page.theme),
+    skin: normalizeSkin(page.skin),
+    accent: normalizeHexAccent(page.accent ?? ''),
+    compact: Boolean(page.compact),
+    hide_border: Boolean(page.hide_border),
+    transparent_bg: Boolean(page.transparent_bg),
   };
 }
 
-export function ProfilePagePanel({ active, locale, theme, hide_border, transparent_bg, saving, setSaving }: PanelProps) {
+function serializePageForCompare(page: ProfilePageSettings, resolvedTz: string): string {
+  const badge = Boolean(page.badge);
+  return JSON.stringify({
+    enabled: Boolean(page.enabled),
+    username: page.username,
+    nickname: page.nickname.trim(),
+    bio: page.bio.trim(),
+    website: page.website.trim(),
+    tz: resolvedTz,
+    overview: Boolean(page.overview),
+    stats: Boolean(page.stats),
+    heatmap: Boolean(page.heatmap),
+    tools: Boolean(page.tools),
+    models: Boolean(page.models),
+    trend: Boolean(page.trend),
+    badge,
+    badge_metrics: badge ? normalizeBadgeMetrics(page.badge_metrics) : [],
+    breakdown_range: page.breakdown_range,
+    show_cost: Boolean(page.show_cost),
+    theme: normalizeTheme(page.theme),
+    skin: normalizeSkin(page.skin),
+    accent: normalizeHexAccent(page.accent ?? ''),
+    compact: Boolean(page.compact),
+    hide_border: Boolean(page.hide_border),
+    transparent_bg: Boolean(page.transparent_bg),
+  });
+}
+
+export function ProfilePagePanel({
+  active,
+  locale,
+  theme,
+  skin,
+  accent,
+  validAccent,
+  compact,
+  hide_border,
+  transparent_bg,
+  saving,
+  setSaving,
+  onSyncAppearance,
+}: PanelProps) {
   const { t: translate } = useI18n();
   const { theme: appTheme } = useTheme();
   const { token } = useAuth();
@@ -58,19 +149,15 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
   const [draft, setDraft] = React.useState<ProfilePageSettings>();
   const [error, setError] = React.useState<TranslationKey>();
   const [confirming, setConfirming] = React.useState(false);
-  const [previews, setPreviews] = React.useState<Record<ProfileCardKind, boolean>>({
-    stats: false,
-    heatmap: false,
-    trend: false,
-    tools: false,
-    models: false,
-  });
+  const [previews, setPreviews] = React.useState<Record<string, boolean>>({});
   const previewDark = theme === 'dark' || (theme === 'auto' && appTheme === 'dark');
-  const onReadyChange = React.useCallback((kind: ProfileCardQuery['kind'], ready: boolean) => {
-    setPreviews((current) => ({ ...current, [kind]: ready }));
+
+  const onReadyChange = React.useCallback((key: string, ready: boolean) => {
+    setPreviews((current) => (current[key] === ready ? current : { ...current, [key]: ready }));
     if (!ready) setConfirming(false);
   }, []);
 
+  // Load saved profile settings once when opening Public profile tab.
   React.useEffect(() => {
     if (!active) setConfirming(false);
     if (!active || saved || error) return;
@@ -79,12 +166,65 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
       if (controller.signal.aborted) return;
       const settings = normalizeProfilePage(page);
       setSaved(settings);
-      setDraft(settings);
+      if (settings.enabled) {
+        setDraft(settings);
+        onSyncAppearance({
+          theme: normalizeTheme(settings.theme),
+          skin: normalizeSkin(settings.skin),
+          accent: settings.accent ?? '',
+          compact: Boolean(settings.compact),
+          hide_border: Boolean(settings.hide_border),
+          transparent_bg: Boolean(settings.transparent_bg),
+        });
+      } else {
+        setDraft({
+          ...settings,
+          theme,
+          skin: skin ?? 'default',
+          accent: accent ?? '',
+          compact: Boolean(compact),
+          hide_border: Boolean(hide_border),
+          transparent_bg: Boolean(transparent_bg),
+        });
+      }
     }).catch(() => {
       if (!controller.signal.aborted) setError('page.loadFailed');
     });
     return () => controller.abort();
-  }, [active, saved, error]);
+  }, [active, saved, error, onSyncAppearance, theme, skin, accent, compact, hide_border, transparent_bg]);
+
+  // Keep draft appearance fields synced whenever user adjusts the top toolbar while on Public profile tab.
+  React.useEffect(() => {
+    if (!active) return;
+    const nextSkin = skin ?? 'default';
+    const nextAccent = accent ?? '';
+    const nextCompact = Boolean(compact);
+    const nextHideBorder = Boolean(hide_border);
+    const nextTransparentBg = Boolean(transparent_bg);
+    setDraft((current) => {
+      if (!current) return current;
+      if (
+        normalizeTheme(current.theme) === theme &&
+        normalizeSkin(current.skin) === nextSkin &&
+        (current.accent ?? '') === nextAccent &&
+        Boolean(current.compact) === nextCompact &&
+        Boolean(current.hide_border) === nextHideBorder &&
+        Boolean(current.transparent_bg) === nextTransparentBg
+      ) {
+        return current;
+      }
+      setConfirming(false);
+      return {
+        ...current,
+        theme,
+        skin: nextSkin,
+        accent: nextAccent,
+        compact: nextCompact,
+        hide_border: nextHideBorder,
+        transparent_bg: nextTransparentBg,
+      };
+    });
+  }, [active, theme, skin, accent, compact, hide_border, transparent_bg]);
 
   if (!active) return null;
   if (!saved || !draft) return (
@@ -101,34 +241,47 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
   const validUsername = profileUsername.test(draft.username);
   const validWebsite = isValidProfileWebsite(draft.website);
   const tz = queryInZone({ range: 'all' }, draft.tz.trim())?.tz ?? '';
+  const selectedBadgeMetrics = draft.badge ? normalizeBadgeMetrics(draft.badge_metrics) : [];
+  const validBadges = !draft.badge || selectedBadgeMetrics.length > 0;
   const hasAnyCard = profileCardKinds.some((kind) => draft[kind]);
-  const hasBreakdown = draft.tools || draft.models;
-  const canPublish = validUsername && validWebsite && tz && hasAnyCard
-    && profileCardKinds.every((kind) => !draft[kind] || previews[kind]);
+  const hasBreakdown = draft.overview || draft.tools || draft.models;
+  const hasCostCard = draft.stats || draft.overview;
+
+  const fullWidthKinds = profileCardKinds.filter((k) => k !== 'badge');
+  const requiredPreviewKeys: string[] = [
+    ...selectedBadgeMetrics.map((m) => `badge:${m}`),
+    ...fullWidthKinds.filter((k) => draft[k]),
+  ];
+  const allPreviewsReady = requiredPreviewKeys.every((key) => previews[key]);
+  const canPublish = validUsername && validWebsite && validAccent && validBadges && Boolean(tz) && hasAnyCard && allPreviewsReady;
   const renamed = saved.username && saved.username !== draft.username;
   const savedTz = queryInZone({ range: 'all' }, saved.tz.trim())?.tz ?? saved.tz.trim();
-  const normalizedSaved: ProfilePageSettings = {
-    ...saved,
-    nickname: saved.nickname.trim(),
-    bio: saved.bio.trim(),
-    website: saved.website.trim(),
-    tz: savedTz,
-  };
-  const normalizedDraft: ProfilePageSettings = {
-    ...draft,
-    nickname: draft.nickname.trim(),
-    bio: draft.bio.trim(),
-    website: draft.website.trim(),
-    tz: tz || draft.tz.trim(),
-  };
-  const changed = (Object.keys(normalizedSaved) as (keyof ProfilePageSettings)[]).some(
-    (field) => normalizedSaved[field] !== normalizedDraft[field]
-  );
+  const changed = serializePageForCompare(saved, savedTz) !== serializePageForCompare(draft, tz || draft.tz.trim());
 
   function edit(change: Partial<ProfilePageSettings>) {
     setDraft((current) => current && { ...current, ...change });
     setConfirming(false);
     setError(undefined);
+  }
+
+  function toggleBadgeCard(checked: boolean) {
+    if (checked) {
+      const current = normalizeBadgeMetrics(draft?.badge_metrics);
+      edit({ badge: true, badge_metrics: current.length ? current : [...defaultProfileBadgeMetrics] });
+    } else {
+      edit({ badge: false });
+    }
+  }
+
+  function toggleBadgeMetric(metric: ProfileBadgeMetric, checked: boolean) {
+    const current = new Set(normalizeBadgeMetrics(draft?.badge_metrics));
+    if (checked) {
+      current.add(metric);
+    } else {
+      current.delete(metric);
+    }
+    const next = profileBadgeMetrics.filter((item) => current.has(item));
+    edit({ badge_metrics: next });
   }
 
   async function save(publish: boolean) {
@@ -145,11 +298,26 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
           bio: draft.bio.trim(),
           website: draft.website.trim(),
           tz,
+          badge_metrics: draft.badge ? selectedBadgeMetrics : undefined,
+          theme: normalizeTheme(draft.theme) === 'auto' ? '' : normalizeTheme(draft.theme),
+          skin: normalizeSkin(draft.skin) === 'default' ? '' : normalizeSkin(draft.skin),
+          accent: normalizeHexAccent(draft.accent ?? ''),
+          compact: Boolean(draft.compact),
+          hide_border: Boolean(draft.hide_border),
+          transparent_bg: Boolean(draft.transparent_bg),
         })
         : await unpublishProfilePage();
       const settings = normalizeProfilePage(result);
       setSaved(settings);
       setDraft(settings);
+      onSyncAppearance({
+        theme: normalizeTheme(settings.theme),
+        skin: normalizeSkin(settings.skin),
+        accent: settings.accent ?? '',
+        compact: Boolean(settings.compact),
+        hide_border: Boolean(settings.hide_border),
+        transparent_bg: Boolean(settings.transparent_bg),
+      });
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 409) setError('page.taken');
       else if (reason instanceof ApiError && reason.status === 400) setError('page.invalid');
@@ -175,10 +343,13 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
       </div>
       {saved.enabled && (
         <PublishedLinks
-          key={`${saved.username}:${saved.stats}:${saved.heatmap}:${saved.trend}:${saved.tools}:${saved.models}:${locale}:${theme}:${hide_border ? 1 : 0}:${transparent_bg ? 1 : 0}`}
+          key={`${saved.username}:${saved.overview}:${saved.stats}:${saved.heatmap}:${saved.trend}:${saved.tools}:${saved.models}:${saved.badge}:${(saved.badge_metrics ?? []).join(',')}:${locale}:${theme}:${skin ?? ''}:${accent ?? ''}:${compact ? 1 : 0}:${hide_border ? 1 : 0}:${transparent_bg ? 1 : 0}`}
           page={saved}
           locale={locale}
           theme={theme}
+          skin={skin}
+          accent={accent}
+          compact={compact}
           hide_border={hide_border}
           transparent_bg={transparent_bg}
         />
@@ -231,13 +402,38 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
             <div className="flex flex-wrap gap-x-4 gap-y-1.5">
               {profileCardKinds.map((kind) => (
                 <label key={kind} className="flex cursor-pointer items-center gap-1.5 py-0.5">
-                  <input type="checkbox" className="size-4 accent-emerald-600" checked={draft[kind]}
-                    onChange={(event) => edit({ [kind]: event.target.checked })} />
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-emerald-600"
+                    checked={draft[kind]}
+                    onChange={(event) => (kind === 'badge' ? toggleBadgeCard(event.target.checked) : edit({ [kind]: event.target.checked }))}
+                  />
                   {translate(`cards.${kind}`)}
                 </label>
               ))}
             </div>
           </fieldset>
+          {draft.badge && (
+            <fieldset className="space-y-1 rounded-md border border-border/80 bg-muted/40 p-2">
+              <legend className="font-medium">{translate('page.badgeMetrics')}</legend>
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                {profileBadgeMetrics.map((metricOpt) => (
+                  <label key={metricOpt} className="flex cursor-pointer items-center gap-1.5 py-0.5">
+                    <input
+                      type="checkbox"
+                      className="size-3.5 accent-emerald-600"
+                      checked={selectedBadgeMetrics.includes(metricOpt)}
+                      onChange={(event) => toggleBadgeMetric(metricOpt, event.target.checked)}
+                    />
+                    {translate(`cards.metric.${metricOpt}`)}
+                  </label>
+                ))}
+              </div>
+              {!validBadges && (
+                <p className="text-[11px] text-destructive">{translate('page.badgeMetricsHint')}</p>
+              )}
+            </fieldset>
+          )}
           {hasBreakdown && (
             <div className="space-y-1">
               <span className="block font-medium">{translate('page.breakdownRange')}</span>
@@ -252,7 +448,7 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
               </div>
             </div>
           )}
-          {draft.stats && (
+          {hasCostCard && (
             <div className="space-y-1 rounded-md border border-border/80 bg-muted/40 p-2">
               <label className="flex cursor-pointer items-center gap-1.5 font-medium">
                 <input type="checkbox" className="size-4 accent-emerald-600" checked={draft.show_cost}
@@ -280,15 +476,40 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
               )}
             </div>
             {!hasAnyCard && <p className="py-8 text-center opacity-70">{translate('page.selectCards')}</p>}
-            {tz && profileCardKinds.map((kind) => draft[kind] && (
+            {tz && draft.badge && selectedBadgeMetrics.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedBadgeMetrics.map((metricOpt) => (
+                  <ProfileCardPreview
+                    key={`badge:${metricOpt}`}
+                    previewKey={`badge:${metricOpt}`}
+                    kind="badge"
+                    theme={theme}
+                    locale={locale}
+                    tz={tz}
+                    skin={skin}
+                    accent={accent}
+                    compact={compact}
+                    metric={metricOpt}
+                    hide_border={hide_border}
+                    transparent_bg={transparent_bg}
+                    onReadyChange={onReadyChange}
+                  />
+                ))}
+              </div>
+            )}
+            {tz && fullWidthKinds.map((kind) => draft[kind] && (
               <ProfileCardPreview
                 key={kind}
+                previewKey={kind}
                 kind={kind}
                 theme={theme}
                 locale={locale}
                 tz={tz}
-                range={kind === 'tools' || kind === 'models' ? draft.breakdown_range : undefined}
-                show_cost={kind === 'stats' && draft.show_cost}
+                skin={skin}
+                accent={accent}
+                compact={compact}
+                range={kind === 'tools' || kind === 'models' || kind === 'overview' ? draft.breakdown_range : undefined}
+                show_cost={(kind === 'stats' || kind === 'overview') && draft.show_cost}
                 hide_border={hide_border}
                 transparent_bg={transparent_bg}
                 onReadyChange={onReadyChange}
@@ -303,8 +524,8 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
         {error && <p role="alert" className="text-destructive">{translate(error)}</p>}
         {confirming ? (
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <span className={cn('mr-auto font-medium', draft.stats && draft.show_cost && 'text-amber-700 dark:text-amber-400')}>
-              {translate(draft.stats && draft.show_cost ? 'page.confirmAudienceWithCost' : 'page.confirmAudience')}
+            <span className={cn('mr-auto font-medium', hasCostCard && draft.show_cost && 'text-amber-700 dark:text-amber-400')}>
+              {translate(hasCostCard && draft.show_cost ? 'page.confirmAudienceWithCost' : 'page.confirmAudience')}
             </span>
             <Button size="sm" variant="outline" onClick={() => setConfirming(false)}>{translate('common.cancel')}</Button>
             <Button size="sm" disabled={saving || !canPublish} onClick={() => save(true)}>{translate('page.confirm')}</Button>
@@ -321,7 +542,16 @@ export function ProfilePagePanel({ active, locale, theme, hide_border, transpare
   );
 }
 
-function PublishedLinks({ page, locale, theme, hide_border, transparent_bg }: Appearance & { page: ProfilePageSettings }) {
+function PublishedLinks({
+  page,
+  locale,
+  theme,
+  skin,
+  accent,
+  compact,
+  hide_border,
+  transparent_bg,
+}: Appearance & { page: ProfilePageSettings }) {
   const { t: translate } = useI18n();
   const [copied, setCopied] = React.useState<string>();
   const [fallback, setFallback] = React.useState<string>();
@@ -330,7 +560,15 @@ function PublishedLinks({ page, locale, theme, hide_border, transparent_bg }: Ap
     const timeout = window.setTimeout(() => setCopied(undefined), 1800);
     return () => window.clearTimeout(timeout);
   }, [copied]);
-  const links = profileShareLinks(window.location.origin, page, { locale, theme, hide_border, transparent_bg });
+  const links = profileShareLinks(window.location.origin, page, {
+    locale,
+    theme,
+    skin,
+    accent,
+    compact,
+    hide_border,
+    transparent_bg,
+  });
   if (!links) return null;
 
   function copyButton(label: string, value: string) {
@@ -356,9 +594,16 @@ function PublishedLinks({ page, locale, theme, hide_border, transparent_bg }: Ap
       </div>
       {links.cards.map(({ kind, markdown, html }) => (
         <div key={kind} className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-auto">{translate(`cards.${kind}`)}</span>
+          <span className="mr-auto flex flex-wrap items-center gap-1.5">
+            <span>{translate(`cards.${kind}`)}</span>
+            {kind === 'badge' && page.badge_metrics && page.badge_metrics.length > 0 && (
+              <span className="text-[11px] text-muted-foreground">
+                ({page.badge_metrics.map((m) => translate(`cards.metric.${m}`)).join(' / ')})
+              </span>
+            )}
+          </span>
           {copyButton('Markdown', markdown)}
-          {copyButton(theme === 'auto' ? 'GitHub / HTML' : 'HTML', html)}
+          {copyButton('GitHub / HTML', html)}
         </div>
       ))}
       {fallback && (

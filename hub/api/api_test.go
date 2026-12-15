@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1334,7 +1335,7 @@ func TestProfilePageSettings(test *testing.T) {
 	}
 	response := env.doJSON(test, http.MethodGet, profileSettingsPath, token, nil)
 	var settings protocol.ProfilePageSettings
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &settings) != nil || settings != (protocol.ProfilePageSettings{}) {
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &settings) != nil || !reflect.DeepEqual(settings, protocol.ProfilePageSettings{}) {
 		test.Fatalf("invalid publication must leave initial settings private: %s", response.Body.String())
 	}
 }
@@ -1360,7 +1361,7 @@ func TestProfilePagePublishing(test *testing.T) {
 		test.Helper()
 		response := env.doJSON(test, method, profileSettingsPath, token, body)
 		var got protocol.ProfilePageSettings
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &got) != nil || got != want {
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, want) {
 			test.Fatalf("%s settings: HTTP %d, got %s, want %+v", method, response.Code, response.Body.String(), want)
 		}
 	}
@@ -1726,6 +1727,226 @@ func TestProfileExtendedCardsAndOptions(test *testing.T) {
 	} {
 		if r := env.doJSON(test, http.MethodGet, invalid, token, nil); r.Code != http.StatusBadRequest {
 			test.Fatalf("expected 400 for invalid auth card query %s, got %d", invalid, r.Code)
+		}
+	}
+}
+
+func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "skins@example.invalid", "member", "", false)
+
+	now := time.Now().UTC()
+	recent := now.Add(-1 * time.Hour)
+	cost := 42.5
+	env.addDeviceUsage(test, token,
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "claude-code", Model: "claude-sonnet-4-20250514", InputTokens: 5000, OutputTokens: 2000, CacheReadTokens: 5000, CacheWriteTokens: 0, CostUSD: &cost},
+		protocol.UsageRecordDTO{RecordedAt: now.AddDate(0, 0, -40), Tool: "old-tool", Model: "old-model", InputTokens: 9000},
+	)
+
+	// Publish overview + badge + stats + tools with 30d range and show_cost=false.
+	page := protocol.ProfilePageSettings{
+		Enabled:        true,
+		Username:       "showcase_1",
+		Nickname:       "Showcase",
+		TimeZone:       "UTC",
+		Overview:       true,
+		Stats:          true,
+		Tools:          true,
+		Badge:          true,
+		BreakdownRange: "30d",
+		ShowCost:       false,
+	}
+	if r := env.doJSON(test, http.MethodPut, profileSettingsPath, token, page); r.Code != http.StatusOK {
+		test.Fatalf("publish showcase profile: HTTP %d %s", r.Code, r.Body.String())
+	}
+
+	// Public HTML page respects skin parameter and renders badge row + overview without fixed height distortion.
+	pageResp := env.doJSON(test, http.MethodGet, "/u/showcase_1?locale=en&theme=dark&skin=tokyo", "", nil)
+	if pageResp.Code != http.StatusOK {
+		test.Fatalf("GET public page with skin=tokyo: HTTP %d", pageResp.Code)
+	}
+	pageHTML := pageResp.Body.String()
+	for _, want := range []string{`#16161e`, `/u/showcase_1/badge.svg?locale=en&amp;theme=dark&amp;metric=tokens&amp;skin=tokyo`, `/u/showcase_1/overview.svg?locale=en&amp;theme=dark&amp;skin=tokyo`} {
+		if !strings.Contains(pageHTML, want) {
+			test.Fatalf("public profile HTML missing %q", want)
+		}
+	}
+
+	// Overview card hides cost when show_cost=false, locks 30d tool range, and changes height with compact=1.
+	ovStd := env.doJSON(test, http.MethodGet, "/u/showcase_1/overview.svg?locale=en&theme=dark&skin=dracula&accent=3b82f6", "", nil)
+	if ovStd.Code != http.StatusOK {
+		test.Fatalf("overview.svg failed: HTTP %d %s", ovStd.Code, ovStd.Body.String())
+	}
+	ovBody := ovStd.Body.String()
+	var ovParsed struct {
+		Width  int `xml:"width,attr"`
+		Height int `xml:"height,attr"`
+	}
+	if err := xml.Unmarshal(ovStd.Body.Bytes(), &ovParsed); err != nil || ovParsed.Width != 760 || ovParsed.Height != profileOverviewHeight {
+		test.Fatalf("unexpected overview SVG dimensions: %+v err=%v", ovParsed, err)
+	}
+	for _, want := range []string{"#282a36", "#3b82f6", "claude-code", "Cache 26.3%"} {
+		if !strings.Contains(ovBody, want) {
+			test.Fatalf("overview.svg missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"$", "Est. cost", "old-tool", `font-weight="650"`, "Trial", "试行"} {
+		if strings.Contains(ovBody, forbidden) {
+			test.Fatalf("overview.svg should not contain %q", forbidden)
+		}
+	}
+
+	ovCompact := env.doJSON(test, http.MethodGet, "/u/showcase_1/overview.svg?locale=zh&theme=light&compact=1", "", nil)
+	if ovCompact.Code != http.StatusOK || xml.Unmarshal(ovCompact.Body.Bytes(), &ovParsed) != nil || ovParsed.Height != profileOverviewCompactH {
+		test.Fatalf("compact overview.svg unexpected: HTTP %d height=%d", ovCompact.Code, ovParsed.Height)
+	}
+
+	// Stats card includes composition and accurate cache hit rate (5000 / (5000+9000+5000) = 26.3%).
+	statsResp := env.doJSON(test, http.MethodGet, "/u/showcase_1/stats.svg?locale=en&theme=light", "", nil)
+	if statsResp.Code != http.StatusOK || !strings.Contains(statsResp.Body.String(), "Token composition") || !strings.Contains(statsResp.Body.String(), "Cache hit 26.3%") {
+		test.Fatalf("stats.svg missing composition or cache hit rate: HTTP %d", statsResp.Code)
+	}
+
+	// Breakdown card adapts height to item count (1 item in 30d vs 2 items in all-time).
+	tools1 := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=tools&locale=en&theme=light&tz=UTC&range=30d", token, nil)
+	tools2 := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=tools&locale=en&theme=light&tz=UTC&range=all", token, nil)
+	var h1, h2 struct {
+		Height int `xml:"height,attr"`
+	}
+	if tools1.Code != http.StatusOK || tools2.Code != http.StatusOK || xml.Unmarshal(tools1.Body.Bytes(), &h1) != nil || xml.Unmarshal(tools2.Body.Bytes(), &h2) != nil || h1.Height >= h2.Height {
+		test.Fatalf("expected tools.svg height to scale with item count: h1=%d h2=%d", h1.Height, h2.Height)
+	}
+
+	// Badge card supports all 4 metrics, compact height, and never exposes cost.
+	for _, metric := range []string{"tokens", "30d", "streak", "active"} {
+		resp := env.doJSON(test, http.MethodGet, "/u/showcase_1/badge.svg?locale=en&theme=auto&metric="+metric, "", nil)
+		var bParsed struct {
+			Width  int `xml:"width,attr"`
+			Height int `xml:"height,attr"`
+		}
+		if resp.Code != http.StatusOK || xml.Unmarshal(resp.Body.Bytes(), &bParsed) != nil || bParsed.Height != profileBadgeHeight || bParsed.Width < 80 {
+			test.Fatalf("badge.svg metric=%s failed: HTTP %d parsed=%+v", metric, resp.Code, bParsed)
+		}
+		if strings.Contains(resp.Body.String(), "$") || strings.Contains(resp.Body.String(), "42.5") {
+			test.Fatalf("badge.svg metric=%s leaked cost", metric)
+		}
+	}
+	badgeCompact := env.doJSON(test, http.MethodGet, "/u/showcase_1/badge.svg?locale=zh&theme=dark&skin=nord&compact=1", "", nil)
+	var bcParsed struct {
+		Height int `xml:"height,attr"`
+	}
+	if badgeCompact.Code != http.StatusOK || xml.Unmarshal(badgeCompact.Body.Bytes(), &bcParsed) != nil || bcParsed.Height != profileBadgeCompactHeight {
+		test.Fatalf("compact badge.svg unexpected: HTTP %d height=%d", badgeCompact.Code, bcParsed.Height)
+	}
+
+	// All 6 skins render valid XML across auto, light, and dark.
+	for _, skin := range []string{"default", "github", "tokyo", "dracula", "nord", "catppuccin"} {
+		for _, theme := range []string{"auto", "light", "dark"} {
+			r := env.doJSON(test, http.MethodGet, "/u/showcase_1/stats.svg?locale=zh&theme="+theme+"&skin="+skin, "", nil)
+			var parsed struct {
+				XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+			}
+			if r.Code != http.StatusOK || xml.Unmarshal(r.Body.Bytes(), &parsed) != nil {
+				test.Fatalf("skin=%s theme=%s invalid SVG: HTTP %d", skin, theme, r.Code)
+			}
+		}
+	}
+
+	// Enabling show_cost reveals formatted USD cost on overview.svg.
+	// Persisting appearance defaults (skin, accent, theme, compact, hide_border, transparent_bg) and multi-selected badge_metrics applies automatically to /u/:username and /u/:username/:card.svg without query params.
+	page.ShowCost = true
+	page.Theme = "dark"
+	page.Skin = "nord"
+	page.Accent = "ec4899"
+	page.Compact = true
+	page.HideBorder = true
+	page.TransparentBg = true
+	page.BadgeMetrics = []string{"active", "tokens"}
+	if r := env.doJSON(test, http.MethodPut, profileSettingsPath, token, page); r.Code != http.StatusOK {
+		test.Fatalf("update persisted appearance and badge_metrics: HTTP %d %s", r.Code, r.Body.String())
+	}
+	var persisted protocol.ProfilePageSettings
+	if r := env.doJSON(test, http.MethodGet, profileSettingsPath, token, nil); r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &persisted) != nil {
+		test.Fatalf("read persisted settings: HTTP %d", r.Code)
+	}
+	if persisted.Theme != "dark" || persisted.Skin != "nord" || persisted.Accent != "ec4899" || !persisted.Compact || !persisted.HideBorder || !persisted.TransparentBg || !reflect.DeepEqual(persisted.BadgeMetrics, []string{"tokens", "active"}) {
+		test.Fatalf("unexpected persisted appearance/badge settings: %+v", persisted)
+	}
+	defaultPage := env.doJSON(test, http.MethodGet, "/u/showcase_1", "", nil)
+	if defaultPage.Code != http.StatusOK {
+		test.Fatalf("GET /u/showcase_1 with persisted defaults: HTTP %d", defaultPage.Code)
+	}
+	defaultHTML := defaultPage.Body.String()
+	for _, want := range []string{`class="dark"`, `#242933`, `#ec4899`, `metric=tokens`, `metric=active`, `height="22"`} {
+		if !strings.Contains(defaultHTML, want) {
+			test.Fatalf("persisted default profile HTML missing %q", want)
+		}
+	}
+	for _, absent := range []string{`metric=30d`, `metric=streak`} {
+		if strings.Contains(defaultHTML, absent) {
+			test.Fatalf("unselected badge metric %q should not appear on public page", absent)
+		}
+	}
+	ovCost := env.doJSON(test, http.MethodGet, "/u/showcase_1/overview.svg?locale=en", "", nil)
+	if ovCost.Code != http.StatusOK {
+		test.Fatalf("overview.svg with persisted defaults failed: HTTP %d", ovCost.Code)
+	}
+	ovCostBody := ovCost.Body.String()
+	for _, want := range []string{"$42.50", "#ec4899", `fill="none" stroke="none"`} {
+		if !strings.Contains(ovCostBody, want) {
+			test.Fatalf("overview.svg missing persisted default %q", want)
+		}
+	}
+	var ovCompactParsed struct {
+		Height int `xml:"height,attr"`
+	}
+	if xml.Unmarshal(ovCost.Body.Bytes(), &ovCompactParsed) != nil || ovCompactParsed.Height != profileOverviewCompactH {
+		test.Fatalf("expected persisted compact overview height=%d, got %d", profileOverviewCompactH, ovCompactParsed.Height)
+	}
+
+	// Reject invalid persisted appearance/badge_metrics on PUT /api/tokenpulse/me/page.
+	for _, mutate := range []func(*protocol.ProfilePageSettings){
+		func(p *protocol.ProfilePageSettings) { p.Theme = "neon" },
+		func(p *protocol.ProfilePageSettings) { p.Skin = "unknown" },
+		func(p *protocol.ProfilePageSettings) { p.Accent = "xyz123" },
+		func(p *protocol.ProfilePageSettings) { p.BadgeMetrics = []string{"cost"} },
+	} {
+		bad := page
+		mutate(&bad)
+		if r := env.doJSON(test, http.MethodPut, profileSettingsPath, token, bad); r.Code != http.StatusBadRequest {
+			test.Fatalf("expected 400 for invalid persisted profile appearance, got %d", r.Code)
+		}
+	}
+
+	// Strict 400 validation for invalid new parameters on both public and authenticated endpoints.
+	for _, invalid := range []string{
+		"/u/showcase_1?skin=invalid",
+		"/u/showcase_1/overview.svg?show_cost=1",
+		"/u/showcase_1/overview.svg?range=all",
+		"/u/showcase_1/stats.svg?skin=unknown",
+		"/u/showcase_1/stats.svg?accent=red",
+		"/u/showcase_1/stats.svg?accent=%233b82f6",
+		"/u/showcase_1/stats.svg?compact=maybe",
+		"/u/showcase_1/stats.svg?metric=tokens",
+		"/u/showcase_1/badge.svg?metric=cost",
+	} {
+		if r := env.doJSON(test, http.MethodGet, invalid, "", nil); r.Code != http.StatusBadRequest {
+			test.Fatalf("expected 400 for public %s, got %d", invalid, r.Code)
+		}
+	}
+	for _, invalid := range []string{
+		"/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&skin=bad",
+		"/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&accent=12345",
+		"/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&compact=yes",
+		"/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC&metric=tokens",
+		"/api/tokenpulse/me/card.svg?kind=badge&locale=zh&theme=auto&tz=UTC&metric=cost",
+		"/api/tokenpulse/me/card.svg?kind=badge&locale=zh&theme=auto&tz=UTC&show_cost=1",
+		"/api/tokenpulse/me/card.svg?kind=badge&locale=zh&theme=auto&tz=UTC&range=30d",
+	} {
+		if r := env.doJSON(test, http.MethodGet, invalid, token, nil); r.Code != http.StatusBadRequest {
+			test.Fatalf("expected 400 for auth %s, got %d", invalid, r.Code)
 		}
 	}
 }

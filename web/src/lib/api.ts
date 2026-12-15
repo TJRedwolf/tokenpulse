@@ -216,14 +216,26 @@ export async function updateProfile(payload: UpdateProfileRequest): Promise<User
 }
 
 export function fetchProfileCard(
-  { kind, tz, locale, theme, range, show_cost, hide_border, transparent_bg }: ProfileCardQuery,
+  { kind, tz, locale, theme, skin, accent, compact, metric, range, show_cost, hide_border, transparent_bg }: ProfileCardQuery,
   signal: AbortSignal
 ): Promise<Blob> {
   const params = new URLSearchParams({ kind, tz, locale, theme });
-  if ((kind === 'tools' || kind === 'models') && range) {
+  if (skin && skin !== 'default') {
+    params.set('skin', skin);
+  }
+  if (accent && /^[0-9a-fA-F]{6}$/.test(accent)) {
+    params.set('accent', accent.toLowerCase());
+  }
+  if (compact) {
+    params.set('compact', '1');
+  }
+  if (kind === 'badge' && metric && metric !== 'tokens') {
+    params.set('metric', metric);
+  }
+  if ((kind === 'tools' || kind === 'models' || kind === 'overview') && range) {
     params.set('range', range);
   }
-  if (kind === 'stats' && show_cost) {
+  if ((kind === 'stats' || kind === 'overview') && show_cost) {
     params.set('show_cost', '1');
   }
   if (hide_border) {

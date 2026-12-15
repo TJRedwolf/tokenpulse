@@ -1,93 +1,239 @@
 import * as React from 'react';
-import { Download, Loader2 } from 'lucide-react';
+import { Check, Code2, Download, ImageDown, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DialogFooter } from '@/components/ui/dialog';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { ApiError, fetchProfileCard } from '@/lib/api';
-import { cn, createSvgPreviewUrl } from '@/lib/utils';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { cn, createSvgPreviewUrl, renderSvgBlobToPngBlob } from '@/lib/utils';
 import type { ProfileCardQuery } from '@/types/api';
 
 type PreviewProps = ProfileCardQuery & {
   download?: boolean;
-  onReadyChange?: (kind: ProfileCardQuery['kind'], ready: boolean) => void;
+  previewKey?: string;
+  onReadyChange?: (key: string, ready: boolean) => void;
 };
 
-export function ProfileCardPreview(props: PreviewProps) {
-  const [revision, setRevision] = React.useState(0);
-  const { kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg } = props;
-  const cacheKey = `${kind}:${theme}:${locale}:${tz}:${range ?? ''}:${show_cost ? 1 : 0}:${hide_border ? 1 : 0}:${transparent_bg ? 1 : 0}:${revision}`;
-  return <CardPreview key={cacheKey} {...props} onRetry={() => setRevision((value) => value + 1)} />;
+const checkerboardStyle: React.CSSProperties = {
+  backgroundImage: 'repeating-conic-gradient(rgba(128, 128, 128, 0.16) 0% 25%, transparent 0% 50%)',
+  backgroundSize: '16px 16px',
+};
+
+const rateLimitBackoffsMs = [350, 750, 1300];
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-function CardPreview({
-  kind,
-  theme,
-  locale,
-  tz,
-  range,
-  show_cost,
-  hide_border,
-  transparent_bg,
-  download,
-  onReadyChange,
-  onRetry,
-}: PreviewProps & { onRetry: () => void }) {
+async function fetchProfileCardWithRetry(query: ProfileCardQuery, signal: AbortSignal): Promise<Blob> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fetchProfileCard(query, signal);
+    } catch (reason) {
+      if (signal.aborted) throw reason;
+      const isRateLimited = reason instanceof ApiError && reason.status === 429;
+      if (!isRateLimited || attempt >= rateLimitBackoffsMs.length) {
+        throw reason;
+      }
+      await waitAbortable(rateLimitBackoffsMs[attempt], signal);
+      attempt++;
+    }
+  }
+}
+
+export function ProfileCardPreview(props: PreviewProps) {
+  const {
+    kind,
+    theme,
+    locale,
+    tz,
+    skin,
+    accent,
+    compact,
+    metric,
+    range,
+    show_cost,
+    hide_border,
+    transparent_bg,
+    download,
+    previewKey,
+    onReadyChange,
+  } = props;
   const { t: translate } = useI18n();
+  const [revision, setRevision] = React.useState(0);
   const [url, setUrl] = React.useState<string>();
-  const [loaded, setLoaded] = React.useState(false);
+  const [svgBlob, setSvgBlob] = React.useState<Blob>();
+  const [loading, setLoading] = React.useState(true);
+  const [imgLoaded, setImgLoaded] = React.useState(false);
   const [error, setError] = React.useState<TranslationKey>();
+  const [copyState, setCopyState] = React.useState(false);
+  const [exportingPng, setExportingPng] = React.useState(false);
+  const [pngError, setPngError] = React.useState(false);
+  const activeUrlRef = React.useRef<string | undefined>(undefined);
+  const hasLoadedOnceRef = React.useRef(false);
+
+  const readyKey = previewKey ?? (kind === 'badge' && metric ? `badge:${metric}` : kind);
 
   React.useEffect(() => {
     const controller = new AbortController();
-    let objectUrl: string | undefined;
-    fetchProfileCard({ kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg }, controller.signal)
-      .then((blob) => {
+    setLoading(true);
+    setError(undefined);
+    const delayMs = hasLoadedOnceRef.current ? 100 : 0;
+
+    (async () => {
+      try {
+        if (delayMs > 0) {
+          await waitAbortable(delayMs, controller.signal);
+        }
+        const blob = await fetchProfileCardWithRetry(
+          { kind, theme, locale, tz, skin, accent, compact, metric, range, show_cost, hide_border, transparent_bg },
+          controller.signal
+        );
         if (controller.signal.aborted) return;
-        objectUrl = createSvgPreviewUrl(blob);
-        setUrl(objectUrl);
-      })
-      .catch((reason) => {
+        const nextUrl = createSvgPreviewUrl(blob);
+        const prevUrl = activeUrlRef.current;
+        activeUrlRef.current = nextUrl;
+        hasLoadedOnceRef.current = true;
+        setImgLoaded(false);
+        setSvgBlob(blob);
+        setUrl(nextUrl);
+        setLoading(false);
+        if (prevUrl) {
+          window.setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+        }
+      } catch (reason) {
         if (controller.signal.aborted) return;
+        setLoading(false);
         setError(reason instanceof ApiError && reason.status === 408 ? 'app.requestTimeout' : 'cards.failed');
-      });
+      }
+    })();
+
     return () => {
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [kind, theme, locale, tz, range, show_cost, hide_border, transparent_bg]);
+  }, [kind, theme, locale, tz, skin, accent, compact, metric, range, show_cost, hide_border, transparent_bg, revision]);
 
-  const ready = loaded && !error;
+  React.useEffect(() => {
+    return () => {
+      if (activeUrlRef.current) {
+        URL.revokeObjectURL(activeUrlRef.current);
+        activeUrlRef.current = undefined;
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!copyState) return;
+    const timer = window.setTimeout(() => setCopyState(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  const ready = !loading && imgLoaded && !error && Boolean(url);
   React.useLayoutEffect(() => {
-    if (!ready || !onReadyChange) return;
-    onReadyChange(kind, true);
-    return () => onReadyChange(kind, false);
-  }, [kind, onReadyChange, ready]);
+    if (!onReadyChange) return;
+    onReadyChange(readyKey, ready);
+    return () => onReadyChange(readyKey, false);
+  }, [readyKey, onReadyChange, ready]);
+
+  const fileStem = kind === 'badge' && metric ? `tokenpulse-badge-${metric}` : `tokenpulse-${kind}`;
+
+  async function handleCopySvg() {
+    if (!svgBlob || !ready) return;
+    try {
+      const source = await svgBlob.text();
+      const ok = await copyTextToClipboard(source);
+      if (ok) setCopyState(true);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  async function handleExportPng() {
+    if (!svgBlob || !ready || exportingPng) return;
+    setPngError(false);
+    setExportingPng(true);
+    try {
+      const pngBlob = await renderSvgBlobToPngBlob(svgBlob, 2);
+      const pngUrl = URL.createObjectURL(pngBlob);
+      const anchor = document.createElement('a');
+      anchor.href = pngUrl;
+      anchor.download = `${fileStem}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+    } catch {
+      setPngError(true);
+    } finally {
+      setExportingPng(false);
+    }
+  }
+
+  const isBadge = kind === 'badge';
 
   return (
     <>
-      <div className={cn('relative grid items-center overflow-hidden rounded-xl',
-        download ? 'min-h-40 bg-muted/60 sm:min-h-64 sm:p-3' : !ready && 'min-h-24')}>
+      <div
+        style={transparent_bg ? checkerboardStyle : undefined}
+        className={cn(
+          'relative grid items-center overflow-hidden rounded-xl',
+          download
+            ? cn(
+                isBadge ? 'min-h-24 p-4' : 'min-h-40 sm:min-h-64 sm:p-3',
+                !transparent_bg && 'bg-muted/60',
+                transparent_bg && 'border border-dashed border-border'
+              )
+            : !url && (isBadge ? 'min-h-7 min-w-24' : 'min-h-24')
+        )}
+      >
         {error ? (
           <div className="space-y-2 p-4 text-center text-xs" role="alert">
             <p>{translate(error)}</p>
-            <Button size="sm" variant="outline" onClick={onRetry}>{translate('errorBoundary.retry')}</Button>
+            <Button size="sm" variant="outline" onClick={() => setRevision((value) => value + 1)}>
+              {translate('errorBoundary.retry')}
+            </Button>
           </div>
         ) : (
           <>
-            {!loaded && (
-              <div role="status" className="absolute inset-0 flex items-center justify-center gap-2 text-xs">
+            {(loading || !imgLoaded) && (
+              <div
+                role="status"
+                className={cn(
+                  'pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 text-xs',
+                  url && 'bg-background/25 backdrop-blur-[1px]'
+                )}
+              >
                 <Loader2 className="size-4 animate-spin" />
-                {translate('cards.loading')}
+                {!isBadge && translate('cards.loading')}
               </div>
             )}
             {url && (
-              <div className="min-w-0">
+              <div className={cn('min-w-0', isBadge && 'flex justify-center')}>
                 <img
                   alt={translate(`cards.${kind}`)}
                   src={url}
-                  onLoad={() => setLoaded(true)}
+                  onLoad={() => setImgLoaded(true)}
                   onError={() => setError('cards.failed')}
-                  className={cn('mx-auto block w-full max-w-[760px]', !loaded && 'invisible')}
+                  className={cn(
+                    'block transition-opacity duration-150',
+                    isBadge ? 'h-auto w-auto max-w-full' : 'mx-auto w-full max-w-[760px]',
+                    loading && 'opacity-65'
+                  )}
                 />
               </div>
             )}
@@ -96,20 +242,45 @@ function CardPreview({
       </div>
       {download && (
         <DialogFooter className="mt-3 flex-wrap items-start justify-between gap-3">
-          <details className="min-w-0 flex-1 basis-56 text-xs leading-relaxed text-muted-foreground">
+          <details className="min-w-0 flex-1 basis-52 text-xs leading-relaxed text-muted-foreground">
             <summary className="cursor-pointer break-words py-2 hover:text-foreground">{translate('cards.rules', { tz })}</summary>
             <p>{translate('cards.activity')}</p>
             <p className="mt-1.5">{translate('cards.archive')}</p>
           </details>
-          <a
-            href={ready ? url : undefined}
-            download={`tokenpulse-${kind}.svg`}
-            aria-disabled={!ready}
-            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:opacity-90 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:w-auto"
-          >
-            <Download className="size-4" />
-            {translate('cards.export')}
-          </a>
+          <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+            {pngError && <span role="alert" className="w-full text-right text-xs text-destructive">{translate('cards.pngFailed')}</span>}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!ready}
+              onClick={handleCopySvg}
+              className="h-9 flex-1 gap-1.5 sm:flex-none"
+            >
+              {copyState ? <Check className="size-4" /> : <Code2 className="size-4" />}
+              {copyState ? translate('common.copied') : translate('cards.copySvg')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!ready || exportingPng}
+              onClick={handleExportPng}
+              className="h-9 flex-1 gap-1.5 sm:flex-none"
+            >
+              {exportingPng ? <Loader2 className="size-4 animate-spin" /> : <ImageDown className="size-4" />}
+              {exportingPng ? translate('cards.exportingPng') : translate('cards.exportPng')}
+            </Button>
+            <a
+              href={ready ? url : undefined}
+              download={`${fileStem}.svg`}
+              aria-disabled={!ready}
+              className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:opacity-90 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:flex-none"
+            >
+              <Download className="size-4" />
+              {translate('cards.export')}
+            </a>
+          </div>
         </DialogFooter>
       )}
     </>

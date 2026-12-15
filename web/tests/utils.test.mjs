@@ -16,7 +16,7 @@ import {
   validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
-import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidProfileWebsite, localDayAsUtcMs, profileShareLinks } from '../.tmp-test/lib/utils.js';
+import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -363,6 +363,40 @@ describe('SVG card previews', () => {
       markdown: `[![TokenPulse stats](${base}/stats.svg?locale=zh&hide_border=1&bg=transparent)](${base}?locale=zh)`,
       html: `<a href="${base}?locale=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="${base}/stats.svg?locale=zh&amp;theme=dark&amp;hide_border=1&amp;bg=transparent"><source media="(prefers-color-scheme: light)" srcset="${base}/stats.svg?locale=zh&amp;theme=light&amp;hide_border=1&amp;bg=transparent"><img src="${base}/stats.svg?locale=zh&amp;hide_border=1&amp;bg=transparent" alt="TokenPulse stats" width="100%"></picture></a>`,
     });
+
+    const styled = profileShareLinks(
+      'https://hub.example.invalid',
+      { ...page, heatmap: false, overview: true, badge: true, badge_metrics: ['tokens', 'streak'] },
+      { locale: 'en', theme: 'dark', skin: 'tokyo', accent: '#3B82F6', compact: true, metric: 'streak' }
+    );
+    assert.equal(styled.link, `${base}?locale=en&theme=dark&skin=tokyo&accent=3b82f6`);
+    assert.deepEqual(styled.cards.map(({ kind }) => kind), ['overview', 'badge']);
+    assert.ok(styled.cards[0].markdown.includes('/overview.svg?locale=en&theme=dark&skin=tokyo&accent=3b82f6&compact=1'));
+    assert.ok(styled.cards[0].html.includes('width="100%"'));
+    assert.ok(styled.cards[1].markdown.includes('/badge.svg?locale=en&theme=dark&skin=tokyo&accent=3b82f6&compact=1&metric=streak'));
+    assert.equal(styled.cards[1].html.includes('width="100%"'), false);
+
+    const multiBadge = profileShareLinks(
+      'https://hub.example.invalid',
+      { ...page, heatmap: false, badge: true, badge_metrics: ['tokens', '30d', 'active'] },
+      { locale: 'zh', theme: 'light' }
+    );
+    assert.equal(multiBadge.cards.length, 1);
+    assert.ok(multiBadge.cards[0].markdown.includes('/badge.svg?locale=zh&theme=light)'));
+    assert.ok(multiBadge.cards[0].markdown.includes('/badge.svg?locale=zh&theme=light&metric=30d)'));
+    assert.ok(multiBadge.cards[0].markdown.includes('/badge.svg?locale=zh&theme=light&metric=active)'));
+    assert.equal(multiBadge.cards[0].html.includes('width="100%"'), false);
+  });
+
+  it('validates and normalizes 6-digit hex accent colors', () => {
+    assert.equal(isValidHexAccent(''), true);
+    assert.equal(isValidHexAccent('3b82f6'), true);
+    assert.equal(isValidHexAccent('#3B82F6'), true);
+    assert.equal(normalizeHexAccent('#3B82F6'), '3b82f6');
+    for (const invalid of ['12345', '1234567', 'zzzzzz', 'red']) {
+      assert.equal(isValidHexAccent(invalid), false);
+      assert.equal(normalizeHexAccent(invalid), '');
+    }
   });
 
   it('validates and formats optional public profile website URLs strictly to https', () => {

@@ -413,6 +413,10 @@ type ProfileCardQuery struct {
 	TimeZone      string `json:"tz"`
 	Locale        string `json:"locale"`
 	Theme         string `json:"theme"`
+	Skin          string `json:"skin,omitempty"`
+	Accent        string `json:"accent,omitempty"`
+	Compact       bool   `json:"compact,omitempty"`
+	Metric        string `json:"metric,omitempty"`
 	Range         string `json:"range,omitempty"`
 	ShowCost      bool   `json:"show_cost,omitempty"`
 	HideBorder    bool   `json:"hide_border,omitempty"`
@@ -420,19 +424,28 @@ type ProfileCardQuery struct {
 }
 
 type ProfilePageSettings struct {
-	Enabled        bool   `json:"enabled"`
-	Username       string `json:"username"`
-	Nickname       string `json:"nickname"`
-	Bio            string `json:"bio"`
-	Website        string `json:"website"`
-	TimeZone       string `json:"tz"`
-	Stats          bool   `json:"stats"`
-	Heatmap        bool   `json:"heatmap"`
-	Tools          bool   `json:"tools"`
-	Models         bool   `json:"models"`
-	Trend          bool   `json:"trend"`
-	BreakdownRange string `json:"breakdown_range"`
-	ShowCost       bool   `json:"show_cost"`
+	Enabled        bool     `json:"enabled"`
+	Username       string   `json:"username"`
+	Nickname       string   `json:"nickname"`
+	Bio            string   `json:"bio"`
+	Website        string   `json:"website"`
+	TimeZone       string   `json:"tz"`
+	Overview       bool     `json:"overview"`
+	Stats          bool     `json:"stats"`
+	Heatmap        bool     `json:"heatmap"`
+	Tools          bool     `json:"tools"`
+	Models         bool     `json:"models"`
+	Trend          bool     `json:"trend"`
+	Badge          bool     `json:"badge"`
+	BadgeMetrics   []string `json:"badge_metrics,omitempty"`
+	BreakdownRange string   `json:"breakdown_range"`
+	ShowCost       bool     `json:"show_cost"`
+	Theme          string   `json:"theme,omitempty"`
+	Skin           string   `json:"skin,omitempty"`
+	Accent         string   `json:"accent,omitempty"`
+	Compact        bool     `json:"compact,omitempty"`
+	HideBorder     bool     `json:"hide_border,omitempty"`
+	TransparentBg  bool     `json:"transparent_bg,omitempty"`
 }
 
 // SyncPricingResponse reports the outcome of a manual LiteLLM pricing sync.

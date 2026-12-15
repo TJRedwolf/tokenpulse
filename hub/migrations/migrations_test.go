@@ -48,7 +48,7 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	if !ok || !owner.CascadeDelete || !owner.Required || pages.GetIndex("idx_profile_pages_owner") == "" || pages.GetIndex("idx_profile_pages_username") == "" {
 		t.Fatal("profile pages require an owner, cascading deletion and unique owner and username indexes")
 	}
-	for _, field := range []string{"website", "stats", "heatmap", "tools", "models", "trend", "breakdown_range", "show_cost"} {
+	for _, field := range []string{"website", "overview", "stats", "heatmap", "tools", "models", "trend", "badge", "badge_metrics", "breakdown_range", "show_cost", "theme", "skin", "accent", "compact", "hide_border", "transparent_bg"} {
 		if pages.Fields.GetByName(field) == nil {
 			t.Fatalf("expected profile_pages field %q to exist", field)
 		}

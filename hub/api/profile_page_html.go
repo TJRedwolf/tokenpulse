@@ -12,9 +12,18 @@ import (
 )
 
 type profilePageCardView struct {
-	Kind   string
-	Height int
+	Kind string
+	Alt  string
+}
+
+type profilePageBadgeView struct {
+	Metric string
 	Alt    string
+}
+
+type profilePagePaletteCSS struct {
+	BgL, TextL, MutedL, AccentL, BorderL, PillBgL template.CSS
+	BgD, TextD, MutedD, AccentD, BorderD, PillBgD template.CSS
 }
 
 func formatWebsiteLabel(raw string) string {
@@ -22,8 +31,32 @@ func formatWebsiteLabel(raw string) string {
 	if err != nil || parsed.Host == "" {
 		return raw
 	}
-	label := parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/")
-	return label
+	return parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/")
+}
+
+func badgeMetricAlt(metric string, zh bool) string {
+	switch metric {
+	case "30d":
+		if zh {
+			return "近 30 天用量徽章"
+		}
+		return "30-day tokens badge"
+	case "streak":
+		if zh {
+			return "连续活跃天数徽章"
+		}
+		return "Current streak badge"
+	case "active":
+		if zh {
+			return "年度活跃天数徽章"
+		}
+		return "Active days badge"
+	default:
+		if zh {
+			return "累计 Token 徽章"
+		}
+		return "All-time tokens badge"
+	}
 }
 
 func serveProfilePage(event *core.RequestEvent, page protocol.ProfilePageSettings, options protocol.ProfileCardQuery) error {
@@ -35,26 +68,78 @@ func serveProfilePage(event *core.RequestEvent, page protocol.ProfilePageSetting
 		return enText
 	}
 	var cards []profilePageCardView
+	if page.Overview {
+		cards = append(cards, profilePageCardView{Kind: "overview", Alt: label("综合用量总览", "Usage overview")})
+	}
 	if page.Stats {
-		cards = append(cards, profilePageCardView{Kind: "stats", Height: profileStatsHeight, Alt: label("个人用量统计", "Personal usage")})
+		cards = append(cards, profilePageCardView{Kind: "stats", Alt: label("个人用量统计", "Personal usage")})
 	}
 	if page.Heatmap {
-		cards = append(cards, profilePageCardView{Kind: "heatmap", Height: profileHeatmapHeight, Alt: label("365 天活跃热力图", "365-day activity")})
+		cards = append(cards, profilePageCardView{Kind: "heatmap", Alt: label("365 天活跃热力图", "365-day activity")})
 	}
 	if page.Trend {
-		cards = append(cards, profilePageCardView{Kind: "trend", Height: profileTrendHeight, Alt: label("近 30 天用量趋势", "30-day usage trend")})
+		cards = append(cards, profilePageCardView{Kind: "trend", Alt: label("近 30 天用量趋势", "30-day usage trend")})
 	}
 	if page.Tools {
-		cards = append(cards, profilePageCardView{Kind: "tools", Height: profileBreakdownHeight, Alt: label("常用 AI 工具分布", "Top AI tools")})
+		cards = append(cards, profilePageCardView{Kind: "tools", Alt: label("常用 AI 工具分布", "Top AI tools")})
 	}
 	if page.Models {
-		cards = append(cards, profilePageCardView{Kind: "models", Height: profileBreakdownHeight, Alt: label("常用模型分布", "Top AI models")})
+		cards = append(cards, profilePageCardView{Kind: "models", Alt: label("常用模型分布", "Top AI models")})
 	}
+
+	var badges []profilePageBadgeView
+	if page.Badge {
+		metrics := page.BadgeMetrics
+		if len(metrics) == 0 {
+			metrics = defaultBadgeMetrics
+		}
+		for _, m := range metrics {
+			badges = append(badges, profilePageBadgeView{
+				Metric: m,
+				Alt:    badgeMetricAlt(m, zh),
+			})
+		}
+	}
+
+	skinName := options.Skin
+	if skinName == "default" {
+		skinName = ""
+	}
+	skin := resolveProfileSkin(skinName)
+	accentL := skin.light.accent
+	accentD := skin.dark.accent
+	if options.Accent != "" {
+		accentL = "#" + options.Accent
+		accentD = "#" + options.Accent
+	}
+	paletteCSS := profilePagePaletteCSS{
+		BgL:     template.CSS(skin.pageBgL),
+		TextL:   template.CSS(skin.light.ink),
+		MutedL:  template.CSS(skin.light.muted),
+		AccentL: template.CSS(accentL),
+		BorderL: template.CSS(skin.light.border),
+		PillBgL: template.CSS(skin.light.surface),
+		BgD:     template.CSS(skin.pageBgD),
+		TextD:   template.CSS(skin.dark.ink),
+		MutedD:  template.CSS(skin.dark.muted),
+		AccentD: template.CSS(accentD),
+		BorderD: template.CSS(skin.dark.border),
+		PillBgD: template.CSS(skin.dark.surface),
+	}
+
+	badgeHeight := profileBadgeHeight
+	if options.Compact {
+		badgeHeight = profileBadgeCompactHeight
+	}
+
 	view := struct {
-		Username, Nickname, Bio string
-		Website, WebsiteLabel   string
-		Cards                   []profilePageCardView
-		Locale, Theme           string
+		Username, Nickname, Bio     string
+		Website, WebsiteLabel       string
+		Cards                       []profilePageCardView
+		Badges                      []profilePageBadgeView
+		BadgeHeight                 int
+		Locale, Theme, Skin, Accent string
+		Palette                     profilePagePaletteCSS
 	}{
 		Username:     page.Username,
 		Nickname:     page.Nickname,
@@ -62,8 +147,13 @@ func serveProfilePage(event *core.RequestEvent, page protocol.ProfilePageSetting
 		Website:      page.Website,
 		WebsiteLabel: formatWebsiteLabel(page.Website),
 		Cards:        cards,
+		Badges:       badges,
+		BadgeHeight:  badgeHeight,
 		Locale:       options.Locale,
 		Theme:        options.Theme,
+		Skin:         skinName,
+		Accent:       options.Accent,
+		Palette:      paletteCSS,
 	}
 	var body bytes.Buffer
 	if err := publicProfileHTML.Execute(&body, view); err != nil {
@@ -81,43 +171,48 @@ var publicProfileHTML = template.Must(template.New("profile").Parse(`<!doctype h
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{{if .Nickname}}{{.Nickname}}{{else}}@{{.Username}}{{end}} · TokenPulse</title>
 <style>
-:root{color-scheme:light;--bg:#f6f8f8;--text:#18181b;--muted:#596473;--accent:#047857;--border:#dfe3e8}
+:root{color-scheme:light;--bg:{{.Palette.BgL}};--text:{{.Palette.TextL}};--muted:{{.Palette.MutedL}};--accent:{{.Palette.AccentL}};--border:{{.Palette.BorderL}};--pill:{{.Palette.PillBgL}}}
 .auto{color-scheme:light dark}
-.dark{color-scheme:dark;--bg:#0b0c0e;--text:#fafafa;--muted:#a1a1aa;--accent:#34d399;--border:#303037}
-@media (prefers-color-scheme:dark){.auto{--bg:#0b0c0e;--text:#fafafa;--muted:#a1a1aa;--accent:#34d399;--border:#303037}}
+.dark{color-scheme:dark;--bg:{{.Palette.BgD}};--text:{{.Palette.TextD}};--muted:{{.Palette.MutedD}};--accent:{{.Palette.AccentD}};--border:{{.Palette.BorderD}};--pill:{{.Palette.PillBgD}}}
+@media (prefers-color-scheme:dark){.auto{--bg:{{.Palette.BgD}};--text:{{.Palette.TextD}};--muted:{{.Palette.MutedD}};--accent:{{.Palette.AccentD}};--border:{{.Palette.BorderD}};--pill:{{.Palette.PillBgD}}}}
 body{margin:0;color:var(--text);background:var(--bg);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif}
-main{max-width:760px;margin:auto;padding:24px clamp(16px,5vw,36px) 48px}
-nav,header,footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+main{max-width:760px;margin:auto;padding:24px clamp(16px,5vw,36px) 52px}
+nav,header,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 nav,footer{font-size:14px;color:var(--muted)}
 nav strong{margin-right:auto;color:var(--text);font-size:17px;display:flex;align-items:center;gap:8px}
-.themes{display:inline-flex;align-items:center;gap:8px}
+.themes{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;border:1px solid var(--border);background:var(--pill)}
+.themes a,.themes span{padding:2px 7px;border-radius:999px;font-size:13px;text-decoration:none}
 .themes .active{color:var(--text);font-weight:600}
-svg,header span{color:var(--accent)}
+svg{color:var(--accent)}
 a{color:inherit;text-underline-offset:4px;padding:6px 0}
 a:hover{color:var(--accent)}
-header{margin:clamp(30px,6vw,58px) 0 24px;gap:8px 14px;overflow-wrap:anywhere}
-h1{margin:0;font-size:clamp(28px,6vw,40px);letter-spacing:-.035em;line-height:1.2}
+header{margin:clamp(28px,5vw,48px) 0 22px;gap:8px 12px;overflow-wrap:anywhere}
+h1{margin:0;font-size:clamp(26px,5.5vw,38px);letter-spacing:-.035em;line-height:1.2}
+.handle{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;border:1px solid var(--border);background:var(--pill);font-size:13px;font-weight:500;color:var(--accent)}
 p{width:100%;margin:0;white-space:pre-wrap;color:var(--muted)}
-.website{width:100%;font-size:14px;color:var(--muted);padding:0}
-picture,img{display:block;width:100%;height:auto;margin:auto}
-section{margin:18px 0;border-radius:16px;overflow:hidden}
-footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--border);font-size:13px;justify-content:space-between;gap:8px 16px}
+.website{width:100%;font-size:14px;color:var(--muted);padding:0;display:inline-flex;align-items:center;gap:6px}
+.badges{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 20px}
+.badges picture,.badges img{display:block;width:auto;height:{{.BadgeHeight}}px;margin:0}
+section{margin:16px 0;border-radius:16px;overflow:hidden}
+section picture,section img{display:block;width:100%;height:auto;margin:auto}
+footer{margin-top:32px;padding-top:16px;border-top:1px solid var(--border);font-size:13px;justify-content:space-between;gap:8px 16px}
 </style>
 </head>
 <body>
-{{$zh := eq .Locale "zh"}}{{$auto := eq .Theme "auto"}}{{$light := eq .Theme "light"}}{{$dark := eq .Theme "dark"}}{{$user := .Username}}{{$locale := .Locale}}{{$theme := .Theme}}
+{{$zh := eq .Locale "zh"}}{{$auto := eq .Theme "auto"}}{{$light := eq .Theme "light"}}{{$dark := eq .Theme "dark"}}{{$user := .Username}}{{$locale := .Locale}}{{$theme := .Theme}}{{$skin := .Skin}}{{$accent := .Accent}}{{$badgeH := .BadgeHeight}}
 <main>
 <nav>
-<strong><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#18181b" stroke="#3f3f46" stroke-width="1.25"/><path d="M5.5 12.5H8.5L10.6 7.8L13.4 16.2L15.4 12.5H18.5" stroke="#10b981" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="10.6" cy="7.8" r="1.25" fill="#6ee7b7"/></svg>TokenPulse</strong>
-<a href="?locale={{if $zh}}en{{else}}zh{{end}}&amp;theme={{.Theme}}">{{if $zh}}English{{else}}中文{{end}}</a>
-<span class="themes">{{if $auto}}<span class="active" aria-current="true">{{if $zh}}自动{{else}}Auto{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=auto">{{if $zh}}自动{{else}}Auto{{end}}</a>{{end}}{{if $light}}<span class="active" aria-current="true">{{if $zh}}浅色{{else}}Light{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=light">{{if $zh}}浅色{{else}}Light{{end}}</a>{{end}}{{if $dark}}<span class="active" aria-current="true">{{if $zh}}深色{{else}}Dark{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=dark">{{if $zh}}深色{{else}}Dark{{end}}</a>{{end}}</span>
+<strong><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#18181b" stroke="#3f3f46" stroke-width="1.25"/><path d="M5.5 12.5H8.5L10.6 7.8L13.4 16.2L15.4 12.5H18.5" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="10.6" cy="7.8" r="1.25" fill="currentColor"/></svg>TokenPulse</strong>
+<a href="?locale={{if $zh}}en{{else}}zh{{end}}&amp;theme={{.Theme}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}English{{else}}中文{{end}}</a>
+<span class="themes">{{if $auto}}<span class="active" aria-current="true">{{if $zh}}自动{{else}}Auto{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=auto{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}自动{{else}}Auto{{end}}</a>{{end}}{{if $light}}<span class="active" aria-current="true">{{if $zh}}浅色{{else}}Light{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=light{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}浅色{{else}}Light{{end}}</a>{{end}}{{if $dark}}<span class="active" aria-current="true">{{if $zh}}深色{{else}}Dark{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=dark{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}深色{{else}}Dark{{end}}</a>{{end}}</span>
 </nav>
 <header>
-{{if .Nickname}}<h1 dir="auto">{{.Nickname}}</h1><span>@{{.Username}}</span>{{else}}<h1>@{{.Username}}</h1>{{end}}
+{{if .Nickname}}<h1 dir="auto">{{.Nickname}}</h1><span class="handle">@{{.Username}}</span>{{else}}<h1>@{{.Username}}</h1>{{end}}
 {{if .Bio}}<p dir="auto">{{.Bio}}</p>{{end}}
 {{if .Website}}<a class="website" href="{{.Website}}" target="_blank" rel="noopener noreferrer">{{.WebsiteLabel}}</a>{{end}}
 </header>
-{{range .Cards}}<section>{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=light"><img width="760" height="{{.Height}}" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=auto"></picture>{{else}}<img width="760" height="{{.Height}}" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme={{$theme}}">{{end}}</section>{{end}}
+{{if .Badges}}<div class="badges">{{range .Badges}}{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{$user}}/badge.svg?locale={{$locale}}&amp;theme=dark&amp;metric={{.Metric}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"><source media="(prefers-color-scheme: light)" srcset="/u/{{$user}}/badge.svg?locale={{$locale}}&amp;theme=light&amp;metric={{.Metric}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"><img height="{{$badgeH}}" alt="{{.Alt}}" src="/u/{{$user}}/badge.svg?locale={{$locale}}&amp;theme=auto&amp;metric={{.Metric}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"></picture>{{else}}<img height="{{$badgeH}}" alt="{{.Alt}}" src="/u/{{$user}}/badge.svg?locale={{$locale}}&amp;theme={{$theme}}&amp;metric={{.Metric}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{end}}{{end}}</div>{{end}}
+{{range .Cards}}<section>{{if $auto}}<picture><source media="(prefers-color-scheme: dark)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=dark{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"><source media="(prefers-color-scheme: light)" srcset="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=light{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"><img width="760" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme=auto{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}"></picture>{{else}}<img width="760" alt="{{.Alt}}" src="/u/{{$user}}/{{.Kind}}.svg?locale={{$locale}}&amp;theme={{$theme}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{end}}</section>{{end}}
 <footer><span>{{if $zh}}数据来自作者的个人用量记录，按作者设置的时区统计。{{else}}Based on the author's personal usage in their chosen time zone.{{end}}</span><a href="https://github.com/TJRedwolf/tokenpulse" target="_blank" rel="noopener noreferrer">{{if $zh}}由 TokenPulse 驱动{{else}}Powered by TokenPulse{{end}}</a></footer>
 </main>
 </body>

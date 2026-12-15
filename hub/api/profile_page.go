@@ -18,9 +18,11 @@ import (
 
 var profileUsername = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{2,31}$`)
 var errProfileNameTaken = errors.New("public profile address is already in use")
+var canonicalBadgeMetrics = []string{"tokens", "30d", "streak", "active"}
+var defaultBadgeMetrics = []string{"tokens", "30d", "streak"}
 
 func profilePageHasCards(page protocol.ProfilePageSettings) bool {
-	return page.Stats || page.Heatmap || page.Tools || page.Models || page.Trend
+	return page.Overview || page.Stats || page.Heatmap || page.Tools || page.Models || page.Trend || page.Badge
 }
 
 func validateProfileWebsite(raw string) (string, bool) {
@@ -42,6 +44,53 @@ func validateProfileWebsite(raw string) (string, bool) {
 	return parsed.String(), true
 }
 
+func normalizeProfileBadgeMetrics(raw []string) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		if !isValidProfileBadgeMetric(item) {
+			return nil, false
+		}
+		seen[item] = true
+	}
+	out := make([]string, 0, len(seen))
+	for _, metric := range canonicalBadgeMetrics {
+		if seen[metric] {
+			out = append(out, metric)
+		}
+	}
+	return out, true
+}
+
+func parseStoredBadgeMetrics(raw string, badgeEnabled bool) []string {
+	if !badgeEnabled {
+		return nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return append([]string(nil), defaultBadgeMetrics...)
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		m := strings.TrimSpace(p)
+		if isValidProfileBadgeMetric(m) {
+			seen[m] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, metric := range canonicalBadgeMetrics {
+		if seen[metric] {
+			out = append(out, metric)
+		}
+	}
+	if len(out) == 0 {
+		return append([]string(nil), defaultBadgeMetrics...)
+	}
+	return out
+}
+
 func profilePageSettings(record *core.Record) protocol.ProfilePageSettings {
 	if record == nil {
 		return protocol.ProfilePageSettings{}
@@ -50,6 +99,21 @@ func profilePageSettings(record *core.Record) protocol.ProfilePageSettings {
 	if !isValidProfileRange(period) {
 		period = "all"
 	}
+	badgeEnabled := record.GetBool("badge")
+	theme := record.GetString("theme")
+	if theme == "auto" || !isValidProfileTheme(theme) {
+		theme = ""
+	}
+	skin := record.GetString("skin")
+	if skin == "default" || !isValidProfileSkin(skin) {
+		skin = ""
+	}
+	accent := ""
+	if rawAccent := record.GetString("accent"); rawAccent != "" {
+		if normalized, ok := normalizeProfileAccent(rawAccent); ok {
+			accent = normalized
+		}
+	}
 	return protocol.ProfilePageSettings{
 		Enabled:        record.GetBool("enabled"),
 		Username:       record.GetString("username"),
@@ -57,13 +121,22 @@ func profilePageSettings(record *core.Record) protocol.ProfilePageSettings {
 		Bio:            record.GetString("bio"),
 		Website:        record.GetString("website"),
 		TimeZone:       record.GetString("tz"),
+		Overview:       record.GetBool("overview"),
 		Stats:          record.GetBool("stats"),
 		Heatmap:        record.GetBool("heatmap"),
 		Tools:          record.GetBool("tools"),
 		Models:         record.GetBool("models"),
 		Trend:          record.GetBool("trend"),
+		Badge:          badgeEnabled,
+		BadgeMetrics:   parseStoredBadgeMetrics(record.GetString("badge_metrics"), badgeEnabled),
 		BreakdownRange: period,
 		ShowCost:       record.GetBool("show_cost"),
+		Theme:          theme,
+		Skin:           skin,
+		Accent:         accent,
+		Compact:        record.GetBool("compact"),
+		HideBorder:     record.GetBool("hide_border"),
+		TransparentBg:  record.GetBool("transparent_bg"),
 	}
 }
 
@@ -80,6 +153,40 @@ func parseProfilePage(body io.Reader) (protocol.ProfilePageSettings, error) {
 	page.Website = website
 	if page.BreakdownRange == "" {
 		page.BreakdownRange = "all"
+	}
+	if page.Theme == "auto" {
+		page.Theme = ""
+	}
+	if page.Theme != "" && !isValidProfileTheme(page.Theme) {
+		return page, errors.New("invalid theme")
+	}
+	if page.Skin == "default" {
+		page.Skin = ""
+	}
+	if page.Skin != "" && !isValidProfileSkin(page.Skin) {
+		return page, errors.New("invalid skin")
+	}
+	if rawAccent := strings.TrimSpace(page.Accent); rawAccent != "" {
+		normalized, ok := normalizeProfileAccent(strings.TrimPrefix(rawAccent, "#"))
+		if !ok {
+			return page, errors.New("invalid accent")
+		}
+		page.Accent = normalized
+	} else {
+		page.Accent = ""
+	}
+	metrics, validMetrics := normalizeProfileBadgeMetrics(page.BadgeMetrics)
+	if !validMetrics {
+		return page, errors.New("invalid badge metrics")
+	}
+	if page.Badge {
+		if len(metrics) == 0 {
+			page.BadgeMetrics = append([]string(nil), defaultBadgeMetrics...)
+		} else {
+			page.BadgeMetrics = metrics
+		}
+	} else {
+		page.BadgeMetrics = nil
 	}
 	if decoder.Decode(new(any)) != io.EOF || !page.Enabled || !profilePageHasCards(page) ||
 		!profileUsername.MatchString(page.Username) || !validWebsite || !isValidProfileRange(page.BreakdownRange) ||
@@ -140,13 +247,22 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 			record.Set("bio", page.Bio)
 			record.Set("website", page.Website)
 			record.Set("tz", page.TimeZone)
+			record.Set("overview", page.Overview)
 			record.Set("stats", page.Stats)
 			record.Set("heatmap", page.Heatmap)
 			record.Set("tools", page.Tools)
 			record.Set("models", page.Models)
 			record.Set("trend", page.Trend)
+			record.Set("badge", page.Badge)
+			record.Set("badge_metrics", strings.Join(page.BadgeMetrics, ","))
 			record.Set("breakdown_range", page.BreakdownRange)
 			record.Set("show_cost", page.ShowCost)
+			record.Set("theme", page.Theme)
+			record.Set("skin", page.Skin)
+			record.Set("accent", page.Accent)
+			record.Set("compact", page.Compact)
+			record.Set("hide_border", page.HideBorder)
+			record.Set("transparent_bg", page.TransparentBg)
 		}
 		record.Set("enabled", page.Enabled)
 		if err := app.Save(record); err != nil {
@@ -169,6 +285,8 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 
 func profileCardEnabled(page protocol.ProfilePageSettings, card string) bool {
 	switch card {
+	case "overview.svg":
+		return page.Overview
 	case "stats.svg":
 		return page.Stats
 	case "heatmap.svg":
@@ -179,6 +297,8 @@ func profileCardEnabled(page protocol.ProfilePageSettings, card string) bool {
 		return page.Models
 	case "trend.svg":
 		return page.Trend
+	case "badge.svg":
+		return page.Badge
 	default:
 		return false
 	}
@@ -212,13 +332,29 @@ func handlePublicProfile(event *core.RequestEvent) error {
 	if !page.Enabled || !profilePageHasCards(page) || (card != "" && !profileCardEnabled(page, card)) {
 		return event.NotFoundError("Not found.", nil)
 	}
+	defaultTheme := page.Theme
+	if defaultTheme == "" {
+		defaultTheme = "auto"
+	}
 	options := protocol.ProfileCardQuery{
-		Kind:     cardKind,
-		TimeZone: page.TimeZone,
-		Locale:   "zh",
-		Theme:    "auto",
-		Range:    page.BreakdownRange,
-		ShowCost: page.ShowCost && cardKind == "stats",
+		Kind:          cardKind,
+		TimeZone:      page.TimeZone,
+		Locale:        "zh",
+		Theme:         defaultTheme,
+		Skin:          page.Skin,
+		Accent:        page.Accent,
+		Compact:       page.Compact,
+		HideBorder:    page.HideBorder,
+		TransparentBg: page.TransparentBg,
+		Range:         page.BreakdownRange,
+		ShowCost:      page.ShowCost && (cardKind == "stats" || cardKind == "overview"),
+	}
+	if cardKind == "badge" {
+		if len(page.BadgeMetrics) > 0 {
+			options.Metric = page.BadgeMetrics[0]
+		} else {
+			options.Metric = "tokens"
+		}
 	}
 	params, err := url.ParseQuery(event.Request.URL.RawQuery)
 	if err != nil {
@@ -234,6 +370,26 @@ func handlePublicProfile(event *core.RequestEvent) error {
 			options.Locale = val
 		case key == "theme" && isValidProfileTheme(val):
 			options.Theme = val
+		case key == "skin" && isValidProfileSkin(val) && val != "":
+			if val == "default" {
+				options.Skin = ""
+			} else {
+				options.Skin = val
+			}
+		case key == "accent":
+			normalized, ok := normalizeProfileAccent(val)
+			if !ok {
+				return event.BadRequestError("Invalid profile options.", nil)
+			}
+			options.Accent = normalized
+		case card != "" && key == "compact":
+			parsed, ok := parseProfileBoolParam(val)
+			if !ok {
+				return event.BadRequestError("Invalid profile options.", nil)
+			}
+			options.Compact = parsed
+		case card == "badge.svg" && key == "metric" && isValidProfileBadgeMetric(val):
+			options.Metric = val
 		case card != "" && key == "hide_border":
 			parsed, ok := parseProfileBoolParam(val)
 			if !ok {
@@ -242,6 +398,8 @@ func handlePublicProfile(event *core.RequestEvent) error {
 			options.HideBorder = parsed
 		case card != "" && key == "bg" && val == "transparent":
 			options.TransparentBg = true
+		case card != "" && key == "bg" && val == "solid":
+			options.TransparentBg = false
 		default:
 			return event.BadRequestError("Invalid profile options.", nil)
 		}

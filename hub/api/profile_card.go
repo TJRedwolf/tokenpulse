@@ -270,13 +270,33 @@ func invalidateProfileCacheAfterDeviceDelete(e *core.RequestEvent) error {
 }
 
 type profileActivity struct {
-	firstDay      time.Time
-	days          [profileWindowDays]int64
-	totalTokens   int64
-	totalCostUSD  float64
-	activeDays    int
-	currentStreak int
-	longestStreak int
+	firstDay         time.Time
+	days             [profileWindowDays]int64
+	totalTokens      int64
+	inputTokens      int64
+	outputTokens     int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	totalCostUSD     float64
+	activeDays       int
+	currentStreak    int
+	longestStreak    int
+}
+
+func (a profileActivity) cacheHitRate() (float64, bool) {
+	denom := a.inputTokens + a.cacheReadTokens + a.cacheWriteTokens
+	if denom <= 0 {
+		return 0, false
+	}
+	return float64(a.cacheReadTokens) / float64(denom), true
+}
+
+func (a profileActivity) last30DaysTokens() int64 {
+	var sum int64
+	for _, v := range a.days[profileWindowDays-profileTrendDays:] {
+		sum += v
+	}
+	return sum
 }
 
 type profileBreakdownItem struct {
@@ -293,7 +313,7 @@ type profileBreakdown struct {
 
 func isValidProfileCardKind(kind string) bool {
 	switch kind {
-	case "stats", "heatmap", "tools", "models", "trend":
+	case "overview", "stats", "heatmap", "tools", "models", "trend", "badge":
 		return true
 	default:
 		return false
@@ -306,6 +326,15 @@ func isValidProfileTheme(theme string) bool {
 
 func isValidProfileRange(period string) bool {
 	return period == "all" || period == "365d" || period == "30d"
+}
+
+func isValidProfileBadgeMetric(metric string) bool {
+	switch metric {
+	case "tokens", "30d", "streak", "active":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseProfileBoolParam(raw string) (bool, bool) {
@@ -343,22 +372,48 @@ func handleProfileCard(event *core.RequestEvent) error {
 		options.TimeZone == "" || options.TimeZone == "Local" || len(options.TimeZone) > 64 {
 		return event.BadRequestError("Invalid profile card options.", nil)
 	}
-	isBreakdown := options.Kind == "tools" || options.Kind == "models"
-	if isBreakdown {
+	supportsRange := options.Kind == "tools" || options.Kind == "models" || options.Kind == "overview"
+	supportsCost := options.Kind == "stats" || options.Kind == "overview"
+	if supportsRange {
 		options.Range = "all"
+	}
+	if options.Kind == "badge" {
+		options.Metric = "tokens"
 	}
 	for key, values := range params {
 		val := values[0]
 		switch key {
 		case "kind", "tz", "locale", "theme":
 			// already validated above
+		case "skin":
+			if !isValidProfileSkin(val) {
+				return event.BadRequestError("Invalid profile card skin.", nil)
+			}
+			options.Skin = val
+		case "accent":
+			normalized, ok := normalizeProfileAccent(val)
+			if !ok {
+				return event.BadRequestError("Invalid accent color.", nil)
+			}
+			options.Accent = normalized
+		case "compact":
+			parsed, ok := parseProfileBoolParam(val)
+			if !ok {
+				return event.BadRequestError("Invalid compact option.", nil)
+			}
+			options.Compact = parsed
+		case "metric":
+			if options.Kind != "badge" || !isValidProfileBadgeMetric(val) {
+				return event.BadRequestError("Invalid badge metric.", nil)
+			}
+			options.Metric = val
 		case "range":
-			if !isBreakdown || !isValidProfileRange(val) {
+			if !supportsRange || !isValidProfileRange(val) {
 				return event.BadRequestError("Invalid profile card range.", nil)
 			}
 			options.Range = val
 		case "show_cost":
-			if options.Kind != "stats" {
+			if !supportsCost {
 				return event.BadRequestError("Invalid profile card option.", nil)
 			}
 			parsed, ok := parseProfileBoolParam(val)
@@ -384,6 +439,38 @@ func handleProfileCard(event *core.RequestEvent) error {
 	return serveProfileCard(event, event.Auth.Id, options, false)
 }
 
+func loadProfileActivityCached(ctx context.Context, app core.App, ownerID, tz string, now time.Time, useCache bool) (profileActivity, error) {
+	if !useCache {
+		return queryProfileActivity(ctx, app, ownerID, now)
+	}
+	key := profileActivityCacheKey{
+		appScope: profileCacheAppScope(app),
+		ownerID:  ownerID,
+		tz:       tz,
+		day:      now.Format(time.DateOnly),
+	}
+	return defaultProfileActivityCache.getOrLoad(ctx, key, func(loadCtx context.Context) (profileActivity, error) {
+		return queryProfileActivity(loadCtx, app, ownerID, now)
+	})
+}
+
+func loadProfileBreakdownCached(ctx context.Context, app core.App, ownerID, tz, kind, period string, now time.Time, useCache bool) (profileBreakdown, error) {
+	if !useCache {
+		return queryProfileBreakdown(ctx, app, ownerID, kind, period, now)
+	}
+	key := profileBreakdownCacheKey{
+		appScope: profileCacheAppScope(app),
+		ownerID:  ownerID,
+		tz:       tz,
+		day:      now.Format(time.DateOnly),
+		kind:     kind,
+		period:   period,
+	}
+	return defaultProfileBreakdownCache.getOrLoad(ctx, key, func(loadCtx context.Context) (profileBreakdown, error) {
+		return queryProfileBreakdown(loadCtx, app, ownerID, kind, period, now)
+	})
+}
+
 func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery, useCache bool) error {
 	location, err := time.LoadLocation(options.TimeZone)
 	if err != nil {
@@ -394,50 +481,46 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 	headers.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	headers.Set("X-Content-Type-Options", "nosniff")
 
-	if options.Kind == "tools" || options.Kind == "models" {
+	ctx := event.Request.Context()
+	switch options.Kind {
+	case "tools", "models":
 		if options.Range == "" {
 			options.Range = "all"
 		}
-		var breakdown profileBreakdown
-		if useCache {
-			key := profileBreakdownCacheKey{
-				appScope: profileCacheAppScope(event.App),
-				ownerID:  ownerID,
-				tz:       options.TimeZone,
-				day:      now.Format(time.DateOnly),
-				kind:     options.Kind,
-				period:   options.Range,
-			}
-			breakdown, err = defaultProfileBreakdownCache.getOrLoad(event.Request.Context(), key, func(ctx context.Context) (profileBreakdown, error) {
-				return queryProfileBreakdown(ctx, event.App, ownerID, options.Kind, options.Range, now)
-			})
-		} else {
-			breakdown, err = queryProfileBreakdown(event.Request.Context(), event.App, ownerID, options.Kind, options.Range, now)
-		}
+		breakdown, err := loadProfileBreakdownCached(ctx, event.App, ownerID, options.TimeZone, options.Kind, options.Range, now, useCache)
 		if err != nil {
 			return event.InternalServerError("Failed to load personal usage breakdown.", err)
 		}
 		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileBreakdownCard(options, breakdown))
-	}
-
-	var activity profileActivity
-	if useCache {
-		key := profileActivityCacheKey{
-			appScope: profileCacheAppScope(event.App),
-			ownerID:  ownerID,
-			tz:       options.TimeZone,
-			day:      now.Format(time.DateOnly),
+	case "overview":
+		if options.Range == "" {
+			options.Range = "all"
 		}
-		activity, err = defaultProfileActivityCache.getOrLoad(event.Request.Context(), key, func(ctx context.Context) (profileActivity, error) {
-			return queryProfileActivity(ctx, event.App, ownerID, now)
-		})
-	} else {
-		activity, err = queryProfileActivity(event.Request.Context(), event.App, ownerID, now)
+		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
+		if err != nil {
+			return event.InternalServerError("Failed to load personal activity.", err)
+		}
+		breakdown, err := loadProfileBreakdownCached(ctx, event.App, ownerID, options.TimeZone, "tools", options.Range, now, useCache)
+		if err != nil {
+			return event.InternalServerError("Failed to load personal usage breakdown.", err)
+		}
+		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileOverviewCard(options, activity, breakdown))
+	case "badge":
+		if options.Metric == "" {
+			options.Metric = "tokens"
+		}
+		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
+		if err != nil {
+			return event.InternalServerError("Failed to load personal activity.", err)
+		}
+		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileBadgeCard(options, activity))
+	default:
+		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
+		if err != nil {
+			return event.InternalServerError("Failed to load personal activity.", err)
+		}
+		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileCard(options, activity))
 	}
-	if err != nil {
-		return event.InternalServerError("Failed to load personal activity.", err)
-	}
-	return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileCard(options, activity))
 }
 
 func profileDayExpr(now time.Time, params dbx.Params) (string, bool) {
@@ -494,14 +577,22 @@ func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now
 		source = usageWithRetainedTimes(ownerWhere)
 	}
 	query := fmt.Sprintf(`SELECT %s AS day,
+		SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+		SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+		SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
+		SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
 		SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) +
 			COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) AS tokens,
 		SUM(COALESCE(cost_usd, 0)) AS cost
 		FROM %s WHERE %s GROUP BY day`, dayExpr, source, where)
 	var rows []struct {
-		Day    string  `db:"day"`
-		Tokens int64   `db:"tokens"`
-		Cost   float64 `db:"cost"`
+		Day              string  `db:"day"`
+		InputTokens      int64   `db:"input_tokens"`
+		OutputTokens     int64   `db:"output_tokens"`
+		CacheReadTokens  int64   `db:"cache_read_tokens"`
+		CacheWriteTokens int64   `db:"cache_write_tokens"`
+		Tokens           int64   `db:"tokens"`
+		Cost             float64 `db:"cost"`
 	}
 	if err := reader.NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return profileActivity{}, err
@@ -512,6 +603,10 @@ func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now
 	byDay := make(map[string]int64, len(rows))
 	for _, row := range rows {
 		activity.totalTokens += row.Tokens
+		activity.inputTokens += row.InputTokens
+		activity.outputTokens += row.OutputTokens
+		activity.cacheReadTokens += row.CacheReadTokens
+		activity.cacheWriteTokens += row.CacheWriteTokens
 		if row.Cost > 0 {
 			activity.totalCostUSD += row.Cost
 		}
