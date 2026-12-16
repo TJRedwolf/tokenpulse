@@ -437,3 +437,111 @@ export interface TriggerUpdateResponse {
   triggered: number;
   skipped: number;
 }
+
+export type NotificationChannelType = 'webhook' | 'telegram' | 'feishu';
+export type NotifyScope = 'personal' | 'team' | 'global';
+export type BudgetMetric = 'tokens' | 'cost';
+export type BudgetPeriod = 'day' | 'week' | 'month';
+export type ReportFrequency = 'daily' | 'weekly';
+
+export interface NotificationChannelDTO {
+  id: string;
+  name: string;
+  type: NotificationChannelType;
+  url_masked?: string;
+  chat_id?: string;
+  secret_set: boolean;
+  enabled: boolean;
+  last_status?: 'ok' | 'error' | string;
+  last_error?: string;
+  last_sent_at?: string;
+}
+
+export interface UpsertNotificationChannelRequest {
+  name?: string;
+  type?: NotificationChannelType;
+  url?: string;
+  chat_id?: string;
+  secret?: string;
+  enabled?: boolean;
+}
+
+export interface NotificationActionResponse {
+  ok: boolean;
+  error?: string;
+}
+
+export interface BudgetDTO {
+  id: string;
+  name: string;
+  scope: NotifyScope;
+  team_group?: string;
+  metric: BudgetMetric;
+  period: BudgetPeriod;
+  limit: number;
+  thresholds: number[];
+  tz: string;
+  locale: 'zh' | 'en';
+  channel_ids: string[];
+  enabled: boolean;
+  last_error?: string;
+}
+
+export interface UpsertBudgetRequest {
+  name?: string;
+  scope?: NotifyScope;
+  team_group?: string;
+  metric?: BudgetMetric;
+  period?: BudgetPeriod;
+  limit?: number;
+  thresholds?: number[];
+  tz?: string;
+  locale?: 'zh' | 'en';
+  channel_ids?: string[];
+  enabled?: boolean;
+}
+
+export interface BudgetStatus {
+  budget_id: string;
+  name: string;
+  scope: NotifyScope;
+  metric: BudgetMetric;
+  period: BudgetPeriod;
+  limit: number;
+  used: number;
+  ratio: number;
+  period_start: string;
+  period_end: string;
+  approximate: boolean;
+}
+
+export interface ReportScheduleDTO {
+  id: string;
+  name: string;
+  scope: NotifyScope;
+  team_group?: string;
+  frequency: ReportFrequency;
+  hour: number;
+  weekday: number;
+  tz: string;
+  include_cost: boolean;
+  locale: 'zh' | 'en';
+  channel_ids: string[];
+  enabled: boolean;
+  last_sent_at?: string;
+  last_error?: string;
+}
+
+export interface UpsertReportScheduleRequest {
+  name?: string;
+  scope?: NotifyScope;
+  team_group?: string;
+  frequency?: ReportFrequency;
+  hour?: number;
+  weekday?: number;
+  tz?: string;
+  include_cost?: boolean;
+  locale?: 'zh' | 'en';
+  channel_ids?: string[];
+  enabled?: boolean;
+}

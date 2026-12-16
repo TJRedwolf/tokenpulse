@@ -2,6 +2,7 @@ import * as React from 'react';
 import {
   ArrowUpCircle,
   BarChart3,
+  Bell,
   Check,
   ChevronDown,
   Coins,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import { ActivityHeatmap } from '@/components/dashboard/ActivityHeatmap';
 import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
+import { BudgetProgress } from '@/components/dashboard/BudgetProgress';
 import { CurrencyModal } from '@/components/dashboard/CurrencyModal';
 import { EfficiencyPanel } from '@/components/dashboard/EfficiencyPanel';
 import { FilterBar } from '@/components/dashboard/FilterBar';
@@ -53,6 +55,7 @@ import {
   deleteDevice,
   downloadAnalyticsExport,
   fetchAnalytics,
+  fetchBudgetStatus,
   fetchUpdates,
   rotateDeviceToken,
   updateDevice,
@@ -64,6 +67,7 @@ import { canViewDeviceHealth } from '@/lib/utils';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
+  BudgetStatus,
   DeviceSummary,
   UpdatesResponse,
 } from '@/types/api';
@@ -88,6 +92,11 @@ const LoginModal = React.lazy(() =>
 );
 const ProfileCardsModal = React.lazy(() =>
   import('@/components/profile/ProfileCardsModal').then((module) => ({ default: module.ProfileCardsModal }))
+);
+const NotificationsModal = React.lazy(() =>
+  import('@/components/notifications/NotificationsModal').then((m) => ({
+    default: m.NotificationsModal,
+  }))
 );
 
 const REFRESH_INTERVALS = [30_000, 60_000, 0] as const;
@@ -189,6 +198,8 @@ export function Dashboard() {
   const [updatesInfo, setUpdatesInfo] = React.useState<UpdatesResponse | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
   const [cardsOpen, setCardsOpen] = React.useState(false);
+  const [notificationsOpen, setNotificationsOpen] = React.useState(false);
+  const [budgetStatuses, setBudgetStatuses] = React.useState<BudgetStatus[]>([]);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [healthDevice, setHealthDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
@@ -238,6 +249,7 @@ export function Dashboard() {
     updatesOpen ||
     loginModalOpen ||
     cardsOpen ||
+    notificationsOpen ||
     Boolean(editingDevice) ||
     Boolean(activeHealthDevice) ||
     Boolean(deletingDevice) ||
@@ -260,6 +272,7 @@ export function Dashboard() {
 
   const abortRef = React.useRef<AbortController | null>(null);
   const updatesAbortRef = React.useRef<AbortController | null>(null);
+  const budgetAbortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
     syncUrl(selection, activeTab, restoringUrl.current);
@@ -398,6 +411,32 @@ export function Dashboard() {
     };
   }, [isAuthenticated, loadUpdatesQuiet]);
 
+  const loadBudgetStatusQuiet = React.useCallback(() => {
+    budgetAbortRef.current?.abort();
+    if (!isAuthenticated || !user?.id) {
+      setBudgetStatuses([]);
+      return;
+    }
+    const controller = new AbortController();
+    budgetAbortRef.current = controller;
+    fetchBudgetStatus(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setBudgetStatuses(res);
+        }
+      })
+      .catch(() => {
+        // non-blocking budget progress fetch
+      });
+  }, [isAuthenticated, user?.id]);
+
+  React.useEffect(() => {
+    loadBudgetStatusQuiet();
+    return () => {
+      budgetAbortRef.current?.abort();
+    };
+  }, [loadBudgetStatusQuiet, user?.share_team_view]);
+
   usePolling(loadUpdatesQuiet, {
     intervalMs: 10 * 60 * 1000,
     paused: anyModalOpen,
@@ -406,6 +445,7 @@ export function Dashboard() {
   usePolling(
     () => {
       loadAnalytics({ silent: true });
+      loadBudgetStatusQuiet();
     },
     {
       intervalMs: refreshIntervalMs,
@@ -723,18 +763,32 @@ export function Dashboard() {
                 </button>
 
                 {isAuthenticated && user?.id && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      setCardsOpen(true);
-                    }}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
-                  >
-                    <IdCard className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>{t('cards.title')}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setNotificationsOpen(true);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
+                    >
+                      <Bell className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>{t('notify.menuItem')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setCardsOpen(true);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-border-strong"
+                    >
+                      <IdCard className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>{t('cards.title')}</span>
+                    </button>
+                  </>
                 )}
 
                 {isAuthenticated && user?.team_group && (
@@ -939,6 +993,13 @@ export function Dashboard() {
                           }
                         : undefined
                     }
+                  />
+                )}
+
+                {!noRetainedRecords && isAuthenticated && user?.id && budgetStatuses.length > 0 && (
+                  <BudgetProgress
+                    statuses={budgetStatuses}
+                    onManage={() => setNotificationsOpen(true)}
                   />
                 )}
 
@@ -1270,6 +1331,17 @@ export function Dashboard() {
 
           {isAuthenticated && user?.id && cardsOpen && (
             <ProfileCardsModal onOpenChange={setCardsOpen} />
+          )}
+
+          {isAuthenticated && user?.id && notificationsOpen && (
+            <NotificationsModal
+              open={notificationsOpen}
+              onOpenChange={setNotificationsOpen}
+              isAdmin={isAdmin}
+              userTeamGroup={user?.team_group}
+              userShareTeamView={user?.share_team_view}
+              onBudgetsChanged={loadBudgetStatusQuiet}
+            />
           )}
 
           {loginModalOpen && (

@@ -3,14 +3,19 @@ import type {
   AnalyticsQuery,
   AnalyticsResponse,
   AuthResponse,
+  BudgetDTO,
+  BudgetStatus,
   CreateDeviceRequest,
   CreateDeviceResponse,
   DeviceHealthResponse,
   DeviceRecord,
   ModelPrice,
+  NotificationActionResponse,
+  NotificationChannelDTO,
   ProfileCardQuery,
   ProfilePageSettings,
   PublicConfigResponse,
+  ReportScheduleDTO,
   RotateDeviceTokenResponse,
   SyncPricingResponse,
   TriggerUpdateResponse,
@@ -18,6 +23,9 @@ import type {
   UpdatePriceRequest,
   UpdateProfileRequest,
   UpdatesResponse,
+  UpsertBudgetRequest,
+  UpsertNotificationChannelRequest,
+  UpsertReportScheduleRequest,
   UserProfileResponse,
 } from '@/types/api';
 
@@ -334,4 +342,135 @@ export async function triggerAllAgentsUpdate(
     method: 'POST',
     body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
   });
+}
+
+// --- Notifications, Budgets & Scheduled Reports ---
+
+export async function fetchNotificationChannels(
+  signal?: AbortSignal
+): Promise<NotificationChannelDTO[]> {
+  return request<NotificationChannelDTO[]>('/api/tokenpulse/notify/channels', {
+    cache: 'no-store',
+    signal,
+  });
+}
+
+export async function createNotificationChannel(
+  payload: UpsertNotificationChannelRequest
+): Promise<NotificationChannelDTO> {
+  return request<NotificationChannelDTO>('/api/tokenpulse/notify/channels', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateNotificationChannel(
+  id: string,
+  payload: UpsertNotificationChannelRequest
+): Promise<NotificationChannelDTO> {
+  return request<NotificationChannelDTO>(
+    `/api/tokenpulse/notify/channels/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteNotificationChannel(id: string): Promise<void> {
+  await request<void>(`/api/tokenpulse/notify/channels/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function testNotificationChannel(
+  id: string
+): Promise<NotificationActionResponse> {
+  return request<NotificationActionResponse>(
+    `/api/tokenpulse/notify/channels/${encodeURIComponent(id)}/test`,
+    { method: 'POST' }
+  );
+}
+
+export async function fetchBudgets(signal?: AbortSignal): Promise<BudgetDTO[]> {
+  return request<BudgetDTO[]>('/api/tokenpulse/notify/budgets', {
+    cache: 'no-store',
+    signal,
+  });
+}
+
+export async function createBudget(payload: UpsertBudgetRequest): Promise<BudgetDTO> {
+  return request<BudgetDTO>('/api/tokenpulse/notify/budgets', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateBudget(
+  id: string,
+  payload: UpsertBudgetRequest
+): Promise<BudgetDTO> {
+  return request<BudgetDTO>(`/api/tokenpulse/notify/budgets/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBudget(id: string): Promise<void> {
+  await request<void>(`/api/tokenpulse/notify/budgets/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchBudgetStatus(signal?: AbortSignal): Promise<BudgetStatus[]> {
+  return request<BudgetStatus[]>('/api/tokenpulse/notify/budgets/status', {
+    cache: 'no-store',
+    signal,
+  });
+}
+
+export async function fetchReportSchedules(
+  signal?: AbortSignal
+): Promise<ReportScheduleDTO[]> {
+  return request<ReportScheduleDTO[]>('/api/tokenpulse/notify/reports', {
+    cache: 'no-store',
+    signal,
+  });
+}
+
+export async function createReportSchedule(
+  payload: UpsertReportScheduleRequest
+): Promise<ReportScheduleDTO> {
+  return request<ReportScheduleDTO>('/api/tokenpulse/notify/reports', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateReportSchedule(
+  id: string,
+  payload: UpsertReportScheduleRequest
+): Promise<ReportScheduleDTO> {
+  return request<ReportScheduleDTO>(
+    `/api/tokenpulse/notify/reports/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteReportSchedule(id: string): Promise<void> {
+  await request<void>(`/api/tokenpulse/notify/reports/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function sendReportScheduleNow(
+  id: string
+): Promise<NotificationActionResponse> {
+  return request<NotificationActionResponse>(
+    `/api/tokenpulse/notify/reports/${encodeURIComponent(id)}/send`,
+    { method: 'POST' }
+  );
 }

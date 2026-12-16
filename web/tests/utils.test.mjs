@@ -17,6 +17,7 @@ import {
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
+import { budgetLevel, formatBudgetValue, normalizeThresholds } from '../.tmp-test/lib/budget.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -704,5 +705,30 @@ describe('dimension timeseries alignment', () => {
     const costAligned = alignDimensionSeries(buckets, series, 'cost');
     assert.deepEqual(costAligned[0].values, [0.1, 0, 0]);
     assert.deepEqual(costAligned[0].unavailable, [false, false, true]);
+  });
+});
+
+describe('budget helpers', () => {
+  it('classifies ok/warn/over levels at 80% and 100%', () => {
+    assert.equal(budgetLevel(0), 'ok');
+    assert.equal(budgetLevel(0.799), 'ok');
+    assert.equal(budgetLevel(0.8), 'warn');
+    assert.equal(budgetLevel(0.999), 'warn');
+    assert.equal(budgetLevel(1), 'over');
+    assert.equal(budgetLevel(1.5), 'over');
+    assert.equal(budgetLevel(Number.NaN), 'ok');
+  });
+
+  it('formats token and cost budget values with resolved currency', () => {
+    const usd = resolveCurrency('USD');
+    const cny = resolveCurrency('CNY', { CNY: 7.2 });
+    assert.equal(formatBudgetValue('tokens', 1250000, usd), '1.25M');
+    assert.equal(formatBudgetValue('cost', 10, usd), '$10.00');
+    assert.equal(formatBudgetValue('cost', 10, cny), '¥72.00');
+  });
+
+  it('normalizes threshold strings and arrays (dedup, sort, range 1..200, max 5)', () => {
+    assert.deepEqual(normalizeThresholds('100, 80，80 50, 0, 201, abc, 120, 150, 180'), [50, 80, 100, 120, 150]);
+    assert.deepEqual(normalizeThresholds([90, 50, 90, 100.5]), [50, 90]);
   });
 });
