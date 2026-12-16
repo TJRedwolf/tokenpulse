@@ -38,7 +38,7 @@ export function parseCustomRate(raw: string): number | null {
   return isValidRate(num) ? num : null;
 }
 
-export type RateSource = 'base' | 'builtin' | 'server' | 'custom';
+export type RateSource = 'base' | 'builtin' | 'live' | 'server' | 'custom';
 
 export interface ResolvedCurrency {
   code: CurrencyCode;
@@ -48,10 +48,17 @@ export interface ResolvedCurrency {
   zeroDecimal: boolean;
 }
 
+export function formatRateValue(rate: number): string {
+  if (!Number.isFinite(rate) || rate <= 0) return '—';
+  const rounded = Math.round(rate * 10000) / 10000;
+  return String(rounded);
+}
+
 export function resolveCurrency(
   code: CurrencyCode,
   customRates?: Partial<Record<CurrencyCode, number>>,
-  serverRates?: Record<string, number>
+  serverRates?: Record<string, number>,
+  serverSources?: Record<string, string>
 ): ResolvedCurrency {
   const meta = getCurrencyMeta(code);
   if (meta.code === 'USD') {
@@ -75,11 +82,12 @@ export function resolveCurrency(
   }
   const server = serverRates?.[meta.code];
   if (isValidRate(server)) {
+    const rawSource = serverSources?.[meta.code];
     return {
       code: meta.code,
       symbol: meta.symbol,
       rate: server,
-      source: 'server',
+      source: rawSource === 'live' ? 'live' : 'server',
       zeroDecimal: meta.zeroDecimal,
     };
   }

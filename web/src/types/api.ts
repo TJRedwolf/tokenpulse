@@ -22,6 +22,16 @@ export interface PublicConfigResponse {
   hub_version?: string;
   versioned_downloads?: boolean;
   fx_rates?: Record<string, number>;
+  fx_sources?: Record<string, string>;
+  fx_updated_at?: string;
+  fx_sync_enabled?: boolean;
+}
+
+export interface SyncFXResponse {
+  fx_rates?: Record<string, number>;
+  fx_sources?: Record<string, string>;
+  fx_updated_at?: string;
+  fx_sync_enabled: boolean;
 }
 
 export interface KPISummary {
@@ -52,6 +62,20 @@ export interface TimeseriesPoint {
 export interface BreakdownItem {
   key: string;
   label?: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  cost_unavailable?: boolean;
+  cache_savings_usd?: number;
+  record_count: number;
+}
+
+export interface ToolModelBreakdown {
+  tool: string;
+  model: string;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
@@ -180,6 +204,7 @@ export interface AnalyticsResponse {
   model_timeseries?: DimensionSeries[];
   by_tool: BreakdownItem[];
   by_model: BreakdownItem[];
+  by_tool_model?: ToolModelBreakdown[];
   by_owner?: OwnerSummary[];
   by_project?: BreakdownItem[];
   by_session?: SessionUsage[];

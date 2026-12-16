@@ -14,7 +14,7 @@ import {
   computeRhythmThresholds, formatHourRange, isShortRhythmPeriod, isoWeekdayToJsDay, summarizeRhythm,
 } from '../.tmp-test/lib/rhythm.js';
 import {
-  formatConvertedCurrency, formatCurrency, parseCustomRate, resolveCurrency,
+  formatConvertedCurrency, formatCurrency, formatRateValue, parseCustomRate, resolveCurrency,
 } from '../.tmp-test/lib/currency.js';
 import {
   computeEfficiencyRows, sortEfficiencyRows, summarizeEfficiency,
@@ -31,6 +31,7 @@ import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
 import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
+import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -691,9 +692,17 @@ describe('currency conversion and formatting', () => {
     const server = resolveCurrency('CNY', {}, { CNY: 7.3 });
     assert.equal(server.source, 'server');
     assert.equal(server.rate, 7.3);
-    const custom = resolveCurrency('CNY', { CNY: 7.1 }, { CNY: 7.3 });
+    const live = resolveCurrency('CNY', {}, { CNY: 7.19 }, { CNY: 'live' });
+    assert.equal(live.source, 'live');
+    assert.equal(live.rate, 7.19);
+    const envRate = resolveCurrency('EUR', {}, { EUR: 0.94 }, { EUR: 'env' });
+    assert.equal(envRate.source, 'server');
+    assert.equal(envRate.rate, 0.94);
+    const custom = resolveCurrency('CNY', { CNY: 7.1 }, { CNY: 7.3 }, { CNY: 'live' });
     assert.equal(custom.source, 'custom');
     assert.equal(custom.rate, 7.1);
+    assert.equal(formatRateValue(7.19234), '7.1923');
+    assert.equal(formatRateValue(154), '154');
   });
 
   it('formats standard, micro-cost, negative and zero-decimal currencies cleanly', () => {
@@ -1024,5 +1033,129 @@ describe('model family classification and aggregation', () => {
       { timestamp: '2026-03-02', total_tokens: 50, cost_usd: 0.25, cost_unavailable: false },
     ]);
     assert.equal(series[2].points[0].cost_unavailable, true);
+  });
+});
+
+describe('tool x model cross-attribution matrix', () => {
+  const sampleItems = [
+    {
+      tool: 'claude-code',
+      model: 'claude-sonnet-4-5',
+      input_tokens: 10000,
+      output_tokens: 2000,
+      cache_read_tokens: 90000,
+      cache_write_tokens: 0,
+      total_tokens: 102000,
+      cost_usd: 1.5,
+      cache_savings_usd: 0.9,
+      record_count: 10,
+    },
+    {
+      tool: 'cursor',
+      model: 'claude-sonnet-4-5',
+      input_tokens: 50000,
+      output_tokens: 5000,
+      cache_read_tokens: 50000,
+      cache_write_tokens: 0,
+      total_tokens: 105000,
+      cost_usd: 2.5,
+      cache_savings_usd: 0.4,
+      record_count: 12,
+    },
+    {
+      tool: 'codex',
+      model: 'gpt-4o',
+      input_tokens: 20000,
+      output_tokens: 4000,
+      cache_read_tokens: 40000,
+      cache_write_tokens: 0,
+      total_tokens: 64000,
+      cost_usd: 0.8,
+      cache_savings_usd: 0.2,
+      record_count: 8,
+    },
+    {
+      tool: 'opencode',
+      model: 'local-custom-llm',
+      input_tokens: 5000,
+      output_tokens: 1000,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: 6000,
+      cost_usd: 0,
+      cost_unavailable: true,
+      record_count: 3,
+    },
+  ];
+
+  it('builds model-view matrix, ranks by cost and detects cross-tool cache efficiency gap', () => {
+    const matrix = buildToolModelMatrix(sampleItems, { view: 'model', metric: 'cost', isDark: false });
+    assert.deepEqual(
+      matrix.columns.map((c) => c.key),
+      ['claude-sonnet-4-5', 'gpt-4o', 'local-custom-llm']
+    );
+    assert.deepEqual(
+      matrix.rows.map((r) => r.tool),
+      ['cursor', 'claude-code', 'codex', 'opencode']
+    );
+    assert.equal(matrix.insights.topPair?.tool, 'cursor');
+    assert.equal(matrix.insights.topPair?.colKey, 'claude-sonnet-4-5');
+    assert.equal(matrix.insights.cacheGap?.colKey, 'claude-sonnet-4-5');
+    assert.equal(matrix.insights.cacheGap?.bestTool, 'claude-code');
+    assert.equal(matrix.insights.cacheGap?.worstTool, 'cursor');
+    assert.ok(Math.abs((matrix.insights.cacheGap?.diffPoints ?? 0) - 40) < 0.1);
+    assert.equal(matrix.rows[3].costUnavailable, true);
+    assert.equal(matrix.totalPartialCost, true);
+    assert.equal(matrix.insights.toolCount, 4);
+    assert.equal(matrix.insights.modelCount, 3);
+    assert.equal(matrix.insights.pairCount, 4);
+  });
+
+  it('aggregates tail models into __other__ column and groups cleanly in family view', () => {
+    const manyModels = Array.from({ length: 8 }, (_, idx) => ({
+      tool: idx % 2 === 0 ? 'claude-code' : 'codex',
+      model: idx < 2 ? `claude-sonnet-${idx}` : `gpt-5-${idx}`,
+      input_tokens: (8 - idx) * 1000,
+      output_tokens: 100,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: (8 - idx) * 1000 + 100,
+      cost_usd: idx === 7 ? 0 : (8 - idx) * 0.5,
+      cost_unavailable: idx === 7,
+      record_count: 1,
+    }));
+
+    const modelView = buildToolModelMatrix(manyModels, {
+      view: 'model',
+      metric: 'tokens',
+      isDark: true,
+      maxCols: 4,
+    });
+    assert.equal(modelView.columns.length, 5);
+    assert.equal(modelView.columns[4].key, MATRIX_OTHER_KEY);
+    assert.equal(modelView.columns[4].isOther, true);
+    assert.equal(modelView.columns[4].models.length, 4);
+    assert.equal(modelView.columns[4].partialCost, true);
+
+    const familyView = buildToolModelMatrix(manyModels, {
+      view: 'family',
+      metric: 'tokens',
+      isDark: true,
+    });
+    assert.deepEqual(
+      familyView.columns.map((c) => c.key),
+      ['OpenAI', 'Claude']
+    );
+    assert.equal(familyView.columns[0].models.length, 6);
+    assert.equal(familyView.columns[1].models.length, 2);
+  });
+
+  it('handles empty datasets safely', () => {
+    const empty = buildToolModelMatrix([], { view: 'model', metric: 'cost', isDark: false });
+    assert.deepEqual(empty.columns, []);
+    assert.deepEqual(empty.rows, []);
+    assert.equal(empty.insights.topPair, null);
+    assert.equal(empty.insights.cacheGap, null);
+    assert.equal(empty.insights.bestCachePair, null);
   });
 });

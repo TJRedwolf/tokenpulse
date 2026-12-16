@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { syncFXRates } from '@/lib/api';
 import {
   CURRENCIES,
   convertUSD,
@@ -56,6 +57,11 @@ interface CurrencyContextValue {
   zeroDecimal: boolean;
   customRates: CustomRates;
   serverRates?: Record<string, number>;
+  serverSources?: Record<string, string>;
+  serverUpdatedAt?: string;
+  canRefreshRates: boolean;
+  refreshingRates: boolean;
+  refreshRates: () => Promise<void>;
   setCurrency: (code: CurrencyCode) => void;
   setCustomRate: (code: CurrencyCode, rate: number) => void;
   resetCustomRate: (code: CurrencyCode) => void;
@@ -69,12 +75,30 @@ const CurrencyContext = React.createContext<CurrencyContextValue | null>(null);
 export function CurrencyProvider({
   children,
   serverRates,
+  serverSources,
+  serverUpdatedAt,
+  fxSyncEnabled,
+  canRefresh = false,
 }: {
   children: React.ReactNode;
   serverRates?: Record<string, number>;
+  serverSources?: Record<string, string>;
+  serverUpdatedAt?: string;
+  fxSyncEnabled?: boolean;
+  canRefresh?: boolean;
 }) {
   const [currency, setCurrencyState] = React.useState<CurrencyCode>(readStoredCurrency);
   const [customRates, setCustomRates] = React.useState<CustomRates>(readStoredCustomRates);
+  const [liveSnapshot, setLiveSnapshot] = React.useState<{
+    rates?: Record<string, number>;
+    sources?: Record<string, string>;
+    updatedAt?: string;
+  } | null>(null);
+  const [refreshingRates, setRefreshingRates] = React.useState(false);
+
+  const effectiveServerRates = liveSnapshot?.rates ?? serverRates;
+  const effectiveServerSources = liveSnapshot?.sources ?? serverSources;
+  const effectiveUpdatedAt = liveSnapshot?.updatedAt ?? serverUpdatedAt;
 
   const setCurrency = React.useCallback((code: CurrencyCode) => {
     setCurrencyState(code);
@@ -112,9 +136,26 @@ export function CurrencyProvider({
     });
   }, []);
 
+  const canRefreshRates = Boolean(canRefresh && fxSyncEnabled);
+
+  const refreshRates = React.useCallback(async () => {
+    if (!canRefreshRates || refreshingRates) return;
+    setRefreshingRates(true);
+    try {
+      const snap = await syncFXRates();
+      setLiveSnapshot({
+        rates: snap.fx_rates,
+        sources: snap.fx_sources,
+        updatedAt: snap.fx_updated_at,
+      });
+    } finally {
+      setRefreshingRates(false);
+    }
+  }, [canRefreshRates, refreshingRates]);
+
   const resolved = React.useMemo(
-    () => resolveCurrency(currency, customRates, serverRates),
-    [currency, customRates, serverRates]
+    () => resolveCurrency(currency, customRates, effectiveServerRates, effectiveServerSources),
+    [currency, customRates, effectiveServerRates, effectiveServerSources]
   );
 
   const convertCost = React.useCallback(
@@ -140,7 +181,12 @@ export function CurrencyProvider({
       source: resolved.source,
       zeroDecimal: resolved.zeroDecimal,
       customRates,
-      serverRates,
+      serverRates: effectiveServerRates,
+      serverSources: effectiveServerSources,
+      serverUpdatedAt: effectiveUpdatedAt,
+      canRefreshRates,
+      refreshingRates,
+      refreshRates,
       setCurrency,
       setCustomRate,
       resetCustomRate,
@@ -148,7 +194,22 @@ export function CurrencyProvider({
       formatCost,
       formatConvertedCost,
     }),
-    [resolved, customRates, serverRates, setCurrency, setCustomRate, resetCustomRate, convertCost, formatCost, formatConvertedCost]
+    [
+      resolved,
+      customRates,
+      effectiveServerRates,
+      effectiveServerSources,
+      effectiveUpdatedAt,
+      canRefreshRates,
+      refreshingRates,
+      refreshRates,
+      setCurrency,
+      setCustomRate,
+      resetCustomRate,
+      convertCost,
+      formatCost,
+      formatConvertedCost,
+    ]
   );
 
   return <CurrencyContext.Provider value={value}>{children}</CurrencyContext.Provider>;

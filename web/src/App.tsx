@@ -19,13 +19,28 @@ function LoadingScreen() {
 }
 
 function AppRouter() {
-  const { user, isAuthenticated, publicReadOnly, configLoaded, fxRates } = useAuth();
+  const {
+    user,
+    isAuthenticated,
+    publicReadOnly,
+    configLoaded,
+    fxRates,
+    fxSources,
+    fxUpdatedAt,
+    fxSyncEnabled,
+  } = useAuth();
   if (!isAuthenticated && !configLoaded) {
     return <LoadingScreen />;
   }
   if (isAuthenticated || publicReadOnly) {
     return (
-      <CurrencyProvider serverRates={fxRates}>
+      <CurrencyProvider
+        serverRates={fxRates}
+        serverSources={fxSources}
+        serverUpdatedAt={fxUpdatedAt}
+        fxSyncEnabled={fxSyncEnabled}
+        canRefresh={isAuthenticated}
+      >
         <React.Suspense fallback={<LoadingScreen />}>
           <Dashboard key={isAuthenticated ? `user:${user?.id ?? ''}` : 'guest'} />
         </React.Suspense>

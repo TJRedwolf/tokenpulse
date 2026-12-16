@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'); try { cp.execSync('npx tsc --ignoreConfig --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --rootDir src --outDir .tmp-test src/lib/shellEscape.ts src/lib/utils.ts src/lib/analyticsQuery.ts src/lib/trend.ts src/lib/projectAliases.ts src/lib/rhythm.ts src/lib/currency.ts src/lib/efficiency.ts src/lib/budget.ts src/lib/etagCache.ts src/lib/modelFamily.ts', {stdio:'inherit'}); cp.execSync('node --test tests/utils.test.mjs', {stdio:'inherit'}); } finally { fs.rmSync('.tmp-test', {recursive:true, force:true}); }\""
+    "test": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'); try { cp.execSync('npx tsc --ignoreConfig --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --rootDir src --outDir .tmp-test src/lib/shellEscape.ts src/lib/utils.ts src/lib/analyticsQuery.ts src/lib/trend.ts src/lib/projectAliases.ts src/lib/rhythm.ts src/lib/currency.ts src/lib/efficiency.ts src/lib/budget.ts src/lib/etagCache.ts src/lib/modelFamily.ts src/lib/toolModelMatrix.ts', {stdio:'inherit'}); cp.execSync('node --test tests/utils.test.mjs', {stdio:'inherit'}); } finally { fs.rmSync('.tmp-test', {recursive:true, force:true}); }\""
   },
   "keywords": [],
   "author": "",

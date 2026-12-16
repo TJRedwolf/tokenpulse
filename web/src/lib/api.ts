@@ -19,6 +19,7 @@ import type {
   PublicConfigResponse,
   ReportScheduleDTO,
   RotateDeviceTokenResponse,
+  SyncFXResponse,
   SyncPricingResponse,
   TriggerUpdateResponse,
   UpdateDeviceRequest,
@@ -128,6 +129,13 @@ export async function fetchPublicConfig(): Promise<PublicConfigResponse> {
   return request<PublicConfigResponse>('/api/tokenpulse/public-config', {
     auth: false,
     timeoutMs: 5000,
+  });
+}
+
+export async function syncFXRates(): Promise<SyncFXResponse> {
+  return request<SyncFXResponse>('/api/tokenpulse/fx/sync', {
+    method: 'POST',
+    timeoutMs: 15000,
   });
 }
 

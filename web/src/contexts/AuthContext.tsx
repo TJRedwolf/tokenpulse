@@ -20,6 +20,9 @@ interface AuthContextValue {
   isGuest: boolean;
   hubVersion?: string;
   fxRates?: Record<string, number>;
+  fxSources?: Record<string, string>;
+  fxUpdatedAt?: string;
+  fxSyncEnabled?: boolean;
   login: (identity: string, password: string) => Promise<void>;
   logout: () => void;
   patchUser: (patch: Partial<UserRecord>) => void;
@@ -42,6 +45,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [configLoaded, setConfigLoaded] = React.useState(false);
   const [hubVersion, setHubVersion] = React.useState<string | undefined>(undefined);
   const [fxRates, setFxRates] = React.useState<Record<string, number> | undefined>(undefined);
+  const [fxSources, setFxSources] = React.useState<Record<string, string> | undefined>(undefined);
+  const [fxUpdatedAt, setFxUpdatedAt] = React.useState<string | undefined>(undefined);
+  const [fxSyncEnabled, setFxSyncEnabled] = React.useState<boolean | undefined>(undefined);
   const sessionGeneration = React.useRef(0);
 
   const login = React.useCallback(async (identity: string, password: string) => {
@@ -81,6 +87,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setPublicReadOnly(Boolean(cfg.public_readonly));
         setHubVersion(cfg.hub_version);
         setFxRates(cfg.fx_rates);
+        setFxSources(cfg.fx_sources);
+        setFxUpdatedAt(cfg.fx_updated_at);
+        setFxSyncEnabled(cfg.fx_sync_enabled);
       })
       .catch(() => {
         if (cancelled) return;
@@ -167,6 +176,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isGuest,
         hubVersion,
         fxRates,
+        fxSources,
+        fxUpdatedAt,
+        fxSyncEnabled,
         login,
         logout,
         patchUser,

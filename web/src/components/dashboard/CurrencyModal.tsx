@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { RotateCcw } from 'lucide-react';
+import { RefreshCw, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -12,8 +12,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { CURRENCIES, useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
-import { parseCustomRate, resolveCurrency, type CurrencyCode } from '@/lib/currency';
-import { cn } from '@/lib/utils';
+import { formatRateValue, parseCustomRate, resolveCurrency, type CurrencyCode } from '@/lib/currency';
+import { cn, formatRelativeTime } from '@/lib/utils';
 
 interface CurrencyModalProps {
   open: boolean;
@@ -21,13 +21,18 @@ interface CurrencyModalProps {
 }
 
 export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const {
     currency,
     rate,
     source,
     customRates,
     serverRates,
+    serverSources,
+    serverUpdatedAt,
+    canRefreshRates,
+    refreshingRates,
+    refreshRates,
     setCurrency,
     setCustomRate,
     resetCustomRate,
@@ -35,17 +40,19 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
 
   const [rateInput, setRateInput] = React.useState('');
   const [rateError, setRateError] = React.useState(false);
+  const [syncError, setSyncError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!open) return;
-    setRateInput(String(rate));
+    setRateInput(formatRateValue(rate));
     setRateError(false);
+    setSyncError(null);
   }, [open, currency, rate]);
 
   function handleSelect(code: CurrencyCode) {
     setCurrency(code);
-    const next = resolveCurrency(code, customRates, serverRates);
-    setRateInput(String(next.rate));
+    const next = resolveCurrency(code, customRates, serverRates, serverSources);
+    setRateInput(formatRateValue(next.rate));
     setRateError(false);
   }
 
@@ -64,6 +71,15 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
     setRateError(false);
   }
 
+  async function handleRefresh() {
+    setSyncError(null);
+    try {
+      await refreshRates();
+    } catch {
+      setSyncError(t('currency.refreshFailed'));
+    }
+  }
+
   const sourceLabel = t(`currency.source.${source}` as TranslationKey);
 
   return (
@@ -74,10 +90,37 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
           <DialogDescription>{t('currency.desc')}</DialogDescription>
         </DialogHeader>
 
+        {(serverUpdatedAt || canRefreshRates) && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <span>
+              {serverUpdatedAt
+                ? t('currency.updatedAt', { time: formatRelativeTime(serverUpdatedAt, locale) })
+                : t('currency.source.builtin')}
+            </span>
+            {canRefreshRates && (
+              <button
+                type="button"
+                disabled={refreshingRates}
+                onClick={handleRefresh}
+                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshingRates && 'animate-spin')} />
+                <span>{refreshingRates ? t('currency.refreshing') : t('currency.refresh')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {syncError && (
+          <p role="alert" className="mb-2 text-[11px] text-destructive">
+            {syncError}
+          </p>
+        )}
+
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {CURRENCIES.map((item) => {
             const active = currency === item.code;
-            const resolved = resolveCurrency(item.code, customRates, serverRates);
+            const resolved = resolveCurrency(item.code, customRates, serverRates, serverSources);
             return (
               <button
                 key={item.code}
@@ -99,7 +142,7 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
                   {t(`currency.name.${item.code}` as TranslationKey)}
                 </span>
                 <span className="mt-1 font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {item.code === 'USD' ? '1 USD' : `1 USD = ${resolved.rate}`}
+                  {item.code === 'USD' ? '1 USD' : `1 USD = ${formatRateValue(resolved.rate)}`}
                 </span>
               </button>
             );
@@ -112,7 +155,14 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
               <span className="font-medium text-foreground">
                 {t('currency.rateLabel', { code: currency })}
               </span>
-              <span className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              <span
+                className={cn(
+                  'rounded border px-1.5 py-0.5 text-[10px]',
+                  source === 'live'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-border bg-card text-muted-foreground'
+                )}
+              >
                 {sourceLabel}
               </span>
             </div>
@@ -146,8 +196,8 @@ export function CurrencyModal({ open, onOpenChange }: CurrencyModalProps) {
                 type="button"
                 onClick={() => {
                   resetCustomRate(currency);
-                  const fallback = resolveCurrency(currency, {}, serverRates);
-                  setRateInput(String(fallback.rate));
+                  const fallback = resolveCurrency(currency, {}, serverRates, serverSources);
+                  setRateInput(formatRateValue(fallback.rate));
                   setRateError(false);
                 }}
                 className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
