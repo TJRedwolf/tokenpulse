@@ -502,6 +502,10 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			return e.InternalServerError("Failed to ingest usage records.", err)
 		}
 
+		if resp.Accepted > 0 {
+			invalidateAnalyticsFilterCache(e.App)
+		}
+
 		return e.JSON(http.StatusOK, resp)
 	}
 }

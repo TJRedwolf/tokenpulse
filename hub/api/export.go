@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/pocketbase/pocketbase/core"
 )
@@ -25,6 +26,25 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 				return e.UnauthorizedError(errMsg, err)
 			default:
 				return e.InternalServerError(errMsg, err)
+			}
+		}
+
+		isAuthenticatedUser := !auth.IsGuest(e) && e.Auth != nil
+		var projectAliases map[string]string
+		aliasCounts := make(map[string]int)
+		if isAuthenticatedUser && len(resp.ByProject) > 0 {
+			userRec := e.Auth
+			if e.Auth.Collection() != nil && e.Auth.Collection().Name == "users" {
+				if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
+					userRec = refreshed
+				}
+			}
+			projectAliases = readUserProjectAliases(userRec)
+			for i := range resp.ByProject {
+				if alias, ok := projectAliases[resp.ByProject[i].Key]; ok && alias != "" {
+					resp.ByProject[i].Label = alias
+					aliasCounts[alias]++
+				}
 			}
 		}
 
@@ -133,6 +153,34 @@ func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent)
 					formatCost(item.CostUSD, item.CostUnavailable),
 					strconv.FormatInt(item.RecordCount, 10),
 				})
+			}
+			if isAuthenticatedUser {
+				for _, item := range resp.ByProject {
+					label := item.Label
+					if alias, ok := projectAliases[item.Key]; ok && alias != "" {
+						if aliasCounts[alias] > 1 && len(item.Key) >= 8 {
+							label = fmt.Sprintf("%s (%s)", alias, item.Key[:8])
+						} else {
+							label = alias
+						}
+					} else if label == "" {
+						if item.Key == "unknown" || len(item.Key) < 8 {
+							label = item.Key
+						} else {
+							label = "proj:" + item.Key[:8]
+						}
+					}
+					_ = cw.Write([]string{
+						"project", sanitizeCSVCell(label),
+						strconv.FormatInt(item.InputTokens, 10),
+						strconv.FormatInt(item.OutputTokens, 10),
+						strconv.FormatInt(item.CacheReadTokens, 10),
+						strconv.FormatInt(item.CacheWriteTokens, 10),
+						strconv.FormatInt(item.TotalTokens, 10),
+						formatCost(item.CostUSD, item.CostUnavailable),
+						strconv.FormatInt(item.RecordCount, 10),
+					})
+				}
 			}
 			for _, dev := range resp.ByDevice {
 				_ = cw.Write([]string{

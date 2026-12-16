@@ -4708,3 +4708,1445 @@ func TestNotificationHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected report to re-send after scope change reset last_period, got %d deliveries", totalBodies)
 	}
 }
+
+func assertBreakdownSlicesEqual(t *testing.T, label string, got, want []protocol.BreakdownItem) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s length mismatch: got %d (%+v), want %d (%+v)", label, len(got), got, len(want), want)
+	}
+	for i := range got {
+		g, w := got[i], want[i]
+		if g.Key != w.Key || g.Label != w.Label ||
+			g.InputTokens != w.InputTokens || g.OutputTokens != w.OutputTokens ||
+			g.CacheReadTokens != w.CacheReadTokens || g.CacheWriteTokens != w.CacheWriteTokens ||
+			g.TotalTokens != w.TotalTokens || g.RecordCount != w.RecordCount ||
+			g.CostUnavailable != w.CostUnavailable ||
+			math.Abs(g.CostUSD-w.CostUSD) > 1e-9 ||
+			math.Abs(g.CacheSavingsUSD-w.CacheSavingsUSD) > 1e-9 {
+			t.Fatalf("%s[%d] mismatch:\n got=%+v\nwant=%+v", label, i, g, w)
+		}
+	}
+}
+
+func assertDimensionSeriesEqual(t *testing.T, label string, got, want []protocol.DimensionSeries) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s length mismatch: got %d, want %d", label, len(got), len(want))
+	}
+	for i := range got {
+		if got[i].Key != want[i].Key || got[i].Label != want[i].Label || len(got[i].Points) != len(want[i].Points) {
+			t.Fatalf("%s[%d] header mismatch:\n got=%+v\nwant=%+v", label, i, got[i], want[i])
+		}
+		for j := range got[i].Points {
+			gp, wp := got[i].Points[j], want[i].Points[j]
+			if gp.Timestamp != wp.Timestamp || gp.TotalTokens != wp.TotalTokens ||
+				gp.CostUnavailable != wp.CostUnavailable || math.Abs(gp.CostUSD-wp.CostUSD) > 1e-9 {
+				t.Fatalf("%s[%d].Points[%d] mismatch:\n got=%+v\nwant=%+v", label, i, j, gp, wp)
+			}
+		}
+	}
+}
+
+func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
+	env := newTestEnv(t)
+	if err := env.pricingSvc.SeedDefaults(); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+
+	adminUser, adminTok := env.createUser(t, "equiv-admin@example.com", "admin", "core", true)
+	memberUser, memberTok := env.createUser(t, "equiv-member@example.com", "member", "core", true)
+
+	createDevice := func(tok, name string) (string, string) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.DeviceID, out.DeviceToken
+	}
+	devA1, devA1Tok := createDevice(adminTok, "admin-dev-1")
+	_, devA2Tok := createDevice(adminTok, "admin-dev-2")
+	_, devM1Tok := createDevice(memberTok, "member-dev-1")
+	_, _ = adminUser, memberUser
+
+	now := time.Now().UTC().Truncate(time.Hour)
+	oldBase := now.AddDate(0, 0, -45) // Will be pruned into usage_hourly_rollups.
+	recentBase := now.Add(-26 * time.Hour)
+	zeroCost := 0.0
+	explicitCost := 0.25
+
+	ingest := func(devTok string, records []protocol.UsageRecordDTO) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devTok, protocol.IngestBatchRequest{Records: records})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ingest failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp protocol.IngestBatchResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Accepted != len(records) {
+			t.Fatalf("unexpected ingest resp: %+v err=%v", resp, err)
+		}
+	}
+
+	// 8 distinct tools and 8+ distinct models (including canonical aliases + unpriced + reported zero cost)
+	// across both archived (>30d) and retained (<30d) windows.
+	ingest(devA1Tok, []protocol.UsageRecordDTO{
+		{DedupKey: "eq-old-1", Tool: "tool-1", Model: "claude-sonnet-4", InputTokens: 5000, OutputTokens: 1000, CacheReadTokens: 2000, CacheWriteTokens: 500, RecordedAt: oldBase},
+		{DedupKey: "eq-old-2", Tool: "tool-2", Model: "anthropic/claude-sonnet-4", InputTokens: 4000, OutputTokens: 800, CacheReadTokens: 1500, RecordedAt: oldBase.Add(2 * time.Hour)},
+		{DedupKey: "eq-rec-1", Tool: "tool-1", Model: "claude-sonnet-4-20250514", InputTokens: 3000, OutputTokens: 700, CacheReadTokens: 1200, CostUSD: &explicitCost, RecordedAt: recentBase},
+		{DedupKey: "eq-rec-2", Tool: "tool-3", Model: "gpt-4o", InputTokens: 2500, OutputTokens: 600, CacheReadTokens: 900, RecordedAt: recentBase.Add(1 * time.Hour)},
+		{DedupKey: "eq-rec-3", Tool: "tool-4", Model: "gpt-4.1", InputTokens: 2000, OutputTokens: 500, CacheReadTokens: 400, RecordedAt: recentBase.Add(2 * time.Hour)},
+		{DedupKey: "eq-rec-4", Tool: "tool-5", Model: "gemini-2.5-pro", InputTokens: 1800, OutputTokens: 400, CacheReadTokens: 300, RecordedAt: recentBase.Add(3 * time.Hour)},
+		// Explicitly reported $0 cost.
+		{DedupKey: "eq-rec-5", Tool: "tool-6", Model: "deepseek-chat", InputTokens: 1500, OutputTokens: 300, CostUSD: &zeroCost, RecordedAt: recentBase.Add(4 * time.Hour)},
+		// Unpriced model with zero cost -> should trigger CostUnavailable=true.
+		{DedupKey: "eq-rec-6", Tool: "tool-7", Model: "unpriced-custom-alpha", InputTokens: 1200, OutputTokens: 200, RecordedAt: recentBase.Add(5 * time.Hour)},
+		// 8th tool & 8th model -> triggers __other__ bucketing in both toolTimeseries and modelTimeseries.
+		{DedupKey: "eq-rec-7", Tool: "tool-8", Model: "unpriced-custom-beta", InputTokens: 900, OutputTokens: 100, RecordedAt: recentBase.Add(6 * time.Hour)},
+	})
+	ingest(devA2Tok, []protocol.UsageRecordDTO{
+		{DedupKey: "eq-a2-1", Tool: "tool-1", Model: "claude-opus-4", InputTokens: 3500, OutputTokens: 900, CacheReadTokens: 2500, RecordedAt: recentBase.Add(2 * time.Hour)},
+		{DedupKey: "eq-a2-2", Tool: "tool-2", Model: "o3", InputTokens: 2200, OutputTokens: 500, CacheReadTokens: 600, RecordedAt: recentBase.Add(3 * time.Hour)},
+	})
+	ingest(devM1Tok, []protocol.UsageRecordDTO{
+		{DedupKey: "eq-m1-old", Tool: "tool-3", Model: "claude-sonnet-4", InputTokens: 2800, OutputTokens: 600, CacheReadTokens: 1000, RecordedAt: oldBase.Add(1 * time.Hour)},
+		{DedupKey: "eq-m1-rec", Tool: "tool-4", Model: "gpt-4o-mini", InputTokens: 1600, OutputTokens: 400, CacheReadTokens: 500, RecordedAt: recentBase.Add(4 * time.Hour)},
+	})
+
+	// Force one retained priced record to cost_usd=0, cost_reported=0 to exercise zero-cost fallback estimation.
+	if _, err := env.app.DB().NewQuery("UPDATE usage_records SET cost_usd = 0, cost_reported = 0 WHERE dedup_key = 'eq-a2-1'").Execute(); err != nil {
+		t.Fatalf("force zero cost: %v", err)
+	}
+	// Prune records older than 30 days so we have a true hybrid archive + retained window.
+	deleted, err := migrations.PruneExpiredUsageRecords(context.Background(), env.app, 30)
+	if err != nil || deleted != 3 {
+		t.Fatalf("PruneExpiredUsageRecords: deleted=%d err=%v, want 3", deleted, err)
+	}
+
+	ctx := context.Background()
+	_, hasArchive, err := rollupCoverage(ctx, env.app)
+	if err != nil || !hasArchive {
+		t.Fatalf("expected hasArchive=true, got %v err=%v", hasArchive, err)
+	}
+
+	verifyWindow := func(name string, win analyticsWindow) {
+		t.Helper()
+		scope := analyticsScope{
+			app:      env.app,
+			pricing:  env.pricingSvc,
+			where:    "1=1",
+			params:   dbx.Params{},
+			archived: hasArchive,
+			rhythm:   true,
+			now:      now.Add(time.Minute),
+		}
+		where, params := buildRangeWhere(scope.where, scope.params, win.from, win.to)
+		archived, err := scope.hasArchiveIn(ctx, win)
+		if err != nil {
+			t.Fatalf("%s hasArchiveIn: %v", name, err)
+		}
+		scope.archived = archived
+		bucketWin := win
+		if bucketWin.from.IsZero() {
+			earliest, err := queryEarliestRecordedAt(ctx, env.app, scope.usageSource(win, params), where, params)
+			if err != nil {
+				t.Fatalf("%s earliest: %v", name, err)
+			}
+			bucketWin.from = earliest.UTC().Truncate(time.Hour)
+		}
+		bucketExpr, wholeHours := bucketWin.bucketSQL()
+		source := scope.periodSource(win, params, archived && wholeHours)
+
+		// Compare queryMultiBreakdown vs individual legacy SQL queries.
+		multi, err := queryMultiBreakdown(ctx, env.app, source, where, params, true)
+		if err != nil {
+			t.Fatalf("%s queryMultiBreakdown: %v", name, err)
+		}
+		wantModel, err := queryBreakdown(ctx, env.app, source, "model", where, params)
+		if err != nil {
+			t.Fatalf("%s queryBreakdown(model): %v", name, err)
+		}
+		wantTool, err := queryBreakdown(ctx, env.app, source, "tool", where, params)
+		if err != nil {
+			t.Fatalf("%s queryBreakdown(tool): %v", name, err)
+		}
+		wantOwner, err := queryBreakdown(ctx, env.app, source, "owner", where, params)
+		if err != nil {
+			t.Fatalf("%s queryBreakdown(owner): %v", name, err)
+		}
+		wantDevice, err := queryDeviceAgg(ctx, env.app, source, where, params)
+		if err != nil {
+			t.Fatalf("%s queryDeviceAgg: %v", name, err)
+		}
+
+		assertBreakdownSlicesEqual(t, name+"/byModel", multi.byModel, wantModel)
+		assertBreakdownSlicesEqual(t, name+"/byTool", multi.byTool, wantTool)
+		assertBreakdownSlicesEqual(t, name+"/byOwner", multi.byOwner, wantOwner)
+		if len(multi.byDevice) != len(wantDevice) {
+			t.Fatalf("%s byDevice len=%d want=%d", name, len(multi.byDevice), len(wantDevice))
+		}
+		for devID, wd := range wantDevice {
+			gd, ok := multi.byDevice[devID]
+			if !ok || gd.TotalTokens != wd.TotalTokens || math.Abs(gd.CostUSD-wd.CostUSD) > 1e-9 {
+				t.Fatalf("%s byDevice[%s] mismatch: got=%+v want=%+v", name, devID, gd, wd)
+			}
+		}
+
+		// Verify cache savings computed in Go matches SQL-grouped (tool, owner, model) cache_read_tokens.
+		gotToolSav, gotOwnerSav := computeCacheReadSavings(env.pricingSvc, multi.cacheReadRows)
+		var expectedCacheRows []struct {
+			Tool            string `db:"tool"`
+			Owner           string `db:"owner"`
+			Model           string `db:"model"`
+			CacheReadTokens int64  `db:"cache_read_tokens"`
+		}
+		cacheQ := `SELECT
+			CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
+			CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner,
+			CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+			COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens
+			FROM ` + source + ` WHERE ` + where + ` AND cache_read_tokens > 0 GROUP BY tool, owner, model`
+		if err := env.app.DB().NewQuery(cacheQ).Bind(params).All(&expectedCacheRows); err != nil {
+			t.Fatalf("%s expected cache savings SQL: %v", name, err)
+		}
+		wantToolSav := map[string]float64{}
+		wantOwnerSav := map[string]float64{}
+		for _, r := range expectedCacheRows {
+			s := env.pricingSvc.CalculateCacheSavings(r.Model, r.CacheReadTokens)
+			if s > 0 {
+				wantToolSav[r.Tool] += s
+				wantOwnerSav[r.Owner] += s
+			}
+		}
+		if len(gotToolSav) != len(wantToolSav) || len(gotOwnerSav) != len(wantOwnerSav) {
+			t.Fatalf("%s cache savings map len mismatch: tool=%v vs %v, owner=%v vs %v", name, gotToolSav, wantToolSav, gotOwnerSav, wantOwnerSav)
+		}
+		for k, wv := range wantToolSav {
+			if math.Abs(gotToolSav[k]-wv) > 1e-9 {
+				t.Fatalf("%s toolSavings[%s]=%v want=%v", name, k, gotToolSav[k], wv)
+			}
+		}
+		for k, wv := range wantOwnerSav {
+			if math.Abs(gotOwnerSav[k]-wv) > 1e-9 {
+				t.Fatalf("%s ownerSavings[%s]=%v want=%v", name, k, gotOwnerSav[k], wv)
+			}
+		}
+
+		// Compare queryCombinedTimeseries vs individual queryTimeseries + queryDimensionTimeseries.
+		toolKeys := make([]string, 0, len(multi.byTool))
+		for _, item := range multi.byTool {
+			toolKeys = append(toolKeys, item.Key)
+		}
+		topTools, hasOtherTool := selectTopSeriesKeys(toolKeys)
+		mergedModels := mergeModelBreakdown(multi.byModel)
+		modelKeys := make([]string, 0, len(mergedModels))
+		for _, item := range mergedModels {
+			modelKeys = append(modelKeys, item.Key)
+		}
+		topModels, hasOtherModel := selectTopSeriesKeys(modelKeys)
+
+		gotTS, gotToolTS, gotModelTS, err := queryCombinedTimeseries(
+			ctx, env.app, source, where, params, bucketExpr,
+			toolKeys, topTools, hasOtherTool,
+			modelKeys, topModels, hasOtherModel,
+		)
+		if err != nil {
+			t.Fatalf("%s queryCombinedTimeseries: %v", name, err)
+		}
+		wantTS, err := queryTimeseries(ctx, env.app, source, where, params, bucketExpr)
+		if err != nil {
+			t.Fatalf("%s queryTimeseries: %v", name, err)
+		}
+		wantToolTS, err := queryDimensionTimeseries(ctx, env.app, source, "tool", where, params, bucketExpr, toolKeys, topTools, hasOtherTool, false)
+		if err != nil {
+			t.Fatalf("%s queryDimensionTimeseries(tool): %v", name, err)
+		}
+		wantModelTS, err := queryDimensionTimeseries(ctx, env.app, source, "model", where, params, bucketExpr, modelKeys, topModels, hasOtherModel, true)
+		if err != nil {
+			t.Fatalf("%s queryDimensionTimeseries(model): %v", name, err)
+		}
+		if len(gotTS) != len(wantTS) {
+			t.Fatalf("%s timeseries len=%d want=%d", name, len(gotTS), len(wantTS))
+		}
+		for i := range gotTS {
+			if gotTS[i].Timestamp != wantTS[i].Timestamp ||
+				gotTS[i].InputTokens != wantTS[i].InputTokens ||
+				gotTS[i].OutputTokens != wantTS[i].OutputTokens ||
+				gotTS[i].CacheReadTokens != wantTS[i].CacheReadTokens ||
+				gotTS[i].CacheWriteTokens != wantTS[i].CacheWriteTokens ||
+				gotTS[i].TotalTokens != wantTS[i].TotalTokens ||
+				math.Abs(gotTS[i].CostUSD-wantTS[i].CostUSD) > 1e-9 {
+				t.Fatalf("%s timeseries[%d] mismatch:\n got=%+v\nwant=%+v", name, i, gotTS[i], wantTS[i])
+			}
+		}
+		assertDimensionSeriesEqual(t, name+"/toolTimeseries", gotToolTS, wantToolTS)
+		assertDimensionSeriesEqual(t, name+"/modelTimeseries", gotModelTS, wantModelTS)
+
+		// Also run full queryPeriod and verify zero-cost fallback, __other__ presence, and cache savings.
+		stats, err := scope.queryPeriod(ctx, win, true)
+		if err != nil {
+			t.Fatalf("%s queryPeriod: %v", name, err)
+		}
+		if !stats.hasOtherTool || !stats.hasOtherModel {
+			t.Fatalf("%s expected __other__ bucketing for >7 tools and models, got hasOtherTool=%v hasOtherModel=%v", name, stats.hasOtherTool, stats.hasOtherModel)
+		}
+		if stats.kpi.CacheSavingsUSD <= 0 {
+			t.Fatalf("%s expected positive KPI CacheSavingsUSD, got %v", name, stats.kpi.CacheSavingsUSD)
+		}
+		// Verify zero-cost fallback estimated claude-opus-4 (which had cost_usd=0 forced) and marked unpriced-custom-alpha CostUnavailable.
+		foundOpus := false
+		foundUnpriced := false
+		for _, m := range stats.byModel {
+			if m.Key == "claude-opus-4" {
+				foundOpus = true
+				if m.CostUSD <= 0 || m.CostUnavailable {
+					t.Fatalf("%s expected zero-cost fallback cost > 0 for claude-opus-4, got %+v", name, m)
+				}
+			}
+			if m.Key == "unpriced-custom-alpha" {
+				foundUnpriced = true
+				if m.CostUSD != 0 || !m.CostUnavailable {
+					t.Fatalf("%s expected CostUnavailable=true for unpriced-custom-alpha, got %+v", name, m)
+				}
+			}
+		}
+		if !foundOpus || !foundUnpriced {
+			t.Fatalf("%s missing expected models in byModel: opus=%v unpriced=%v", name, foundOpus, foundUnpriced)
+		}
+		if stats.byDevice[devA1].TotalTokens <= 0 {
+			t.Fatalf("%s expected positive tokens for devA1", name)
+		}
+	}
+
+	verifyWindow("recent-raw-window", analyticsWindow{
+		from:     now.Add(-7 * 24 * time.Hour),
+		to:       now.Add(time.Minute),
+		location: time.UTC,
+	})
+	verifyWindow("archive-hybrid-window", analyticsWindow{
+		from:     time.Time{},
+		to:       now.Add(time.Minute),
+		location: time.UTC,
+	})
+}
+
+func TestAnalyticsFilterOptionsCacheAndInvalidation(t *testing.T) {
+	env := newTestEnv(t)
+
+	aliceUser, aliceTok := env.createUser(t, "cache-alice@example.com", "member", "alpha", false)
+	_, bobTok := env.createUser(t, "cache-bob@example.com", "member", "beta", false)
+
+	createDev := func(tok, name string) (string, string) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.DeviceID, out.DeviceToken
+	}
+	aliceDevID, aliceDevTok := createDev(aliceTok, "alice-box")
+	_, bobDevTok := createDev(bobTok, "bob-box")
+
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", aliceDevTok, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "cache-a1", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 100, OutputTokens: 50, RecordedAt: now},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("alice ingest: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", bobDevTok, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "cache-b1", Tool: "codex", Model: "gpt-4o", InputTokens: 100, OutputTokens: 50, RecordedAt: now},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("bob ingest: %d %s", rec.Code, rec.Body.String())
+	}
+
+	getFilters := func(tok string) protocol.FilterOptions {
+		rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC", tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("analytics: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp protocol.AnalyticsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Filters
+	}
+
+	// 1. Prime caches for alice and bob; verify owner visibility isolation.
+	aliceF := getFilters(aliceTok)
+	bobF := getFilters(bobTok)
+	if !slices.Equal(aliceF.Tools, []string{"claude-code"}) || !slices.Equal(aliceF.Models, []string{"claude-sonnet-4"}) {
+		t.Fatalf("unexpected initial alice filters: %+v", aliceF)
+	}
+	if !slices.Equal(bobF.Tools, []string{"codex"}) || !slices.Equal(bobF.Models, []string{"gpt-4o"}) {
+		t.Fatalf("unexpected initial bob filters: %+v", bobF)
+	}
+
+	// 2. Insert a row directly into SQLite (bypassing /ingest) and verify cache hit returns stale cached options.
+	urCol, err := env.app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRec := core.NewRecord(urCol)
+	directRec.Set("dedup_key", "cache-direct-sql")
+	directRec.Set("device", aliceDevID)
+	directRec.Set("owner", aliceUser.Id)
+	directRec.Set("tool", "direct-sql-tool")
+	directRec.Set("model", "direct-sql-model")
+	directRec.Set("input_tokens", 10)
+	directRec.Set("recorded_at", now)
+	if err := env.app.Save(directRec); err != nil {
+		t.Fatal(err)
+	}
+	aliceCached := getFilters(aliceTok)
+	if !slices.Equal(aliceCached.Tools, []string{"claude-code"}) {
+		t.Fatalf("expected cache hit returning [claude-code], got %v", aliceCached.Tools)
+	}
+
+	// 3. Duplicate-only /ingest (accepted == 0) must NOT invalidate the cache.
+	dupRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", aliceDevTok, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "cache-a1", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 100, OutputTokens: 50, RecordedAt: now},
+		},
+	})
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("dup ingest: %d %s", dupRec.Code, dupRec.Body.String())
+	}
+	aliceStillCached := getFilters(aliceTok)
+	if !slices.Equal(aliceStillCached.Tools, []string{"claude-code"}) {
+		t.Fatalf("duplicate-only ingest should not invalidate filter cache, got %v", aliceStillCached.Tools)
+	}
+
+	// 4. New accepted /ingest (accepted > 0) MUST invalidate the cache immediately.
+	newRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", aliceDevTok, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "cache-a2", Tool: "cursor", Model: "gpt-4o", InputTokens: 50, OutputTokens: 25, RecordedAt: now},
+		},
+	})
+	if newRec.Code != http.StatusOK {
+		t.Fatalf("new ingest: %d %s", newRec.Code, newRec.Body.String())
+	}
+	aliceRefreshed := getFilters(aliceTok)
+	if !slices.Equal(aliceRefreshed.Tools, []string{"claude-code", "cursor", "direct-sql-tool"}) {
+		t.Fatalf("expected invalidated filter cache to return refreshed tools, got %v", aliceRefreshed.Tools)
+	}
+
+	// 5. DELETE /devices/{id} MUST invalidate the cache immediately.
+	delRec := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/devices/"+aliceDevID, aliceTok, nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete device: %d %s", delRec.Code, delRec.Body.String())
+	}
+	aliceAfterDel := getFilters(aliceTok)
+	if len(aliceAfterDel.Tools) != 0 || len(aliceAfterDel.Models) != 0 {
+		t.Fatalf("expected empty filters after device deletion, got tools=%v models=%v", aliceAfterDel.Tools, aliceAfterDel.Models)
+	}
+
+	// 6. Verify singleflight coalescing and generation guard on analyticsFilterCache directly.
+	c := newAnalyticsFilterCache(time.Minute, 2)
+	key1 := analyticsFilterCacheKey{appScope: profileCacheAppScope(env.app), visibilityOwnersKey: "u1", hasArchive: false}
+	started1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got, err := c.getOrLoad(context.Background(), key1, func(context.Context) (analyticsFilterOptions, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			close(started1)
+			<-release1
+			return analyticsFilterOptions{tools: []string{"coalesced-tool"}}, nil
+		})
+		if err != nil || !slices.Equal(got.tools, []string{"coalesced-tool"}) {
+			t.Errorf("caller 1 unexpected result: got=%+v err=%v", got, err)
+		}
+	}()
+	<-started1
+	// Second concurrent caller joins the in-flight call (or cached entry once released) without invoking loader again.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got, err := c.getOrLoad(context.Background(), key1, func(context.Context) (analyticsFilterOptions, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return analyticsFilterOptions{tools: []string{"duplicate-loader"}}, nil
+		})
+		if err != nil || !slices.Equal(got.tools, []string{"coalesced-tool"}) {
+			t.Errorf("caller 2 unexpected result: got=%+v err=%v", got, err)
+		}
+	}()
+	close(release1)
+	wg.Wait()
+	if calls != 1 {
+		t.Fatalf("expected singleflight loader to run once, ran %d times", calls)
+	}
+
+	// Generation guard: invalidation while a load is in flight must prevent stale data from being stored.
+	key2 := analyticsFilterCacheKey{appScope: profileCacheAppScope(env.app), visibilityOwnersKey: "u2", hasArchive: false}
+	started2 := make(chan struct{})
+	release2 := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := c.getOrLoad(context.Background(), key2, func(context.Context) (analyticsFilterOptions, error) {
+			close(started2)
+			<-release2
+			return analyticsFilterOptions{tools: []string{"stale-tool"}}, nil
+		})
+		if err != nil {
+			t.Errorf("generation-guard getOrLoad error: %v", err)
+		}
+	}()
+	<-started2
+	c.invalidateApp(env.app)
+	close(release2)
+	wg.Wait()
+	c.mu.Lock()
+	_, cached := c.entries[key2]
+	c.mu.Unlock()
+	if cached {
+		t.Fatalf("generation guard failed: stale in-flight load was stored after invalidation")
+	}
+}
+
+func TestAnalyticsWeakETagAndConditional304(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "etag-alice@example.com", "member", "", false)
+
+	createRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "etag-dev"})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(createRec.Body.Bytes(), &dev)
+
+	now := time.Now().UTC().Add(-15 * time.Minute)
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "etag-1", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 500, OutputTokens: 200, CacheReadTokens: 12345, RecordedAt: now},
+			{DedupKey: "etag-1b", Tool: "codex", Model: "gpt-4o", InputTokens: 300, OutputTokens: 100, CacheReadTokens: 54321, RecordedAt: now.Add(time.Second)},
+			{DedupKey: "etag-1c", Tool: "cursor", Model: "claude-opus-4", InputTokens: 400, OutputTokens: 150, CacheReadTokens: 67890, RecordedAt: now.Add(2 * time.Second)},
+			{DedupKey: "etag-1d", Tool: "gemini-cli", Model: "gemini-2.5-pro", InputTokens: 250, OutputTokens: 100, CacheReadTokens: 98765, RecordedAt: now.Add(3 * time.Second)},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("ingest: %d %s", rec.Code, rec.Body.String())
+	}
+
+	doAnalytics := func(path, ifNoneMatch string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	isWeak16HexETag := func(tag string) bool {
+		if len(tag) != 20 || !strings.HasPrefix(tag, `W/"`) || !strings.HasSuffix(tag, `"`) {
+			return false
+		}
+		for _, ch := range tag[3:19] {
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// 1. Initial GET returns 200 with Cache-Control: no-store, Vary: Authorization, and weak 16-hex ETag.
+	r1 := doAnalytics("/api/tokenpulse/analytics?range=30d&tz=UTC", "")
+	if r1.Code != http.StatusOK {
+		t.Fatalf("initial analytics status=%d body=%s", r1.Code, r1.Body.String())
+	}
+	var initial protocol.AnalyticsResponse
+	if err := json.Unmarshal(r1.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial analytics: %v", err)
+	}
+	if got := r1.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store, got %q", got)
+	}
+	if got := r1.Header().Get("Vary"); !strings.Contains(got, "Authorization") {
+		t.Fatalf("expected Vary to contain Authorization, got %q", got)
+	}
+	etag1 := r1.Header().Get("ETag")
+	if !isWeak16HexETag(etag1) {
+		t.Fatalf("expected weak 16-hex ETag W/\"<16-hex>\", got %q", etag1)
+	}
+
+	// Sleep briefly so wall-clock milliseconds advance (simulating rolling-window poll).
+	time.Sleep(5 * time.Millisecond)
+
+	// 2. Repeated conditional GETs with matching weak ETag -> deterministic 304 Not Modified every time
+	// (guards against map-iteration float64 ULP drift in cache savings / cost sums).
+	for attempt := 0; attempt < 15; attempt++ {
+		r2 := doAnalytics("/api/tokenpulse/analytics?range=30d&tz=UTC", etag1)
+		if r2.Code != http.StatusNotModified {
+			t.Fatalf("attempt %d: expected 304 Not Modified on matching ETag %q, got %d (ETag=%q)", attempt, etag1, r2.Code, r2.Header().Get("ETag"))
+		}
+		if r2.Body.Len() != 0 {
+			t.Fatalf("attempt %d: expected empty body on 304, got %d bytes", attempt, r2.Body.Len())
+		}
+		if r2.Header().Get("ETag") != etag1 || r2.Header().Get("Cache-Control") != "no-store" || !strings.Contains(r2.Header().Get("Vary"), "Authorization") {
+			t.Fatalf("attempt %d: unexpected 304 headers: ETag=%q Cache-Control=%q Vary=%q", attempt, r2.Header().Get("ETag"), r2.Header().Get("Cache-Control"), r2.Header().Get("Vary"))
+		}
+	}
+
+	// 3. RFC 9110 weak comparison: strong form of same opaque tag, comma-separated list, and wildcard '*'.
+	strongTag := strings.TrimPrefix(etag1, "W/")
+	for _, hdr := range []string{
+		strongTag,
+		`W/"0000000000000000", ` + etag1 + `, "ffffffffffffffff"`,
+		`*`,
+	} {
+		rec := doAnalytics("/api/tokenpulse/analytics?range=30d&tz=UTC", hdr)
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("If-None-Match=%q: expected 304 empty body, got status=%d len=%d", hdr, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// 4. Non-matching and malformed lowercase 'w/' tags must return 200 OK.
+	for _, hdr := range []string{
+		`W/"0000000000000000"`,
+		`w/` + strongTag,
+	} {
+		rec := doAnalytics("/api/tokenpulse/analytics?range=30d&tz=UTC", hdr)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("If-None-Match=%q: expected 200 with body, got status=%d len=%d", hdr, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// 5. Rolling partial range (range=today, where burn_rate_tokens_per_hour & period.to tick) also returns 304.
+	today1 := doAnalytics("/api/tokenpulse/analytics?range=today&tz=UTC", "")
+	if today1.Code != http.StatusOK {
+		t.Fatalf("today initial: %d", today1.Code)
+	}
+	todayETag := today1.Header().Get("ETag")
+	time.Sleep(5 * time.Millisecond)
+	today2 := doAnalytics("/api/tokenpulse/analytics?range=today&tz=UTC", todayETag)
+	if today2.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for rolling range=today, got %d", today2.Code)
+	}
+
+	// 6. After new data is ingested, old ETag returns 200 OK with a new ETag and updated totals.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "etag-2", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 300, OutputTokens: 100, RecordedAt: now.Add(time.Minute)},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("second ingest: %d %s", rec.Code, rec.Body.String())
+	}
+	r3 := doAnalytics("/api/tokenpulse/analytics?range=30d&tz=UTC", etag1)
+	if r3.Code != http.StatusOK {
+		t.Fatalf("expected 200 after new ingest, got %d", r3.Code)
+	}
+	etag2 := r3.Header().Get("ETag")
+	if !isWeak16HexETag(etag2) || etag2 == etag1 {
+		t.Fatalf("expected new distinct ETag after ingest: old=%q new=%q", etag1, etag2)
+	}
+	var updated protocol.AnalyticsResponse
+	if err := json.Unmarshal(r3.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated analytics: %v", err)
+	}
+	if updated.KPI.TotalTokens != initial.KPI.TotalTokens+400 {
+		t.Fatalf("expected updated TotalTokens=%d, got %d", initial.KPI.TotalTokens+400, updated.KPI.TotalTokens)
+	}
+}
+
+func TestProjectAliasesSyncAndExport(t *testing.T) {
+	env := newTestEnv(t)
+
+	alice, aliceTok := env.createUser(t, "alias-alice@example.com", "member", "core", true)
+	_, bobTok := env.createUser(t, "alias-bob@example.com", "member", "core", true)
+
+	// Allow self-view on users collection to verify Hidden: true on PocketBase generic records API.
+	usersCol, err := env.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfRule := "id = @request.auth.id"
+	usersCol.ViewRule = &selfRule
+	if err := env.app.Save(usersCol); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		hash1 = "1111111111111111"
+		hash2 = "2222222222222222"
+		hash3 = "3333333333333333"
+		hash4 = "4444444444444444"
+		hash5 = "5555555555555555"
+	)
+
+	getProfile := func(tok string) protocol.UserProfileDTO {
+		t.Helper()
+		rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/me", tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /me: %d %s", rec.Code, rec.Body.String())
+		}
+		var out protocol.UserProfileDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Initial GET /me has no project_aliases.
+	if initProf := getProfile(aliceTok); len(initProf.ProjectAliases) != 0 {
+		t.Fatalf("expected empty initial project_aliases, got %+v", initProf.ProjectAliases)
+	}
+
+	// 2. PATCH /me sets & trims aliases.
+	patch1 := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", aliceTok, protocol.UpdateProfileRequest{
+		ProjectAliases: map[string]string{
+			hash1: "  tokenpulse  ",
+			hash2: "monorepo",
+		},
+	})
+	if patch1.Code != http.StatusOK {
+		t.Fatalf("PATCH /me #1: %d %s", patch1.Code, patch1.Body.String())
+	}
+	var prof1 protocol.UserProfileDTO
+	_ = json.Unmarshal(patch1.Body.Bytes(), &prof1)
+	if len(prof1.ProjectAliases) != 2 || prof1.ProjectAliases[hash1] != "tokenpulse" || prof1.ProjectAliases[hash2] != "monorepo" {
+		t.Fatalf("unexpected aliases after patch #1: %+v", prof1.ProjectAliases)
+	}
+
+	// 3. Incremental merge + delete via "" + name-only patch preserves aliases.
+	patch2 := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", aliceTok, protocol.UpdateProfileRequest{
+		ProjectAliases: map[string]string{
+			hash1: "",
+			hash3: "monorepo",
+			hash4: "=SUM(A1)",
+		},
+	})
+	if patch2.Code != http.StatusOK {
+		t.Fatalf("PATCH /me #2: %d %s", patch2.Code, patch2.Body.String())
+	}
+	newName := "Alice Dev"
+	patch3 := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", aliceTok, protocol.UpdateProfileRequest{
+		Name: &newName,
+	})
+	if patch3.Code != http.StatusOK {
+		t.Fatalf("PATCH /me #3: %d %s", patch3.Code, patch3.Body.String())
+	}
+	profAfter := getProfile(aliceTok)
+	if profAfter.Name != "Alice Dev" || len(profAfter.ProjectAliases) != 3 ||
+		profAfter.ProjectAliases[hash1] != "" ||
+		profAfter.ProjectAliases[hash2] != "monorepo" ||
+		profAfter.ProjectAliases[hash3] != "monorepo" ||
+		profAfter.ProjectAliases[hash4] != "=SUM(A1)" {
+		t.Fatalf("unexpected profile after merge/delete/name patch: %+v", profAfter)
+	}
+
+	// 4. Validation errors return 400 and leave stored aliases intact.
+	tooManyShared := make(map[string]string, protocol.MaxProjectsPerAlias+1)
+	for i := 0; i < protocol.MaxProjectsPerAlias+1; i++ {
+		tooManyShared[strings.Repeat("a", 12)+strconv.FormatInt(int64(1000+i), 10)] = "crowded"
+	}
+	tooManyTotal := make(map[string]string, protocol.MaxProjectAliases+1)
+	for i := 0; i < protocol.MaxProjectAliases+1; i++ {
+		tooManyTotal[strings.Repeat("b", 12)+strconv.FormatInt(int64(1000+i), 10)] = "p-" + strconv.Itoa(i)
+	}
+	for name, badPatch := range map[string]map[string]string{
+		"bad hash":          {"not-a-valid-hash": "app"},
+		"bad hash delete":   {"UPPERCASE0123456": ""},
+		"control newline":   {hash2: "line1\nline2"},
+		"control del":       {hash2: "bad\x7fname"},
+		"too long runes":    {hash2: strings.Repeat("项", protocol.MaxProjectAliasLen+1)},
+		"too many per name": tooManyShared,
+		"too many total":    tooManyTotal,
+	} {
+		rec := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", aliceTok, protocol.UpdateProfileRequest{
+			ProjectAliases: badPatch,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("case %q: expected 400, got %d body=%s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if checkProf := getProfile(aliceTok); len(checkProf.ProjectAliases) != 3 {
+		t.Fatalf("failed patches mutated stored aliases: %+v", checkProf.ProjectAliases)
+	}
+
+	// 5. PocketBase generic users record API MUST NOT expose hidden project_aliases field.
+	pbRec := env.doJSON(t, http.MethodGet, "/api/collections/users/records/"+alice.Id, aliceTok, nil)
+	if pbRec.Code != http.StatusOK {
+		t.Fatalf("GET users record: %d %s", pbRec.Code, pbRec.Body.String())
+	}
+	if strings.Contains(pbRec.Body.String(), "project_aliases") || strings.Contains(pbRec.Body.String(), "monorepo") {
+		t.Fatalf("PocketBase generic users API leaked hidden project_aliases: %s", pbRec.Body.String())
+	}
+
+	// 6. Cross-user isolation: Bob (same team_group + share_team_view=true) does not see Alice's aliases.
+	if bobProf := getProfile(bobTok); len(bobProf.ProjectAliases) != 0 {
+		t.Fatalf("bob should not see alice's project_aliases: %+v", bobProf.ProjectAliases)
+	}
+
+	// 7. Ingest usage with aliased (shared & formula), unaliased, and unknown project hashes, then check JSON & CSV export.
+	devRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: "alias-dev"})
+	if devRec.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %s", devRec.Code, devRec.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(devRec.Body.Bytes(), &dev)
+
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{
+			{DedupKey: "pa-1", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 500, ProjectHash: hash2, RecordedAt: now},
+			{DedupKey: "pa-2", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 400, ProjectHash: hash3, RecordedAt: now.Add(time.Second)},
+			{DedupKey: "pa-3", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 300, ProjectHash: hash4, RecordedAt: now.Add(2 * time.Second)},
+			{DedupKey: "pa-4", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 200, ProjectHash: hash5, RecordedAt: now.Add(3 * time.Second)},
+			{DedupKey: "pa-5", Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 100, ProjectHash: "", RecordedAt: now.Add(4 * time.Second)},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("ingest: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Alice JSON export: ByProject keeps 16-hex Key and populates readable alias in Label.
+	jsonRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=json&range=30d&tz=UTC", aliceTok, nil)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("alice JSON export: %d %s", jsonRec.Code, jsonRec.Body.String())
+	}
+	var exported protocol.AnalyticsResponse
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &exported); err != nil {
+		t.Fatal(err)
+	}
+	labelByKey := make(map[string]string, len(exported.ByProject))
+	for _, p := range exported.ByProject {
+		labelByKey[p.Key] = p.Label
+	}
+	if labelByKey[hash2] != "monorepo" || labelByKey[hash3] != "monorepo" || labelByKey[hash4] != "=SUM(A1)" ||
+		labelByKey[hash5] != "proj:"+hash5[:8] || labelByKey["unknown"] != "unknown" {
+		t.Fatalf("unexpected JSON export ByProject labels: %+v", labelByKey)
+	}
+
+	// Alice CSV export: project section between tool and device, disambiguated shared alias, sanitized formula cell.
+	csvRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=30d&tz=UTC", aliceTok, nil)
+	if csvRec.Code != http.StatusOK {
+		t.Fatalf("alice CSV export: %d %s", csvRec.Code, csvRec.Body.String())
+	}
+	csvText := strings.TrimPrefix(csvRec.Body.String(), "\xef\xbb\xbf")
+	csvRows, err := csv.NewReader(strings.NewReader(csvText)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	toolIdx, firstProjIdx, lastProjIdx, devIdx := -1, -1, -1, -1
+	projKeys := make([]string, 0)
+	for i, row := range csvRows {
+		if len(row) < 2 {
+			continue
+		}
+		switch row[0] {
+		case "tool":
+			toolIdx = i
+		case "project":
+			if firstProjIdx == -1 {
+				firstProjIdx = i
+			}
+			lastProjIdx = i
+			projKeys = append(projKeys, row[1])
+		case "device":
+			if devIdx == -1 {
+				devIdx = i
+			}
+		}
+	}
+	if toolIdx < 0 || firstProjIdx <= toolIdx || devIdx <= lastProjIdx {
+		t.Fatalf("expected project rows between tool and device sections: tool=%d proj=[%d..%d] device=%d", toolIdx, firstProjIdx, lastProjIdx, devIdx)
+	}
+	wantProjKeys := []string{
+		"monorepo (" + hash2[:8] + ")",
+		"monorepo (" + hash3[:8] + ")",
+		"'=SUM(A1)",
+		"proj:" + hash5[:8],
+		"unknown",
+	}
+	if !slices.Equal(projKeys, wantProjKeys) {
+		t.Fatalf("CSV project keys = %v, want %v", projKeys, wantProjKeys)
+	}
+
+	// Bob (teammate with shared team view) export MUST NOT contain Alice's private aliases.
+	bobCSV := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=30d&tz=UTC", bobTok, nil)
+	if bobCSV.Code != http.StatusOK {
+		t.Fatalf("bob CSV export: %d %s", bobCSV.Code, bobCSV.Body.String())
+	}
+	if strings.Contains(bobCSV.Body.String(), "monorepo") || strings.Contains(bobCSV.Body.String(), "SUM(A1)") {
+		t.Fatalf("bob CSV export leaked alice's project aliases: %s", bobCSV.Body.String())
+	}
+
+	// Guest mode: MUST NOT receive any project rows or aliases, and /me remains 401.
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/me", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("guest GET /me expected 401, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", "", protocol.UpdateProfileRequest{ProjectAliases: map[string]string{hash1: "x"}}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("guest PATCH /me expected 401, got %d", r.Code)
+	}
+	guestCSV := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=30d&tz=UTC", "", nil)
+	if guestCSV.Code != http.StatusOK {
+		t.Fatalf("guest CSV export: %d %s", guestCSV.Code, guestCSV.Body.String())
+	}
+	if strings.Contains(guestCSV.Body.String(), "\nproject,") || strings.Contains(guestCSV.Body.String(), "monorepo") || strings.Contains(guestCSV.Body.String(), "SUM(A1)") {
+		t.Fatalf("guest CSV export leaked project section or aliases: %s", guestCSV.Body.String())
+	}
+	guestJSON := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=json&range=30d&tz=UTC", "", nil)
+	if guestJSON.Code != http.StatusOK {
+		t.Fatalf("guest JSON export: %d %s", guestJSON.Code, guestJSON.Body.String())
+	}
+	var guestOut protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestJSON.Body.Bytes(), &guestOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(guestOut.ByProject) != 0 || strings.Contains(guestJSON.Body.String(), "monorepo") {
+		t.Fatalf("guest JSON export leaked projects/aliases: %s", guestJSON.Body.String())
+	}
+}
+
+func TestAnalyticsMultiDimensionFilters(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "multi-admin@example.com", "admin", "core", true)
+	alice, aliceTok := env.createUser(t, "multi-alice@example.com", "member", "alpha", true)
+	bob, bobTok := env.createUser(t, "multi-bob@example.com", "member", "beta", true)
+	carol, carolTok := env.createUser(t, "multi-carol@example.com", "member", "gamma", true)
+
+	createDev := func(tok, name, group string, tags []string) (string, string) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{
+			Name:      name,
+			GroupName: group,
+			Tags:      tags,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.DeviceID, out.DeviceToken
+	}
+
+	devAlice, devAliceTok := createDev(aliceTok, "alice-mac", "workstations", []string{"macos", "laptop"})
+	devBob, devBobTok := createDev(bobTok, "bob-gpu", "servers", []string{"linux", "gpu"})
+	devCarol, devCarolTok := createDev(carolTok, "carol-box", "qa-lab", []string{"windows"})
+
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	const sessHash = "0123456789abcdef"
+	ingest := func(devTok string, recs []protocol.UsageRecordDTO) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devTok, protocol.IngestBatchRequest{Records: recs})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ingest: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	ingest(devAliceTok, []protocol.UsageRecordDTO{
+		{DedupKey: "mf-a1", Tool: "claude-code", Model: "claude-sonnet-4-20250514", InputTokens: 100, SessionHash: sessHash, RecordedAt: now},
+		{DedupKey: "mf-a2", Tool: "codex", Model: "gpt-4o", InputTokens: 200, RecordedAt: now.Add(time.Second)},
+	})
+	ingest(devBobTok, []protocol.UsageRecordDTO{
+		{DedupKey: "mf-b1", Tool: "claude-code", Model: "anthropic/claude-sonnet-4", InputTokens: 300, RecordedAt: now.Add(2 * time.Second)},
+		{DedupKey: "mf-b2", Tool: "cursor", Model: "gemini-2.5-pro", InputTokens: 400, RecordedAt: now.Add(3 * time.Second)},
+	})
+	ingest(devCarolTok, []protocol.UsageRecordDTO{
+		{DedupKey: "mf-c1", Tool: "gemini-cli", Model: "deepseek-chat", InputTokens: 500, RecordedAt: now.Add(4 * time.Second)},
+	})
+
+	getAnalytics := func(query string) protocol.AnalyticsResponse {
+		t.Helper()
+		rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&"+query, adminTok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET analytics (%s): %d %s", query, rec.Code, rec.Body.String())
+		}
+		var out protocol.AnalyticsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Multi-tool OR: claude-code (100+300) + codex (200) = 600.
+	if resp := getAnalytics("tool=claude-code,codex"); resp.KPI.TotalTokens != 600 || len(resp.ByTool) != 2 {
+		t.Fatalf("multi-tool filter: tokens=%d byTool=%+v, want 600 & 2 tools", resp.KPI.TotalTokens, resp.ByTool)
+	}
+
+	// 2. Multi-model canonical expansion: claude-sonnet-4 (100+300) + gpt-4o (200) = 600.
+	if resp := getAnalytics("model=claude-sonnet-4,gpt-4o"); resp.KPI.TotalTokens != 600 || len(resp.ByModel) != 2 {
+		t.Fatalf("multi-model filter: tokens=%d byModel=%+v, want 600 & 2 models", resp.KPI.TotalTokens, resp.ByModel)
+	}
+
+	// 3. Multi-device OR: devAlice (300) + devCarol (500) = 800, 2 devices in ByDevice.
+	if resp := getAnalytics("device=" + devAlice + "," + devCarol); resp.KPI.TotalTokens != 800 || len(resp.ByDevice) != 2 || len(resp.ByOwner) != 2 {
+		t.Fatalf("multi-device filter: tokens=%d devices=%d owners=%d, want 800/2/2", resp.KPI.TotalTokens, len(resp.ByDevice), len(resp.ByOwner))
+	}
+
+	// 4. Multi-owner OR: alice (300) + bob (700) = 1000, excludes carol.
+	if resp := getAnalytics("owner=" + alice.Id + "," + bob.Id); resp.KPI.TotalTokens != 1000 || len(resp.ByOwner) != 2 || len(resp.ByDevice) != 2 {
+		t.Fatalf("multi-owner filter: tokens=%d owners=%d devices=%d, want 1000/2/2", resp.KPI.TotalTokens, len(resp.ByOwner), len(resp.ByDevice))
+	}
+
+	// 5. Multi-group case-insensitive union (device group_name "WORKSTATIONS" + user team_group "BETA"): alice (300) + bob (700) = 1000.
+	if resp := getAnalytics("group=WORKSTATIONS,BETA"); resp.KPI.TotalTokens != 1000 || len(resp.ByDevice) != 2 {
+		t.Fatalf("multi-group filter: tokens=%d devices=%d, want 1000/2", resp.KPI.TotalTokens, len(resp.ByDevice))
+	}
+
+	// 6. Multi-tag case-insensitive union ("MACOS" + "GPU"): alice (300) + bob (700) = 1000.
+	if resp := getAnalytics("tag=MACOS,GPU"); resp.KPI.TotalTokens != 1000 || len(resp.ByDevice) != 2 {
+		t.Fatalf("multi-tag filter: tokens=%d devices=%d, want 1000/2", resp.KPI.TotalTokens, len(resp.ByDevice))
+	}
+
+	// 7. Cross-dimension AND + within-dimension OR:
+	// (tool IN {claude-code, cursor}) AND (device IN {devAlice, devBob}) AND (model IN {claude-sonnet-4, gemini-2.5-pro})
+	// Matches: mf-a1 (100), mf-b1 (300), mf-b2 (400) = 800 (excludes mf-a2 codex/gpt-4o and mf-c1 carol).
+	combinedQ := "tool=claude-code,cursor&device=" + devAlice + "," + devBob + "&model=claude-sonnet-4,gemini-2.5-pro"
+	if resp := getAnalytics(combinedQ); resp.KPI.TotalTokens != 800 || resp.KPI.RecordCount != 3 {
+		t.Fatalf("cross-dimension filter: tokens=%d records=%d, want 800/3", resp.KPI.TotalTokens, resp.KPI.RecordCount)
+	}
+
+	// 8. Export (JSON & CSV) inherits multi-select filtering and matches KPI totals.
+	expJSON := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=json&range=30d&tz=UTC&"+combinedQ, adminTok, nil)
+	if expJSON.Code != http.StatusOK {
+		t.Fatalf("multi-filter JSON export: %d %s", expJSON.Code, expJSON.Body.String())
+	}
+	var expData protocol.AnalyticsResponse
+	if err := json.Unmarshal(expJSON.Body.Bytes(), &expData); err != nil || expData.KPI.TotalTokens != 800 {
+		t.Fatalf("multi-filter JSON export mismatch: tokens=%d err=%v", expData.KPI.TotalTokens, err)
+	}
+	expCSV := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=30d&tz=UTC&"+combinedQ, adminTok, nil)
+	if expCSV.Code != http.StatusOK || !strings.Contains(expCSV.Body.String(), "kpi,total,800,0,0,0,800,") {
+		t.Fatalf("multi-filter CSV export mismatch: %d %s", expCSV.Code, expCSV.Body.String())
+	}
+
+	// 9. ETag + 304 Not Modified works deterministically with multi-select query.
+	r1 := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&"+combinedQ, adminTok, nil)
+	etag := r1.Header().Get("ETag")
+	req304 := httptest.NewRequest(http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&"+combinedQ, nil)
+	req304.Header.Set("Authorization", "Bearer "+adminTok)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("multi-filter conditional GET expected 304, got %d", rec304.Code)
+	}
+
+	// 10. Session drilldown requires exact cardinality 1 for device and tool.
+	if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&session="+sessHash+"&device="+devAlice+"&tool=claude-code", adminTok, nil); r.Code != http.StatusOK {
+		t.Fatalf("valid single-device single-tool session filter expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	for name, badSessionQ := range map[string]string{
+		"multi-tool":   "session=" + sessHash + "&device=" + devAlice + "&tool=claude-code,codex",
+		"multi-device": "session=" + sessHash + "&device=" + devAlice + "," + devBob + "&tool=claude-code",
+	} {
+		if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&"+badSessionQ, adminTok, nil); r.Code != http.StatusBadRequest {
+			t.Errorf("session %s expected 400, got %d body=%s", name, r.Code, r.Body.String())
+		}
+	}
+
+	// 11. Validation 400 errors: >16 items, >128 byte item, empty segments, duplicate query keys.
+	seventeen := make([]string, 17)
+	for i := range seventeen {
+		seventeen[i] = "t" + strconv.Itoa(i)
+	}
+	for name, badQ := range map[string]string{
+		"over 16 items":     "tool=" + strings.Join(seventeen, ","),
+		"over 128 bytes":    "model=" + strings.Repeat("m", 129),
+		"trailing comma":    "tool=claude-code,",
+		"leading comma":     "tool=,claude-code",
+		"double comma":      "tool=claude-code,,codex",
+		"duplicate param":   "tool=claude-code&tool=codex",
+		"bad owner segment": "owner=" + alice.Id + ",",
+	} {
+		if r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC&"+badQ, adminTok, nil); r.Code != http.StatusBadRequest {
+			t.Errorf("validation %q expected 400, got %d body=%s", name, r.Code, r.Body.String())
+		}
+	}
+	_ = carol
+}
+
+func TestM4ChannelsMonthlyReportsAndDeviceAlerts(t *testing.T) {
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "m4-admin@example.com", "admin", "core", true)
+	_, aliceTok := env.createUser(t, "m4-alice@example.com", "member", "core", true)
+	_, bobTok := env.createUser(t, "m4-bob@example.com", "member", "core", true)
+
+	// 1. WeCom / DingTalk / Discord channel creation & secret/chat_id sanitization.
+	wecomRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":    "WeCom Ops",
+		"type":    protocol.NotifyChannelWeCom,
+		"url":     "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef1234567890",
+		"secret":  "should-be-cleared",
+		"chat_id": "ignored",
+	})
+	if wecomRec.Code != http.StatusCreated {
+		t.Fatalf("create wecom channel: %d %s", wecomRec.Code, wecomRec.Body.String())
+	}
+	var wecomDTO protocol.NotificationChannelDTO
+	_ = json.Unmarshal(wecomRec.Body.Bytes(), &wecomDTO)
+	if wecomDTO.URLMasked != "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****7890" || wecomDTO.SecretSet || wecomDTO.ChatID != "" {
+		t.Fatalf("unexpected wecom DTO: %+v", wecomDTO)
+	}
+
+	dtRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":   "DingTalk Bot",
+		"type":   protocol.NotifyChannelDingTalk,
+		"url":    "https://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef0123456789abcdef",
+		"secret": "SEC-dingtalk-signing-key",
+	})
+	if dtRec.Code != http.StatusCreated {
+		t.Fatalf("create dingtalk channel: %d %s", dtRec.Code, dtRec.Body.String())
+	}
+	var dtDTO protocol.NotificationChannelDTO
+	_ = json.Unmarshal(dtRec.Body.Bytes(), &dtDTO)
+	if dtDTO.URLMasked != "https://oapi.dingtalk.com/robot/send?access_token=****cdef" || !dtDTO.SecretSet {
+		t.Fatalf("unexpected dingtalk DTO: %+v", dtDTO)
+	}
+
+	discRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":   "Discord Alerts",
+		"type":   protocol.NotifyChannelDiscord,
+		"url":    "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz987654",
+		"secret": "should-be-cleared",
+	})
+	if discRec.Code != http.StatusCreated {
+		t.Fatalf("create discord channel: %d %s", discRec.Code, discRec.Body.String())
+	}
+	var discDTO protocol.NotificationChannelDTO
+	_ = json.Unmarshal(discRec.Body.Bytes(), &discDTO)
+	if discDTO.URLMasked != "https://discord.com/…/****7654" || discDTO.SecretSet {
+		t.Fatalf("unexpected discord DTO: %+v", discDTO)
+	}
+
+	// Capture webhook deliveries via local test server.
+	var mu sync.Mutex
+	var events []string
+	var payloads []string
+	failNext := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		shouldFail := failNext
+		failNext = false
+		if !shouldFail {
+			events = append(events, r.Header.Get("X-TokenPulse-Event"))
+			payloads = append(payloads, string(body))
+		}
+		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	whRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":    "Local Test Hook",
+		"type":    protocol.NotifyChannelWebhook,
+		"url":     srv.URL + "/hook",
+		"enabled": true,
+	})
+	if whRec.Code != http.StatusCreated {
+		t.Fatalf("create webhook channel: %d %s", whRec.Code, whRec.Body.String())
+	}
+	var whDTO protocol.NotificationChannelDTO
+	_ = json.Unmarshal(whRec.Body.Bytes(), &whDTO)
+
+	// 2. Monthly report schedule CRUD, due check, window calculation & deduplicated delivery.
+	repRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/reports", aliceTok, map[string]any{
+		"name":         "Monthly Digest",
+		"scope":        protocol.NotifyScopePersonal,
+		"frequency":    protocol.ReportFrequencyMonthly,
+		"hour":         9,
+		"month_day":    5,
+		"tz":           "UTC",
+		"include_cost": true,
+		"locale":       "en",
+		"channel_ids":  []string{whDTO.ID},
+		"enabled":      true,
+	})
+	if repRec.Code != http.StatusCreated {
+		t.Fatalf("create monthly report: %d %s", repRec.Code, repRec.Body.String())
+	}
+	var repDTO protocol.ReportScheduleDTO
+	_ = json.Unmarshal(repRec.Body.Bytes(), &repDTO)
+	if repDTO.Frequency != protocol.ReportFrequencyMonthly || repDTO.MonthDay != 5 {
+		t.Fatalf("unexpected monthly report DTO: %+v", repDTO)
+	}
+
+	// Verify due boundary (Dec 5 08:59 -> not due; Dec 5 09:00 -> due; Dec 6 00:00 -> due).
+	if isReportDue(protocol.ReportFrequencyMonthly, 9, 0, 5, time.UTC, time.Date(2026, 12, 5, 8, 59, 0, 0, time.UTC)) {
+		t.Fatal("monthly report should not be due before configured hour on month_day")
+	}
+	if !isReportDue(protocol.ReportFrequencyMonthly, 9, 0, 5, time.UTC, time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)) {
+		t.Fatal("monthly report should be due at configured hour on month_day")
+	}
+	if !isReportDue(protocol.ReportFrequencyMonthly, 9, 0, 5, time.UTC, time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)) {
+		t.Fatal("monthly report should backfill after month_day within same month")
+	}
+
+	// Seed November usage for Alice and run notifier on Dec 5 09:00 UTC.
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "claude-sonnet-4", InputTokens: 2000, OutputTokens: 500,
+		RecordedAt: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC),
+	})
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return time.Date(2026, 12, 5, 8, 30, 0, 0, time.UTC) },
+	}
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 events before monthly due time, got %v", events)
+	}
+	mu.Unlock()
+
+	n.now = func() time.Time { return time.Date(2026, 12, 5, 9, 5, 0, 0, time.UTC) }
+	n.runOnce(context.Background())
+	// Second run in the same month must be deduplicated.
+	n.now = func() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) }
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 1 || events[0] != "report.monthly" || !strings.Contains(payloads[0], `"period_key":"monthly:2026-11"`) || !strings.Contains(payloads[0], `"total_tokens":2500`) {
+		mu.Unlock()
+		t.Fatalf("unexpected monthly report delivery: events=%v payloads=%v", events, payloads)
+	}
+	events = nil
+	payloads = nil
+	mu.Unlock()
+
+	// Disable monthly report so subsequent ticks only test device alerts.
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/reports/"+repDTO.ID, aliceTok, map[string]any{"enabled": false}); r.Code != http.StatusOK {
+		t.Fatalf("disable report: %d", r.Code)
+	}
+
+	// 3. Device Alert CRUD, permission boundaries, and state machine.
+	createDev := func(tok, name string) (string, string) {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.DeviceID, out.DeviceToken
+	}
+	aliceDevID, _ := createDev(aliceTok, "alice-laptop")
+	neverSeenDevID, _ := createDev(aliceTok, "unactivated-dev")
+	disabledDevID, _ := createDev(aliceTok, "disabled-dev")
+	bobDevID, _ := createDev(bobTok, "bob-desktop")
+	_ = neverSeenDevID
+
+	// Scope & ownership guards.
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", aliceTok, map[string]any{
+		"name": "Global Forbidden", "scope": protocol.NotifyScopeGlobal, "offline_minutes": 15, "tz": "UTC", "locale": "en",
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("non-admin global device alert expected 403, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", adminTok, map[string]any{
+		"name": "Team Disallowed", "scope": protocol.NotifyScopeTeam, "offline_minutes": 15, "tz": "UTC", "locale": "en",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("team scope device alert expected 400, got %d", r.Code)
+	}
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", aliceTok, map[string]any{
+		"name": "Other User Device", "scope": protocol.NotifyScopePersonal, "device_ids": []string{bobDevID}, "offline_minutes": 15, "tz": "UTC", "locale": "en",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("personal device alert targeting bob's device expected 400, got %d", r.Code)
+	}
+
+	// Admin can create a global device alert targeting any device; delete afterward.
+	adminAlertRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", adminTok, map[string]any{
+		"name": "Admin Global Monitor", "scope": protocol.NotifyScopeGlobal, "device_ids": []string{bobDevID}, "offline_minutes": 10, "tz": "UTC", "locale": "en", "enabled": false,
+	})
+	if adminAlertRec.Code != http.StatusCreated {
+		t.Fatalf("admin global device alert: %d %s", adminAlertRec.Code, adminAlertRec.Body.String())
+	}
+	var adminAlert protocol.DeviceAlertDTO
+	_ = json.Unmarshal(adminAlertRec.Body.Bytes(), &adminAlert)
+	if r := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/notify/device-alerts/"+adminAlert.ID, adminTok, nil); r.Code != http.StatusNoContent {
+		t.Fatalf("delete admin alert: %d", r.Code)
+	}
+
+	// Alice creates personal device alert monitoring all her active devices.
+	alertRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", aliceTok, map[string]any{
+		"name":                  "My Devices Guard",
+		"scope":                 protocol.NotifyScopePersonal,
+		"offline_minutes":       15,
+		"notify_recovery":       true,
+		"include_health_errors": true,
+		"tz":                    "UTC",
+		"locale":                "en",
+		"channel_ids":           []string{whDTO.ID},
+		"enabled":               true,
+	})
+	if alertRec.Code != http.StatusCreated {
+		t.Fatalf("create alice device alert: %d %s", alertRec.Code, alertRec.Body.String())
+	}
+	var alertDTO protocol.DeviceAlertDTO
+	_ = json.Unmarshal(alertRec.Body.Bytes(), &alertDTO)
+
+	// List & patch verify CRUD roundtrip.
+	if listRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/device-alerts", aliceTok, nil); listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), alertDTO.ID) {
+		t.Fatalf("list device alerts: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	setDevState := func(id string, lastSeen time.Time, disabled bool, health *protocol.CollectionHealth, receivedAt time.Time) {
+		var healthJSON string
+		if health != nil {
+			b, _ := json.Marshal(storedCollectionHealth{SentAt: receivedAt.UnixNano(), ReceivedAt: receivedAt, Health: health})
+			healthJSON = string(b)
+		}
+		if _, err := env.app.DB().NewQuery(`UPDATE devices SET last_seen = {:ls}, offline = false, disabled = {:dis}, collection_health = {:ch} WHERE id = {:id}`).
+			Bind(dbx.Params{"ls": lastSeen.UTC().Format(sqliteTimeLayout), "dis": disabled, "ch": healthJSON, "id": id}).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Disabled device is 2 hours stale (must NEVER alert); alice-laptop is 10m stale (< 15m threshold -> no alert).
+	setDevState(disabledDevID, baseTime.Add(-2*time.Hour), true, nil, time.Time{})
+	setDevState(aliceDevID, baseTime.Add(-10*time.Minute), false, nil, time.Time{})
+	n.now = func() time.Time { return baseTime }
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 events below offline threshold / disabled / never-seen, got %v", events)
+	}
+	mu.Unlock()
+
+	// At +20m with a transient webhook failure, state must NOT advance so the next tick retries.
+	setDevState(aliceDevID, baseTime.Add(-20*time.Minute), false, nil, time.Time{})
+	mu.Lock()
+	failNext = true
+	mu.Unlock()
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 delivered events on forced failure, got %v", events)
+	}
+	mu.Unlock()
+
+	// Retry succeeds -> fires device.offline ONCE; subsequent tick does not duplicate.
+	n.runOnce(context.Background())
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 1 || events[0] != "device.offline" {
+		mu.Unlock()
+		t.Fatalf("expected single device.offline event, got %v", events)
+	}
+	offlinePayload := payloads[0]
+	events = nil
+	payloads = nil
+	mu.Unlock()
+	if !strings.Contains(offlinePayload, "alice-laptop") || strings.Contains(offlinePayload, "m4-alice@example.com") {
+		t.Fatalf("privacy/content check failed on offline payload: %s", offlinePayload)
+	}
+
+	// Device comes back online -> fires device.recovered ONCE.
+	tRec := baseTime.Add(5 * time.Minute)
+	healthySnap := &protocol.CollectionHealth{
+		StartedAt: baseTime.Add(-time.Hour),
+		Tools:     []protocol.ToolHealth{{Tool: protocol.ToolClaudeCode, Detected: true, Readable: true, Status: protocol.HealthOK}},
+	}
+	setDevState(aliceDevID, tRec.Add(-10*time.Second), false, healthySnap, tRec.Add(-10*time.Second))
+	n.now = func() time.Time { return tRec }
+	n.runOnce(context.Background())
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 1 || events[0] != "device.recovered" {
+		mu.Unlock()
+		t.Fatalf("expected single device.recovered event, got %v", events)
+	}
+	events = nil
+	payloads = nil
+	mu.Unlock()
+
+	// Persistent health anomaly 2-cycle anti-flap test:
+	// Tick 1 (unhealthy) -> seen_count=1, no alert; Tick 2 (healthy) -> self-healed, reset, no alert!
+	tH1 := tRec.Add(5 * time.Minute)
+	badHealth := &protocol.CollectionHealth{
+		StartedAt:      baseTime.Add(-time.Hour),
+		UploadFailures: 3,
+		Tools:          []protocol.ToolHealth{{Tool: protocol.ToolClaudeCode, Detected: true, Readable: false, Status: protocol.HealthReadError}},
+	}
+	setDevState(aliceDevID, tH1.Add(-5*time.Second), false, badHealth, tH1.Add(-5*time.Second))
+	n.now = func() time.Time { return tH1 }
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("1st cycle of health error must not fire immediately, got %v", events)
+	}
+	mu.Unlock()
+
+	tH2 := tH1.Add(5 * time.Minute)
+	setDevState(aliceDevID, tH2.Add(-5*time.Second), false, healthySnap, tH2.Add(-5*time.Second))
+	n.now = func() time.Time { return tH2 }
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("self-healed 1-cycle glitch must not fire alert, got %v", events)
+	}
+	mu.Unlock()
+
+	// Two consecutive unhealthy ticks -> fires device.health_error ONCE on 2nd tick; 3rd tick deduped!
+	tH3 := tH2.Add(5 * time.Minute)
+	setDevState(aliceDevID, tH3.Add(-5*time.Second), false, badHealth, tH3.Add(-5*time.Second))
+	n.now = func() time.Time { return tH3 }
+	n.runOnce(context.Background()) // cycle 1
+	mu.Lock()
+	if len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 events on 1st persistent cycle, got %v", events)
+	}
+	mu.Unlock()
+
+	tH4 := tH3.Add(5 * time.Minute)
+	badHealthIncreased := &protocol.CollectionHealth{
+		StartedAt:      baseTime.Add(-time.Hour),
+		UploadFailures: 4, // climbing count must still match "upload_failures>=3" signature
+		Tools:          []protocol.ToolHealth{{Tool: protocol.ToolClaudeCode, Detected: true, Readable: false, Status: protocol.HealthReadError}},
+	}
+	setDevState(aliceDevID, tH4.Add(-5*time.Second), false, badHealthIncreased, tH4.Add(-5*time.Second))
+	n.now = func() time.Time { return tH4 }
+	n.runOnce(context.Background()) // cycle 2 -> fires!
+	n.runOnce(context.Background()) // cycle 3 -> deduped!
+	mu.Lock()
+	if len(events) != 1 || events[0] != "device.health_error" {
+		mu.Unlock()
+		t.Fatalf("expected single device.health_error on 2nd consecutive cycle, got %v", events)
+	}
+	healthPayload := payloads[0]
+	events = nil
+	payloads = nil
+	mu.Unlock()
+	if !strings.Contains(healthPayload, "claude-code:read_error") || !strings.Contains(healthPayload, "upload_failures") || strings.Contains(healthPayload, "m4-alice@example.com") {
+		t.Fatalf("unexpected health_error payload: %s", healthPayload)
+	}
+
+	// Health recovers -> fires device.health_recovered ONCE.
+	tH5 := tH4.Add(5 * time.Minute)
+	setDevState(aliceDevID, tH5.Add(-5*time.Second), false, healthySnap, tH5.Add(-5*time.Second))
+	n.now = func() time.Time { return tH5 }
+	n.runOnce(context.Background())
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(events) != 1 || events[0] != "device.health_recovered" {
+		mu.Unlock()
+		t.Fatalf("expected single device.health_recovered event, got %v", events)
+	}
+	mu.Unlock()
+}

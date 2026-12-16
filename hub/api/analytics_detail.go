@@ -53,8 +53,10 @@ func parseDetailFilter(query url.Values) (detailFilter, error) {
 	}
 	if query.Has("session") {
 		filter.session = query.Get("session")
-		if !detailHash.MatchString(filter.session) || strings.TrimSpace(query.Get("device")) == "" || strings.TrimSpace(query.Get("tool")) == "" {
-			return filter, fmt.Errorf("a session requires a hash, device and tool")
+		devices, devErr := parseDimensionQueryParam(query, "device")
+		tools, toolErr := parseDimensionQueryParam(query, "tool")
+		if !detailHash.MatchString(filter.session) || devErr != nil || toolErr != nil || len(devices) != 1 || len(tools) != 1 {
+			return filter, fmt.Errorf("a session requires a hash, single device and single tool")
 		}
 	}
 	return filter, nil
@@ -131,6 +133,9 @@ func (scope analyticsScope) addUsageDetails(ctx context.Context, base analyticsS
 		return projects[left].TotalTokens > projects[right].TotalTokens
 	})
 	response.ByProject = projects
+	if !scope.rhythm {
+		return nil
+	}
 	response.BySession, err = scope.querySessions(ctx, where, params, detail)
 	return err
 }

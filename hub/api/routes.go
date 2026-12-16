@@ -93,7 +93,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.POST("/devices", handleCreateDevice)
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice)
 	webGroup.DELETE("/devices/{id}", handleDeleteDevice).
-		BindFunc(invalidateProfileCacheAfterDeviceDelete)
+		BindFunc(invalidateProfileCacheAfterDeviceDelete).
+		BindFunc(invalidateAnalyticsFilterCacheAfterDeviceDelete)
 	webGroup.POST("/devices/{id}/rotate-token", handleRotateDeviceToken)
 	webGroup.POST("/devices/{id}/update", handleTriggerDeviceUpdate(updatesSvc))
 	webGroup.PUT("/pricing", handleUpdatePricing(pricingSvc))
@@ -129,6 +130,10 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	notifyGroup.PATCH("/reports/{id}", handleUpdateReportSchedule)
 	notifyGroup.DELETE("/reports/{id}", handleDeleteReportSchedule)
 	notifyGroup.POST("/reports/{id}/send", handleSendReportNow(pricingSvc, notifySender)).Bind(notifySendLimit)
+	notifyGroup.GET("/device-alerts", handleListDeviceAlerts)
+	notifyGroup.POST("/device-alerts", handleCreateDeviceAlert)
+	notifyGroup.PATCH("/device-alerts/{id}", handleUpdateDeviceAlert)
+	notifyGroup.DELETE("/device-alerts/{id}", handleDeleteDeviceAlert)
 }
 
 var allowedFXCurrencies = map[string]struct{}{

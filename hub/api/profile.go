@@ -1,9 +1,12 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
@@ -12,11 +15,50 @@ import (
 
 const maxProfileNameLen = 128
 
+type profileValidationError struct {
+	err error
+}
+
+func (e *profileValidationError) Error() string {
+	return e.err.Error()
+}
+
 func handleGetProfile(e *core.RequestEvent) error {
 	if e.Auth == nil {
 		return e.UnauthorizedError("Authentication required.", nil)
 	}
-	return e.JSON(http.StatusOK, userRecordToProfileDTO(e.Auth))
+	e.Response.Header().Set("Cache-Control", "no-store")
+	user := e.Auth
+	if e.Auth.Collection() != nil && e.Auth.Collection().Name == "users" {
+		if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
+			user = refreshed
+		}
+	}
+	return e.JSON(http.StatusOK, userRecordToProfileDTO(user))
+}
+
+func validateProjectAliasPatch(patch map[string]string) error {
+	if len(patch) > protocol.MaxProjectAliases*2 {
+		return fmt.Errorf("too many project alias updates in a single request (max %d)", protocol.MaxProjectAliases*2)
+	}
+	for hash, raw := range patch {
+		if !protocol.IsValidProjectHash(hash) {
+			return fmt.Errorf("invalid project hash %q", hash)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		for _, r := range trimmed {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("project alias for %q contains control characters", hash)
+			}
+		}
+		if utf8.RuneCountInString(trimmed) > protocol.MaxProjectAliasLen {
+			return fmt.Errorf("project alias for %q exceeds max length %d", hash, protocol.MaxProjectAliasLen)
+		}
+	}
+	return nil
 }
 
 func handleUpdateProfile(e *core.RequestEvent) error {
@@ -26,13 +68,14 @@ func handleUpdateProfile(e *core.RequestEvent) error {
 	if e.Auth.Collection() == nil || e.Auth.Collection().Name != "users" {
 		return e.BadRequestError("Only user accounts can update profile settings.", nil)
 	}
+	e.Response.Header().Set("Cache-Control", "no-store")
 
 	var req protocol.UpdateProfileRequest
 	if err := e.BindBody(&req); err != nil {
 		return e.BadRequestError("Invalid profile update payload.", err)
 	}
 
-	setClauses := make([]string, 0, 2)
+	setClauses := make([]string, 0, 3)
 	params := dbx.Params{"id": e.Auth.Id}
 
 	if req.Name != nil {
@@ -47,9 +90,57 @@ func handleUpdateProfile(e *core.RequestEvent) error {
 		setClauses = append(setClauses, "share_team_view = {:share_team_view}")
 		params["share_team_view"] = *req.ShareTeamView
 	}
+	if req.ProjectAliases != nil {
+		if err := validateProjectAliasPatch(req.ProjectAliases); err != nil {
+			return e.BadRequestError(err.Error(), err)
+		}
+	}
 
 	user := e.Auth
-	if len(setClauses) > 0 {
+	if req.ProjectAliases != nil {
+		err := e.App.RunInTransaction(func(txApp core.App) error {
+			latest, err := txApp.FindRecordById("users", e.Auth.Id)
+			if err != nil {
+				return err
+			}
+			merged := readUserProjectAliases(latest)
+			if merged == nil {
+				merged = make(map[string]string, len(req.ProjectAliases))
+			}
+			for hash, raw := range req.ProjectAliases {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" {
+					delete(merged, hash)
+				} else {
+					merged[hash] = trimmed
+				}
+			}
+			validated, err := protocol.ValidateProjectAliases(merged)
+			if err != nil {
+				return &profileValidationError{err: err}
+			}
+			encoded, err := json.Marshal(validated)
+			if err != nil {
+				return err
+			}
+			txClauses := append(append([]string(nil), setClauses...), "project_aliases = {:project_aliases}")
+			txParams := cloneParams(params)
+			txParams["project_aliases"] = string(encoded)
+			query := "UPDATE users SET " + strings.Join(txClauses, ", ") + " WHERE id = {:id}"
+			_, err = txApp.DB().NewQuery(query).Bind(txParams).Execute()
+			return err
+		})
+		if err != nil {
+			var verr *profileValidationError
+			if errors.As(err, &verr) {
+				return e.BadRequestError(verr.Error(), verr.err)
+			}
+			return e.InternalServerError("Failed to update profile.", err)
+		}
+		if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
+			user = refreshed
+		}
+	} else if len(setClauses) > 0 {
 		query := "UPDATE users SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
 		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
 			return e.InternalServerError("Failed to update profile.", err)
@@ -57,9 +148,26 @@ func handleUpdateProfile(e *core.RequestEvent) error {
 		if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
 			user = refreshed
 		}
+	} else if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
+		user = refreshed
 	}
 
 	return e.JSON(http.StatusOK, userRecordToProfileDTO(user))
+}
+
+func readUserProjectAliases(u *core.Record) map[string]string {
+	if u == nil {
+		return nil
+	}
+	var raw map[string]string
+	if err := u.UnmarshalJSONField("project_aliases", &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	cleaned, err := protocol.ValidateProjectAliases(raw)
+	if err != nil || len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
 }
 
 func userRecordToProfileDTO(u *core.Record) protocol.UserProfileDTO {
@@ -68,11 +176,12 @@ func userRecordToProfileDTO(u *core.Record) protocol.UserProfileDTO {
 		role = "member"
 	}
 	return protocol.UserProfileDTO{
-		ID:            u.Id,
-		Email:         u.GetString("email"),
-		Name:          u.GetString("name"),
-		Role:          role,
-		TeamGroup:     u.GetString("team_group"),
-		ShareTeamView: u.GetBool("share_team_view"),
+		ID:             u.Id,
+		Email:          u.GetString("email"),
+		Name:           u.GetString("name"),
+		Role:           role,
+		TeamGroup:      u.GetString("team_group"),
+		ShareTeamView:  u.GetBool("share_team_view"),
+		ProjectAliases: readUserProjectAliases(u),
 	}
 }
