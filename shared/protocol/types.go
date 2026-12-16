@@ -526,3 +526,135 @@ type TriggerUpdateResponse struct {
 	Triggered     int    `json:"triggered"`
 	Skipped       int    `json:"skipped"`
 }
+
+// Notification channel, budget, and report schedule constants.
+const (
+	NotifyChannelWebhook  = "webhook"
+	NotifyChannelTelegram = "telegram"
+	NotifyChannelFeishu   = "feishu"
+
+	NotifyScopePersonal = "personal"
+	NotifyScopeTeam     = "team"
+	NotifyScopeGlobal   = "global"
+
+	BudgetMetricTokens = "tokens"
+	BudgetMetricCost   = "cost"
+
+	BudgetPeriodDay   = "day"
+	BudgetPeriodWeek  = "week"
+	BudgetPeriodMonth = "month"
+
+	ReportFrequencyDaily  = "daily"
+	ReportFrequencyWeekly = "weekly"
+)
+
+// NotificationChannelDTO represents a sanitized notification channel returned to the Web UI.
+// Secrets and raw webhook URLs are never exposed.
+type NotificationChannelDTO struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Type       string     `json:"type"`
+	URLMasked  string     `json:"url_masked,omitempty"`
+	ChatID     string     `json:"chat_id,omitempty"`
+	SecretSet  bool       `json:"secret_set"`
+	Enabled    bool       `json:"enabled"`
+	LastStatus string     `json:"last_status,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	LastSentAt *time.Time `json:"last_sent_at,omitempty"`
+}
+
+// UpsertNotificationChannelRequest creates or updates a user-owned notification channel.
+type UpsertNotificationChannelRequest struct {
+	Name    *string `json:"name,omitempty"`
+	Type    *string `json:"type,omitempty"`
+	URL     *string `json:"url,omitempty"`
+	ChatID  *string `json:"chat_id,omitempty"`
+	Secret  *string `json:"secret,omitempty"`
+	Enabled *bool   `json:"enabled,omitempty"`
+}
+
+// NotificationActionResponse reports the result of a test or immediate send action.
+type NotificationActionResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// BudgetDTO represents a budget and threshold alert configuration.
+type BudgetDTO struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Scope      string   `json:"scope"`
+	TeamGroup  string   `json:"team_group,omitempty"`
+	Metric     string   `json:"metric"`
+	Period     string   `json:"period"`
+	Limit      float64  `json:"limit"`
+	Thresholds []int    `json:"thresholds"`
+	TZ         string   `json:"tz"`
+	Locale     string   `json:"locale"`
+	ChannelIDs []string `json:"channel_ids"`
+	Enabled    bool     `json:"enabled"`
+	LastError  string   `json:"last_error,omitempty"`
+}
+
+// UpsertBudgetRequest creates or updates a budget alert rule.
+type UpsertBudgetRequest struct {
+	Name       *string  `json:"name,omitempty"`
+	Scope      *string  `json:"scope,omitempty"`
+	TeamGroup  *string  `json:"team_group,omitempty"`
+	Metric     *string  `json:"metric,omitempty"`
+	Period     *string  `json:"period,omitempty"`
+	Limit      *float64 `json:"limit,omitempty"`
+	Thresholds []int    `json:"thresholds,omitempty"`
+	TZ         *string  `json:"tz,omitempty"`
+	Locale     *string  `json:"locale,omitempty"`
+	ChannelIDs []string `json:"channel_ids,omitempty"`
+	Enabled    *bool    `json:"enabled,omitempty"`
+}
+
+// BudgetStatus represents live progress of an enabled budget visible to the current user.
+type BudgetStatus struct {
+	BudgetID    string  `json:"budget_id"`
+	Name        string  `json:"name"`
+	Scope       string  `json:"scope"`
+	Metric      string  `json:"metric"`
+	Period      string  `json:"period"`
+	Limit       float64 `json:"limit"`
+	Used        float64 `json:"used"`
+	Ratio       float64 `json:"ratio"`
+	PeriodStart string  `json:"period_start"`
+	PeriodEnd   string  `json:"period_end"`
+	Approximate bool    `json:"approximate"`
+}
+
+// ReportScheduleDTO represents a scheduled daily or weekly usage digest configuration.
+type ReportScheduleDTO struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Scope       string     `json:"scope"`
+	TeamGroup   string     `json:"team_group,omitempty"`
+	Frequency   string     `json:"frequency"`
+	Hour        int        `json:"hour"`
+	Weekday     int        `json:"weekday"`
+	TZ          string     `json:"tz"`
+	IncludeCost bool       `json:"include_cost"`
+	Locale      string     `json:"locale"`
+	ChannelIDs  []string   `json:"channel_ids"`
+	Enabled     bool       `json:"enabled"`
+	LastSentAt  *time.Time `json:"last_sent_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+}
+
+// UpsertReportScheduleRequest creates or updates a scheduled usage report.
+type UpsertReportScheduleRequest struct {
+	Name        *string  `json:"name,omitempty"`
+	Scope       *string  `json:"scope,omitempty"`
+	TeamGroup   *string  `json:"team_group,omitempty"`
+	Frequency   *string  `json:"frequency,omitempty"`
+	Hour        *int     `json:"hour,omitempty"`
+	Weekday     *int     `json:"weekday,omitempty"`
+	TZ          *string  `json:"tz,omitempty"`
+	IncludeCost *bool    `json:"include_cost,omitempty"`
+	Locale      *string  `json:"locale,omitempty"`
+	ChannelIDs  []string `json:"channel_ids,omitempty"`
+	Enabled     *bool    `json:"enabled,omitempty"`
+}

@@ -254,3 +254,93 @@ func TestIsNewerVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeThresholds(t *testing.T) {
+	got, err := NormalizeThresholds([]int{100, 80, 80, 50})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []int{50, 80, 100}
+	if len(got) != len(want) {
+		t.Fatalf("len=%d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d]=%d, want %d", i, got[i], want[i])
+		}
+	}
+	for _, bad := range [][]int{
+		nil,
+		{},
+		{0},
+		{-10},
+		{201},
+		{10, 20, 30, 40, 50, 60},
+	} {
+		if _, err := NormalizeThresholds(bad); err == nil {
+			t.Errorf("expected error for %v", bad)
+		}
+	}
+}
+
+func TestValidateBudgetAndReportSchedule(t *testing.T) {
+	validBudget := BudgetDTO{
+		Name:       "Monthly Cost",
+		Scope:      NotifyScopePersonal,
+		Metric:     BudgetMetricCost,
+		Period:     BudgetPeriodMonth,
+		Limit:      50.5,
+		Thresholds: []int{80, 100},
+		TZ:         "Asia/Shanghai",
+	}
+	if err := ValidateBudget(validBudget); err != nil {
+		t.Fatalf("valid budget failed: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*BudgetDTO){
+		"empty name":        func(b *BudgetDTO) { b.Name = "   " },
+		"bad scope":         func(b *BudgetDTO) { b.Scope = "org" },
+		"team no group":     func(b *BudgetDTO) { b.Scope = NotifyScopeTeam; b.TeamGroup = "" },
+		"zero cost":         func(b *BudgetDTO) { b.Limit = 0 },
+		"nan limit":         func(b *BudgetDTO) { b.Limit = math.NaN() },
+		"fractional tokens": func(b *BudgetDTO) { b.Metric = BudgetMetricTokens; b.Limit = 10.5 },
+		"bad period":        func(b *BudgetDTO) { b.Period = "year" },
+		"local tz":          func(b *BudgetDTO) { b.TZ = "Local" },
+		"path tz":           func(b *BudgetDTO) { b.TZ = "../UTC" },
+		"bad locale":        func(b *BudgetDTO) { b.Locale = "fr" },
+	} {
+		b := validBudget
+		mutate(&b)
+		if err := ValidateBudget(b); err == nil {
+			t.Errorf("ValidateBudget accepted %s", name)
+		}
+	}
+
+	validReport := ReportScheduleDTO{
+		Name:      "Weekly Digest",
+		Scope:     NotifyScopeTeam,
+		TeamGroup: "core",
+		Frequency: ReportFrequencyWeekly,
+		Hour:      9,
+		Weekday:   1,
+		TZ:        "UTC",
+		Locale:    "zh",
+	}
+	if err := ValidateReportSchedule(validReport); err != nil {
+		t.Fatalf("valid report failed: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*ReportScheduleDTO){
+		"bad freq":     func(r *ReportScheduleDTO) { r.Frequency = "monthly" },
+		"bad hour":     func(r *ReportScheduleDTO) { r.Hour = 24 },
+		"bad weekday":  func(r *ReportScheduleDTO) { r.Weekday = 0 },
+		"bad locale":   func(r *ReportScheduleDTO) { r.Locale = "fr" },
+		"missing team": func(r *ReportScheduleDTO) { r.TeamGroup = "" },
+	} {
+		r := validReport
+		mutate(&r)
+		if err := ValidateReportSchedule(r); err == nil {
+			t.Errorf("ValidateReportSchedule accepted %s", name)
+		}
+	}
+}
