@@ -88,12 +88,101 @@ type notifier struct {
 }
 
 func newNotifier(app core.App, pricingSvc *pricing.Service) *notifier {
+	return newNotifierWithSender(app, pricingSvc, notify.NewSender(notify.AllowPrivateFromEnv()))
+}
+
+func newNotifierWithSender(app core.App, pricingSvc *pricing.Service, sender *notify.Sender) *notifier {
 	return &notifier{
 		app:     app,
 		pricing: pricingSvc,
-		sender:  notify.NewSender(notify.AllowPrivateFromEnv()),
+		sender:  sender,
 		now:     func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func updateBudgetEvaluationState(app core.App, id, alertPeriod string, alertLevel int, lastErr string, evaluatedAt time.Time) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE budgets
+		SET alert_period = {:alert_period},
+			alert_level = {:alert_level},
+			last_error = {:last_error},
+			last_evaluated_at = {:last_evaluated_at}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":                id,
+		"alert_period":      alertPeriod,
+		"alert_level":       alertLevel,
+		"last_error":        lastErr,
+		"last_evaluated_at": evaluatedAt.UTC().Format(sqliteTimeLayout),
+	}).Execute()
+	return err
+}
+
+func updateBudgetEvaluationError(app core.App, id, lastErr string, evaluatedAt time.Time) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE budgets
+		SET last_error = {:last_error},
+			last_evaluated_at = {:last_evaluated_at}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":                id,
+		"last_error":        lastErr,
+		"last_evaluated_at": evaluatedAt.UTC().Format(sqliteTimeLayout),
+	}).Execute()
+	return err
+}
+
+func updateReportScheduleSent(app core.App, id, lastPeriod string, sentAt time.Time) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE report_schedules
+		SET last_period = {:last_period},
+			last_sent_at = {:last_sent_at},
+			last_error = ''
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":           id,
+		"last_period":  lastPeriod,
+		"last_sent_at": sentAt.UTC().Format(sqliteTimeLayout),
+	}).Execute()
+	return err
+}
+
+func updateReportScheduleError(app core.App, id, lastErr string) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE report_schedules
+		SET last_error = {:last_error}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":         id,
+		"last_error": lastErr,
+	}).Execute()
+	return err
+}
+
+func updateChannelDeliveryStatus(app core.App, id string, ok bool, lastErr string, sentAt time.Time) error {
+	if ok {
+		_, err := app.DB().NewQuery(`
+			UPDATE notification_channels
+			SET last_status = 'ok',
+				last_error = '',
+				last_sent_at = {:last_sent_at}
+			WHERE id = {:id}
+		`).Bind(dbx.Params{
+			"id":           id,
+			"last_sent_at": sentAt.UTC().Format(sqliteTimeLayout),
+		}).Execute()
+		return err
+	}
+	_, err := app.DB().NewQuery(`
+		UPDATE notification_channels
+		SET last_status = 'error',
+			last_error = {:last_error}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":         id,
+		"last_error": lastErr,
+	}).Execute()
+	return err
 }
 
 func (n *notifier) runOnce(ctx context.Context) {
@@ -235,12 +324,13 @@ func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now
 	}
 	visWhere, visParams := buildVisibilityWhere(isAll, owners)
 	scope := analyticsScope{
-		app:      n.app,
-		pricing:  n.pricing,
-		where:    visWhere,
-		params:   visParams,
-		archived: hasArchive,
-		now:      now.UTC().Truncate(time.Millisecond).Add(time.Millisecond),
+		app:            n.app,
+		pricing:        n.pricing,
+		where:          visWhere,
+		params:         visParams,
+		archived:       hasArchive,
+		skipTimeseries: true,
+		now:            now.UTC().Truncate(time.Millisecond).Add(time.Millisecond),
 	}
 	stats, err := scope.queryPeriod(ctx, win, false)
 	if err != nil {
@@ -261,9 +351,7 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 	now := n.now().UTC()
 	used, periodKey, _, _, approximate, err := n.computeBudgetUsage(ctx, rec, now)
 	if err != nil {
-		rec.Set("last_error", notify.SanitizeError(err))
-		rec.Set("last_evaluated_at", now)
-		_ = n.app.Save(rec)
+		_ = updateBudgetEvaluationError(n.app, rec.Id, notify.SanitizeError(err), now)
 		return nil
 	}
 
@@ -299,17 +387,15 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 			attempted, succeeded, firstErr := n.dispatchToChannels(ctx, rec.GetString("owner"), channelIDs, msg)
 			if succeeded > 0 {
 				alertLevel = highestTriggered
-			} else if attempted > 0 {
+			} else if attempted == 0 {
+				lastErr = "no enabled notification channels linked"
+			} else {
 				lastErr = firstErr
 			}
 		}
 	}
 
-	rec.Set("alert_period", alertPeriod)
-	rec.Set("alert_level", alertLevel)
-	rec.Set("last_error", lastErr)
-	rec.Set("last_evaluated_at", now)
-	return n.app.Save(rec)
+	return updateBudgetEvaluationState(n.app, rec.Id, alertPeriod, alertLevel, lastErr, now)
 }
 
 func (n *notifier) buildBudgetMessage(rec *core.Record, used, limit, ratio float64, periodKey string, threshold int, approximate bool) notify.Message {
@@ -422,8 +508,7 @@ func (n *notifier) evaluateReport(ctx context.Context, rec *core.Record) error {
 	now := n.now().UTC()
 	loc, err := protocol.ValidateTimeZone(rec.GetString("tz"))
 	if err != nil {
-		rec.Set("last_error", notify.SanitizeError(err))
-		_ = n.app.Save(rec)
+		_ = updateReportScheduleError(n.app, rec.Id, notify.SanitizeError(err))
 		return nil
 	}
 	freq := rec.GetString("frequency")
@@ -440,25 +525,19 @@ func (n *notifier) evaluateReport(ctx context.Context, rec *core.Record) error {
 
 	msg, err := n.buildReportMessage(ctx, rec, now)
 	if err != nil {
-		rec.Set("last_error", notify.SanitizeError(err))
-		_ = n.app.Save(rec)
+		_ = updateReportScheduleError(n.app, rec.Id, notify.SanitizeError(err))
 		return nil
 	}
 
 	channelIDs := rec.GetStringSlice("channels")
 	attempted, succeeded, firstErr := n.dispatchToChannels(ctx, rec.GetString("owner"), channelIDs, msg)
 	if succeeded > 0 {
-		rec.Set("last_period", periodKey)
-		rec.Set("last_sent_at", now)
-		rec.Set("last_error", "")
-		return n.app.Save(rec)
+		return updateReportScheduleSent(n.app, rec.Id, periodKey, now)
 	}
 	if attempted == 0 {
-		rec.Set("last_error", "no enabled notification channels linked")
-	} else {
-		rec.Set("last_error", firstErr)
+		return updateReportScheduleError(n.app, rec.Id, "no enabled notification channels linked")
 	}
-	return n.app.Save(rec)
+	return updateReportScheduleError(n.app, rec.Id, firstErr)
 }
 
 func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now time.Time) (notify.Message, error) {
@@ -484,12 +563,13 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		}
 		visWhere, visParams := buildVisibilityWhere(isAll, owners)
 		scope := analyticsScope{
-			app:      n.app,
-			pricing:  n.pricing,
-			where:    visWhere,
-			params:   visParams,
-			archived: hasArchive,
-			now:      now.UTC(),
+			app:            n.app,
+			pricing:        n.pricing,
+			where:          visWhere,
+			params:         visParams,
+			archived:       hasArchive,
+			skipTimeseries: true,
+			now:            now.UTC(),
 		}
 		curStats, err = scope.queryPeriod(ctx, curWin, true)
 		if err != nil {
@@ -532,9 +612,22 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 	tokDelta := formatDeltaPct(float64(curStats.kpi.TotalTokens), float64(priorStats.kpi.TotalTokens))
 	lines = append(lines, notifyLine(locale, "tokens", formatTokensCompact(curStats.kpi.TotalTokens)+tokDelta))
 
+	curCostUnavailable := isPeriodCostUnavailable(curStats)
+	priorCostUnavailable := isPeriodCostUnavailable(priorStats)
 	if includeCost {
-		costDelta := formatDeltaPct(curStats.kpi.TotalCostUSD, priorStats.kpi.TotalCostUSD)
-		lines = append(lines, notifyLine(locale, "cost", formatUSD(curStats.kpi.TotalCostUSD)+costDelta))
+		if curCostUnavailable {
+			unpricedText := "暂无定价"
+			if locale == "en" {
+				unpricedText = "N/A (unpriced)"
+			}
+			lines = append(lines, notifyLine(locale, "cost", unpricedText))
+		} else {
+			costDelta := ""
+			if !priorCostUnavailable {
+				costDelta = formatDeltaPct(curStats.kpi.TotalCostUSD, priorStats.kpi.TotalCostUSD)
+			}
+			lines = append(lines, notifyLine(locale, "cost", formatUSD(curStats.kpi.TotalCostUSD)+costDelta))
+		}
 	}
 
 	lines = append(lines, notifyLine(locale, "records", fmt.Sprintf("%d", curStats.kpi.RecordCount)))
@@ -590,6 +683,9 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 	if includeCost {
 		data["total_cost_usd"] = curStats.kpi.TotalCostUSD
 		data["prev_total_cost_usd"] = priorStats.kpi.TotalCostUSD
+		if curCostUnavailable {
+			data["cost_unavailable"] = true
+		}
 	}
 
 	return notify.Message{
@@ -626,16 +722,11 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 			if firstErr == "" {
 				firstErr = errMsg
 			}
-			chRec.Set("last_status", "error")
-			chRec.Set("last_error", errMsg)
-			_ = n.app.Save(chRec)
+			_ = updateChannelDeliveryStatus(n.app, chRec.Id, false, errMsg, now)
 			continue
 		}
 		succeeded++
-		chRec.Set("last_status", "ok")
-		chRec.Set("last_error", "")
-		chRec.Set("last_sent_at", now)
-		_ = n.app.Save(chRec)
+		_ = updateChannelDeliveryStatus(n.app, chRec.Id, true, "", now)
 	}
 	return attempted, succeeded, firstErr
 }
@@ -816,5 +907,14 @@ func notifyLine(locale, key, val string) string {
 	return val
 }
 
-// unused import guard if dbx needed later
-var _ = dbx.Params{}
+func isPeriodCostUnavailable(stats periodStats) bool {
+	if stats.kpi.TotalCostUSD > 0 || stats.kpi.TotalTokens == 0 {
+		return false
+	}
+	for _, item := range stats.byModel {
+		if item.CostUnavailable {
+			return true
+		}
+	}
+	return false
+}

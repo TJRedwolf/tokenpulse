@@ -4468,11 +4468,25 @@ func TestBudgetScopePermissions(t *testing.T) {
 		t.Fatalf("expected 201 for admin global budget, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Bob (same team, sharing) sees Core Team but NOT Global Cap.
+	// Invalid scope and admin missing team_group must return 400 Bad Request, not 403.
+	rec = env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name": "Bad Scope", "scope": "invalid", "metric": "tokens", "period": "day", "limit": 1000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid budget scope, got %d", rec.Code)
+	}
+	rec = env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", adminTok, map[string]any{
+		"name": "Admin Team Missing Group", "scope": "team", "metric": "tokens", "period": "day", "limit": 1000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for admin team budget without team_group, got %d", rec.Code)
+	}
+
+	// Bob (same team, sharing) sees Core Team (with team_group) but NOT Global Cap.
 	bobStatusRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets/status", bobTok, nil)
 	var bobStatuses []protocol.BudgetStatus
 	_ = json.Unmarshal(bobStatusRec.Body.Bytes(), &bobStatuses)
-	if len(bobStatuses) != 1 || bobStatuses[0].Name != "Core Team" {
+	if len(bobStatuses) != 1 || bobStatuses[0].Name != "Core Team" || bobStatuses[0].TeamGroup != "core" {
 		t.Fatalf("unexpected bob budget statuses: %+v", bobStatuses)
 	}
 
@@ -4603,5 +4617,183 @@ func TestReportScheduleDispatch(t *testing.T) {
 		if strings.Contains(payload, forbidden) {
 			t.Fatalf("report payload leaked forbidden value %q: %s", forbidden, payload)
 		}
+	}
+}
+
+func TestNotificationHardeningRegressions(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-harden@example.com", "member", "core", true)
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var bodies []string
+	var blockOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		blockOnce.Do(func() {
+			close(inFlight)
+			<-release
+		})
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// 1. Concurrent PATCH during in-flight budget alert delivery must NOT be overwritten.
+	chRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name": "Original Channel",
+		"type": "webhook",
+		"url":  srv.URL + "/hook",
+	})
+	var ch protocol.NotificationChannelDTO
+	_ = json.Unmarshal(chRec.Body.Bytes(), &ch)
+
+	bRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":        "Original Budget",
+		"scope":       "personal",
+		"metric":      "tokens",
+		"period":      "day",
+		"limit":       1000,
+		"thresholds":  []int{80},
+		"tz":          "UTC",
+		"channel_ids": []string{ch.ID},
+	})
+	var budget protocol.BudgetDTO
+	_ = json.Unmarshal(bRec.Body.Bytes(), &budget)
+
+	day := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "custom-unpriced-model-xyz",
+		InputTokens: 900, OutputTokens: 0, RecordedAt: day.Add(-5 * time.Minute),
+	})
+
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return day },
+	}
+	done := make(chan struct{})
+	go func() {
+		n.runOnce(context.Background())
+		close(done)
+	}()
+
+	<-inFlight
+	patchBudget := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/budgets/"+budget.ID, aliceTok, map[string]any{
+		"name":    "Renamed Budget",
+		"enabled": false,
+	})
+	if patchBudget.Code != http.StatusOK {
+		t.Fatalf("concurrent budget patch failed: %d %s", patchBudget.Code, patchBudget.Body.String())
+	}
+	patchCh := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/channels/"+ch.ID, aliceTok, map[string]any{
+		"name": "Renamed Channel",
+	})
+	if patchCh.Code != http.StatusOK {
+		t.Fatalf("concurrent channel patch failed: %d %s", patchCh.Code, patchCh.Body.String())
+	}
+	close(release)
+	<-done
+
+	gotBudget, err := env.app.FindRecordById("budgets", budget.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBudget.GetString("name") != "Renamed Budget" || gotBudget.GetBool("enabled") {
+		t.Fatalf("concurrent budget edit was overwritten: name=%q enabled=%v", gotBudget.GetString("name"), gotBudget.GetBool("enabled"))
+	}
+	if gotBudget.GetInt("alert_level") != 80 {
+		t.Fatalf("expected alert_level=80, got %d", gotBudget.GetInt("alert_level"))
+	}
+	gotCh, err := env.app.FindRecordById("notification_channels", ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCh.GetString("name") != "Renamed Channel" || gotCh.GetString("last_status") != "ok" {
+		t.Fatalf("concurrent channel edit or status failed: name=%q status=%q", gotCh.GetString("name"), gotCh.GetString("last_status"))
+	}
+
+	// 2. Budget linked only to disabled channels must record last_error when threshold is crossed.
+	disChRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":    "Disabled Hook",
+		"type":    "webhook",
+		"url":     srv.URL + "/disabled",
+		"enabled": false,
+	})
+	var disCh protocol.NotificationChannelDTO
+	_ = json.Unmarshal(disChRec.Body.Bytes(), &disCh)
+
+	b2Rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":        "Disabled Channel Budget",
+		"scope":       "personal",
+		"metric":      "tokens",
+		"period":      "day",
+		"limit":       1000,
+		"thresholds":  []int{80},
+		"tz":          "UTC",
+		"channel_ids": []string{disCh.ID},
+	})
+	var b2 protocol.BudgetDTO
+	_ = json.Unmarshal(b2Rec.Body.Bytes(), &b2)
+	n.runOnce(context.Background())
+
+	gotB2, err := env.app.FindRecordById("budgets", b2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotB2.GetString("last_error") != "no enabled notification channels linked" {
+		t.Fatalf("expected disabled-channel error on budget, got %q", gotB2.GetString("last_error"))
+	}
+
+	// 3. Report for unpriced model marks cost_unavailable=true, and changing report scope resets last_period.
+	repRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/reports", aliceTok, map[string]any{
+		"name":         "Unpriced Digest",
+		"scope":        "personal",
+		"frequency":    "daily",
+		"hour":         9,
+		"tz":           "UTC",
+		"include_cost": true,
+		"locale":       "en",
+		"channel_ids":  []string{ch.ID},
+	})
+	var rep protocol.ReportScheduleDTO
+	_ = json.Unmarshal(repRec.Body.Bytes(), &rep)
+
+	nextDay := day.AddDate(0, 0, 1) // Dec 17 10:00 UTC -> summarizes Dec 16 (unpriced model usage)
+	n.now = func() time.Time { return nextDay }
+	n.runOnce(context.Background())
+
+	mu.Lock()
+	if len(bodies) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 webhook deliveries (budget + report), got %d", len(bodies))
+	}
+	repPayload := bodies[1]
+	mu.Unlock()
+	if !strings.Contains(repPayload, `"cost_unavailable":true`) || !strings.Contains(repPayload, `N/A (unpriced)`) {
+		t.Fatalf("expected unpriced cost marker in report payload: %s", repPayload)
+	}
+
+	// Changing report scope from personal -> team resets last_period so it can send again for the same day.
+	patchRep := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/reports/"+rep.ID, aliceTok, map[string]any{
+		"scope":      "team",
+		"team_group": "core",
+	})
+	if patchRep.Code != http.StatusOK {
+		t.Fatalf("patch report scope failed: %d %s", patchRep.Code, patchRep.Body.String())
+	}
+	n.runOnce(context.Background())
+	mu.Lock()
+	totalBodies := len(bodies)
+	mu.Unlock()
+	if totalBodies != 3 {
+		t.Fatalf("expected report to re-send after scope change reset last_period, got %d deliveries", totalBodies)
 	}
 }

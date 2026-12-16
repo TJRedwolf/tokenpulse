@@ -616,6 +616,7 @@ type BudgetStatus struct {
 	BudgetID    string  `json:"budget_id"`
 	Name        string  `json:"name"`
 	Scope       string  `json:"scope"`
+	TeamGroup   string  `json:"team_group,omitempty"`
 	Metric      string  `json:"metric"`
 	Period      string  `json:"period"`
 	Limit       float64 `json:"limit"`

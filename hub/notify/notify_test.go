@@ -114,6 +114,11 @@ func TestSSRFBlocksLoopbackAndPrivateIPs(t *testing.T) {
 		"[fe80::1]:443",
 		"[fc00::1]:443",
 		"0.0.0.0:443",
+		"0.1.2.3:443",
+		"240.0.0.1:443",
+		"[64:ff9b::127.0.0.1]:443",
+		"[64:ff9b::169.254.169.254]:443",
+		"[100::1]:443",
 	} {
 		if err := control("tcp4", blocked, nil); !errors.Is(err, ErrBlockedDestination) {
 			t.Errorf("expected %s to be blocked, got %v", blocked, err)
@@ -238,6 +243,11 @@ func TestFeishuValidationAndSignature(t *testing.T) {
 		"http://open.feishu.cn/open-apis/bot/v2/hook/abc",
 		"https://open.feishu.cn/other/path",
 		"https://open.feishu.cn/open-apis/bot/v2/hook/",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/../../other",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/abc/extra",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/abc?foo=bar",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/abc#frag",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/%2e%2e",
 	} {
 		if err := ValidateChannel(Channel{Type: protocol.NotifyChannelFeishu, URL: badURL}, true); err == nil {
 			t.Errorf("expected ValidateChannel to reject %q", badURL)

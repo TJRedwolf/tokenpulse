@@ -37,10 +37,20 @@ var (
 	// ErrBlockedDestination indicates that a notification target was rejected by SSRF protections.
 	ErrBlockedDestination = errors.New("target destination is not allowed")
 
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	urlRedactionRE  = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	thisNetPrefix        = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatPrefix          = netip.MustParsePrefix("100.64.0.0/10")
+	ietfProtoPrefix      = netip.MustParsePrefix("192.0.0.0/24")
+	docIPv4Prefix1       = netip.MustParsePrefix("192.0.2.0/24")
+	benchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
+	docIPv4Prefix2       = netip.MustParsePrefix("198.51.100.0/24")
+	docIPv4Prefix3       = netip.MustParsePrefix("203.0.113.0/24")
+	reservedIPv4Prefix   = netip.MustParsePrefix("240.0.0.0/4")
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
+	discardIPv6Prefix    = netip.MustParsePrefix("100::/64")
+	docIPv6Prefix        = netip.MustParsePrefix("2001:db8::/32")
+	urlRedactionRE       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	feishuHookIDRE       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 )
 
 // Channel holds the credentials and destination for a notification channel.
@@ -131,7 +141,18 @@ func isBlockedAddr(addr netip.Addr) bool {
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
 	}
-	if cgnatPrefix.Contains(addr) || ietfProtoPrefix.Contains(addr) || benchmarkPrefix.Contains(addr) {
+	if thisNetPrefix.Contains(addr) ||
+		cgnatPrefix.Contains(addr) ||
+		ietfProtoPrefix.Contains(addr) ||
+		docIPv4Prefix1.Contains(addr) ||
+		benchmarkPrefix.Contains(addr) ||
+		docIPv4Prefix2.Contains(addr) ||
+		docIPv4Prefix3.Contains(addr) ||
+		reservedIPv4Prefix.Contains(addr) ||
+		nat64WellKnownPrefix.Contains(addr) ||
+		nat64LocalPrefix.Contains(addr) ||
+		discardIPv6Prefix.Contains(addr) ||
+		docIPv6Prefix.Contains(addr) {
 		return true
 	}
 	return false
@@ -220,9 +241,17 @@ func validateFeishuURL(raw string) (*url.URL, error) {
 	if parsed.Port() != "" && parsed.Port() != "443" {
 		return nil, fmt.Errorf("feishu webhook URL must use standard HTTPS port")
 	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("feishu webhook URL must not contain query parameters or fragments")
+	}
 	const prefix = "/open-apis/bot/v2/hook/"
-	if !strings.HasPrefix(parsed.Path, prefix) || len(strings.TrimPrefix(parsed.Path, prefix)) == 0 {
+	escapedPath := parsed.EscapedPath()
+	if !strings.HasPrefix(escapedPath, prefix) {
 		return nil, fmt.Errorf("feishu webhook path must start with %s", prefix)
+	}
+	hookID := strings.TrimPrefix(escapedPath, prefix)
+	if !feishuHookIDRE.MatchString(hookID) {
+		return nil, fmt.Errorf("feishu webhook hook id is invalid")
 	}
 	return parsed, nil
 }

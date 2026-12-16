@@ -61,38 +61,45 @@ func validateOwnedChannels(app core.App, ownerID string, ids []string) ([]string
 	return out, nil
 }
 
-func validateScopePermission(e *core.RequestEvent, user *core.Record, scope, teamGroup string) (string, error) {
+func validateScopePermission(e *core.RequestEvent, user *core.Record, scope, teamGroup string) (string, bool, error) {
 	isAdmin := auth.IsAdmin(e)
 	switch scope {
 	case protocol.NotifyScopePersonal:
-		return "", nil
+		return "", false, nil
 	case protocol.NotifyScopeGlobal:
 		if !isAdmin {
-			return "", fmt.Errorf("only admins can create global rules")
+			return "", true, fmt.Errorf("only admins can create global rules")
 		}
-		return "", nil
+		return "", false, nil
 	case protocol.NotifyScopeTeam:
 		tg := strings.TrimSpace(teamGroup)
 		if isAdmin {
 			if tg == "" {
-				return "", fmt.Errorf("team_group is required for team scope")
+				return "", false, fmt.Errorf("team_group is required for team scope")
 			}
-			return tg, nil
+			return tg, false, nil
 		}
 		userGroup := strings.TrimSpace(user.GetString("team_group"))
 		if !user.GetBool("share_team_view") || userGroup == "" {
-			return "", fmt.Errorf("enable team view sharing to create team rules")
+			return "", true, fmt.Errorf("enable team view sharing to create team rules")
 		}
 		if tg == "" {
 			tg = userGroup
 		}
 		if tg != userGroup {
-			return "", fmt.Errorf("you can only target your own team_group")
+			return "", true, fmt.Errorf("you can only target your own team_group")
 		}
-		return tg, nil
+		return tg, false, nil
 	default:
-		return "", fmt.Errorf("invalid scope %q", scope)
+		return "", false, fmt.Errorf("invalid scope %q", scope)
 	}
+}
+
+func scopePermissionError(e *core.RequestEvent, forbidden bool, err error) error {
+	if forbidden {
+		return e.ForbiddenError(err.Error(), nil)
+	}
+	return e.BadRequestError(err.Error(), nil)
 }
 
 // --- Notification Channels ---
@@ -281,47 +288,44 @@ func handleDeleteNotificationChannel(e *core.RequestEvent) error {
 	return e.NoContent(http.StatusNoContent)
 }
 
-func handleTestNotificationChannel(e *core.RequestEvent) error {
-	e.Response.Header().Set("Cache-Control", "no-store")
-	user, err := requireUserAuth(e)
-	if err != nil {
-		return err
-	}
-	rec, err := e.App.FindRecordById("notification_channels", e.Request.PathValue("id"))
-	if err != nil || rec == nil || rec.GetString("owner") != user.Id {
-		return e.NotFoundError("Notification channel not found.", nil)
-	}
+func handleTestNotificationChannel(sender *notify.Sender) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		e.Response.Header().Set("Cache-Control", "no-store")
+		user, err := requireUserAuth(e)
+		if err != nil {
+			return err
+		}
+		rec, err := e.App.FindRecordById("notification_channels", e.Request.PathValue("id"))
+		if err != nil || rec == nil || rec.GetString("owner") != user.Id {
+			return e.NotFoundError("Notification channel not found.", nil)
+		}
 
-	n := newNotifier(e.App, nil)
-	ch := channelRecordToNotify(rec)
-	msg := notify.Message{
-		Event: "test",
-		Title: "[TokenPulse] 通知渠道测试 / Notification Test",
-		Lines: []string{
-			fmt.Sprintf("Channel / 渠道名称: %s (%s)", rec.GetString("name"), ch.Type),
-			"This is a test message confirming your notification channel works. / 这是一条测试消息，用于确认通知配置正常工作。",
-		},
-		Link: n.dashboardLink(),
-		Payload: map[string]any{
-			"channel_id":   rec.Id,
-			"channel_name": rec.GetString("name"),
-			"channel_type": ch.Type,
-		},
-	}
+		n := newNotifierWithSender(e.App, nil, sender)
+		ch := channelRecordToNotify(rec)
+		msg := notify.Message{
+			Event: "test",
+			Title: "[TokenPulse] 通知渠道测试 / Notification Test",
+			Lines: []string{
+				fmt.Sprintf("Channel / 渠道名称: %s (%s)", rec.GetString("name"), ch.Type),
+				"This is a test message confirming your notification channel works. / 这是一条测试消息，用于确认通知配置正常工作。",
+			},
+			Link: n.dashboardLink(),
+			Payload: map[string]any{
+				"channel_id":   rec.Id,
+				"channel_name": rec.GetString("name"),
+				"channel_type": ch.Type,
+			},
+		}
 
-	now := time.Now().UTC()
-	if sendErr := n.sender.Send(e.Request.Context(), ch, msg); sendErr != nil {
-		errMsg := notify.SanitizeError(sendErr, ch.Secret, ch.URL)
-		rec.Set("last_status", "error")
-		rec.Set("last_error", errMsg)
-		_ = e.App.Save(rec)
-		return e.JSON(http.StatusOK, protocol.NotificationActionResponse{OK: false, Error: errMsg})
+		now := time.Now().UTC()
+		if sendErr := n.sender.Send(e.Request.Context(), ch, msg); sendErr != nil {
+			errMsg := notify.SanitizeError(sendErr, ch.Secret, ch.URL)
+			_ = updateChannelDeliveryStatus(e.App, rec.Id, false, errMsg, now)
+			return e.JSON(http.StatusOK, protocol.NotificationActionResponse{OK: false, Error: errMsg})
+		}
+		_ = updateChannelDeliveryStatus(e.App, rec.Id, true, "", now)
+		return e.JSON(http.StatusOK, protocol.NotificationActionResponse{OK: true})
 	}
-	rec.Set("last_status", "ok")
-	rec.Set("last_error", "")
-	rec.Set("last_sent_at", now)
-	_ = e.App.Save(rec)
-	return e.JSON(http.StatusOK, protocol.NotificationActionResponse{OK: true})
 }
 
 // --- Budgets ---
@@ -432,9 +436,9 @@ func handleCreateBudget(e *core.RequestEvent) error {
 		dto.Enabled = *req.Enabled
 	}
 
-	tg, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
 	if err != nil {
-		return e.ForbiddenError(err.Error(), nil)
+		return scopePermissionError(e, forbidden, err)
 	}
 	dto.TeamGroup = tg
 
@@ -527,8 +531,10 @@ func handleUpdateBudget(e *core.RequestEvent) error {
 	if req.Locale != nil {
 		dto.Locale = strings.TrimSpace(*req.Locale)
 	}
+	clearErr := false
 	if req.Enabled != nil {
 		dto.Enabled = *req.Enabled
+		clearErr = true
 	}
 	if req.ChannelIDs != nil {
 		chIDs, err := validateOwnedChannels(e.App, user.Id, req.ChannelIDs)
@@ -536,11 +542,12 @@ func handleUpdateBudget(e *core.RequestEvent) error {
 			return e.BadRequestError(err.Error(), nil)
 		}
 		dto.ChannelIDs = chIDs
+		clearErr = true
 	}
 
-	tg, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
 	if err != nil {
-		return e.ForbiddenError(err.Error(), nil)
+		return scopePermissionError(e, forbidden, err)
 	}
 	dto.TeamGroup = tg
 
@@ -566,6 +573,8 @@ func handleUpdateBudget(e *core.RequestEvent) error {
 	if resetAlert {
 		rec.Set("alert_period", "")
 		rec.Set("alert_level", 0)
+		rec.Set("last_error", "")
+	} else if clearErr {
 		rec.Set("last_error", "")
 	}
 
@@ -622,7 +631,7 @@ func handleBudgetStatus(pricingSvc *pricing.Service) func(*core.RequestEvent) er
 			return e.InternalServerError("Failed to list enabled budgets.", err)
 		}
 
-		n := newNotifier(e.App, pricingSvc)
+		n := newNotifierWithSender(e.App, pricingSvc, nil)
 		now := time.Now().UTC()
 		out := make([]protocol.BudgetStatus, 0, len(recs))
 		for _, rec := range recs {
@@ -641,6 +650,7 @@ func handleBudgetStatus(pricingSvc *pricing.Service) func(*core.RequestEvent) er
 				BudgetID:    rec.Id,
 				Name:        rec.GetString("name"),
 				Scope:       rec.GetString("scope"),
+				TeamGroup:   rec.GetString("team_group"),
 				Metric:      rec.GetString("metric"),
 				Period:      rec.GetString("period"),
 				Limit:       limit,
@@ -767,9 +777,9 @@ func handleCreateReportSchedule(e *core.RequestEvent) error {
 		dto.Enabled = *req.Enabled
 	}
 
-	tg, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
 	if err != nil {
-		return e.ForbiddenError(err.Error(), nil)
+		return scopePermissionError(e, forbidden, err)
 	}
 	dto.TeamGroup = tg
 
@@ -824,17 +834,22 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 	}
 
 	dto := reportRecordToDTO(rec)
+	resetSchedule := false
+	clearErr := false
 	if req.Name != nil {
 		dto.Name = strings.TrimSpace(*req.Name)
 	}
-	if req.Scope != nil {
+	if req.Scope != nil && strings.TrimSpace(*req.Scope) != dto.Scope {
 		dto.Scope = strings.TrimSpace(*req.Scope)
+		resetSchedule = true
 	}
-	if req.TeamGroup != nil {
+	if req.TeamGroup != nil && strings.TrimSpace(*req.TeamGroup) != dto.TeamGroup {
 		dto.TeamGroup = strings.TrimSpace(*req.TeamGroup)
+		resetSchedule = true
 	}
-	if req.Frequency != nil {
+	if req.Frequency != nil && strings.TrimSpace(*req.Frequency) != dto.Frequency {
 		dto.Frequency = strings.TrimSpace(*req.Frequency)
+		resetSchedule = true
 	}
 	if req.Hour != nil {
 		dto.Hour = *req.Hour
@@ -842,8 +857,9 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 	if req.Weekday != nil {
 		dto.Weekday = *req.Weekday
 	}
-	if req.TZ != nil {
+	if req.TZ != nil && strings.TrimSpace(*req.TZ) != dto.TZ {
 		dto.TZ = strings.TrimSpace(*req.TZ)
+		resetSchedule = true
 	}
 	if req.IncludeCost != nil {
 		dto.IncludeCost = *req.IncludeCost
@@ -853,6 +869,7 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 	}
 	if req.Enabled != nil {
 		dto.Enabled = *req.Enabled
+		clearErr = true
 	}
 	if req.ChannelIDs != nil {
 		chIDs, err := validateOwnedChannels(e.App, user.Id, req.ChannelIDs)
@@ -860,11 +877,12 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 			return e.BadRequestError(err.Error(), nil)
 		}
 		dto.ChannelIDs = chIDs
+		clearErr = true
 	}
 
-	tg, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
 	if err != nil {
-		return e.ForbiddenError(err.Error(), nil)
+		return scopePermissionError(e, forbidden, err)
 	}
 	dto.TeamGroup = tg
 
@@ -883,6 +901,12 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 	rec.Set("locale", dto.Locale)
 	rec.Set("channels", dto.ChannelIDs)
 	rec.Set("enabled", dto.Enabled)
+	if resetSchedule {
+		rec.Set("last_period", "")
+		rec.Set("last_error", "")
+	} else if clearErr {
+		rec.Set("last_error", "")
+	}
 
 	if err := e.App.Save(rec); err != nil {
 		return e.InternalServerError("Failed to update report schedule.", err)
@@ -906,7 +930,7 @@ func handleDeleteReportSchedule(e *core.RequestEvent) error {
 	return e.NoContent(http.StatusNoContent)
 }
 
-func handleSendReportNow(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+func handleSendReportNow(pricingSvc *pricing.Service, sender *notify.Sender) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		e.Response.Header().Set("Cache-Control", "no-store")
 		user, err := requireUserAuth(e)
@@ -918,7 +942,7 @@ func handleSendReportNow(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 			return e.NotFoundError("Report schedule not found.", nil)
 		}
 
-		n := newNotifier(e.App, pricingSvc)
+		n := newNotifierWithSender(e.App, pricingSvc, sender)
 		now := time.Now().UTC()
 		msg, err := n.buildReportMessage(e.Request.Context(), rec, now)
 		if err != nil {

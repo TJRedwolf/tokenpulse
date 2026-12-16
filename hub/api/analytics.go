@@ -355,14 +355,15 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 }
 
 type analyticsScope struct {
-	app      core.App
-	pricing  *pricing.Service
-	where    string
-	params   dbx.Params
-	archived bool
-	rankings bool
-	rhythm   bool
-	now      time.Time
+	app            core.App
+	pricing        *pricing.Service
+	where          string
+	params         dbx.Params
+	archived       bool
+	rankings       bool
+	rhythm         bool
+	skipTimeseries bool
+	now            time.Time
 }
 
 type periodStats struct {
@@ -454,11 +455,16 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 			return stats, err
 		}
 	}
-	stats.timeseries, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
-	if err != nil {
-		return stats, err
+	fallbackBucketExpr := bucketExpr
+	if !scope.skipTimeseries {
+		stats.timeseries, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
+		if err != nil {
+			return stats, err
+		}
+	} else {
+		fallbackBucketExpr = `''`
 	}
-	if err := scope.applyZeroCostFallback(ctx, window, bucketExpr, rhythmExpr, &stats); err != nil {
+	if err := scope.applyZeroCostFallback(ctx, window, fallbackBucketExpr, rhythmExpr, &stats); err != nil {
 		return stats, err
 	}
 	kpi := &stats.kpi
