@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -331,7 +332,7 @@ func TestValidateBudgetAndReportSchedule(t *testing.T) {
 	}
 
 	for name, mutate := range map[string]func(*ReportScheduleDTO){
-		"bad freq":     func(r *ReportScheduleDTO) { r.Frequency = "monthly" },
+		"bad freq":     func(r *ReportScheduleDTO) { r.Frequency = "yearly" },
 		"bad hour":     func(r *ReportScheduleDTO) { r.Hour = 24 },
 		"bad weekday":  func(r *ReportScheduleDTO) { r.Weekday = 0 },
 		"bad locale":   func(r *ReportScheduleDTO) { r.Locale = "fr" },
@@ -342,5 +343,166 @@ func TestValidateBudgetAndReportSchedule(t *testing.T) {
 		if err := ValidateReportSchedule(r); err == nil {
 			t.Errorf("ValidateReportSchedule accepted %s", name)
 		}
+	}
+
+	// Monthly report schedule validation.
+	monthly := ReportScheduleDTO{
+		Name:      "Monthly Digest",
+		Scope:     NotifyScopePersonal,
+		Frequency: ReportFrequencyMonthly,
+		Hour:      8,
+		MonthDay:  1,
+		TZ:        "Asia/Shanghai",
+		Locale:    "zh",
+	}
+	if err := ValidateReportSchedule(monthly); err != nil {
+		t.Fatalf("valid monthly report failed: %v", err)
+	}
+	for _, badDay := range []int{0, -1, 29, 31} {
+		m := monthly
+		m.MonthDay = badDay
+		if err := ValidateReportSchedule(m); err == nil {
+			t.Errorf("ValidateReportSchedule accepted monthly month_day=%d", badDay)
+		}
+	}
+
+	// All 6 notification channel types supported.
+	for _, chType := range []string{
+		NotifyChannelWebhook, NotifyChannelTelegram, NotifyChannelFeishu,
+		NotifyChannelWeCom, NotifyChannelDingTalk, NotifyChannelDiscord,
+	} {
+		if !IsValidNotificationChannelType(chType) {
+			t.Errorf("expected channel type %q to be valid", chType)
+		}
+	}
+	if IsValidNotificationChannelType("slack") {
+		t.Errorf("unexpectedly accepted unsupported channel type")
+	}
+
+	// DeviceAlertDTO validation.
+	validAlert := DeviceAlertDTO{
+		Name:                "Offline Watcher",
+		Scope:               NotifyScopePersonal,
+		DeviceIDs:           []string{"dev-1"},
+		OfflineMinutes:      15,
+		NotifyRecovery:      true,
+		IncludeHealthErrors: true,
+		TZ:                  "UTC",
+		Locale:              "en",
+		ChannelIDs:          []string{"ch-1"},
+		Enabled:             true,
+	}
+	if err := ValidateDeviceAlert(validAlert); err != nil {
+		t.Fatalf("valid device alert failed: %v", err)
+	}
+	globalAlert := validAlert
+	globalAlert.Scope = NotifyScopeGlobal
+	if err := ValidateDeviceAlert(globalAlert); err != nil {
+		t.Fatalf("valid global device alert failed: %v", err)
+	}
+	tooManyDevices := make([]string, MaxDeviceAlertDevices+1)
+	for i := range tooManyDevices {
+		tooManyDevices[i] = fmt.Sprintf("d%d", i)
+	}
+	tooManyChannels := make([]string, MaxNotifyChannelsLink+1)
+	for i := range tooManyChannels {
+		tooManyChannels[i] = fmt.Sprintf("c%d", i)
+	}
+	for name, mutate := range map[string]func(*DeviceAlertDTO){
+		"empty name":        func(a *DeviceAlertDTO) { a.Name = "  " },
+		"team scope":        func(a *DeviceAlertDTO) { a.Scope = NotifyScopeTeam },
+		"bad scope":         func(a *DeviceAlertDTO) { a.Scope = "org" },
+		"too few minutes":   func(a *DeviceAlertDTO) { a.OfflineMinutes = 4 },
+		"too many minutes":  func(a *DeviceAlertDTO) { a.OfflineMinutes = 1441 },
+		"too many devices":  func(a *DeviceAlertDTO) { a.DeviceIDs = tooManyDevices },
+		"too many channels": func(a *DeviceAlertDTO) { a.ChannelIDs = tooManyChannels },
+		"bad tz":            func(a *DeviceAlertDTO) { a.TZ = "Local" },
+		"bad locale":        func(a *DeviceAlertDTO) { a.Locale = "ja" },
+	} {
+		a := validAlert
+		mutate(&a)
+		if err := ValidateDeviceAlert(a); err == nil {
+			t.Errorf("ValidateDeviceAlert accepted %s", name)
+		}
+	}
+}
+
+func TestValidateProjectAliases(t *testing.T) {
+	// Valid map: trims whitespace, supports UTF-8 runes up to 48, omits empty values.
+	in := map[string]string{
+		"0123456789abcdef": "  tokenpulse  ",
+		"fedcba9876543210": strings.Repeat("项", MaxProjectAliasLen),
+		"aaaaaaaaaaaaaaaa": "   ",
+		"bbbbbbbbbbbbbbbb": "",
+	}
+	got, err := ValidateProjectAliases(in)
+	if err != nil {
+		t.Fatalf("valid aliases failed: %v", err)
+	}
+	if len(got) != 2 || got["0123456789abcdef"] != "tokenpulse" || got["fedcba9876543210"] != strings.Repeat("项", MaxProjectAliasLen) {
+		t.Fatalf("unexpected normalized aliases: %+v", got)
+	}
+
+	// Empty / nil maps return empty non-nil map.
+	if empty, err := ValidateProjectAliases(nil); err != nil || len(empty) != 0 {
+		t.Fatalf("nil aliases: got=%v err=%v", empty, err)
+	}
+
+	// Invalid hash formats (even when paired with empty value).
+	for _, badHash := range []string{
+		"",
+		"0123456789abcde",   // 15 chars
+		"0123456789abcdef0", // 17 chars
+		"0123456789ABCDEF",  // uppercase hex
+		"0123456789abcdeg",  // non-hex
+		"unknown",
+	} {
+		if _, err := ValidateProjectAliases(map[string]string{badHash: "ok"}); err == nil {
+			t.Errorf("expected error for invalid hash %q", badHash)
+		}
+		if _, err := ValidateProjectAliases(map[string]string{badHash: ""}); err == nil {
+			t.Errorf("expected error for invalid hash %q with empty value", badHash)
+		}
+	}
+
+	// Control characters and >48 runes rejected.
+	for _, badVal := range []string{
+		"foo\nbar",
+		"foo\rbar",
+		"foo\tbar",
+		"foo\x00bar",
+		"foo\x7fbar",
+		strings.Repeat("a", MaxProjectAliasLen+1),
+		strings.Repeat("项", MaxProjectAliasLen+1),
+	} {
+		if _, err := ValidateProjectAliases(map[string]string{"0123456789abcdef": badVal}); err == nil {
+			t.Errorf("expected error for invalid alias value %q", badVal)
+		}
+	}
+
+	// Enforce MaxProjectsPerAlias (32 allowed, 33 rejected).
+	shared := make(map[string]string, MaxProjectsPerAlias)
+	for i := 0; i < MaxProjectsPerAlias; i++ {
+		shared[fmt.Sprintf("%016x", i+1)] = "monorepo"
+	}
+	if _, err := ValidateProjectAliases(shared); err != nil {
+		t.Fatalf("expected %d hashes per alias to pass, got %v", MaxProjectsPerAlias, err)
+	}
+	shared[fmt.Sprintf("%016x", MaxProjectsPerAlias+1)] = "monorepo"
+	if _, err := ValidateProjectAliases(shared); err == nil {
+		t.Fatalf("expected %d hashes per alias to fail", MaxProjectsPerAlias+1)
+	}
+
+	// Enforce MaxProjectAliases (128 allowed, 129 rejected).
+	many := make(map[string]string, MaxProjectAliases)
+	for i := 0; i < MaxProjectAliases; i++ {
+		many[fmt.Sprintf("%016x", i+1)] = fmt.Sprintf("proj-%d", i)
+	}
+	if _, err := ValidateProjectAliases(many); err != nil {
+		t.Fatalf("expected %d total aliases to pass, got %v", MaxProjectAliases, err)
+	}
+	many[fmt.Sprintf("%016x", MaxProjectAliases+1)] = "overflow"
+	if _, err := ValidateProjectAliases(many); err == nil {
+		t.Fatalf("expected %d total aliases to fail", MaxProjectAliases+1)
 	}
 }

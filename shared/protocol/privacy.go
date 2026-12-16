@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -18,6 +19,11 @@ const (
 	// MaxTokenCount bounds per-record token fields to avoid SQLite 64-bit integer overflow in SUM(...),
 	// while still accommodating > 2^53 values for 64-bit precision tests.
 	MaxTokenCount int64 = math.MaxInt64 / 64
+
+	// Bounds for user-defined project hash display aliases.
+	MaxProjectAliases   = 128
+	MaxProjectAliasLen  = 48
+	MaxProjectsPerAlias = 32
 )
 
 // HashOneWay returns a 16-character lowercase SHA-256 hex prefix for non-reversible
@@ -90,4 +96,56 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 	}
 
 	return nil
+}
+
+// IsValidProjectHash reports whether s is a 16-character lowercase hexadecimal project hash.
+func IsValidProjectHash(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < 16; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateProjectAliases validates and normalizes a map of 16-hex project hashes to human-readable aliases.
+// Keys must match ^[0-9a-f]{16}$; values are trimmed, empty values are omitted, control characters
+// (<0x20 or 0x7f) and values longer than MaxProjectAliasLen runes are rejected, and total entries
+// (<= MaxProjectAliases) and hashes sharing any single alias (<= MaxProjectsPerAlias) are bounded.
+func ValidateProjectAliases(aliases map[string]string) (map[string]string, error) {
+	if len(aliases) == 0 {
+		return map[string]string{}, nil
+	}
+	out := make(map[string]string, len(aliases))
+	aliasCounts := make(map[string]int)
+	for hash, raw := range aliases {
+		if !IsValidProjectHash(hash) {
+			return nil, fmt.Errorf("invalid project hash %q", hash)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		for _, r := range trimmed {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("project alias for %q contains control characters", hash)
+			}
+		}
+		if utf8.RuneCountInString(trimmed) > MaxProjectAliasLen {
+			return nil, fmt.Errorf("project alias for %q exceeds max length %d", hash, MaxProjectAliasLen)
+		}
+		aliasCounts[trimmed]++
+		if aliasCounts[trimmed] > MaxProjectsPerAlias {
+			return nil, fmt.Errorf("too many projects sharing alias %q (max %d)", trimmed, MaxProjectsPerAlias)
+		}
+		out[hash] = trimmed
+		if len(out) > MaxProjectAliases {
+			return nil, fmt.Errorf("too many project aliases (max %d)", MaxProjectAliases)
+		}
+	}
+	return out, nil
 }

@@ -394,18 +394,20 @@ type RotateDeviceTokenResponse struct {
 
 // UserProfileDTO represents the authenticated user's profile and team sharing settings.
 type UserProfileDTO struct {
-	ID            string `json:"id"`
-	Email         string `json:"email"`
-	Name          string `json:"name,omitempty"`
-	Role          string `json:"role"`
-	TeamGroup     string `json:"team_group,omitempty"`
-	ShareTeamView bool   `json:"share_team_view"`
+	ID             string            `json:"id"`
+	Email          string            `json:"email"`
+	Name           string            `json:"name,omitempty"`
+	Role           string            `json:"role"`
+	TeamGroup      string            `json:"team_group,omitempty"`
+	ShareTeamView  bool              `json:"share_team_view"`
+	ProjectAliases map[string]string `json:"project_aliases,omitempty"`
 }
 
 // UpdateProfileRequest updates editable fields on the current authenticated user.
 type UpdateProfileRequest struct {
-	Name          *string `json:"name,omitempty"`
-	ShareTeamView *bool   `json:"share_team_view,omitempty"`
+	Name           *string           `json:"name,omitempty"`
+	ShareTeamView  *bool             `json:"share_team_view,omitempty"`
+	ProjectAliases map[string]string `json:"project_aliases,omitempty"`
 }
 
 type ProfileCardQuery struct {
@@ -532,6 +534,9 @@ const (
 	NotifyChannelWebhook  = "webhook"
 	NotifyChannelTelegram = "telegram"
 	NotifyChannelFeishu   = "feishu"
+	NotifyChannelWeCom    = "wecom"
+	NotifyChannelDingTalk = "dingtalk"
+	NotifyChannelDiscord  = "discord"
 
 	NotifyScopePersonal = "personal"
 	NotifyScopeTeam     = "team"
@@ -544,8 +549,9 @@ const (
 	BudgetPeriodWeek  = "week"
 	BudgetPeriodMonth = "month"
 
-	ReportFrequencyDaily  = "daily"
-	ReportFrequencyWeekly = "weekly"
+	ReportFrequencyDaily   = "daily"
+	ReportFrequencyWeekly  = "weekly"
+	ReportFrequencyMonthly = "monthly"
 )
 
 // NotificationChannelDTO represents a sanitized notification channel returned to the Web UI.
@@ -627,7 +633,7 @@ type BudgetStatus struct {
 	Approximate bool    `json:"approximate"`
 }
 
-// ReportScheduleDTO represents a scheduled daily or weekly usage digest configuration.
+// ReportScheduleDTO represents a scheduled daily, weekly, or monthly usage digest configuration.
 type ReportScheduleDTO struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
@@ -636,6 +642,7 @@ type ReportScheduleDTO struct {
 	Frequency   string     `json:"frequency"`
 	Hour        int        `json:"hour"`
 	Weekday     int        `json:"weekday"`
+	MonthDay    int        `json:"month_day,omitempty"`
 	TZ          string     `json:"tz"`
 	IncludeCost bool       `json:"include_cost"`
 	Locale      string     `json:"locale"`
@@ -653,9 +660,41 @@ type UpsertReportScheduleRequest struct {
 	Frequency   *string  `json:"frequency,omitempty"`
 	Hour        *int     `json:"hour,omitempty"`
 	Weekday     *int     `json:"weekday,omitempty"`
+	MonthDay    *int     `json:"month_day,omitempty"`
 	TZ          *string  `json:"tz,omitempty"`
 	IncludeCost *bool    `json:"include_cost,omitempty"`
 	Locale      *string  `json:"locale,omitempty"`
 	ChannelIDs  []string `json:"channel_ids,omitempty"`
 	Enabled     *bool    `json:"enabled,omitempty"`
+}
+
+// DeviceAlertDTO represents a device offline and persistent collection health alert rule.
+type DeviceAlertDTO struct {
+	ID                  string     `json:"id"`
+	Name                string     `json:"name"`
+	Scope               string     `json:"scope"`
+	DeviceIDs           []string   `json:"device_ids"`
+	OfflineMinutes      int        `json:"offline_minutes"`
+	NotifyRecovery      bool       `json:"notify_recovery"`
+	IncludeHealthErrors bool       `json:"include_health_errors"`
+	TZ                  string     `json:"tz"`
+	Locale              string     `json:"locale"`
+	ChannelIDs          []string   `json:"channel_ids"`
+	Enabled             bool       `json:"enabled"`
+	LastTriggeredAt     *time.Time `json:"last_triggered_at,omitempty"`
+	LastError           string     `json:"last_error,omitempty"`
+}
+
+// UpsertDeviceAlertRequest creates or updates a device health alert rule.
+type UpsertDeviceAlertRequest struct {
+	Name                *string  `json:"name,omitempty"`
+	Scope               *string  `json:"scope,omitempty"`
+	DeviceIDs           []string `json:"device_ids,omitempty"`
+	OfflineMinutes      *int     `json:"offline_minutes,omitempty"`
+	NotifyRecovery      *bool    `json:"notify_recovery,omitempty"`
+	IncludeHealthErrors *bool    `json:"include_health_errors,omitempty"`
+	TZ                  *string  `json:"tz,omitempty"`
+	Locale              *string  `json:"locale,omitempty"`
+	ChannelIDs          []string `json:"channel_ids,omitempty"`
+	Enabled             *bool    `json:"enabled,omitempty"`
 }

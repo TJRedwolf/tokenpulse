@@ -18,12 +18,18 @@ const (
 	MaxBudgetThresholds   = 5
 	MinBudgetThreshold    = 1
 	MaxBudgetThreshold    = 200
+	MinReportMonthDay     = 1
+	MaxReportMonthDay     = 28
+	MaxDeviceAlertDevices = 50
+	MinOfflineMinutes     = 5
+	MaxOfflineMinutes     = 1440
 )
 
 // IsValidNotificationChannelType reports whether typ is a supported notification channel type.
 func IsValidNotificationChannelType(typ string) bool {
 	switch typ {
-	case NotifyChannelWebhook, NotifyChannelTelegram, NotifyChannelFeishu:
+	case NotifyChannelWebhook, NotifyChannelTelegram, NotifyChannelFeishu,
+		NotifyChannelWeCom, NotifyChannelDingTalk, NotifyChannelDiscord:
 		return true
 	default:
 		return false
@@ -144,6 +150,10 @@ func ValidateReportSchedule(r ReportScheduleDTO) error {
 		if r.Weekday < 1 || r.Weekday > 7 {
 			return fmt.Errorf("weekly report weekday must be 1..7 (Monday=1)")
 		}
+	case ReportFrequencyMonthly:
+		if r.MonthDay < MinReportMonthDay || r.MonthDay > MaxReportMonthDay {
+			return fmt.Errorf("monthly report month_day must be %d..%d", MinReportMonthDay, MaxReportMonthDay)
+		}
 	default:
 		return fmt.Errorf("invalid report frequency %q", r.Frequency)
 	}
@@ -157,6 +167,34 @@ func ValidateReportSchedule(r ReportScheduleDTO) error {
 		return fmt.Errorf("report locale must be zh or en")
 	}
 	if len(r.ChannelIDs) > MaxNotifyChannelsLink {
+		return fmt.Errorf("at most %d channels can be linked", MaxNotifyChannelsLink)
+	}
+	return nil
+}
+
+// ValidateDeviceAlert validates a device offline and collection health alert rule.
+// Only personal and global (admin) scopes are permitted; team scope is explicitly rejected.
+func ValidateDeviceAlert(a DeviceAlertDTO) error {
+	name := strings.TrimSpace(a.Name)
+	if name == "" || utf8.RuneCountInString(name) > MaxNotifyNameLen {
+		return fmt.Errorf("device alert name must be 1..%d characters", MaxNotifyNameLen)
+	}
+	if a.Scope != NotifyScopePersonal && a.Scope != NotifyScopeGlobal {
+		return fmt.Errorf("invalid device alert scope %q (must be personal or global)", a.Scope)
+	}
+	if len(a.DeviceIDs) > MaxDeviceAlertDevices {
+		return fmt.Errorf("at most %d devices can be targeted", MaxDeviceAlertDevices)
+	}
+	if a.OfflineMinutes < MinOfflineMinutes || a.OfflineMinutes > MaxOfflineMinutes {
+		return fmt.Errorf("offline_minutes must be %d..%d", MinOfflineMinutes, MaxOfflineMinutes)
+	}
+	if _, err := ValidateTimeZone(a.TZ); err != nil {
+		return err
+	}
+	if a.Locale != "zh" && a.Locale != "en" {
+		return fmt.Errorf("device alert locale must be zh or en")
+	}
+	if len(a.ChannelIDs) > MaxNotifyChannelsLink {
 		return fmt.Errorf("at most %d channels can be linked", MaxNotifyChannelsLink)
 	}
 	return nil
