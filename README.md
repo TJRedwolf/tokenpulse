@@ -238,17 +238,20 @@ tokenpulse-agent version                                       # 查看探针版
 
 ---
 
-## 预算告警与定期报告
+## 预算告警、设备健康告警与定期报告
 
-登录后打开右上角用户菜单 → **预算与通知**，即可在一个弹窗内统一管理通知渠道、预算告警与定期用量报告（未登录游客不可访问，不会暴露任何配置）。
+登录后打开右上角用户菜单 → **预算与通知**，即可在一个弹窗内统一管理通知渠道、预算告警、定期用量报告与设备健康告警（未登录游客不可访问，不会暴露任何配置）。
 
 ### 1. 配置通知渠道
 
 在「通知渠道」页签新增并点击 **发送测试** 验证连通性：
 
-- **通用 JSON Webhook**：以 `POST application/json` 推送事件（`test` / `budget.threshold` / `report.daily` / `report.weekly`），附带请求头 `X-TokenPulse-Event` 与 `X-TokenPulse-Timestamp`（Unix 秒）。若填写 HMAC 密钥，还会附带 `X-TokenPulse-Signature: sha256=<hex>`，签名原文为 `<timestamp>.<原始请求体>`。
+- **通用 JSON Webhook**：以 `POST application/json` 推送事件（`test` / `budget.threshold` / `report.daily` / `report.weekly` / `report.monthly` / `device.offline` / `device.recovered` / `device.health_error` / `device.health_recovered`），附带请求头 `X-TokenPulse-Event` 与 `X-TokenPulse-Timestamp`（Unix 秒）。若填写 HMAC 密钥，还会附带 `X-TokenPulse-Signature: sha256=<hex>`，签名原文为 `<timestamp>.<原始请求体>`。
 - **Telegram Bot**：填写 Bot Token 与 Chat ID，Hub 固定通过官方 `https://api.telegram.org` 发送严格 HTML 转义后的结构化消息（带状态图标、预算进度条、等宽数字、Top 榜单与看板跳转链接，避免特殊字符引发格式注入或报错）。
 - **飞书 / Lark 自定义机器人**：仅允许官方 `open.feishu.cn` / `open.larksuite.com` 的 `/open-apis/bot/v2/hook/` 地址，自动以彩色标题栏与双列指标的交互式卡片（`interactive`）推送，可选配置飞书签名校验密钥。
+- **企业微信（WeCom）群机器人**：仅允许官方 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<token>` 地址，自动渲染带状态配色标签的结构化 Markdown 消息。
+- **钉钉（DingTalk）自定义机器人**：仅允许官方 `https://oapi.dingtalk.com/robot/send?access_token=<token>` 地址，支持可选加签密钥（`SEC...`，发送时自动按 `timestamp + "\n" + secret` 计算 HmacSHA256 签名），推送结构化 Markdown 消息。
+- **Discord Webhook**：仅允许官方 `https://discord.com/api/webhooks/<id>/<token>`（或 `discordapp.com`）地址，自动渲染带状态色条、双列指标与页脚的原生 Embeds 卡片。
 
 渠道密钥与原始 Webhook URL 在数据库中以隐藏字段存储，接口永不返回明文（仅返回掩码地址与「已设密钥」标记），错误提示同样会剥离 URL 与令牌。
 
@@ -260,12 +263,17 @@ tokenpulse-agent version                                       # 查看探针版
 
 ### 3. 定期用量报告
 
-- 支持按 **每日（汇总昨日）** 或 **每周（汇总上周）** 在指定本地小时 / 星期几和时区自动推送，包含总 Token 与环比、可选估算费用（USD）与环比、记录数、缓存命中率、Top 3 工具及合并后的 Top 3 模型；支持选择中文或英文并随时点击 **立即发送** 预览（不影响定时去重）。
-- 若 Hub 停机错过了推送时刻，会在当前周期内的下一轮自动补发，跨周期不再补发旧报告。消息中附带的看板跳转链接取自 PocketBase 后台 `Settings -> Application -> Application URL`（未配置则不附带）。
+- 支持按 **每日（汇总昨日）**、**每周（汇总上周）** 或 **每月（汇总上月，可选每月 `1`–`28` 日发送）** 在指定本地小时和时区自动推送，包含总 Token 与环比、可选估算费用（USD）与环比、记录数、缓存命中率、Top 3 工具及合并后的 Top 3 模型；支持选择中文或英文并随时点击 **立即发送** 预览（不影响定时去重）。
+- 若 Hub 停机错过了推送时刻，会在当前周期内的下一轮自动补发，跨周期不再补发旧报告。消息中附带的看板跳转链接取自 PocketBase 后台 `Settings -> Application -> Application URL`（默认 `http://localhost:8090` 等回环地址或未配置有效域名 / 局域网 IP 时不附带，避免 Telegram 渲染为不可点击的纯文本）。
 
-### 4. 隐私与安全边界
+### 4. 设备健康告警
 
-- **仅推送聚合统计**：告警与报告绝不包含 Prompt、AI 回复、项目哈希、会话哈希、设备名、成员姓名或邮箱；团队报告仅汇总团队总量，不列出成员排行。
+- **监控范围与权限**：仅支持 **个人**（仅限本人名下设备）与 **全站**（仅管理员），不开放团队作用域，避免向其他成员暴露设备名。可按需勾选特定设备，留空则监控范围内全部已激活且未停用的设备。
+- **离线 / 恢复与持续采集异常**：可设置离线超时阈值（`5`–`1440` 分钟，默认 `15` 分钟）、是否推送恢复通知，以及是否监控持续采集异常（如共享根目录不可访问 `shared_root_error`、连续上报失败 `>= 3` 次或已检测工具处于 `read_error` / `parse_error`）。采集异常需连续 **2 轮** 评估仍存在才触发告警（防止瞬时文件锁抖动），且所有渠道发送均失败时不推进告警状态位，下一轮自动重试。
+
+### 5. 隐私与安全边界
+
+- **严格脱敏与作用域隔离**：所有通知绝不包含 Prompt、AI 回复、项目哈希、会话哈希、成员姓名、账号邮箱、本地文件路径或原始错误堆栈。预算与定期报告仅推送聚合统计（团队报告不列出成员排行）；个人或管理员显式配置的设备健康告警仅包含规则所属人有权查看的 `device_name`、离线时长及脱敏状态码。
 - **SSRF 防护与调频**：默认在建连阶段按 DNS 解析后的真实 IP 拦截回环、内网、链路本地与云元数据地址，仅允许 HTTPS 且禁止跟随重定向。如需推送到受信任的内网接收端（如内网 n8n），需显式在 Hub 环境变量设置 `TOKENPULSE_NOTIFY_ALLOW_PRIVATE=true`。后台评估间隔默认 `5m`，可通过 `TOKENPULSE_NOTIFY_INTERVAL` 在 `1m`–`60m` 范围内调整。
 
 ---

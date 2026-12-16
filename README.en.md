@@ -238,17 +238,20 @@ Pages and images accept `locale=zh|en`, `theme=auto|light|dark`, and 6 dual-mode
 
 ---
 
-## Budget Alerts & Scheduled Reports
+## Budget Alerts, Device Health Alerts & Scheduled Reports
 
-Sign in and open the user menu → **Budgets & Alerts** to manage notification channels, budget threshold alerts, and scheduled usage digests (inaccessible to unauthenticated guests).
+Sign in and open the user menu → **Budgets & Alerts** to manage notification channels, budget threshold alerts, scheduled usage digests, and device health alerts (inaccessible to unauthenticated guests).
 
 ### 1. Notification Channels
 
 Create a channel under the **Channels** tab and click **Test** to verify delivery:
 
-- **Generic JSON Webhook**: Sends `POST application/json` events (`test`, `budget.threshold`, `report.daily`, `report.weekly`) with `X-TokenPulse-Event` and `X-TokenPulse-Timestamp` (Unix seconds) headers. When an HMAC secret is set, `X-TokenPulse-Signature: sha256=<hex>` is computed over `<timestamp>.<raw_body>`.
+- **Generic JSON Webhook**: Sends `POST application/json` events (`test`, `budget.threshold`, `report.daily`, `report.weekly`, `report.monthly`, `device.offline`, `device.recovered`, `device.health_error`, `device.health_recovered`) with `X-TokenPulse-Event` and `X-TokenPulse-Timestamp` (Unix seconds) headers. When an HMAC secret is set, `X-TokenPulse-Signature: sha256=<hex>` is computed over `<timestamp>.<raw_body>`.
 - **Telegram Bot**: Uses Bot Token and Chat ID against the fixed `https://api.telegram.org` endpoint with strictly HTML-escaped rich formatting (status icons, budget progress bar, monospace metrics, ranked lists, and clickable dashboard link without formatting injection).
 - **Feishu / Lark Custom Bot**: Restricted to `https://open.feishu.cn/open-apis/bot/v2/hook/...` or `https://open.larksuite.com/open-apis/bot/v2/hook/...`, rendered as a color-coded interactive card (`interactive`) with two-column metrics and an optional dashboard button, with optional signing secret verification.
+- **WeCom (Enterprise WeChat) Bot**: Restricted to `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<token>`, formatted as structured Markdown with severity color accents.
+- **DingTalk Custom Bot**: Restricted to `https://oapi.dingtalk.com/robot/send?access_token=<token>`, supporting optional HMAC-SHA256 signing (`SEC...` over `<timestamp_ms>\n<secret>`) and structured Markdown payloads.
+- **Discord Webhook**: Restricted to `https://discord.com/api/webhooks/<id>/<token>` (or `discordapp.com`), rendered as rich native Embed cards with severity color bars, inline metric fields, and footers.
 
 Channel secrets and raw webhook URLs are stored in hidden PocketBase fields, never returned by APIs (only masked URLs and a `secret_set` flag are exposed), and stripped from sanitized delivery errors.
 
@@ -260,12 +263,17 @@ Channel secrets and raw webhook URLs are stored in hidden PocketBase fields, nev
 
 ### 3. Scheduled Usage Reports
 
-- Sends **Daily (yesterday)** or **Weekly (last week)** digests at your chosen local hour, weekday, and timezone in Chinese or English. Reports include total tokens + period-over-period delta, optional estimated USD cost + delta, record count, cache hit rate, Top 3 tools, and Top 3 merged models. Click **Send Now** anytime to preview without affecting scheduled deduplication.
-- Missed runs due to Hub downtime backfill once within the same period and are skipped once the next period begins. The optional dashboard link is read from PocketBase `Settings -> Application -> Application URL`.
+- Sends **Daily (yesterday)**, **Weekly (last week)**, or **Monthly (last month, configurable send day `1–28`)** digests at your chosen local hour and timezone in Chinese or English. Reports include total tokens + period-over-period delta, optional estimated USD cost + delta, record count, cache hit rate, Top 3 tools, and Top 3 merged models. Click **Send Now** anytime to preview without affecting scheduled deduplication.
+- Missed runs due to Hub downtime backfill once within the same period and are skipped once the next period begins. The optional dashboard link is read from PocketBase `Settings -> Application -> Application URL` (PocketBase's default `http://localhost:8090`, loopback addresses, and single-label hostnames are omitted so Telegram does not strip them into unclickable plain text; configure a real domain or LAN IP to include a clickable link).
 
-### 4. Privacy & Security Boundaries
+### 4. Device Health Alerts
 
-- **Aggregate metrics only**: Notifications never include prompts, assistant responses, project hashes, session hashes, device names, member names, or emails; team digests report team totals without per-member rankings.
+- **Scopes & permissions**: Restricted to **Personal** (your own devices only) and **Global** (admins only); `team` scope is disallowed so hostnames are never exposed across team members. Optionally pick specific target devices, or leave empty to monitor all activated, non-disabled devices in scope.
+- **Offline/recovery & persistent collection errors**: Configure offline timeout (`5–1440` minutes, default `15`), recovery notifications, and persistent collection health monitoring (`shared_root_error`, `upload_failures >= 3`, or detected tools in `read_error` / `parse_error`). Collection anomalies require **2 consecutive** evaluation cycles before alerting (preventing transient file-lock flaps), and state only advances when at least one channel succeeds.
+
+### 5. Privacy & Security Boundaries
+
+- **Redacted payloads & scope isolation**: Notifications never include prompts, assistant responses, project hashes, session hashes, member names, emails, local file paths, or raw error stacks. Budget and usage reports contain aggregate metrics only (team reports exclude per-member rankings); explicitly configured personal/admin device health alerts include only the monitored `device_name` visible to the rule owner, offline duration, and redacted status codes.
 - **SSRF protection & interval**: Dial-time IP checks block loopback, private, link-local, multicast, CGNAT, and metadata addresses, require HTTPS, and disable redirects by default. Set `TOKENPULSE_NOTIFY_ALLOW_PRIVATE=true` only when sending to a trusted LAN/private endpoint. Adjust the background evaluation interval via `TOKENPULSE_NOTIFY_INTERVAL` (default `5m`, clamped to `1m–60m`).
 
 ---
