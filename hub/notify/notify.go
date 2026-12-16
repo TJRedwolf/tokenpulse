@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -61,13 +63,43 @@ type Channel struct {
 	Secret string
 }
 
+// MessageField represents a structured label-value metric for rich channel rendering.
+type MessageField struct {
+	Label string
+	Value string
+	Code  bool // render value as monospace code in Telegram / inline code in Feishu
+	Short bool // render as compact two-column field in Feishu cards
+}
+
+// MessageSectionItem represents a ranked entry inside a MessageSection.
+type MessageSectionItem struct {
+	Name  string
+	Value string
+}
+
+// MessageSection represents a titled list (e.g. Top Tools or Top Models) for rich channel rendering.
+type MessageSection struct {
+	Title string
+	Items []MessageSectionItem
+}
+
 // Message is the channel-agnostic notification payload.
+// Title and Lines are used directly by Generic Webhooks and as plain-text fallbacks.
 type Message struct {
-	Event   string
-	Title   string
-	Lines   []string
-	Link    string
-	Payload map[string]any
+	Event       string
+	Locale      string // "zh" | "en"
+	Severity    string // "ok" | "info" | "warn" | "critical"
+	Title       string
+	CardTitle   string
+	Subtitle    string
+	ProgressPct *float64
+	ProgressSub string
+	Fields      []MessageField
+	Sections    []MessageSection
+	Note        string
+	Lines       []string
+	Link        string
+	Payload     map[string]any
 }
 
 // Sender dispatches notification messages with SSRF protection and response sanitization.
@@ -370,26 +402,15 @@ func (s *Sender) sendWebhook(ctx context.Context, ch Channel, msg Message) error
 }
 
 func (s *Sender) sendTelegram(ctx context.Context, ch Channel, msg Message) error {
-	var text strings.Builder
-	text.WriteString(msg.Title)
-	for _, line := range msg.Lines {
-		if line == "" {
-			continue
-		}
-		text.WriteString("\n")
-		text.WriteString(line)
-	}
-	if msg.Link != "" {
-		text.WriteString("\n")
-		text.WriteString(msg.Link)
-	}
 	payload := struct {
 		ChatID                string `json:"chat_id"`
 		Text                  string `json:"text"`
+		ParseMode             string `json:"parse_mode"`
 		DisableWebPagePreview bool   `json:"disable_web_page_preview"`
 	}{
 		ChatID:                strings.TrimSpace(ch.ChatID),
-		Text:                  text.String(),
+		Text:                  renderTelegramHTML(msg),
+		ParseMode:             "HTML",
 		DisableWebPagePreview: true,
 	}
 	body, err := json.Marshal(payload)
@@ -414,17 +435,28 @@ func (s *Sender) sendTelegram(ctx context.Context, ch Channel, msg Message) erro
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return fmt.Errorf("redirects are not allowed (HTTP %d)", resp.StatusCode)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telegram returned HTTP %d", resp.StatusCode)
-	}
+
 	var tgResp struct {
-		OK        bool `json:"ok"`
-		ErrorCode int  `json:"error_code"`
+		OK          bool   `json:"ok"`
+		ErrorCode   int    `json:"error_code"`
+		Description string `json:"description"`
 	}
-	if err := json.Unmarshal(rawBody, &tgResp); err != nil {
+	parsedResp := json.Unmarshal(rawBody, &tgResp) == nil
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return classifyTelegramError(resp.StatusCode, tgResp.Description)
+	}
+	if !parsedResp {
 		return fmt.Errorf("invalid telegram response")
 	}
 	if !tgResp.OK {
+		if hint := matchTelegramDescription(tgResp.Description); hint != "" {
+			code := tgResp.ErrorCode
+			if code <= 0 {
+				code = resp.StatusCode
+			}
+			return fmt.Errorf("telegram HTTP %d: %s", code, hint)
+		}
 		if tgResp.ErrorCode > 0 {
 			return fmt.Errorf("telegram rejected message (code %d)", tgResp.ErrorCode)
 		}
@@ -433,37 +465,385 @@ func (s *Sender) sendTelegram(ctx context.Context, ch Channel, msg Message) erro
 	return nil
 }
 
-func (s *Sender) sendFeishu(ctx context.Context, ch Channel, msg Message) error {
-	now := s.now().UTC()
-	type feishuNode struct {
-		Tag  string `json:"tag"`
-		Text string `json:"text"`
-		Href string `json:"href,omitempty"`
+func classifyTelegramError(status int, description string) error {
+	if hint := matchTelegramDescription(description); hint != "" {
+		return fmt.Errorf("telegram HTTP %d: %s", status, hint)
 	}
-	rows := make([][]feishuNode, 0, len(msg.Lines)+1)
-	for _, line := range msg.Lines {
-		if line == "" {
-			continue
-		}
-		rows = append(rows, []feishuNode{{Tag: "text", Text: line}})
+	switch status {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("telegram HTTP 401: invalid bot token")
+	case http.StatusNotFound:
+		return fmt.Errorf("telegram HTTP 404: invalid bot token")
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("telegram HTTP 429: rate limited by telegram")
+	default:
+		return fmt.Errorf("telegram returned HTTP %d", status)
 	}
-	if msg.Link != "" {
-		rows = append(rows, []feishuNode{{Tag: "a", Text: msg.Link, Href: msg.Link}})
+}
+
+// matchTelegramDescription maps known official api.telegram.org error descriptions to safe static hints.
+// Unknown response text is never reflected back to callers.
+func matchTelegramDescription(description string) string {
+	d := strings.ToLower(strings.TrimSpace(description))
+	switch {
+	case strings.Contains(d, "chat not found"):
+		return "chat not found (open the bot and send /start first, or verify chat_id)"
+	case strings.Contains(d, "bots can't send messages to bots"):
+		return "chat_id belongs to a bot; use your personal or group chat_id"
+	case strings.Contains(d, "bot can't initiate conversation"):
+		return "bot cannot message user before /start"
+	case strings.Contains(d, "bot was blocked"):
+		return "bot was blocked by the user"
+	case strings.Contains(d, "bot was kicked"):
+		return "bot was removed from the chat"
+	case strings.Contains(d, "group chat was upgraded to a supergroup"):
+		return "group upgraded to supergroup (update chat_id to -100...)"
+	case strings.Contains(d, "unauthorized"):
+		return "invalid bot token"
+	default:
+		return ""
 	}
-	if len(rows) == 0 {
-		rows = append(rows, []feishuNode{{Tag: "text", Text: msg.Title}})
+}
+
+func renderProgressBar(pct float64) string {
+	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 {
+		return "░░░░░░░░░░"
+	}
+	filled := int(math.Round(pct / 10))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > 10 {
+		filled = 10
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
+}
+
+func safeHTTPURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	return parsed.String()
+}
+
+func dashboardLinkLabel(locale string) string {
+	if locale == "en" {
+		return "Open TokenPulse Dashboard"
+	}
+	return "打开 TokenPulse 看板"
+}
+
+func telegramIcon(msg Message) string {
+	switch msg.Severity {
+	case "critical":
+		return "🔴"
+	case "warn":
+		return "🟠"
+	case "ok":
+		return "✅"
+	}
+	switch msg.Event {
+	case "report.daily", "report.weekly":
+		return "📊"
+	case "test":
+		return "✅"
+	default:
+		return "🔔"
+	}
+}
+
+func renderTelegramHTML(msg Message) string {
+	var b strings.Builder
+	heading := strings.TrimSpace(msg.CardTitle)
+	if heading == "" {
+		heading = strings.TrimSpace(msg.Title)
+	}
+	b.WriteString(telegramIcon(msg))
+	b.WriteString(" <b>")
+	b.WriteString(html.EscapeString(heading))
+	b.WriteString("</b>")
+
+	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
+		b.WriteString("\n<i>")
+		b.WriteString(html.EscapeString(sub))
+		b.WriteString("</i>")
 	}
 
-	payload := map[string]any{
-		"msg_type": "post",
-		"content": map[string]any{
-			"post": map[string]any{
-				"zh_cn": map[string]any{
-					"title":   msg.Title,
-					"content": rows,
+	if msg.ProgressPct != nil {
+		pct := *msg.ProgressPct
+		b.WriteString("\n<code>")
+		b.WriteString(renderProgressBar(pct))
+		b.WriteString("</code> <b>")
+		b.WriteString(fmt.Sprintf("%.1f%%", pct))
+		b.WriteString("</b>")
+		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
+			b.WriteString(" (")
+			b.WriteString(html.EscapeString(sub))
+			b.WriteString(")")
+		}
+	}
+
+	sep := "："
+	if msg.Locale == "en" {
+		sep = ": "
+	}
+
+	if len(msg.Fields) > 0 {
+		b.WriteString("\n")
+		for _, f := range msg.Fields {
+			b.WriteString("\n• ")
+			b.WriteString(html.EscapeString(f.Label))
+			b.WriteString(sep)
+			if f.Code {
+				b.WriteString("<code>")
+				b.WriteString(html.EscapeString(f.Value))
+				b.WriteString("</code>")
+			} else {
+				b.WriteString(html.EscapeString(f.Value))
+			}
+		}
+	} else if len(msg.Lines) > 0 {
+		b.WriteString("\n")
+		for _, line := range msg.Lines {
+			if line == "" {
+				continue
+			}
+			b.WriteString("\n")
+			b.WriteString(html.EscapeString(line))
+		}
+	}
+
+	for _, sec := range msg.Sections {
+		if len(sec.Items) == 0 {
+			continue
+		}
+		b.WriteString("\n\n<b>")
+		b.WriteString(html.EscapeString(sec.Title))
+		b.WriteString("</b>")
+		for idx, item := range sec.Items {
+			b.WriteString(fmt.Sprintf("\n%d. <code>%s</code>", idx+1, html.EscapeString(item.Name)))
+			if item.Value != "" {
+				b.WriteString(" — <code>")
+				b.WriteString(html.EscapeString(item.Value))
+				b.WriteString("</code>")
+			}
+		}
+	}
+
+	if note := strings.TrimSpace(msg.Note); note != "" {
+		b.WriteString("\n\n<i>")
+		b.WriteString(html.EscapeString(note))
+		b.WriteString("</i>")
+	}
+
+	if link := safeHTTPURL(msg.Link); link != "" {
+		b.WriteString("\n\n<a href=\"")
+		b.WriteString(html.EscapeString(link))
+		b.WriteString("\">")
+		b.WriteString(html.EscapeString(dashboardLinkLabel(msg.Locale)))
+		b.WriteString(" →</a>")
+	}
+
+	return b.String()
+}
+
+var feishuMDEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`*`, `\*`,
+	`_`, `\_`,
+	"`", "\\`",
+	`~`, `\~`,
+	`[`, `\[`,
+	`]`, `\]`,
+	`(`, `\(`,
+	`)`, `\)`,
+	`<`, `&lt;`,
+	`>`, `&gt;`,
+)
+
+func escapeFeishuMD(s string) string {
+	return feishuMDEscaper.Replace(s)
+}
+
+func feishuHeaderTemplate(msg Message) string {
+	switch msg.Severity {
+	case "critical":
+		return "red"
+	case "warn":
+		return "orange"
+	case "ok":
+		return "green"
+	default:
+		if msg.Event == "test" {
+			return "green"
+		}
+		return "blue"
+	}
+}
+
+func buildFeishuCard(msg Message) map[string]any {
+	heading := strings.TrimSpace(msg.CardTitle)
+	if heading == "" {
+		heading = strings.TrimSpace(msg.Title)
+	}
+
+	elements := make([]map[string]any, 0, 8)
+	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
+		elements = append(elements, map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag":     "lark_md",
+				"content": escapeFeishuMD(sub),
+			},
+		})
+	}
+
+	if msg.ProgressPct != nil {
+		pct := *msg.ProgressPct
+		line := fmt.Sprintf("**%s %.1f%%**", renderProgressBar(pct), pct)
+		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
+			line += "  " + escapeFeishuMD(sub)
+		}
+		elements = append(elements, map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag":     "lark_md",
+				"content": line,
+			},
+		})
+	}
+
+	if len(msg.Fields) > 0 {
+		fields := make([]map[string]any, 0, len(msg.Fields))
+		for _, f := range msg.Fields {
+			fields = append(fields, map[string]any{
+				"is_short": f.Short,
+				"text": map[string]any{
+					"tag":     "lark_md",
+					"content": fmt.Sprintf("**%s**\n%s", escapeFeishuMD(f.Label), escapeFeishuMD(f.Value)),
+				},
+			})
+		}
+		elements = append(elements, map[string]any{
+			"tag":    "div",
+			"fields": fields,
+		})
+	} else if len(msg.Lines) > 0 {
+		var linesBuf strings.Builder
+		for _, line := range msg.Lines {
+			if line == "" {
+				continue
+			}
+			if linesBuf.Len() > 0 {
+				linesBuf.WriteString("\n")
+			}
+			linesBuf.WriteString(escapeFeishuMD(line))
+		}
+		if linesBuf.Len() > 0 {
+			elements = append(elements, map[string]any{
+				"tag": "div",
+				"text": map[string]any{
+					"tag":     "lark_md",
+					"content": linesBuf.String(),
+				},
+			})
+		}
+	}
+
+	sectionFields := make([]map[string]any, 0, len(msg.Sections))
+	for _, sec := range msg.Sections {
+		if len(sec.Items) == 0 {
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString("**")
+		sb.WriteString(escapeFeishuMD(sec.Title))
+		sb.WriteString("**")
+		for idx, item := range sec.Items {
+			sb.WriteString(fmt.Sprintf("\n%d. %s", idx+1, escapeFeishuMD(item.Name)))
+			if item.Value != "" {
+				sb.WriteString(" — ")
+				sb.WriteString(escapeFeishuMD(item.Value))
+			}
+		}
+		sectionFields = append(sectionFields, map[string]any{
+			"is_short": true,
+			"text": map[string]any{
+				"tag":     "lark_md",
+				"content": sb.String(),
+			},
+		})
+	}
+	if len(sectionFields) > 0 {
+		elements = append(elements, map[string]any{"tag": "hr"})
+		elements = append(elements, map[string]any{
+			"tag":    "div",
+			"fields": sectionFields,
+		})
+	}
+
+	if note := strings.TrimSpace(msg.Note); note != "" {
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []map[string]any{
+				{"tag": "plain_text", "content": note},
+			},
+		})
+	}
+
+	if link := safeHTTPURL(msg.Link); link != "" {
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []map[string]any{
+				{
+					"tag":  "button",
+					"type": "primary",
+					"url":  link,
+					"text": map[string]any{
+						"tag":     "plain_text",
+						"content": dashboardLinkLabel(msg.Locale),
+					},
 				},
 			},
+		})
+	}
+
+	if len(elements) == 0 {
+		elements = append(elements, map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag":     "plain_text",
+				"content": heading,
+			},
+		})
+	}
+
+	return map[string]any{
+		"config": map[string]any{
+			"wide_screen_mode": true,
+			"enable_forward":   true,
 		},
+		"header": map[string]any{
+			"template": feishuHeaderTemplate(msg),
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": heading,
+			},
+		},
+		"elements": elements,
+	}
+}
+
+func (s *Sender) sendFeishu(ctx context.Context, ch Channel, msg Message) error {
+	now := s.now().UTC()
+	payload := map[string]any{
+		"msg_type": "interactive",
+		"card":     buildFeishuCard(msg),
 	}
 	if ch.Secret != "" {
 		ts := strconv.FormatInt(now.Unix(), 10)

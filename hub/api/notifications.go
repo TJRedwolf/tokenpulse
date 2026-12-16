@@ -303,8 +303,17 @@ func handleTestNotificationChannel(sender *notify.Sender) func(*core.RequestEven
 		n := newNotifierWithSender(e.App, nil, sender)
 		ch := channelRecordToNotify(rec)
 		msg := notify.Message{
-			Event: "test",
-			Title: "[TokenPulse] 通知渠道测试 / Notification Test",
+			Event:     "test",
+			Locale:    "zh",
+			Severity:  "ok",
+			Title:     "[TokenPulse] 通知渠道测试 / Notification Test",
+			CardTitle: "通知渠道测试 / Notification Test",
+			Subtitle:  "TokenPulse",
+			Fields: []notify.MessageField{
+				{Label: "渠道 / Channel", Value: rec.GetString("name"), Short: true},
+				{Label: "类型 / Type", Value: ch.Type, Code: true, Short: true},
+			},
+			Note: "这是一条测试消息，用于确认通知配置正常工作。 / This is a test message confirming your notification channel works.",
 			Lines: []string{
 				fmt.Sprintf("Channel / 渠道名称: %s (%s)", rec.GetString("name"), ch.Type),
 				"This is a test message confirming your notification channel works. / 这是一条测试消息，用于确认通知配置正常工作。",

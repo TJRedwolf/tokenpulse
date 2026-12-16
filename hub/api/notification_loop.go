@@ -413,38 +413,86 @@ func (n *notifier) buildBudgetMessage(rec *core.Record, used, limit, ratio float
 	limitFmt := formatMetricValue(metric, limit)
 	periodLabel := formatBudgetPeriodLabel(period, periodKey, locale)
 	pct := ratio * 100
+	severity := "warn"
+	if pct >= 100 || threshold >= 100 {
+		severity = "critical"
+	}
 
-	var title string
+	var title, cardTitle, subtitle, progressSub, note string
 	var lines []string
+	var fields []notify.MessageField
+	scopeLabel := formatScopeLabel(scope, rec.GetString("team_group"), locale)
+
+	diff := limit - used
 	if locale == "en" {
 		title = fmt.Sprintf("[TokenPulse] Budget %q reached %.0f%% (%s / %s)", name, pct, usedFmt, limitFmt)
+		if severity == "critical" {
+			cardTitle = fmt.Sprintf("Budget Exceeded: %s", name)
+		} else {
+			cardTitle = fmt.Sprintf("Budget Alert: %s", name)
+		}
+		subtitle = fmt.Sprintf("%s · %s (%s)", scopeLabel, periodLabel, tz)
+		progressSub = fmt.Sprintf("%d%% threshold reached", threshold)
+		deltaLabel, deltaValue := "Remaining", formatMetricValue(metric, max(0, diff))
+		if diff < 0 {
+			deltaLabel, deltaValue = "Over Budget", "+"+formatMetricValue(metric, -diff)
+		}
+		fields = []notify.MessageField{
+			{Label: "Current Usage", Value: fmt.Sprintf("%s / %s", usedFmt, limitFmt), Code: true, Short: true},
+			{Label: deltaLabel, Value: deltaValue, Code: true, Short: true},
+		}
 		lines = []string{
 			fmt.Sprintf("Threshold reached: %d%% (current %.1f%%)", threshold, pct),
 			fmt.Sprintf("Current usage: %s / %s", usedFmt, limitFmt),
 			fmt.Sprintf("Period: %s (%s)", periodLabel, tz),
-			fmt.Sprintf("Scope: %s", formatScopeLabel(scope, rec.GetString("team_group"), "en")),
+			fmt.Sprintf("Scope: %s", scopeLabel),
 		}
 		if approximate {
-			lines = append(lines, "Note: includes hourly rollup history.")
+			note = "Note: includes hourly rollup history."
+			lines = append(lines, note)
 		}
 	} else {
 		title = fmt.Sprintf("[TokenPulse] 预算「%s」已达 %.0f%%（%s / %s）", name, pct, usedFmt, limitFmt)
+		if severity == "critical" {
+			cardTitle = fmt.Sprintf("预算超额：%s", name)
+		} else {
+			cardTitle = fmt.Sprintf("预算预警：%s", name)
+		}
+		subtitle = fmt.Sprintf("%s · %s（%s）", scopeLabel, periodLabel, tz)
+		progressSub = fmt.Sprintf("已达 %d%% 阈值", threshold)
+		deltaLabel, deltaValue := "剩余额度", formatMetricValue(metric, max(0, diff))
+		if diff < 0 {
+			deltaLabel, deltaValue = "超出额度", "+"+formatMetricValue(metric, -diff)
+		}
+		fields = []notify.MessageField{
+			{Label: "当前消耗", Value: fmt.Sprintf("%s / %s", usedFmt, limitFmt), Code: true, Short: true},
+			{Label: deltaLabel, Value: deltaValue, Code: true, Short: true},
+		}
 		lines = []string{
 			fmt.Sprintf("已达告警阈值：%d%%（当前 %.1f%%）", threshold, pct),
 			fmt.Sprintf("当前消耗：%s / %s", usedFmt, limitFmt),
 			fmt.Sprintf("统计周期：%s（%s）", periodLabel, tz),
-			fmt.Sprintf("统计范围：%s", formatScopeLabel(scope, rec.GetString("team_group"), "zh")),
+			fmt.Sprintf("统计范围：%s", scopeLabel),
 		}
 		if approximate {
-			lines = append(lines, "注：包含按小时归档历史数据。")
+			note = "注：包含按小时归档历史数据。"
+			lines = append(lines, note)
 		}
 	}
 
 	return notify.Message{
-		Event: "budget.threshold",
-		Title: title,
-		Lines: lines,
-		Link:  n.dashboardLink(),
+		Event:       "budget.threshold",
+		Locale:      locale,
+		Severity:    severity,
+		Title:       title,
+		CardTitle:   cardTitle,
+		Subtitle:    subtitle,
+		ProgressPct: &pct,
+		ProgressSub: progressSub,
+		Fields:      fields,
+		Note:        note,
+		Lines:       lines,
+		Link:        n.dashboardLink(),
 		Payload: map[string]any{
 			"budget_id":   rec.Id,
 			"budget_name": name,
@@ -606,46 +654,86 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 	}
 
 	title := fmt.Sprintf("[TokenPulse] %s (%s)", name, periodLabel)
+	scopeLabel := formatScopeLabel(scopeName, teamGroup, locale)
+	cardTitle := fmt.Sprintf("%s · %s", name, periodLabel)
+	subtitle := fmt.Sprintf("%s · %s", scopeLabel, rec.GetString("tz"))
+
 	lines := make([]string, 0, 8)
-	lines = append(lines, notifyLine(locale, "scope", formatScopeLabel(scopeName, teamGroup, locale)))
+	fields := make([]notify.MessageField, 0, 4)
+	sections := make([]notify.MessageSection, 0, 2)
+	lines = append(lines, notifyLine(locale, "scope", scopeLabel))
 
 	tokDelta := formatDeltaPct(float64(curStats.kpi.TotalTokens), float64(priorStats.kpi.TotalTokens))
-	lines = append(lines, notifyLine(locale, "tokens", formatTokensCompact(curStats.kpi.TotalTokens)+tokDelta))
+	tokDisplay := formatTokensCompact(curStats.kpi.TotalTokens) + tokDelta
+	lines = append(lines, notifyLine(locale, "tokens", tokDisplay))
+	fields = append(fields, notify.MessageField{
+		Label: notifyLabel(locale, "tokens"),
+		Value: tokDisplay,
+		Code:  true,
+		Short: true,
+	})
 
 	curCostUnavailable := isPeriodCostUnavailable(curStats)
 	priorCostUnavailable := isPeriodCostUnavailable(priorStats)
 	if includeCost {
+		var costDisplay string
 		if curCostUnavailable {
-			unpricedText := "暂无定价"
+			costDisplay = "暂无定价"
 			if locale == "en" {
-				unpricedText = "N/A (unpriced)"
+				costDisplay = "N/A (unpriced)"
 			}
-			lines = append(lines, notifyLine(locale, "cost", unpricedText))
 		} else {
 			costDelta := ""
 			if !priorCostUnavailable {
 				costDelta = formatDeltaPct(curStats.kpi.TotalCostUSD, priorStats.kpi.TotalCostUSD)
 			}
-			lines = append(lines, notifyLine(locale, "cost", formatUSD(curStats.kpi.TotalCostUSD)+costDelta))
+			costDisplay = formatUSD(curStats.kpi.TotalCostUSD) + costDelta
 		}
+		lines = append(lines, notifyLine(locale, "cost", costDisplay))
+		fields = append(fields, notify.MessageField{
+			Label: notifyLabel(locale, "cost"),
+			Value: costDisplay,
+			Code:  true,
+			Short: true,
+		})
 	}
 
-	lines = append(lines, notifyLine(locale, "records", fmt.Sprintf("%d", curStats.kpi.RecordCount)))
-	lines = append(lines, notifyLine(locale, "cache", fmt.Sprintf("%.1f%%", curStats.kpi.CacheHitRate*100)))
+	recordsDisplay := fmt.Sprintf("%d", curStats.kpi.RecordCount)
+	cacheDisplay := fmt.Sprintf("%.1f%%", curStats.kpi.CacheHitRate*100)
+	lines = append(lines, notifyLine(locale, "records", recordsDisplay))
+	lines = append(lines, notifyLine(locale, "cache", cacheDisplay))
+	fields = append(fields,
+		notify.MessageField{Label: notifyLabel(locale, "records"), Value: recordsDisplay, Code: true, Short: true},
+		notify.MessageField{Label: notifyLabel(locale, "cache"), Value: cacheDisplay, Code: true, Short: true},
+	)
 
 	if len(topTools) > 0 {
 		parts := make([]string, 0, len(topTools))
+		items := make([]notify.MessageSectionItem, 0, len(topTools))
 		for _, item := range topTools {
-			parts = append(parts, fmt.Sprintf("%s (%s)", item.Key, formatTokensCompact(item.TotalTokens)))
+			tok := formatTokensCompact(item.TotalTokens)
+			parts = append(parts, fmt.Sprintf("%s (%s)", item.Key, tok))
+			items = append(items, notify.MessageSectionItem{Name: item.Key, Value: tok})
 		}
 		lines = append(lines, notifyLine(locale, "top_tools", strings.Join(parts, ", ")))
+		sections = append(sections, notify.MessageSection{
+			Title: notifyLabel(locale, "top_tools"),
+			Items: items,
+		})
 	}
 	if len(topModels) > 0 {
 		parts := make([]string, 0, len(topModels))
+		items := make([]notify.MessageSectionItem, 0, len(topModels))
 		for _, item := range topModels {
-			parts = append(parts, fmt.Sprintf("%s (%s)", item.Key, formatTokensCompact(item.TotalTokens)))
+			tok := formatTokensCompact(item.TotalTokens)
+			parts = append(parts, fmt.Sprintf("%s (%s)", item.Key, tok))
+			items = append(items, notify.MessageSectionItem{Name: item.Key, Value: tok})
 		}
 		lines = append(lines, notifyLine(locale, "top_models", strings.Join(parts, ", ")))
+		sections = append(sections, notify.MessageSection{
+			Title: notifyLabel(locale, "top_models"),
+			Items: items,
+		})
 	}
 
 	topToolsPayload := make([]map[string]any, 0, len(topTools))
@@ -689,11 +777,17 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 	}
 
 	return notify.Message{
-		Event:   eventName,
-		Title:   title,
-		Lines:   lines,
-		Link:    n.dashboardLink(),
-		Payload: data,
+		Event:     eventName,
+		Locale:    locale,
+		Severity:  "info",
+		Title:     title,
+		CardTitle: cardTitle,
+		Subtitle:  subtitle,
+		Fields:    fields,
+		Sections:  sections,
+		Lines:     lines,
+		Link:      n.dashboardLink(),
+		Payload:   data,
 	}, nil
 }
 
@@ -869,42 +963,54 @@ func formatDeltaPct(cur, prev float64) string {
 	return fmt.Sprintf(" (%s%.1f%%)", sign, pct)
 }
 
-func notifyLine(locale, key, val string) string {
+func notifyLabel(locale, key string) string {
 	if locale == "en" {
 		switch key {
 		case "scope":
-			return "Scope: " + val
+			return "Scope"
 		case "tokens":
-			return "Total Tokens: " + val
+			return "Total Tokens"
 		case "cost":
-			return "Estimated Cost: " + val
+			return "Estimated Cost"
 		case "records":
-			return "Records: " + val
+			return "Records"
 		case "cache":
-			return "Cache Hit Rate: " + val
+			return "Cache Hit Rate"
 		case "top_tools":
-			return "Top Tools: " + val
+			return "Top Tools"
 		case "top_models":
-			return "Top Models: " + val
+			return "Top Models"
 		}
+		return key
 	}
 	switch key {
 	case "scope":
-		return "统计范围：" + val
+		return "统计范围"
 	case "tokens":
-		return "Token 总量：" + val
+		return "Token 总量"
 	case "cost":
-		return "估算费用：" + val
+		return "估算费用"
 	case "records":
-		return "记录数：" + val
+		return "记录数"
 	case "cache":
-		return "缓存命中率：" + val
+		return "缓存命中率"
 	case "top_tools":
-		return "常用工具：" + val
+		return "常用工具"
 	case "top_models":
-		return "常用模型：" + val
+		return "常用模型"
 	}
-	return val
+	return key
+}
+
+func notifyLine(locale, key, val string) string {
+	label := notifyLabel(locale, key)
+	if label == key {
+		return val
+	}
+	if locale == "en" {
+		return label + ": " + val
+	}
+	return label + "：" + val
 }
 
 func isPeriodCostUnavailable(stats periodStats) bool {

@@ -169,7 +169,7 @@ func TestWebhookDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-func TestTelegramPlainTextAndErrorRedaction(t *testing.T) {
+func TestTelegramHTMLFormattingAndErrorMapping(t *testing.T) {
 	const botToken = "123456:ABC-SECRET-TOKEN"
 	var gotPath string
 	var gotPayload map[string]any
@@ -188,14 +188,30 @@ func TestTelegramPlainTextAndErrorRedaction(t *testing.T) {
 		}),
 	}
 
+	pct := 125.0
 	err := sender.Send(context.Background(), Channel{
 		Type:   protocol.NotifyChannelTelegram,
 		ChatID: "-100999",
 		Secret: botToken,
 	}, Message{
-		Event: "test",
-		Title: "TokenPulse Test",
-		Lines: []string{"model: claude_3_7*sonnet [ok]"},
+		Event:       "budget.threshold",
+		Locale:      "en",
+		Severity:    "critical",
+		Title:       "[TokenPulse] Fallback",
+		CardTitle:   "Budget <script>&\"cap\"",
+		Subtitle:    "Personal · 2026-12-16 (UTC)",
+		ProgressPct: &pct,
+		ProgressSub: "100% threshold reached",
+		Fields: []MessageField{
+			{Label: "Current Usage", Value: "$1.25 / $1.00", Code: true, Short: true},
+		},
+		Sections: []MessageSection{
+			{
+				Title: "Top Models",
+				Items: []MessageSectionItem{{Name: "claude_3_7*<sonnet>", Value: "120.0K"}},
+			},
+		},
+		Link: "https://pulse.example.com",
 	})
 	if err != nil {
 		t.Fatalf("telegram send failed: %v", err)
@@ -203,8 +219,58 @@ func TestTelegramPlainTextAndErrorRedaction(t *testing.T) {
 	if gotPath != "/bot"+botToken+"/sendMessage" {
 		t.Fatalf("unexpected telegram path %q", gotPath)
 	}
-	if _, hasParseMode := gotPayload["parse_mode"]; hasParseMode {
-		t.Fatal("telegram message must not set parse_mode")
+	if gotPayload["parse_mode"] != "HTML" {
+		t.Fatalf("expected parse_mode=HTML, got %v", gotPayload["parse_mode"])
+	}
+	text, _ := gotPayload["text"].(string)
+	for _, want := range []string{
+		"🔴 <b>Budget &lt;script&gt;&amp;&#34;cap&#34;</b>",
+		"<code>██████████</code> <b>125.0%</b>",
+		"• Current Usage: <code>$1.25 / $1.00</code>",
+		"1. <code>claude_3_7*&lt;sonnet&gt;</code> — <code>120.0K</code>",
+		`<a href="https://pulse.example.com">Open TokenPulse Dashboard →</a>`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("telegram HTML missing %q in:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "<script>") {
+		t.Fatalf("telegram HTML did not escape script tag: %s", text)
+	}
+
+	// Known official Telegram API errors map to actionable static hints; unknown text is never echoed.
+	for _, tc := range []struct {
+		status  int
+		body    string
+		wantSub string
+		forbid  string
+	}{
+		{http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`, "send /start first", ""},
+		{http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: bots can't send messages to bots"}`, "belongs to a bot", ""},
+		{http.StatusForbidden, `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`, "blocked by the user", ""},
+		{http.StatusUnauthorized, `{"ok":false,"error_code":401,"description":"Unauthorized"}`, "invalid bot token", ""},
+		{http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: SECRET_INTERNAL_DETAIL"}`, "telegram returned HTTP 400", "SECRET_INTERNAL_DETAIL"},
+	} {
+		sender.client = &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tc.status,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		err := sender.Send(context.Background(), Channel{
+			Type:   protocol.NotifyChannelTelegram,
+			ChatID: "-100999",
+			Secret: botToken,
+		}, Message{Event: "test", Title: "Test"})
+		if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("status=%d body=%s -> err=%v, want substring %q", tc.status, tc.body, err, tc.wantSub)
+		}
+		if tc.forbid != "" && strings.Contains(err.Error(), tc.forbid) {
+			t.Fatalf("error echoed raw response detail %q: %v", tc.forbid, err)
+		}
 	}
 
 	// Transport error must never leak botToken or URL.
@@ -254,7 +320,7 @@ func TestFeishuValidationAndSignature(t *testing.T) {
 		}
 	}
 
-	// Verify signed post body over mock transport.
+	// Verify signed interactive card body over mock transport.
 	fixedTime := time.Unix(1700000000, 0).UTC()
 	var gotBody map[string]any
 	sender.now = func() time.Time { return fixedTime }
@@ -274,9 +340,22 @@ func TestFeishuValidationAndSignature(t *testing.T) {
 		URL:    "https://open.feishu.cn/open-apis/bot/v2/hook/abc12345",
 		Secret: secret,
 	}, Message{
-		Event: "report.daily",
-		Title: "Daily Digest",
-		Lines: []string{"Tokens: 1.2M"},
+		Event:     "report.daily",
+		Locale:    "zh",
+		Severity:  "info",
+		Title:     "[TokenPulse] Daily Digest",
+		CardTitle: "每日用量简报 · 2026-12-15",
+		Subtitle:  "个人 · Asia/Shanghai",
+		Fields: []MessageField{
+			{Label: "Token 总量", Value: "1.20M", Code: true, Short: true},
+		},
+		Sections: []MessageSection{
+			{
+				Title: "常用模型",
+				Items: []MessageSectionItem{{Name: "claude_[3]*sonnet", Value: "1.20M"}},
+			},
+		},
+		Link: "https://pulse.example.com",
 	})
 	if err != nil {
 		t.Fatalf("feishu send failed: %v", err)
@@ -284,8 +363,21 @@ func TestFeishuValidationAndSignature(t *testing.T) {
 	if gotBody["timestamp"] != ts || gotBody["sign"] != wantSign {
 		t.Fatalf("unexpected feishu signature fields: ts=%v sign=%v", gotBody["timestamp"], gotBody["sign"])
 	}
-	if gotBody["msg_type"] != "post" {
-		t.Fatalf("unexpected msg_type=%v", gotBody["msg_type"])
+	if gotBody["msg_type"] != "interactive" {
+		t.Fatalf("unexpected msg_type=%v, want interactive", gotBody["msg_type"])
+	}
+	cardJSON, _ := json.Marshal(gotBody["card"])
+	cardStr := string(cardJSON)
+	for _, want := range []string{
+		`"template":"blue"`,
+		`"content":"每日用量简报 · 2026-12-15"`,
+		`claude\\_\\[3\\]\\*sonnet`,
+		`"tag":"button"`,
+		`"url":"https://pulse.example.com"`,
+	} {
+		if !strings.Contains(cardStr, want) {
+			t.Fatalf("feishu card missing %q in:\n%s", want, cardStr)
+		}
 	}
 }
 
