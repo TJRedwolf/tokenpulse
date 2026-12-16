@@ -130,23 +130,24 @@ type IngestBatchResponse struct {
 
 // AnalyticsResponse is the aggregated dashboard payload returned by the hub.
 type AnalyticsResponse struct {
-	Period          AnalyticsPeriod    `json:"period"`
-	Previous        *AnalyticsPrevious `json:"previous,omitempty"`
-	KPI             KPISummary         `json:"kpi"`
-	Timeseries      []TimeseriesPoint  `json:"timeseries"`
-	ToolTimeseries  []DimensionSeries  `json:"tool_timeseries,omitempty"`
-	ModelTimeseries []DimensionSeries  `json:"model_timeseries,omitempty"`
-	ByTool          []BreakdownItem    `json:"by_tool"`
-	ByModel         []BreakdownItem    `json:"by_model"`
-	ByOwner         []OwnerSummary     `json:"by_owner,omitempty"`
-	ByProject       []BreakdownItem    `json:"by_project,omitempty"`
-	BySession       []SessionUsage     `json:"by_session,omitempty"`
-	Detail          *UsageDetail       `json:"detail,omitempty"`
-	ByDevice        []DeviceSummary    `json:"by_device"`
-	Heatmap         []HeatmapDay       `json:"heatmap"`
-	ActivityRhythm  []ActivitySlot     `json:"activity_rhythm"`
-	Filters         FilterOptions      `json:"filters"`
-	PricingCoverage *PricingCoverage   `json:"pricing_coverage,omitempty"`
+	Period          AnalyticsPeriod      `json:"period"`
+	Previous        *AnalyticsPrevious   `json:"previous,omitempty"`
+	KPI             KPISummary           `json:"kpi"`
+	Timeseries      []TimeseriesPoint    `json:"timeseries"`
+	ToolTimeseries  []DimensionSeries    `json:"tool_timeseries,omitempty"`
+	ModelTimeseries []DimensionSeries    `json:"model_timeseries,omitempty"`
+	ByTool          []BreakdownItem      `json:"by_tool"`
+	ByModel         []BreakdownItem      `json:"by_model"`
+	ByToolModel     []ToolModelBreakdown `json:"by_tool_model,omitempty"`
+	ByOwner         []OwnerSummary       `json:"by_owner,omitempty"`
+	ByProject       []BreakdownItem      `json:"by_project,omitempty"`
+	BySession       []SessionUsage       `json:"by_session,omitempty"`
+	Detail          *UsageDetail         `json:"detail,omitempty"`
+	ByDevice        []DeviceSummary      `json:"by_device"`
+	Heatmap         []HeatmapDay         `json:"heatmap"`
+	ActivityRhythm  []ActivitySlot       `json:"activity_rhythm"`
+	Filters         FilterOptions        `json:"filters"`
+	PricingCoverage *PricingCoverage     `json:"pricing_coverage,omitempty"`
 }
 
 type SessionUsage struct {
@@ -230,6 +231,21 @@ type TimeseriesPoint struct {
 type BreakdownItem struct {
 	Key              string  `json:"key"`
 	Label            string  `json:"label,omitempty"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	CostUSD          float64 `json:"cost_usd"`
+	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
+	CacheSavingsUSD  float64 `json:"cache_savings_usd,omitempty"`
+	RecordCount      int64   `json:"record_count"`
+}
+
+// ToolModelBreakdown represents aggregated usage for a single (tool, canonical model) pair.
+type ToolModelBreakdown struct {
+	Tool             string  `json:"tool"`
+	Model            string  `json:"model"`
 	InputTokens      int64   `json:"input_tokens"`
 	OutputTokens     int64   `json:"output_tokens"`
 	CacheReadTokens  int64   `json:"cache_read_tokens"`
