@@ -505,6 +505,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 		ModelTimeseries: selected.modelTimeseries,
 		ByTool:          selected.byTool,
 		ByModel:         mergeModelBreakdown(selected.byModel),
+		ByToolModel:     selected.byToolModel,
 		ByOwner:         byOwner,
 		ByProject:       selected.byProject,
 		ByDevice:        byDevice,
@@ -547,6 +548,7 @@ type periodStats struct {
 	topTools, topModels                 map[string]struct{}
 	hasOtherTool, hasOtherModel         bool
 	byTool, byModel, byOwner, byProject []protocol.BreakdownItem
+	byToolModel                         []protocol.ToolModelBreakdown
 	byDevice                            map[string]deviceAggRow
 	activityRhythm                      []protocol.ActivitySlot
 }
@@ -588,6 +590,7 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		stats.byDevice = multi.byDevice
 		if scope.rhythm {
 			stats.byOwner = multi.byOwner
+			stats.byToolModel = multi.byToolModel
 		}
 		if scope.rankings {
 			stats.byProject, err = queryBreakdown(ctx, scope.app, rawUsage, "project_hash", where, params)
@@ -668,12 +671,16 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		kpi.RecordCount += model.RecordCount
 	}
 	if breakdowns && scope.pricing != nil && kpi.CacheReadTokens > 0 {
-		toolSavings, ownerSavings := computeCacheReadSavings(scope.pricing, multi.cacheReadRows)
+		toolSavings, ownerSavings, toolModelSavings := computeCacheReadSavings(scope.pricing, multi.cacheReadRows)
 		for i := range stats.byTool {
 			stats.byTool[i].CacheSavingsUSD = toolSavings[stats.byTool[i].Key]
 		}
 		for i := range stats.byOwner {
 			stats.byOwner[i].CacheSavingsUSD = ownerSavings[stats.byOwner[i].Key]
+		}
+		for i := range stats.byToolModel {
+			key := stats.byToolModel[i].Tool + "\x00" + stats.byToolModel[i].Model
+			stats.byToolModel[i].CacheSavingsUSD = toolModelSavings[key]
 		}
 	}
 	if denom := kpi.InputTokens + kpi.CacheReadTokens + kpi.CacheWriteTokens; denom > 0 {
@@ -1544,13 +1551,20 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 	}
 	models, tools, owners, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}, costAdjustments{}
 	devices, points, rhythmSlots := costAdjustments{}, costAdjustments{}, costAdjustments{}
-	toolSeriesAdj, modelSeriesAdj := costAdjustments{}, costAdjustments{}
+	toolSeriesAdj, modelSeriesAdj, toolModelAdj := costAdjustments{}, costAdjustments{}, costAdjustments{}
 	for _, row := range rows {
 		models.add(row.Model, row)
 		points.add(row.Bucket, row)
 		if len(stats.byTool) > 0 {
 			tools.add(row.Tool, row)
 			devices.add(row.DeviceID, row)
+		}
+		if len(stats.byToolModel) > 0 {
+			canon := canonicalModelName(row.Model)
+			if canon == "" {
+				canon = "unknown"
+			}
+			toolModelAdj.add(row.Tool+"\x00"+canon, row)
 		}
 		if len(stats.byOwner) > 0 {
 			owners.add(row.Owner, row)
@@ -1575,6 +1589,9 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 	owners.applyBreakdown(stats.byOwner, scope.archived)
 	projects.applyBreakdown(stats.byProject, false)
 	devices.applyDevices(stats.byDevice, scope.archived)
+	if len(stats.byToolModel) > 0 {
+		toolModelAdj.applyToolModel(stats.byToolModel, scope.archived)
+	}
 	if len(stats.activityRhythm) > 0 {
 		rhythmSlots.applyActivityRhythm(stats.activityRhythm, scope.archived)
 	}
@@ -1848,6 +1865,7 @@ type cacheReadAggRow struct {
 type multiBreakdownResult struct {
 	byModel       []protocol.BreakdownItem
 	byTool        []protocol.BreakdownItem
+	byToolModel   []protocol.ToolModelBreakdown
 	byOwner       []protocol.BreakdownItem
 	byDevice      map[string]deviceAggRow
 	cacheReadRows []cacheReadAggRow
@@ -1926,8 +1944,10 @@ func queryMultiBreakdown(
 	modelMap := make(map[string]protocol.BreakdownItem)
 	toolMap := make(map[string]protocol.BreakdownItem)
 	var ownerMap map[string]protocol.BreakdownItem
+	var toolModelMap map[string]protocol.ToolModelBreakdown
 	if includeOwner {
 		ownerMap = make(map[string]protocol.BreakdownItem)
+		toolModelMap = make(map[string]protocol.ToolModelBreakdown)
 	}
 	deviceMap := make(map[string]deviceAggRow)
 	cacheReadMap := make(map[cacheReadAggKey]int64)
@@ -1937,6 +1957,25 @@ func queryMultiBreakdown(
 		addBreakdownRow(toolMap, r.ToolKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.TotalTokens, r.CostUSD, r.RecordCount)
 		if ownerMap != nil {
 			addBreakdownRow(ownerMap, r.OwnerKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.TotalTokens, r.CostUSD, r.RecordCount)
+		}
+		if toolModelMap != nil {
+			canon := canonicalModelName(r.ModelKey)
+			if canon == "" {
+				canon = "unknown"
+			}
+			tmKey := r.ToolKey + "\x00" + canon
+			acc, ok := toolModelMap[tmKey]
+			if !ok {
+				acc = protocol.ToolModelBreakdown{Tool: r.ToolKey, Model: canon}
+			}
+			acc.InputTokens += r.InputTokens
+			acc.OutputTokens += r.OutputTokens
+			acc.CacheReadTokens += r.CacheReadTokens
+			acc.CacheWriteTokens += r.CacheWriteTokens
+			acc.TotalTokens += r.TotalTokens
+			acc.CostUSD += r.CostUSD
+			acc.RecordCount += r.RecordCount
+			toolModelMap[tmKey] = acc
 		}
 		dev := deviceMap[r.DeviceID]
 		dev.DeviceID = r.DeviceID
@@ -1978,14 +2017,31 @@ func queryMultiBreakdown(
 	if ownerMap != nil {
 		res.byOwner = breakdownMapToSortedSlice(ownerMap)
 	}
+	if toolModelMap != nil {
+		tmList := make([]protocol.ToolModelBreakdown, 0, len(toolModelMap))
+		for _, item := range toolModelMap {
+			tmList = append(tmList, item)
+		}
+		sort.Slice(tmList, func(i, j int) bool {
+			if tmList[i].TotalTokens != tmList[j].TotalTokens {
+				return tmList[i].TotalTokens > tmList[j].TotalTokens
+			}
+			if tmList[i].Tool != tmList[j].Tool {
+				return tmList[i].Tool < tmList[j].Tool
+			}
+			return tmList[i].Model < tmList[j].Model
+		})
+		res.byToolModel = tmList
+	}
 	return res, nil
 }
 
-func computeCacheReadSavings(pricingSvc *pricing.Service, rows []cacheReadAggRow) (map[string]float64, map[string]float64) {
+func computeCacheReadSavings(pricingSvc *pricing.Service, rows []cacheReadAggRow) (map[string]float64, map[string]float64, map[string]float64) {
 	toolSavings := make(map[string]float64)
 	ownerSavings := make(map[string]float64)
+	toolModelSavings := make(map[string]float64)
 	if pricingSvc == nil {
-		return toolSavings, ownerSavings
+		return toolSavings, ownerSavings, toolModelSavings
 	}
 	for _, r := range rows {
 		if r.cacheReadTokens <= 0 {
@@ -1995,9 +2051,14 @@ func computeCacheReadSavings(pricingSvc *pricing.Service, rows []cacheReadAggRow
 		if s > 0 {
 			toolSavings[r.tool] += s
 			ownerSavings[r.owner] += s
+			canon := canonicalModelName(r.model)
+			if canon == "" {
+				canon = "unknown"
+			}
+			toolModelSavings[r.tool+"\x00"+canon] += s
 		}
 	}
-	return toolSavings, ownerSavings
+	return toolSavings, ownerSavings, toolModelSavings
 }
 
 type ownerDeviceCounts struct {

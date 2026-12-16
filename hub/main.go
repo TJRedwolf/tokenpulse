@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/api"
+	"github.com/TJRedwolf/tokenpulse/hub/fx"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
@@ -68,6 +69,7 @@ func setupApp(app core.App) error {
 
 	pricingSvc := pricing.NewService(app)
 	updatesSvc := updates.NewService(version)
+	fxSvc := fx.NewService()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
@@ -78,10 +80,11 @@ func setupApp(app core.App) error {
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
+		fxSvc.StartSyncLoop(ctx)
 		migrations.StartRetentionLoop(ctx, app)
 		api.StartNotificationLoop(ctx, app, pricingSvc)
 
-		api.Register(se.Router, pricingSvc, updatesSvc)
+		api.Register(se.Router, pricingSvc, updatesSvc, fxSvc)
 
 		registerDownloadAndScriptRoutes(
 			se.Router,

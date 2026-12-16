@@ -64,6 +64,13 @@ func (adjustments costAdjustments) applyDimensionSeries(series []protocol.Dimens
 	}
 }
 
+func (adjustments costAdjustments) applyToolModel(items []protocol.ToolModelBreakdown, archived bool) {
+	for i := range items {
+		item := &items[i]
+		item.CostUSD, item.CostUnavailable = adjustments[item.Tool+"\x00"+item.Model].apply(item.CostUSD, item.TotalTokens, archived)
+	}
+}
+
 func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window analyticsWindow, totalTokens int64) (*protocol.PricingCoverage, error) {
 	coverage := &protocol.PricingCoverage{UnpricedModels: []protocol.UnpricedModel{}}
 	if totalTokens == 0 {

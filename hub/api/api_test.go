@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/TJRedwolf/tokenpulse/hub/fx"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/notify"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -4894,7 +4895,7 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		}
 
 		// Verify cache savings computed in Go matches SQL-grouped (tool, owner, model) cache_read_tokens.
-		gotToolSav, gotOwnerSav := computeCacheReadSavings(env.pricingSvc, multi.cacheReadRows)
+		gotToolSav, gotOwnerSav, _ := computeCacheReadSavings(env.pricingSvc, multi.cacheReadRows)
 		var expectedCacheRows []struct {
 			Tool            string `db:"tool"`
 			Owner           string `db:"owner"`
@@ -6149,4 +6150,115 @@ func TestM4ChannelsMonthlyReportsAndDeviceAlerts(t *testing.T) {
 		t.Fatalf("expected single device.health_recovered event, got %v", events)
 	}
 	mu.Unlock()
+}
+
+func TestAnalyticsByToolModel(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	_, token := env.createUser(t, "matrix@example.invalid", "member", "core", true)
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	env.addDeviceUsage(t, token,
+		protocol.UsageRecordDTO{Tool: "claude-code", Model: "claude-sonnet-4-5-20250929", InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 8000, RecordedAt: now},
+		protocol.UsageRecordDTO{Tool: "claude-code", Model: "claude-sonnet-4-5", InputTokens: 500, OutputTokens: 100, CacheReadTokens: 2000, RecordedAt: now.Add(time.Minute)},
+		protocol.UsageRecordDTO{Tool: "cursor", Model: "claude-sonnet-4-5", InputTokens: 2000, OutputTokens: 400, CacheReadTokens: 1000, RecordedAt: now.Add(2 * time.Minute)},
+		protocol.UsageRecordDTO{Tool: "opencode", Model: "unpriced-local-model", InputTokens: 300, OutputTokens: 50, RecordedAt: now.Add(3 * time.Minute)},
+	)
+
+	check := func(authToken string) {
+		t.Helper()
+		resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", authToken, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("analytics HTTP %d: %s", resp.Code, resp.Body.String())
+		}
+		var data protocol.AnalyticsResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &data); err != nil {
+			t.Fatalf("decode analytics: %v", err)
+		}
+		if len(data.ByToolModel) != 3 {
+			t.Fatalf("expected 3 canonical (tool, model) pairs, got %d: %+v", len(data.ByToolModel), data.ByToolModel)
+		}
+		byPair := make(map[string]protocol.ToolModelBreakdown, len(data.ByToolModel))
+		for _, item := range data.ByToolModel {
+			byPair[item.Tool+"\x00"+item.Model] = item
+		}
+		cc := byPair["claude-code\x00claude-sonnet-4-5"]
+		if cc.TotalTokens != 11800 || cc.CacheReadTokens != 10000 || cc.RecordCount != 2 || cc.CostUSD <= 0 || cc.CostUnavailable || cc.CacheSavingsUSD <= 0 {
+			t.Fatalf("expected merged canonical claude-code pair with cost & cache savings, got %+v", cc)
+		}
+		cur := byPair["cursor\x00claude-sonnet-4-5"]
+		if cur.TotalTokens != 3400 || cur.CacheReadTokens != 1000 || cur.RecordCount != 1 || cur.CostUSD <= 0 || cur.CostUnavailable || cur.CacheSavingsUSD <= 0 {
+			t.Fatalf("expected cursor pair with cost & cache savings, got %+v", cur)
+		}
+		unpriced := byPair["opencode\x00unpriced-local-model"]
+		if unpriced.TotalTokens != 350 || unpriced.CostUSD != 0 || !unpriced.CostUnavailable {
+			t.Fatalf("expected unpriced pair with CostUnavailable=true, got %+v", unpriced)
+		}
+	}
+
+	check(token)
+	check("") // public read-only guest view also receives non-sensitive tool x model matrix
+}
+
+func TestFXSyncEndpointAndPublicConfig(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":"success","rates":{"CNY":7.18,"EUR":0.91,"JPY":152.5,"GBP":0.78,"HKD":7.77,"TWD":32.2}}`))
+	}))
+	defer upstream.Close()
+
+	app, err := tests.NewTestApp(templateDataDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+
+	pricingSvc := pricing.NewService(app)
+	updatesSvc := updates.NewService("0.4.4")
+	updatesSvc.SetCheckEnabled(false)
+	fxSvc := fx.NewService()
+	fxSvc.SetSyncEnabled(true)
+	fxSvc.SetURLs(upstream.URL, "")
+
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	Register(r, pricingSvc, updatesSvc, fxSvc)
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatalf("BuildMux: %v", err)
+	}
+	env := &testEnv{app: app, handler: mux, pricingSvc: pricingSvc, updatesSvc: updatesSvc}
+	_, userTok := env.createUser(t, "fx@example.invalid", "member", "", false)
+
+	// Guest cannot trigger POST /api/tokenpulse/fx/sync.
+	if res := env.doJSON(t, http.MethodPost, "/api/tokenpulse/fx/sync", "", nil); res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated fx sync, got %d", res.Code)
+	}
+
+	// Authenticated user triggers sync -> returns live rates & updates public-config.
+	t.Setenv("TOKENPULSE_FX_RATES", "EUR=0.95")
+	syncRes := env.doJSON(t, http.MethodPost, "/api/tokenpulse/fx/sync", userTok, nil)
+	if syncRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 from fx sync, got %d: %s", syncRes.Code, syncRes.Body.String())
+	}
+	var snap fx.Snapshot
+	if err := json.Unmarshal(syncRes.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode fx sync response: %v", err)
+	}
+	if !snap.SyncEnabled || snap.UpdatedAt == "" || snap.Rates["CNY"] != 7.18 || snap.Sources["CNY"] != "live" || snap.Rates["EUR"] != 0.95 || snap.Sources["EUR"] != "env" {
+		t.Fatalf("unexpected fx sync snapshot: %+v", snap)
+	}
+
+	pubRes := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
+	if pubRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 from public-config, got %d", pubRes.Code)
+	}
+	var pubSnap fx.Snapshot
+	if err := json.Unmarshal(pubRes.Body.Bytes(), &pubSnap); err != nil {
+		t.Fatalf("decode public-config: %v", err)
+	}
+	if pubSnap.Rates["CNY"] != 7.18 || pubSnap.Sources["CNY"] != "live" || pubSnap.Rates["EUR"] != 0.95 || pubSnap.Sources["EUR"] != "env" || pubSnap.UpdatedAt == "" || !pubSnap.SyncEnabled {
+		t.Fatalf("unexpected public-config fx fields: %+v", pubSnap)
+	}
 }

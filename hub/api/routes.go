@@ -1,13 +1,11 @@
 package api
 
 import (
-	"math"
 	"net/http"
 	"os"
-	"strconv"
-	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/fx"
 	"github.com/TJRedwolf/tokenpulse/hub/notify"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
@@ -22,7 +20,12 @@ const (
 )
 
 // Register mounts all TokenPulse agent and web API endpoints on the PocketBase router.
-func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service, updatesSvc *updates.Service) {
+func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service, updatesSvc *updates.Service, fxServices ...*fx.Service) {
+	var fxSvc *fx.Service
+	if len(fxServices) > 0 {
+		fxSvc = fxServices[0]
+	}
+
 	// Public runtime capability flags for the Web UI.
 	r.GET("/api/tokenpulse/public-config", func(e *core.RequestEvent) error {
 		e.Response.Header().Set("Cache-Control", "no-store")
@@ -35,8 +38,25 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 			"hub_version":         hubVersion,
 			"versioned_downloads": true,
 		}
-		if fxRates := parseFXRatesEnv(os.Getenv("TOKENPULSE_FX_RATES")); len(fxRates) > 0 {
+		if fxSvc != nil {
+			snap := fxSvc.Snapshot(os.Getenv("TOKENPULSE_FX_RATES"))
+			payload["fx_sync_enabled"] = snap.SyncEnabled
+			if len(snap.Rates) > 0 {
+				payload["fx_rates"] = snap.Rates
+			}
+			if len(snap.Sources) > 0 {
+				payload["fx_sources"] = snap.Sources
+			}
+			if snap.UpdatedAt != "" {
+				payload["fx_updated_at"] = snap.UpdatedAt
+			}
+		} else if fxRates := parseFXRatesEnv(os.Getenv("TOKENPULSE_FX_RATES")); len(fxRates) > 0 {
 			payload["fx_rates"] = fxRates
+			sources := make(map[string]string, len(fxRates))
+			for code := range fxRates {
+				sources[code] = "env"
+			}
+			payload["fx_sources"] = sources
 		}
 		return e.JSON(http.StatusOK, payload)
 	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
@@ -101,6 +121,12 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.POST("/pricing/sync", handleSyncPricing(pricingSvc))
 	webGroup.DELETE("/pricing", handleResetPricing(pricingSvc))
 	webGroup.DELETE("/pricing/{model}", handleResetPricing(pricingSvc))
+	webGroup.POST("/fx/sync", handleSyncFX(fxSvc)).Bind(rateLimitMiddleware("tp_rl_fx_sync", 0.2, 3, func(event *core.RequestEvent) (string, bool) {
+		if event.Auth == nil {
+			return "", false
+		}
+		return event.Auth.Id, true
+	}))
 	webGroup.POST("/updates/check", handleCheckUpdates(updatesSvc))
 	webGroup.POST("/updates/hub", handleTriggerHubUpdate(updatesSvc))
 	webGroup.POST("/updates/agents", handleTriggerAgentsUpdate(updatesSvc))
@@ -136,42 +162,21 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	notifyGroup.DELETE("/device-alerts/{id}", handleDeleteDeviceAlert)
 }
 
-var allowedFXCurrencies = map[string]struct{}{
-	"CNY": {},
-	"EUR": {},
-	"JPY": {},
-	"GBP": {},
-	"HKD": {},
-	"TWD": {},
+func handleSyncFX(fxSvc *fx.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		if fxSvc == nil || !fxSvc.SyncEnabled() {
+			return e.BadRequestError("FX rate synchronization is disabled on this Hub.", nil)
+		}
+		if err := fxSvc.SyncNow(e.Request.Context()); err != nil {
+			return e.JSON(http.StatusBadGateway, map[string]any{
+				"message": "Failed to fetch live exchange rates from upstream.",
+			})
+		}
+		snap := fxSvc.Snapshot(os.Getenv("TOKENPULSE_FX_RATES"))
+		return e.JSON(http.StatusOK, snap)
+	}
 }
 
 func parseFXRatesEnv(raw string) map[string]float64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	out := make(map[string]float64)
-	for _, entry := range strings.Split(raw, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		code, valStr, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		code = strings.ToUpper(strings.TrimSpace(code))
-		if _, allowed := allowedFXCurrencies[code]; !allowed {
-			continue
-		}
-		rate, err := strconv.ParseFloat(strings.TrimSpace(valStr), 64)
-		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 || rate > 1_000_000 {
-			continue
-		}
-		out[code] = rate
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return fx.ParseEnvRates(raw)
 }
