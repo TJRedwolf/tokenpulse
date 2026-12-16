@@ -301,6 +301,9 @@ func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (in
 	}
 	outdated := 0
 	for _, d := range devices {
+		if d.GetBool("disabled") {
+			continue
+		}
 		agentVer := strings.TrimSpace(d.GetString("agent_version"))
 		if agentVer != "" && !strings.EqualFold(agentVer, "dev") && protocol.IsNewerVersion(latestVersion, agentVer) {
 			outdated++

@@ -495,9 +495,11 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 		unit := card.label("天", "days")
 		for index, metric := range metrics {
 			left := 24 + index*242
+			valStr := strconv.Itoa(metric.days)
 			card.text(left+14, 165, 12, 500, card.muted, "muted", false, "start", metric.label)
-			card.text(left+14, 193, 22, 700, card.ink, "ink", true, "start", strconv.Itoa(metric.days))
-			card.text(left+214, 192, 11, 500, card.muted, "muted", false, "end", unit)
+			card.text(left+14, 193, 22, 700, card.ink, "ink", true, "start", valStr)
+			unitX := left + 14 + estimateTextWidthPx(valStr, 22) + 5
+			card.text(unitX, 192, 11, 500, card.muted, "muted", false, "start", unit)
 		}
 		return
 	}
@@ -565,9 +567,11 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 	unit := card.label("天", "days")
 	for index, metric := range metrics {
 		left := 24 + index*242
+		valStr := strconv.Itoa(metric.days)
 		card.text(left+16, 231, 12, 500, card.muted, "muted", false, "start", metric.label)
-		card.text(left+16, 261, 24, 700, card.ink, "ink", true, "start", strconv.Itoa(metric.days))
-		card.text(left+212, 260, 12, 500, card.muted, "muted", false, "end", unit)
+		card.text(left+16, 261, 24, 700, card.ink, "ink", true, "start", valStr)
+		unitX := left + 16 + estimateTextWidthPx(valStr, 24) + 6
+		card.text(unitX, 260, 12, 500, card.muted, "muted", false, "start", unit)
 	}
 }
 
@@ -912,9 +916,11 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 	}
 	for i, m := range miniMetrics {
 		tx := 428 + i*106
+		valStr := strconv.Itoa(m.val)
 		card.text(tx+12, kpiTop+22, 11, 500, card.muted, "muted", false, "start", m.label)
-		card.text(tx+12, kpiTop+52, 22, 700, card.ink, "ink", true, "start", strconv.Itoa(m.val))
-		card.text(tx+84, kpiTop+51, 11, 500, card.muted, "muted", false, "end", card.label("天", "d"))
+		card.text(tx+12, kpiTop+52, 22, 700, card.ink, "ink", true, "start", valStr)
+		unitX := min(tx+74, tx+12+estimateTextWidthPx(valStr, 22)+5)
+		card.text(unitX, kpiTop+51, 11, 500, card.muted, "muted", false, "start", card.label("天", "d"))
 	}
 
 	// Row 2 Left: 30-day mini trend + token composition bar
@@ -929,11 +935,11 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 	card.text(38, row2Top+22, 12, 600, card.ink, "ink", false, "start", card.label("近 30 天趋势", "30-day trend"))
 	card.text(366, row2Top+22, 12, 600, card.accent, "accent", true, "end", formatCompactTokens(total30))
 
-	sparkBaseY := row2Top + 90
-	sparkMaxH := 52
+	sparkBaseY := row2Top + 80
+	sparkMaxH := 44
 	if card.compact {
-		sparkBaseY = row2Top + 98
-		sparkMaxH = 58
+		sparkBaseY = row2Top + 86
+		sparkMaxH = 48
 	}
 	fmt.Fprintf(card, `<path d="M38 %dH366" stroke="%s"%s opacity="0.6"/>`,
 		sparkBaseY, card.border, card.classAttr("divider", false))
@@ -957,10 +963,13 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 	}
 	card.WriteString(`</g>`)
 
-	compBarY := row2Top + 104
+	compLabelY := row2Top + 98
+	compBarY := row2Top + 105
 	if card.compact {
-		compBarY = row2Top + 114
+		compLabelY = row2Top + 104
+		compBarY = row2Top + 111
 	}
+	card.text(38, compLabelY, 10, 500, card.muted, "muted", false, "start", card.label("全量 Token 构成", "All-time composition"))
 	card.renderCompositionBar("tp-overview-comp", 38, compBarY, 328, 7, activity)
 	shortComp := []struct {
 		label string

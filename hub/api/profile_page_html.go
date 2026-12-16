@@ -178,10 +178,12 @@ var publicProfileHTML = template.Must(template.New("profile").Parse(`<!doctype h
 body{margin:0;color:var(--text);background:var(--bg);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif}
 main{max-width:760px;margin:auto;padding:24px clamp(16px,5vw,36px) 52px}
 nav,header,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+nav{gap:8px 10px}
 nav,footer{font-size:14px;color:var(--muted)}
 nav strong{margin-right:auto;color:var(--text);font-size:17px;display:flex;align-items:center;gap:8px}
-.themes{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;border:1px solid var(--border);background:var(--pill)}
-.themes a,.themes span{padding:2px 7px;border-radius:999px;font-size:13px;text-decoration:none}
+.nav-controls{display:inline-flex;align-items:center;gap:10px;margin-left:auto}
+.themes{display:inline-flex;align-items:center;gap:2px;padding:2px 4px;border-radius:999px;border:1px solid var(--border);background:var(--pill)}
+.themes a,.themes span{padding:2px 6px;border-radius:999px;font-size:12px;text-decoration:none;white-space:nowrap}
 .themes .active{color:var(--text);font-weight:600}
 svg{color:var(--accent)}
 a{color:inherit;text-underline-offset:4px;padding:6px 0}
@@ -203,8 +205,8 @@ footer{margin-top:32px;padding-top:16px;border-top:1px solid var(--border);font-
 <main>
 <nav>
 <strong><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="#18181b" stroke="#3f3f46" stroke-width="1.25"/><path d="M5.5 12.5H8.5L10.6 7.8L13.4 16.2L15.4 12.5H18.5" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="10.6" cy="7.8" r="1.25" fill="currentColor"/></svg>TokenPulse</strong>
-<a href="?locale={{if $zh}}en{{else}}zh{{end}}&amp;theme={{.Theme}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}English{{else}}中文{{end}}</a>
-<span class="themes">{{if $auto}}<span class="active" aria-current="true">{{if $zh}}自动{{else}}Auto{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=auto{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}自动{{else}}Auto{{end}}</a>{{end}}{{if $light}}<span class="active" aria-current="true">{{if $zh}}浅色{{else}}Light{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=light{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}浅色{{else}}Light{{end}}</a>{{end}}{{if $dark}}<span class="active" aria-current="true">{{if $zh}}深色{{else}}Dark{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=dark{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}深色{{else}}Dark{{end}}</a>{{end}}</span>
+<span class="nav-controls"><a href="?locale={{if $zh}}en{{else}}zh{{end}}&amp;theme={{.Theme}}{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}English{{else}}中文{{end}}</a>
+<span class="themes">{{if $auto}}<span class="active" aria-current="true">{{if $zh}}自动{{else}}Auto{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=auto{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}自动{{else}}Auto{{end}}</a>{{end}}{{if $light}}<span class="active" aria-current="true">{{if $zh}}浅色{{else}}Light{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=light{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}浅色{{else}}Light{{end}}</a>{{end}}{{if $dark}}<span class="active" aria-current="true">{{if $zh}}深色{{else}}Dark{{end}}</span>{{else}}<a href="?locale={{.Locale}}&amp;theme=dark{{if $skin}}&amp;skin={{$skin}}{{end}}{{if $accent}}&amp;accent={{$accent}}{{end}}">{{if $zh}}深色{{else}}Dark{{end}}</a>{{end}}</span></span>
 </nav>
 <header>
 {{if .Nickname}}<h1 dir="auto">{{.Nickname}}</h1><span class="handle">@{{.Username}}</span>{{else}}<h1>@{{.Username}}</h1>{{end}}
