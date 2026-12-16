@@ -247,8 +247,8 @@ tokenpulse-agent version                                       # 查看探针版
 在「通知渠道」页签新增并点击 **发送测试** 验证连通性：
 
 - **通用 JSON Webhook**：以 `POST application/json` 推送事件（`test` / `budget.threshold` / `report.daily` / `report.weekly`），附带请求头 `X-TokenPulse-Event` 与 `X-TokenPulse-Timestamp`（Unix 秒）。若填写 HMAC 密钥，还会附带 `X-TokenPulse-Signature: sha256=<hex>`，签名原文为 `<timestamp>.<原始请求体>`。
-- **Telegram Bot**：填写 Bot Token 与 Chat ID，Hub 固定通过官方 `https://api.telegram.org` 以纯文本发送，避免模型名等特殊字符被解析为格式指令。
-- **飞书 / Lark 自定义机器人**：仅允许官方 `open.feishu.cn` / `open.larksuite.com` 的 `/open-apis/bot/v2/hook/` 地址，可选配置飞书签名校验密钥。
+- **Telegram Bot**：填写 Bot Token 与 Chat ID，Hub 固定通过官方 `https://api.telegram.org` 发送严格 HTML 转义后的结构化消息（带状态图标、预算进度条、等宽数字、Top 榜单与看板跳转链接，避免特殊字符引发格式注入或报错）。
+- **飞书 / Lark 自定义机器人**：仅允许官方 `open.feishu.cn` / `open.larksuite.com` 的 `/open-apis/bot/v2/hook/` 地址，自动以彩色标题栏与双列指标的交互式卡片（`interactive`）推送，可选配置飞书签名校验密钥。
 
 渠道密钥与原始 Webhook URL 在数据库中以隐藏字段存储，接口永不返回明文（仅返回掩码地址与「已设密钥」标记），错误提示同样会剥离 URL 与令牌。
 

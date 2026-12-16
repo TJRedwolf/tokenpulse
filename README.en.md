@@ -247,8 +247,8 @@ Sign in and open the user menu → **Budgets & Alerts** to manage notification c
 Create a channel under the **Channels** tab and click **Test** to verify delivery:
 
 - **Generic JSON Webhook**: Sends `POST application/json` events (`test`, `budget.threshold`, `report.daily`, `report.weekly`) with `X-TokenPulse-Event` and `X-TokenPulse-Timestamp` (Unix seconds) headers. When an HMAC secret is set, `X-TokenPulse-Signature: sha256=<hex>` is computed over `<timestamp>.<raw_body>`.
-- **Telegram Bot**: Uses Bot Token and Chat ID against the fixed `https://api.telegram.org` endpoint in plain text (no `parse_mode`, preventing formatting injection from model names).
-- **Feishu / Lark Custom Bot**: Restricted to `https://open.feishu.cn/open-apis/bot/v2/hook/...` or `https://open.larksuite.com/open-apis/bot/v2/hook/...`, with optional signing secret verification.
+- **Telegram Bot**: Uses Bot Token and Chat ID against the fixed `https://api.telegram.org` endpoint with strictly HTML-escaped rich formatting (status icons, budget progress bar, monospace metrics, ranked lists, and clickable dashboard link without formatting injection).
+- **Feishu / Lark Custom Bot**: Restricted to `https://open.feishu.cn/open-apis/bot/v2/hook/...` or `https://open.larksuite.com/open-apis/bot/v2/hook/...`, rendered as a color-coded interactive card (`interactive`) with two-column metrics and an optional dashboard button, with optional signing secret verification.
 
 Channel secrets and raw webhook URLs are stored in hidden PocketBase fields, never returned by APIs (only masked URLs and a `secret_set` flag are exposed), and stripped from sanitized delivery errors.
 
