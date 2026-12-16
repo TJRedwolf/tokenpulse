@@ -56,6 +56,7 @@
 
 - **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts (switchable between token split, by-tool, and by-model stacked views), interactive tool/model/device/member breakdown charts (click-to-drill-down + group/tag/member/device/tool/model filtering), cache & cost efficiency insights, 7×24 weekday & hour-of-day usage rhythm analysis, 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, multi-currency display conversion (USD/CNY/EUR/JPY/GBP/HKD/TWD), CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
 - **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable directly from the user menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
+- **[Budget Alerts & Scheduled Reports](#budget-alerts--scheduled-reports)**: Configure daily, weekly, or monthly token or USD cost budgets for personal, team, or global (admin-only) scopes with live dashboard progress bars and deduplicated threshold alerts, plus automated daily/weekly usage digests via Generic JSON Webhook (optional HMAC-SHA256), Telegram Bot, or Feishu / Lark bots with SSRF protection enabled by default.
 - **[Public profiles and dynamic cards](#public-profiles-and-dynamic-cards)**: Embed personal usage stats or a yearly activity map in a GitHub profile or blog, or download static SVGs. Sharing is off by default.
 - **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest via ETag (with built-in fallback rates and manual sync trigger), and supports admin-configured custom models, overrides, and reset-to-default.
 - **Version Checks & Remote Self-Update**: Supports Hub and Agent version checks as well as binary self-update and webhook-triggered upgrades.
@@ -67,7 +68,8 @@
 
 ```text
 tokenpulse/
-├── hub/                  # Go + PocketBase server (SQLite WAL, auth, pricing sync, updates, go:embed UI)
+├── hub/                  # Go + PocketBase server (SQLite WAL, auth, pricing sync, notifications, updates, go:embed UI)
+│   ├── notify/           # Safe notification sender for Webhook (HMAC), Telegram, and Feishu (SSRF-protected)
 │   └── updates/          # Hub/Agent version check, self-update, and webhook triggers
 ├── agent/                # Pure Go read-only agent (zero-dependency single binary)
 │   ├── adapters/         # Pluggable read-only AI tool log adapters + declarative YAML/JSON rules
@@ -184,6 +186,8 @@ tokenpulse-agent version                                       # Print agent ver
 | Hub | `TOKENPULSE_RATE_LIMIT` | Enable built-in API rate limiting (default `true`) |
 | Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | Override LiteLLM pricing source or disable auto-sync |
 | Hub | `TOKENPULSE_FX_RATES` | Optional display exchange rates (e.g. `CNY=7.25,EUR=0.92`, UI display only) |
+| Hub | `TOKENPULSE_NOTIFY_INTERVAL` | Budget alert & scheduled report evaluation interval (default `5m`, range `1m`–`60m`) |
+| Hub | `TOKENPULSE_NOTIFY_ALLOW_PRIVATE` | Allow private/loopback/HTTP webhook destinations (default `false`) |
 | Agent | `TOKENPULSE_DISABLED_TOOLS` | Comma-separated built-in adapter names to disable |
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | Passive OTLP/Hook receiver address and optional auth token |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | Custom CA certificate bundle or explicit HTTP proxy URL |
@@ -231,6 +235,38 @@ Pages and images accept `locale=zh|en`, `theme=auto|light|dark`, and 6 dual-mode
 
 - **Card metrics**: **Overview / Stats** show all-time tokens, token composition, and cache hit rate plus active days and current/longest streaks for the last 365 calendar days (any day with tokens counts; if today is empty, the current streak starts yesterday). **Activity map** and **30d trend** show daily usage patterns; **Top tools** and **Top models** show top shares for your chosen period; **Badge** exposes only non-sensitive token or activity metrics.
 - **Update or unpublish**: Deselect a card and choose **Update profile → Confirm publication**, or choose **Unpublish** to withdraw the entire profile while keeping your settings and address. The Hub checks permissions on each request and returns `404` for disabled links. After a rename, someone else may claim the old address, so update existing embeds. GitHub and other services may cache old images. Downloaded copies cannot be revoked.
+
+---
+
+## Budget Alerts & Scheduled Reports
+
+Sign in and open the user menu → **Budgets & Alerts** to manage notification channels, budget threshold alerts, and scheduled usage digests (inaccessible to unauthenticated guests).
+
+### 1. Notification Channels
+
+Create a channel under the **Channels** tab and click **Test** to verify delivery:
+
+- **Generic JSON Webhook**: Sends `POST application/json` events (`test`, `budget.threshold`, `report.daily`, `report.weekly`) with `X-TokenPulse-Event` and `X-TokenPulse-Timestamp` (Unix seconds) headers. When an HMAC secret is set, `X-TokenPulse-Signature: sha256=<hex>` is computed over `<timestamp>.<raw_body>`.
+- **Telegram Bot**: Uses Bot Token and Chat ID against the fixed `https://api.telegram.org` endpoint in plain text (no `parse_mode`, preventing formatting injection from model names).
+- **Feishu / Lark Custom Bot**: Restricted to `https://open.feishu.cn/open-apis/bot/v2/hook/...` or `https://open.larksuite.com/open-apis/bot/v2/hook/...`, with optional signing secret verification.
+
+Channel secrets and raw webhook URLs are stored in hidden PocketBase fields, never returned by APIs (only masked URLs and a `secret_set` flag are exposed), and stripped from sanitized delivery errors.
+
+### 2. Budget & Threshold Alerts
+
+- **Scopes & permissions**: Supports **Personal**, **Team** (admins, or members with `share_team_view` enabled for their own `team_group`), and **Global** (admins only). Permissions are re-checked on every evaluation pass.
+- **Periods & accounting**: Tracks **Daily / Weekly (Monday start) / Monthly** **Total Tokens** or **Estimated Cost (USD)** in your chosen IANA timezone (the UI displays a converted reference in your active currency). Calculations reuse the exact dashboard KPI pipeline, including hourly rollups and zero-cost fallback pricing.
+- **Thresholds & dashboard progress**: Configure up to 5 percentage thresholds (`1–200%`, default `80%, 100%`) and alert language (`zh` / `en`). Each threshold fires at most once per period; crossing multiple thresholds in a single pass sends only the highest level, and failed deliveries retry on the next tick. Enabled budgets visible to you render as live progress bars directly below the Overview KPI cards (`<80%` emerald, `80%–99%` amber, `≥100%` red).
+
+### 3. Scheduled Usage Reports
+
+- Sends **Daily (yesterday)** or **Weekly (last week)** digests at your chosen local hour, weekday, and timezone in Chinese or English. Reports include total tokens + period-over-period delta, optional estimated USD cost + delta, record count, cache hit rate, Top 3 tools, and Top 3 merged models. Click **Send Now** anytime to preview without affecting scheduled deduplication.
+- Missed runs due to Hub downtime backfill once within the same period and are skipped once the next period begins. The optional dashboard link is read from PocketBase `Settings -> Application -> Application URL`.
+
+### 4. Privacy & Security Boundaries
+
+- **Aggregate metrics only**: Notifications never include prompts, assistant responses, project hashes, session hashes, device names, member names, or emails; team digests report team totals without per-member rankings.
+- **SSRF protection & interval**: Dial-time IP checks block loopback, private, link-local, multicast, CGNAT, and metadata addresses, require HTTPS, and disable redirects by default. Set `TOKENPULSE_NOTIFY_ALLOW_PRIVATE=true` only when sending to a trusted LAN/private endpoint. Adjust the background evaluation interval via `TOKENPULSE_NOTIFY_INTERVAL` (default `5m`, clamped to `1m–60m`).
 
 ---
 

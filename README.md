@@ -56,6 +56,7 @@
 
 - **多维 SQL 聚合看板**：提供 KPI 指标卡、Token 与成本趋势图（支持按 Token 构成 / 工具 / 模型三维堆叠切换）、工具/模型/设备/团队成员分布图（支持点击图表下钻与按分组/标签/成员/设备/工具/模型筛选）、缓存与成本效率剖析、7×24 时段与星期使用节奏分析、365 天活跃热力图（按小时预聚合加速）、本地时区聚合、多币种汇率切换（USD/CNY/EUR/JPY/GBP/HKD/TWD）与 CSV/JSON 报表导出，支持筛选条件 URL 同步、中英文切换及深浅主题。
 - **个人/团队视图与权限控制**：支持按 `team_group` 与 `share_team_view`（可在顶栏用户菜单一键开关）共享团队汇总视图；支持设备 Token 轮换与停用/启用（不丢失历史数据）；默认锁定匿名注册（`TOKENPULSE_ALLOW_SIGNUP=false`），管理员可管理全局设备与自定义模型定价，普通成员管理自有设备并只读查看定价。
+- **[预算告警与定期报告](#预算告警与定期报告)**：支持按个人、团队或全站（仅管理员）设置日/周/月 Token 或 USD 成本预算（含看板实时进度条与阈值去重告警），以及每日/每周用量摘要定时推送；支持通用 JSON Webhook（可选 HMAC-SHA256 签名）、Telegram Bot 与飞书 / Lark 机器人，默认启用 SSRF 防护。
 - **[个人主页与动态卡片](#个人主页与动态卡片)**：把个人用量统计或年度热力图嵌入 GitHub 个人主页、博客，也可只下载静态 SVG。默认不公开。
 - **自动定价与自定义覆盖**：Hub 定时增量同步 LiteLLM 模型定价清单（支持 ETag、内置国产/主流模型兜底费率与手动同步），管理员可在界面新增自定义模型、覆盖单价或恢复默认。
 - **版本检查与远程自更新**：支持 Hub 与 Agent 的版本更新检测及单二进制/Webhook 触发升级。
@@ -67,7 +68,8 @@
 
 ```text
 tokenpulse/
-├── hub/                  # Go + PocketBase 服务端（SQLite WAL + 鉴权 + 定价同步 + 更新管理 + go:embed 前端）
+├── hub/                  # Go + PocketBase 服务端（SQLite WAL + 鉴权 + 定价同步 + 通知告警 + 更新管理 + go:embed 前端）
+│   ├── notify/           # 通用 Webhook（HMAC）、Telegram 与飞书安全通知发送（SSRF 防护）
 │   └── updates/          # Hub/Agent 版本检查、自更新与 Webhook 触发
 ├── agent/                # 纯 Go 探针（零依赖单二进制）
 │   ├── adapters/         # 插件化 AI 工具日志只读适配器 + 自定义 YAML/JSON 规则
@@ -184,6 +186,8 @@ tokenpulse-agent version                                       # 查看探针版
 | Hub | `TOKENPULSE_RATE_LIMIT` | 启用内置限流，默认 `true` |
 | Hub | `TOKENPULSE_PRICING_URL` / `TOKENPULSE_PRICING_SYNC` | 自定义 LiteLLM 定价源或关闭自动同步 |
 | Hub | `TOKENPULSE_FX_RATES` | 可选多币种默认参考汇率（如 `CNY=7.25,EUR=0.92`，仅影响看板展示） |
+| Hub | `TOKENPULSE_NOTIFY_INTERVAL` | 预算告警与定期报告后台评估间隔（默认 `5m`，范围 `1m`–`60m`） |
+| Hub | `TOKENPULSE_NOTIFY_ALLOW_PRIVATE` | 是否允许通知 Webhook 指向内网/回环地址或 HTTP（默认 `false`） |
 | Agent | `TOKENPULSE_DISABLED_TOOLS` | 逗号分隔禁用指定内置适配器（降低资源开销） |
 | Agent | `TOKENPULSE_LISTEN` / `TOKENPULSE_RECEIVER_TOKEN` | 启用 OTLP/Hook 本地接收器及可选鉴权令牌 |
 | Agent | `TOKENPULSE_TLS_CA_FILE` / `TOKENPULSE_PROXY_URL` | 自定义企业内网 CA 证书或 HTTP 代理 |
@@ -231,6 +235,38 @@ tokenpulse-agent version                                       # 查看探针版
 
 - **统计口径**：**综合总览 / 综合统计**累计 Token 与 Token 构成/缓存命中率覆盖全部历史，活跃天数、当前和最长连续活跃天数按指定时区近 365 个自然日计算（当日 Token 大于 0 算活跃，今天尚未活跃时从昨天起算当前连续天数）；**年度热力图**与 **30 天趋势**按天展示用量节奏；**常用工具**与**常用模型**按作者固定的统计周期展示 Top 分布；**轻量徽章**仅展示非敏感用量或活跃指标。
 - **更新与撤回**：取消勾选后点「更新主页」→「确认公开」，或点「撤回主页」关闭整个页面并保留设置和地址。Hub 每次请求都检查授权，已关闭的链接返回 `404`。改名后旧地址可被其他人使用，请及时更新嵌入链接。GitHub 等第三方可能缓存旧图，已下载的副本无法远程撤回。
+
+---
+
+## 预算告警与定期报告
+
+登录后打开右上角用户菜单 → **预算与通知**，即可在一个弹窗内统一管理通知渠道、预算告警与定期用量报告（未登录游客不可访问，不会暴露任何配置）。
+
+### 1. 配置通知渠道
+
+在「通知渠道」页签新增并点击 **发送测试** 验证连通性：
+
+- **通用 JSON Webhook**：以 `POST application/json` 推送事件（`test` / `budget.threshold` / `report.daily` / `report.weekly`），附带请求头 `X-TokenPulse-Event` 与 `X-TokenPulse-Timestamp`（Unix 秒）。若填写 HMAC 密钥，还会附带 `X-TokenPulse-Signature: sha256=<hex>`，签名原文为 `<timestamp>.<原始请求体>`。
+- **Telegram Bot**：填写 Bot Token 与 Chat ID，Hub 固定通过官方 `https://api.telegram.org` 以纯文本发送，避免模型名等特殊字符被解析为格式指令。
+- **飞书 / Lark 自定义机器人**：仅允许官方 `open.feishu.cn` / `open.larksuite.com` 的 `/open-apis/bot/v2/hook/` 地址，可选配置飞书签名校验密钥。
+
+渠道密钥与原始 Webhook URL 在数据库中以隐藏字段存储，接口永不返回明文（仅返回掩码地址与「已设密钥」标记），错误提示同样会剥离 URL 与令牌。
+
+### 2. 预算与阈值告警
+
+- **统计范围与权限**：支持 **个人**、**团队**（管理员，或已开启 `share_team_view` 的成员针对自身 `team_group`）与 **全站**（仅管理员）。每次后台评估都会重新校验权限。
+- **周期与口径**：支持按指定 IANA 时区统计 **每日 / 每周（周一起算）/ 每月** 的 **Token 总量** 或 **估算费用（USD）**（前端按当前展示币种提供换算参考），统计口径与看板 KPI 一致（含按小时归档与零成本兜底计价）。
+- **阈值与看板进度条**：最多可配置 5 档百分比阈值（1–200%，默认 `80%, 100%`）并选择告警语言（中文 / English）。同一周期内同一档阈值仅推送一次；单次跃过多档时只推送最高档位；发送全部失败时不推进水位，下一轮自动重试。已启用的可见预算会在看板总览页 KPI 下方实时显示进度条（`<80%` 绿色、`80%–99%` 琥珀色、`≥100%` 红色）。
+
+### 3. 定期用量报告
+
+- 支持按 **每日（汇总昨日）** 或 **每周（汇总上周）** 在指定本地小时 / 星期几和时区自动推送，包含总 Token 与环比、可选估算费用（USD）与环比、记录数、缓存命中率、Top 3 工具及合并后的 Top 3 模型；支持选择中文或英文并随时点击 **立即发送** 预览（不影响定时去重）。
+- 若 Hub 停机错过了推送时刻，会在当前周期内的下一轮自动补发，跨周期不再补发旧报告。消息中附带的看板跳转链接取自 PocketBase 后台 `Settings -> Application -> Application URL`（未配置则不附带）。
+
+### 4. 隐私与安全边界
+
+- **仅推送聚合统计**：告警与报告绝不包含 Prompt、AI 回复、项目哈希、会话哈希、设备名、成员姓名或邮箱；团队报告仅汇总团队总量，不列出成员排行。
+- **SSRF 防护与调频**：默认在建连阶段按 DNS 解析后的真实 IP 拦截回环、内网、链路本地与云元数据地址，仅允许 HTTPS 且禁止跟随重定向。如需推送到受信任的内网接收端（如内网 n8n），需显式在 Hub 环境变量设置 `TOKENPULSE_NOTIFY_ALLOW_PRIVATE=true`。后台评估间隔默认 `5m`，可通过 `TOKENPULSE_NOTIFY_INTERVAL` 在 `1m`–`60m` 范围内调整。
 
 ---
 
