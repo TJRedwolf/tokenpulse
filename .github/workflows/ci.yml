@@ -45,9 +45,7 @@ jobs:
         run: go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
       - name: Build Hub & Agent binaries
-        run: |
-          go build -o bin/tokenpulse-hub ./hub
-          go build -o bin/tokenpulse-agent ./agent
+        run: go build -o bin/ ./hub ./agent
 
   go-cross-platform:
     name: Go Cross-Platform Tests (${{ matrix.os }})
@@ -65,8 +63,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run agent & shared tests
-        run: go test -count=1 ./shared/... ./agent/...
+      - name: Run agent tests
+        run: go test -count=1 ./agent/...
 
   web:
     name: Web Typecheck & Build

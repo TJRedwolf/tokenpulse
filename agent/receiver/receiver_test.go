@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/agent/store"
@@ -440,6 +439,35 @@ func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
 	}
 }
 
+func buildOTLPSumJSON(service string, temporality any, dp map[string]any) []byte {
+	payload := map[string]any{
+		"resourceMetrics": []any{
+			map[string]any{
+				"resource": map[string]any{
+					"attributes": []any{
+						map[string]any{"key": "service.name", "value": map[string]any{"stringValue": service}},
+					},
+				},
+				"scopeMetrics": []any{
+					map[string]any{
+						"metrics": []any{
+							map[string]any{
+								"name": "gen_ai.client.token.usage",
+								"sum": map[string]any{
+									"aggregationTemporality": temporality,
+									"dataPoints":             []any{dp},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	return raw
+}
+
 func TestOTLPCumulativeTemporalityAndReset(t *testing.T) {
 	var got []protocol.UsageRecordDTO
 	recv := New("127.0.0.1:0", "dev-1", func(recs []protocol.UsageRecordDTO) {
@@ -447,41 +475,15 @@ func TestOTLPCumulativeTemporalityAndReset(t *testing.T) {
 	})
 
 	sendCumulative := func(val int64, ts int64) {
-		payload := map[string]any{
-			"resourceMetrics": []any{
-				map[string]any{
-					"resource": map[string]any{
-						"attributes": []any{
-							map[string]any{"key": "service.name", "value": map[string]any{"stringValue": "claude-code"}},
-						},
-					},
-					"scopeMetrics": []any{
-						map[string]any{
-							"metrics": []any{
-								map[string]any{
-									"name": "gen_ai.client.token.usage",
-									"sum": map[string]any{
-										"aggregationTemporality": 2,
-										"dataPoints": []any{
-											map[string]any{
-												"timeUnixNano": ts,
-												"asInt":        val,
-												"attributes": []any{
-													map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": "claude-sonnet-4"}},
-													map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
-													map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-cum"}},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
+		raw := buildOTLPSumJSON("claude-code", 2, map[string]any{
+			"timeUnixNano": ts,
+			"asInt":        val,
+			"attributes": []any{
+				map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": "claude-sonnet-4"}},
+				map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
+				map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-cum"}},
 			},
-		}
-		raw, _ := json.Marshal(payload)
+		})
 		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(raw))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
@@ -517,7 +519,6 @@ func TestStartShutdown(t *testing.T) {
 	if err := recv.Start(ctx); err != nil {
 		t.Fatalf("Start with cancelled context returned error: %v", err)
 	}
-	_ = time.Second
 }
 
 func TestOTLPDedupKeyDistinctAcrossModelsAndProjects(t *testing.T) {
@@ -527,42 +528,16 @@ func TestOTLPDedupKeyDistinctAcrossModelsAndProjects(t *testing.T) {
 	})
 
 	send := func(model, project string) {
-		payload := map[string]any{
-			"resourceMetrics": []any{
-				map[string]any{
-					"resource": map[string]any{
-						"attributes": []any{
-							map[string]any{"key": "service.name", "value": map[string]any{"stringValue": "codex"}},
-						},
-					},
-					"scopeMetrics": []any{
-						map[string]any{
-							"metrics": []any{
-								map[string]any{
-									"name": "gen_ai.client.token.usage",
-									"sum": map[string]any{
-										"aggregationTemporality": 1,
-										"dataPoints": []any{
-											map[string]any{
-												"timeUnixNano": "1733054400123456789",
-												"asInt":        "100",
-												"attributes": []any{
-													map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": model}},
-													map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
-													map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-shared"}},
-													map[string]any{"key": "project.path", "value": map[string]any{"stringValue": project}},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
+		raw := buildOTLPSumJSON("codex", 1, map[string]any{
+			"timeUnixNano": "1733054400123456789",
+			"asInt":        "100",
+			"attributes": []any{
+				map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": model}},
+				map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
+				map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-shared"}},
+				map[string]any{"key": "project.path", "value": map[string]any{"stringValue": project}},
 			},
-		}
-		raw, _ := json.Marshal(payload)
+		})
 		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(raw))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)

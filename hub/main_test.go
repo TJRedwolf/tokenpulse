@@ -24,8 +24,36 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 )
 
+const testPasswordHash = "$2a$10$.5Elh8fgxypNUWhpUUr/xOa2sZm0VIaE0qWuGGl9otUfobb46T1Pq"
+
+var mainTemplateDir string
+
+func TestMain(m *testing.M) {
+	emptyDir, err := os.MkdirTemp("", "tokenpulse-main-tpl-*")
+	if err != nil {
+		panic(err)
+	}
+	app, err := tests.NewTestApp(emptyDir)
+	_ = os.RemoveAll(emptyDir)
+	if err != nil {
+		panic(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		app.Cleanup()
+		panic(err)
+	}
+	mainTemplateDir = app.DataDir()
+	_, _ = app.DB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	_, _ = app.AuxDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	app.ClearBootstrap()
+
+	code := m.Run()
+	_ = os.RemoveAll(mainTemplateDir)
+	os.Exit(code)
+}
+
 func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
+	app, err := tests.NewTestApp(mainTemplateDir)
 	if err != nil {
 		t.Fatalf("NewTestApp: %v", err)
 	}
@@ -205,15 +233,11 @@ func TestRunHealthcheck(t *testing.T) {
 
 func setupProfileTestMux(t *testing.T, withSPA bool) (*tests.TestApp, http.Handler) {
 	t.Helper()
-	app, err := tests.NewTestApp(t.TempDir())
+	app, err := tests.NewTestApp(mainTemplateDir)
 	if err != nil {
 		t.Fatalf("NewTestApp: %v", err)
 	}
 	t.Cleanup(app.Cleanup)
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
 
 	r, err := apis.NewRouter(app)
 	if err != nil {
@@ -245,7 +269,7 @@ func createProfileTestUser(t *testing.T, app *tests.TestApp, id, email string) (
 		user.Id = id
 	}
 	user.SetEmail(email)
-	user.SetRandomPassword()
+	user.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	user.Set("role", "member")
 	if err := app.Save(user); err != nil {
 		t.Fatalf("save user: %v", err)
@@ -347,15 +371,13 @@ func TestPublicProfileRoutes_NoSPAFallbackAndHeaders(t *testing.T) {
 		t.Fatalf("GET /dashboard status = %d, body = %q, want SPA index.html", spaRec.Code, spaRec.Body.String())
 	}
 
-	// Verify /u and /u/ share public page rate limiting and PUT /api/tokenpulse/me/page is per-user rate limited.
+	// Verify /u, /u/, /u/unknown, and /u/unknown/stats.svg share public page rate limiting and PUT /api/tokenpulse/me/page is per-user rate limited.
 	t.Setenv("TOKENPULSE_RATE_LIMIT", "true")
 	_, rlMux := setupProfileTestMux(t, true)
+	rlPaths := []string{"/u", "/u/", "/u/unknown", "/u/unknown/stats.svg"}
 	hitPublic429 := false
 	for i := range 30 {
-		path := "/u/"
-		if i%2 == 0 {
-			path = "/u"
-		}
+		path := rlPaths[i%len(rlPaths)]
 		rec := doMuxJSON(t, rlMux, http.MethodGet, path, "", nil)
 		if rec.Code == http.StatusTooManyRequests {
 			if rec.Header().Get("Retry-After") == "" {

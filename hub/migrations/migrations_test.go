@@ -15,6 +15,8 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 )
 
+const testPasswordHash = "$2a$10$.5Elh8fgxypNUWhpUUr/xOa2sZm0VIaE0qWuGGl9otUfobb46T1Pq"
+
 func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	app, err := tests.NewTestApp(t.TempDir())
 	if err != nil {
@@ -121,7 +123,7 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	migrations.Register(app)
 	user := core.NewRecord(usersCol)
 	user.SetEmail("alice@example.com")
-	user.SetPassword("password12345")
+	user.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	if err := app.Save(user); err != nil {
 		t.Fatalf("save user: %v", err)
 	}
@@ -226,7 +228,7 @@ func TestUsersPrivilegeEscalationGuards(t *testing.T) {
 	// 4. Admin user can modify role and team_group.
 	admin := core.NewRecord(usersCol)
 	admin.SetEmail("admin@example.com")
-	admin.SetPassword("password12345")
+	admin.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	admin.Set("role", "admin")
 	if err := app.Save(admin); err != nil {
 		t.Fatalf("save admin: %v", err)
@@ -321,7 +323,7 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 	usersCol, _ := app.FindCollectionByNameOrId("users")
 	u := core.NewRecord(usersCol)
 	u.SetEmail("ret@example.com")
-	u.SetPassword("password12345")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	if err := app.Save(u); err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +444,7 @@ func TestDeviceDirectDeleteCleanupAndProfilePageUsernameSchema(t *testing.T) {
 	usersCol, _ := app.FindCollectionByNameOrId("users")
 	u := core.NewRecord(usersCol)
 	u.SetEmail("cleanup@example.com")
-	u.SetPassword("password12345")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	if err := app.Save(u); err != nil {
 		t.Fatal(err)
 	}

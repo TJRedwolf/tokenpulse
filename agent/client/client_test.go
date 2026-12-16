@@ -102,8 +102,12 @@ func TestHTTPStatusErrorAndRetryAfter(t *testing.T) {
 
 	cli := New(srv.URL, "tok")
 	cli.baseDelay = 5 * time.Millisecond
+	var slept time.Duration
+	cli.sleepFunc = func(_ context.Context, d time.Duration) error {
+		slept = d
+		return nil
+	}
 
-	start := time.Now()
 	resp, err := cli.Ingest(context.Background(), "dev-1", []protocol.UsageRecordDTO{
 		{
 			DedupKey:    protocol.MakeDedupKey("dev-1", "claude-code", "s1", "m1"),
@@ -113,12 +117,11 @@ func TestHTTPStatusErrorAndRetryAfter(t *testing.T) {
 			RecordedAt:  time.Now().UTC(),
 		},
 	})
-	elapsed := time.Since(start)
 	if err != nil || resp.Accepted != 1 {
 		t.Fatalf("expected retry success, err=%v resp=%+v", err, resp)
 	}
-	if elapsed < 900*time.Millisecond {
-		t.Fatalf("expected Retry-After: 1 to delay at least ~1s, elapsed=%v", elapsed)
+	if slept < 1*time.Second {
+		t.Fatalf("expected Retry-After: 1 to request at least 1s wait, got %v", slept)
 	}
 
 	// Non-retryable 400 returns *HTTPStatusError.

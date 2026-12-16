@@ -72,6 +72,32 @@ func writeFixture(t *testing.T, path, content string) {
 	}
 }
 
+func writeZstdFixture(t *testing.T, path, content string) {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	compressed := enc.EncodeAll([]byte(content), nil)
+	_ = enc.Close()
+	writeFixture(t, path, string(compressed))
+}
+
+func seedSQLite(t *testing.T, dbPath, query string, args ...any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open %s: %v", dbPath, err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("seed sqlite %s: %v", dbPath, err)
+	}
+}
+
 func TestCollectWithDiagnostics(test *testing.T) {
 	for _, sample := range []struct {
 		adapter AgentAdapter
@@ -383,6 +409,7 @@ func TestClineAndRooCodeAdapter(t *testing.T) {
 	dir := t.TempDir()
 	clineUI := filepath.Join(dir, "saoudrizwan.claude-dev", "tasks", "task-1", "ui_messages.json")
 	rooMeta := filepath.Join(dir, "rooveterinaryinc.roo-code", "tasks", "task-2", "task_metadata.json")
+	rooClineUI := filepath.Join(dir, "rooveterinaryinc.roo-cline", "tasks", "task-42", "ui_messages.json")
 
 	writeFixture(t, clineUI, `[
 		{"ts":1733054400000,"type":"say","say":"text","text":"SECRET_PROMPT_DO_NOT_LEAK"},
@@ -393,6 +420,7 @@ func TestClineAndRooCodeAdapter(t *testing.T) {
 			{"model_id":"deepseek-r1","total_tokens_in":800,"total_tokens_out":220,"total_cache_reads":50,"total_cache_writes":0}
 		]
 	}`)
+	writeFixture(t, rooClineUI, `[{"ts":1764580000000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":25,\"cacheReads\":10,\"cacheWrites\":5}"}]`)
 
 	adapter := &ClineAdapter{}
 	st := newMemStore()
@@ -400,22 +428,25 @@ func TestClineAndRooCodeAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Collect failed: %v", err)
 	}
-	if len(recs) != 2 {
-		t.Fatalf("expected 2 cline/roo records, got %d", len(recs))
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 cline/roo records, got %d", len(recs))
 	}
 	assertNoSecretLeak(t, recs)
 
-	var foundCline, foundRoo bool
+	var foundCline, foundRooMeta, foundRooCline bool
 	for _, r := range recs {
 		if r.Tool == protocol.ToolCline && r.Model == "claude-sonnet-4" && r.InputTokens == 400 {
 			foundCline = true
 		}
 		if r.Tool == protocol.ToolRooCode && r.Model == "deepseek-r1" && r.InputTokens == 800 {
-			foundRoo = true
+			foundRooMeta = true
+		}
+		if r.Tool == protocol.ToolRooCode && r.Model == "claude-sonnet-4" && r.InputTokens == 100 && r.OutputTokens == 25 {
+			foundRooCline = true
 		}
 	}
-	if !foundCline || !foundRoo {
-		t.Fatalf("missing expected cline or roo-code record: %+v", recs)
+	if !foundCline || !foundRooMeta || !foundRooCline {
+		t.Fatalf("missing expected cline, roo-code, or roo-cline record: %+v", recs)
 	}
 }
 
@@ -762,17 +793,7 @@ func TestCodexZstdAdapter(t *testing.T) {
 		`{"timestamp":"2026-10-01T08:00:00Z","type":"session_meta","payload":{"id":"codex-zst-sess-1","cwd":"/Users/alice/secret-repo","model":"gpt-5.2-codex"}}`,
 		`{"timestamp":"2026-10-01T08:01:00Z","type":"event_msg","id":"evt-zst-1","payload":{"type":"token_count","info":{"model":"gpt-5.2-codex","last_token_usage":{"input_tokens":5000,"cached_input_tokens":3200,"output_tokens":450}}}}`,
 	}, "\n") + "\n"
-
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	compressed := enc.EncodeAll([]byte(payload), nil)
-	_ = enc.Close()
-
-	if err := os.WriteFile(zstPath, compressed, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeZstdFixture(t, zstPath, payload)
 
 	adapter := &CodexAdapter{}
 	det := adapter.Detect([]string{dir})
@@ -830,50 +851,6 @@ func TestAgentHostHomeResolution(t *testing.T) {
 	}
 	if recs[0].Model != "gemini-2.5-pro" || recs[0].InputTokens != 120 || recs[0].OutputTokens != 45 || recs[0].CacheReadTokens != 10 {
 		t.Fatalf("unexpected record: %+v", recs[0])
-	}
-}
-
-func TestHermesStateDBIncrementalSkip(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "state.db")
-
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE sessions (
-		id TEXT PRIMARY KEY,
-		model TEXT,
-		input_tokens INTEGER,
-		output_tokens INTEGER,
-		started_at INTEGER
-	)`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO sessions (id, model, input_tokens, output_tokens, started_at) VALUES ('s1', 'gpt-4o', 100, 50, 1700000000)`); err != nil {
-		t.Fatalf("insert session: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close db: %v", err)
-	}
-
-	adapter := &HermesAdapter{}
-	state := newMemStore()
-
-	recs1, err := adapter.Collect(context.Background(), []string{dir}, state)
-	if err != nil {
-		t.Fatalf("first Collect error: %v", err)
-	}
-	if len(recs1) != 1 {
-		t.Fatalf("expected 1 record on first collect, got %d", len(recs1))
-	}
-
-	recs2, err := adapter.Collect(context.Background(), []string{dir}, state)
-	if err != nil {
-		t.Fatalf("second Collect error: %v", err)
-	}
-	if len(recs2) != 0 {
-		t.Fatalf("expected 0 records on unchanged second collect, got %d", len(recs2))
 	}
 }
 
@@ -1146,6 +1123,10 @@ func TestHermesStateDBWALAndSessionTracking(t *testing.T) {
 	recs1, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil || len(recs1) != 1 {
 		t.Fatalf("expected 1 record on first collect, got %d (err=%v)", len(recs1), err)
+	}
+	// Unchanged DB returns 0 records.
+	if recsUnchanged, err := adapter.Collect(context.Background(), []string{dir}, st); err != nil || len(recsUnchanged) != 0 {
+		t.Fatalf("expected 0 records on unchanged collect, got %d (err=%v)", len(recsUnchanged), err)
 	}
 
 	// Insert s2 in WAL mode while writer connection remains open (uncheckpointed WAL).
@@ -1621,25 +1602,6 @@ func TestDefaultAdaptersUniqueAndComplete(t *testing.T) {
 	}
 }
 
-func TestClineAdapterRooClineExtensionID(t *testing.T) {
-	dir := t.TempDir()
-	uiPath := filepath.Join(dir, "rooveterinaryinc.roo-cline", "tasks", "task-42", "ui_messages.json")
-	writeFixture(t, uiPath, `[{"ts":1764580000000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":25,\"cacheReads\":10,\"cacheWrites\":5}"}]`)
-
-	adapter := &ClineAdapter{}
-	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
-	if err != nil {
-		t.Fatalf("Collect failed: %v", err)
-	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 record, got %d", len(recs))
-	}
-	assertNoSecretLeak(t, recs)
-	if recs[0].Tool != protocol.ToolRooCode || recs[0].InputTokens != 100 || recs[0].OutputTokens != 25 {
-		t.Fatalf("unexpected record: %+v", recs[0])
-	}
-}
-
 func TestGenericJSONLAdapters(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -1864,21 +1826,12 @@ func TestQoderAdapterJSONLAndSQLite(t *testing.T) {
 	writeFixture(t, filepath.Join(dir, "sess1", "segments", "seg1.jsonl"),
 		`{"type":"model.response.completed","ts":"2026-12-01T10:00:00Z","data":{"model":"qwen-max","input_tokens":80,"output_tokens":20,"cache_read_input_tokens":10}}`+"\n")
 
-	dbPath := filepath.Join(dir, "qoder.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite failed: %v", err)
-	}
-	_, err = db.Exec(`
+	seedSQLite(t, filepath.Join(dir, "qoder.db"), `
 		CREATE TABLE chat_record (request_id TEXT PRIMARY KEY, extra TEXT);
 		CREATE TABLE chat_message (id TEXT PRIMARY KEY, session_id TEXT, request_id TEXT, role TEXT, gmt_create INTEGER, token_info TEXT);
 		INSERT INTO chat_record VALUES ('req1', '{"modelConfig":{"key":"qoder-pro"}}');
 		INSERT INTO chat_message VALUES ('msg1', 'sess-db', 'req1', 'assistant', 1764580000000, '{"prompt_tokens":120,"completion_tokens":30,"cached_tokens":20}');
 	`)
-	_ = db.Close()
-	if err != nil {
-		t.Fatalf("seed qoder db failed: %v", err)
-	}
 
 	adapter := &QoderAdapter{}
 	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
@@ -1896,19 +1849,10 @@ func TestKiloCodeAdapterJSONAndSQLite(t *testing.T) {
 	writeFixture(t, filepath.Join(dir, "tasks", "t1", "ui_messages.json"),
 		`[{"ts":1764580000000,"type":"say","say":"api_req_started","text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":40,\"tokensOut\":10}"}]`)
 
-	dbPath := filepath.Join(dir, "kilo.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite failed: %v", err)
-	}
-	_, err = db.Exec(`
+	seedSQLite(t, filepath.Join(dir, "kilo.db"), `
 		CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
 		INSERT INTO message VALUES ('km1', 'ks1', 1764580000000, '{"role":"assistant","modelID":"gpt-5","cost":0.005,"tokens":{"input":70,"output":20,"cache":{"read":15,"write":5}}}');
 	`)
-	_ = db.Close()
-	if err != nil {
-		t.Fatalf("seed kilo db failed: %v", err)
-	}
 
 	adapter := &KiloCodeAdapter{}
 	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
@@ -1923,21 +1867,12 @@ func TestKiloCodeAdapterJSONAndSQLite(t *testing.T) {
 
 func TestCursorAdapterSQLiteDelta(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "state.vscdb")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite failed: %v", err)
-	}
 	composerVal := `{"createdAt":1764580000000,"modelConfig":{"modelName":"claude-sonnet-4"},"usageData":{"default":{"costInCents":12.5}},"padding":"0000000000000000000000000000000000000000"}`
-	_, err = db.Exec(`
+	seedSQLite(t, filepath.Join(dir, "state.vscdb"), `
 		CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
 		INSERT INTO cursorDiskKV VALUES ('composerData:comp1', ?);
 		INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', '{"type":2,"text":"SECRET_RESPONSE_DO_NOT_LEAK","tokenCount":{"inputTokens":100,"outputTokens":40}}');
 	`, composerVal)
-	_ = db.Close()
-	if err != nil {
-		t.Fatalf("seed cursor db failed: %v", err)
-	}
 
 	adapter := &CursorAdapter{}
 	st := newMemStore()
@@ -1991,18 +1926,10 @@ func TestZedAdapterZstdAndJSONDelta(t *testing.T) {
 func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
 	// Goose
 	gooseDir := t.TempDir()
-	gdb, err := sql.Open("sqlite", filepath.Join(gooseDir, "sessions.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = gdb.Exec(`
+	seedSQLite(t, filepath.Join(gooseDir, "sessions.db"), `
 		CREATE TABLE sessions (id TEXT PRIMARY KEY, model_config_json TEXT, created_at TEXT, total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER, accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
 		INSERT INTO sessions VALUES ('gs1', '{"model_name":"claude-sonnet-4"}', '2026-12-01 10:00:00', 100, 80, 20, 150, 110, 40);
 	`)
-	_ = gdb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	grecs, err := (&GooseAdapter{}).Collect(context.Background(), []string{gooseDir}, newMemStore())
 	if err != nil || len(grecs) != 1 || grecs[0].InputTokens != 110 || grecs[0].OutputTokens != 40 {
 		t.Fatalf("unexpected goose records: %+v (%v)", grecs, err)
@@ -2011,20 +1938,12 @@ func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
 
 	// ZCode
 	zcodeDir := t.TempDir()
-	zdb, err := sql.Open("sqlite", filepath.Join(zcodeDir, "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = zdb.Exec(`
+	seedSQLite(t, filepath.Join(zcodeDir, "db.sqlite"), `
 		CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
 		CREATE TABLE model_usage (id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, status TEXT, started_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
 		INSERT INTO session VALUES ('zs1', '/Users/alice/secret-repo');
 		INSERT INTO model_usage VALUES ('zm1', 'zs1', 'GLM-5', 'completed', 1764580000000, 90, 20, 10, 15, 5);
 	`)
-	_ = zdb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	zrecs, err := (&ZCodeAdapter{}).Collect(context.Background(), []string{zcodeDir}, newMemStore())
 	if err != nil || len(zrecs) != 1 || zrecs[0].Model != "glm-5" ||
 		zrecs[0].InputTokens != 75 || zrecs[0].OutputTokens != 30 ||
@@ -2035,18 +1954,10 @@ func TestGooseZCodeKiroSQLiteAdapters(t *testing.T) {
 
 	// Kiro
 	kiroDir := t.TempDir()
-	kdb, err := sql.Open("sqlite", filepath.Join(kiroDir, "devdata.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = kdb.Exec(`
+	seedSQLite(t, filepath.Join(kiroDir, "devdata.sqlite"), `
 		CREATE TABLE tokens_generated (id INTEGER PRIMARY KEY, model TEXT, provider TEXT, tokens_prompt INTEGER, tokens_generated INTEGER, timestamp INTEGER);
 		INSERT INTO tokens_generated VALUES (1, 'anthropic.claude_sonnet_4-20250514-v1:0', 'bedrock', 120, 35, 1764580000);
 	`)
-	_ = kdb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeFixture(t, filepath.Join(kiroDir, "tokens_generated.jsonl"),
 		`{"id":"kj1","model":"claude-haiku-4","tokens_prompt":50,"tokens_generated":15,"timestamp":"2026-12-01T10:00:00Z"}`+"\n")
 	krecs, err := (&KiroAdapter{}).Collect(context.Background(), []string{kiroDir}, newMemStore())
@@ -2216,6 +2127,31 @@ func TestDroidSettingsAdapterAndDelta(t *testing.T) {
 	if repeated, err := adapter.Collect(t.Context(), nil, st); err != nil || len(repeated) != 0 {
 		t.Fatalf("unexpected records after re-reading the same totals: %+v (err=%v)", repeated, err)
 	}
+
+	// Verify watermark persists across store reload and fresh adapter instance.
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st1, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	recsPersist1, err := (&DroidAdapter{}).Collect(context.Background(), nil, st1)
+	if err != nil || len(recsPersist1) != 1 || recsPersist1[0].InputTokens != 310 || recsPersist1[0].OutputTokens != 85 {
+		t.Fatalf("first persistent collect unexpected: %+v (err=%v)", recsPersist1, err)
+	}
+	if err := st1.Save(); err != nil {
+		t.Fatalf("st1.Save: %v", err)
+	}
+
+	writeSettings(340, 100)
+	st2, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open reload: %v", err)
+	}
+	recsPersist2, err := (&DroidAdapter{}).Collect(context.Background(), nil, st2)
+	if err != nil || len(recsPersist2) != 1 || recsPersist2[0].InputTokens != 30 || recsPersist2[0].OutputTokens != 15 ||
+		recsPersist2[0].CacheReadTokens != 0 || recsPersist2[0].CacheWriteTokens != 0 {
+		t.Fatalf("expected delta (30,15,0,0) after restart, got %+v (err=%v)", recsPersist2, err)
+	}
 }
 
 func TestPiAdapterForkAndUsageEvents(t *testing.T) {
@@ -2245,30 +2181,13 @@ func TestDeepSeekHarnessZstdSessionAndSeed(t *testing.T) {
 	dir := t.TempDir()
 	sessDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-z1")
 	zstdPath := filepath.Join(sessDir, "session.v4.jsonl.zstd")
-	if err := os.MkdirAll(sessDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
 	rawLines := strings.Join([]string{
 		`{"type":"session","id":"dsh-z1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","version":4,"isSeeded":true}`,
 		`{"type":"assistant/message","seq":1,"time":1764580000000,"data":{"model":"deepseek-chat","usage":{"inputTokens":999,"outputTokens":99,"cacheReadTokens":0}}}`,
 		`{"type":"session/end-seed","seq":2,"time":1764580001000,"data":{"inherited":true}}`,
 		`{"type":"assistant/message","seq":3,"time":1764580005000,"data":{"model":"deepseek-reasoner","usage":{"inputTokens":400,"outputTokens":90,"cacheReadTokens":1200,"reasoningTokens":40}}}`,
 	}, "\n") + "\n"
-
-	f, err := os.Create(zstdPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zw, err := zstd.NewWriter(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := zw.Write([]byte(rawLines)); err != nil {
-		t.Fatal(err)
-	}
-	_ = zw.Close()
-	_ = f.Close()
+	writeZstdFixture(t, zstdPath, rawLines)
 
 	// Matching projcache file for the same session must be skipped to prevent double counting.
 	writeFixture(t, filepath.Join(dir, "storages", "session_projcache", "sessions", "session-dsh-z1.json"),
@@ -2360,42 +2279,6 @@ func TestQoderEnvRoots(t *testing.T) {
 	}
 }
 
-func TestDroidWatermarkSurvivesRestart(t *testing.T) {
-	dir := t.TempDir()
-	statePath := filepath.Join(dir, "state.json")
-	settingsPath := filepath.Join(dir, "sessions", "sess-1.settings.json")
-	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4","tokenUsage":{"inputTokens":100,"outputTokens":40,"cacheReadTokens":10,"cacheCreationTokens":5}}`)
-
-	st1, err := store.Open(statePath)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	a1 := &DroidAdapter{}
-	recs1, err := a1.Collect(context.Background(), []string{filepath.Join(dir, "sessions")}, st1)
-	if err != nil || len(recs1) != 1 || recs1[0].InputTokens != 100 || recs1[0].OutputTokens != 40 {
-		t.Fatalf("first collect unexpected: %+v (err=%v)", recs1, err)
-	}
-	if err := st1.Save(); err != nil {
-		t.Fatalf("st1.Save: %v", err)
-	}
-
-	// Simulate session growth after agent restart (fresh adapter & reloaded store).
-	writeFixture(t, settingsPath, `{"model":"claude-sonnet-4","tokenUsage":{"inputTokens":130,"outputTokens":55,"cacheReadTokens":10,"cacheCreationTokens":5}}`)
-	st2, err := store.Open(statePath)
-	if err != nil {
-		t.Fatalf("store.Open reload: %v", err)
-	}
-	a2 := &DroidAdapter{}
-	recs2, err := a2.Collect(context.Background(), []string{filepath.Join(dir, "sessions")}, st2)
-	if err != nil || len(recs2) != 1 {
-		t.Fatalf("second collect unexpected: %+v (err=%v)", recs2, err)
-	}
-	if recs2[0].InputTokens != 30 || recs2[0].OutputTokens != 15 || recs2[0].CacheReadTokens != 0 || recs2[0].CacheWriteTokens != 0 {
-		t.Fatalf("expected delta (30,15,0,0) after restart, got (%d,%d,%d,%d)",
-			recs2[0].InputTokens, recs2[0].OutputTokens, recs2[0].CacheReadTokens, recs2[0].CacheWriteTokens)
-	}
-}
-
 func TestPiEcosystemAdaptersRaftCindyStepCode(t *testing.T) {
 	line := `{"type":"message","id":"m1","timestamp":"2026-12-10T10:00:00Z","message":{"role":"assistant","model":"deepseek-v4","content":"SECRET_PROMPT_DO_NOT_LEAK","usage":{"input":100,"output":25,"cacheRead":50,"cacheWrite":5,"reasoning":10}}}` + "\n"
 
@@ -2469,19 +2352,11 @@ func TestMiniMaxAndOpenMausBotAndLiveAgentAdapters(t *testing.T) {
 func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
 	// Devin (SQLite + request_id dedup)
 	devinDir := t.TempDir()
-	ddb, err := sql.Open("sqlite", filepath.Join(devinDir, "sessions.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = ddb.Exec(`
+	seedSQLite(t, filepath.Join(devinDir, "sessions.db"), `
 		CREATE TABLE message_nodes (session_id TEXT, chat_message TEXT);
 		INSERT INTO message_nodes VALUES ('dv1', '{"message_id":"m1","role":"assistant","content":"SECRET_PROMPT_DO_NOT_LEAK","metadata":{"request_id":"req-1","generation_model":"swe-2-high","created_at":"2026-12-10T10:00:00Z","metrics":{"input_tokens":180,"output_tokens":45,"cache_read_tokens":60,"cache_creation_tokens":15}}}');
 		INSERT INTO message_nodes VALUES ('dv1', '{"message_id":"m2","role":"assistant","metadata":{"request_id":"req-1","generation_model":"swe-2-high","created_at":"2026-12-10T10:00:00Z","metrics":{"input_tokens":180,"output_tokens":45,"cache_read_tokens":60,"cache_creation_tokens":15}}}');
 	`)
-	_ = ddb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	stDevin := newMemStore()
 	dRecs, err := (&DevinAdapter{}).Collect(context.Background(), []string{devinDir}, stDevin)
 	if err != nil || len(dRecs) != 1 || dRecs[0].Tool != protocol.ToolDevin || dRecs[0].InputTokens != 180 || dRecs[0].OutputTokens != 45 {
@@ -2491,18 +2366,10 @@ func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
 
 	// Alma
 	almaDir := t.TempDir()
-	adb, err := sql.Open("sqlite", filepath.Join(almaDir, "chat_threads.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = adb.Exec(`
+	seedSQLite(t, filepath.Join(almaDir, "chat_threads.db"), `
 		CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
 		INSERT INTO usage_records VALUES ('th1', 'claude-sonnet-4', 300, 60, 150, 50, '2026-12-10T10:00:00Z');
 	`)
-	_ = adb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	aRecs, err := (&AlmaAdapter{}).Collect(context.Background(), []string{almaDir}, newMemStore())
 	if err != nil || len(aRecs) != 1 || aRecs[0].Tool != protocol.ToolAlma || aRecs[0].InputTokens != 100 || aRecs[0].CacheReadTokens != 150 || aRecs[0].CacheWriteTokens != 50 {
 		t.Fatalf("unexpected alma records: %+v (%v)", aRecs, err)
@@ -2511,19 +2378,11 @@ func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
 
 	// CatPaw
 	cpDir := t.TempDir()
-	cdb, err := sql.Open("sqlite", filepath.Join(cpDir, "globalCache.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = cdb.Exec(`
+	seedSQLite(t, filepath.Join(cpDir, "globalCache.sqlite"), `
 		CREATE TABLE t_ui_messages (message_id TEXT, conversation_id TEXT, create_time INTEGER, content TEXT);
 		INSERT INTO t_ui_messages VALUES ('cm1', 'conv1', 1764580000000, '{"responseId":"r1","actualUseModelName":"deepseek-v4","content":"SECRET_PROMPT_DO_NOT_LEAK","tokenUsage":{"prompt_tokens":200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":120}}}');
 		INSERT INTO t_ui_messages VALUES ('cm2', 'conv1', 1764580001000, '{"responseId":"r1","actualUseModelName":"deepseek-v4","tokenUsage":{"prompt_tokens":200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":120}}}');
 	`)
-	_ = cdb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	cpRecs, err := (&CatPawAdapter{}).Collect(context.Background(), []string{cpDir}, newMemStore())
 	if err != nil || len(cpRecs) != 1 || cpRecs[0].Tool != protocol.ToolCatPaw || cpRecs[0].InputTokens != 80 || cpRecs[0].CacheReadTokens != 120 {
 		t.Fatalf("unexpected catpaw records: %+v (%v)", cpRecs, err)
@@ -2532,18 +2391,10 @@ func TestDevinAlmaCatPawDimSQLiteAdapters(t *testing.T) {
 
 	// Dim
 	dimDir := t.TempDir()
-	dimdb, err := sql.Open("sqlite", filepath.Join(dimDir, "dimcode.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = dimdb.Exec(`
+	seedSQLite(t, filepath.Join(dimDir, "dimcode.sqlite"), `
 		CREATE TABLE timeline_events (branch_id TEXT, kind TEXT, body TEXT);
 		INSERT INTO timeline_events VALUES ('b1', 'model/usage', '{"encoding":"event","record":{"event":{"id":"e1","create_at":1764580000000,"data":{"request_id":"dr1","model":"glm-5","usage":{"promptTokens":250,"completionTokens":55,"cacheReadTokens":100,"cacheWriteTokens":20}}}}}');
 	`)
-	_ = dimdb.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dimRecs, err := (&DimAdapter{}).Collect(context.Background(), []string{dimDir}, newMemStore())
 	if err != nil || len(dimRecs) != 1 || dimRecs[0].Tool != protocol.ToolDim || dimRecs[0].InputTokens != 130 || dimRecs[0].OutputTokens != 55 {
 		t.Fatalf("unexpected dim records: %+v (%v)", dimRecs, err)
@@ -2719,29 +2570,13 @@ func TestDeepSeekHarnessRequestContextModelAndIncremental(t *testing.T) {
 	dir := t.TempDir()
 
 	// 1. Zstd session where assistant/message omits data.model and relies on request/context.
-	zstDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-ctx1")
-	if err := os.MkdirAll(zstDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	zstPath := filepath.Join(zstDir, "session.jsonl.zstd")
+	zstPath := filepath.Join(dir, "sessions", "proj-1", "session-dsh-ctx1", "session.jsonl.zstd")
 	zstLines := strings.Join([]string{
 		`{"type":"session","id":"dsh-ctx1","cwd":"/tmp/dsh-repo","version":1}`,
 		`{"type":"request/context","seq":2,"time":1764580000000,"data":{"model":"deepseek-v4-pro"}}`,
 		`{"type":"assistant/message","seq":3,"time":1764580005000,"data":{"usage":{"inputTokens":250,"outputTokens":60,"cacheReadTokens":100}}}`,
 	}, "\n") + "\n"
-	zf, err := os.Create(zstPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zw, err := zstd.NewWriter(zf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := zw.Write([]byte(zstLines)); err != nil {
-		t.Fatal(err)
-	}
-	_ = zw.Close()
-	_ = zf.Close()
+	writeZstdFixture(t, zstPath, zstLines)
 
 	// 2. Uncompressed incremental JSONL session across restart.
 	jsonlDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-ctx2")
@@ -2780,24 +2615,11 @@ func TestDeepSeekHarnessRequestContextModelAndIncremental(t *testing.T) {
 	}
 
 	// 3. Streaming-only zstd session (no assistant/message) passes request/context model to projcache fallback.
-	streamDir := filepath.Join(dir, "sessions", "proj-1", "session-dsh-stream")
-	if err := os.MkdirAll(streamDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sf, err := os.Create(filepath.Join(streamDir, "session.jsonl.zstd"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	szw, err := zstd.NewWriter(sf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = szw.Write([]byte(strings.Join([]string{
+	streamPath := filepath.Join(dir, "sessions", "proj-1", "session-dsh-stream", "session.jsonl.zstd")
+	writeZstdFixture(t, streamPath, strings.Join([]string{
 		`{"type":"session","id":"session-dsh-stream","cwd":"/tmp/dsh-stream","version":0}`,
 		`{"type":"request/context","seq":2,"time":1764580030000,"data":{"model":"kimi-k3-1"}}`,
-	}, "\n") + "\n"))
-	_ = szw.Close()
-	_ = sf.Close()
+	}, "\n")+"\n")
 
 	pcPath := filepath.Join(dir, "storages", "session_projcache", "sessions", "session-dsh-stream.json")
 	writeFixture(t, pcPath, `{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":80,"outputTokens":25,"cacheReadTokens":0}}},"modelSelection":null}}}`)

@@ -27,6 +27,7 @@ const (
 	selfUpdateTimeout          = 5 * time.Minute
 	webhookUpdateTimeout       = 3 * time.Minute
 	webhookGraceWindow         = 2 * time.Second
+	defaultRestartDelay        = 500 * time.Millisecond
 )
 
 // TriggerHubUpdate initiates a Hub update via Docker webhook or binary self-update
@@ -72,7 +73,11 @@ func (s *Service) TriggerHubUpdate(ctx context.Context, targetVersion string) (p
 			errCh <- err
 		}()
 
-		timer := time.NewTimer(webhookGraceWindow)
+		grace := s.webhookGraceWindow
+		if grace <= 0 {
+			grace = webhookGraceWindow
+		}
+		timer := time.NewTimer(grace)
 		defer timer.Stop()
 
 		select {
@@ -267,7 +272,9 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 	}
 
 	s.setSelfUpdateStatus(UpdateStatusRestarting)
-	time.Sleep(500 * time.Millisecond)
+	if s.restartDelay > 0 {
+		time.Sleep(s.restartDelay)
+	}
 
 	if err := s.restartProcess(execPath, hadOld); err != nil {
 		s.setSelfUpdateFailed(fmt.Errorf("restart binary: %w", err))

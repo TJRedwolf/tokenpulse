@@ -60,8 +60,8 @@ gofmt -w ./shared ./hub ./agent
 go vet ./...
 go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
-# 2. 前端类型检查与构建
-cd web && npm ci && npm run typecheck && npm run build && cd ..
+# 2. 前端类型检查、单元测试与构建
+cd web && npm ci && npm run typecheck && npm test && npm run build && cd ..
 
 # 3. 安装脚本语法检查
 bash -n scripts/install.sh

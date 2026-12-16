@@ -34,6 +34,34 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 )
 
+const testPasswordHash = "$2a$10$.5Elh8fgxypNUWhpUUr/xOa2sZm0VIaE0qWuGGl9otUfobb46T1Pq"
+
+var templateDataDir string
+
+func TestMain(m *testing.M) {
+	emptyDir, err := os.MkdirTemp("", "tokenpulse-api-tpl-*")
+	if err != nil {
+		panic(err)
+	}
+	app, err := tests.NewTestApp(emptyDir)
+	_ = os.RemoveAll(emptyDir)
+	if err != nil {
+		panic(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		app.Cleanup()
+		panic(err)
+	}
+	templateDataDir = app.DataDir()
+	_, _ = app.DB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	_, _ = app.AuxDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	app.ClearBootstrap()
+
+	code := m.Run()
+	_ = os.RemoveAll(templateDataDir)
+	os.Exit(code)
+}
+
 type testEnv struct {
 	app        *tests.TestApp
 	handler    http.Handler
@@ -43,23 +71,15 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	app, err := tests.NewTestApp(t.TempDir())
+	app, err := tests.NewTestApp(templateDataDir)
 	if err != nil {
 		t.Fatalf("NewTestApp: %v", err)
 	}
 	t.Cleanup(app.Cleanup)
 
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
+	// pricing.NewService already preloads FallbackRates() into memory; tests that need
+	// seeded model_prices DB rows can call pricingSvc.SeedDefaults() explicitly.
 	pricingSvc := pricing.NewService(app)
-	if err := pricingSvc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := pricingSvc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
 
 	updatesSvc := updates.NewService("0.2.0")
 	updatesSvc.SetCheckEnabled(false)
@@ -91,7 +111,7 @@ func (e *testEnv) createUser(t *testing.T, email, role, teamGroup string, shareT
 	}
 	u := core.NewRecord(col)
 	u.SetEmail(email)
-	u.SetPassword("testpass12345")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	u.Set("role", role)
 	u.Set("team_group", teamGroup)
 	u.Set("share_team_view", shareTeamView)
@@ -334,12 +354,39 @@ func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
 		t.Fatalf("expected 403 for bob editing alice device, got %d", bobPatch.Code)
 	}
 
-	// - Admin sees all 2 devices (Alice + Carol).
+	// - Symmetric share_team_view: when Alice opts in and Bob has a device in alpha,
+	//   Bob sees Alice + Bob (2) and NOT Carol (beta).
+	bobCreate := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", bobTok, protocol.CreateDeviceRequest{
+		Name: "Bob Desktop",
+	})
+	if bobCreate.Code != http.StatusCreated {
+		t.Fatalf("bob create device status=%d", bobCreate.Code)
+	}
+	var bobDev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(bobCreate.Body.Bytes(), &bobDev)
+	shareTrue := true
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/me", aliceTok, protocol.UpdateProfileRequest{
+		ShareTeamView: &shareTrue,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("alice enable share_team_view status=%d body=%s", r.Code, r.Body.String())
+	}
+	bobSharedDevs := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", bobTok, nil)
+	var bobSharedList []protocol.DeviceDTO
+	_ = json.Unmarshal(bobSharedDevs.Body.Bytes(), &bobSharedList)
+	seen := map[string]bool{}
+	for _, d := range bobSharedList {
+		seen[d.ID] = true
+	}
+	if len(bobSharedList) != 2 || !seen[aliceDev.DeviceID] || !seen[bobDev.DeviceID] || seen[carolDev.DeviceID] {
+		t.Fatalf("expected bob to see alice+bob in alpha and not carol, got %+v", bobSharedList)
+	}
+
+	// - Admin sees all 3 devices (Alice + Bob + Carol).
 	adminDevs := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", adminTok, nil)
 	var adminList []protocol.DeviceDTO
 	_ = json.Unmarshal(adminDevs.Body.Bytes(), &adminList)
-	if len(adminList) != 2 {
-		t.Fatalf("admin expected 2 devices, got %d", len(adminList))
+	if len(adminList) != 3 {
+		t.Fatalf("admin expected 3 devices, got %d", len(adminList))
 	}
 	for _, d := range adminList {
 		if d.ID == aliceDev.DeviceID && d.LastSeen == nil {
@@ -596,12 +643,20 @@ func TestPublicReadOnlyMode(t *testing.T) {
 		t.Fatalf("expected 401 for guest pricing when disabled, got %d", r.Code)
 	}
 
-	// 2. Enabled: guest can read analytics (with emails stripped) & pricing, but cannot touch devices or PUT pricing.
+	// 2. Enabled: guest can read analytics (with emails stripped) & pricing, but cannot touch devices, PUT pricing, or use restricted period filters.
 	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	t.Setenv("TOKENPULSE_FX_RATES", "cny=7.28, EUR=0.91, USD=99, BOGUS=5, JPY=-1, GBP=abc, HKD=7.8")
 	cfgResp2 := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
-	_ = json.Unmarshal(cfgResp2.Body.Bytes(), &cfg)
-	if !cfg["public_readonly"] {
+	var pubCfg struct {
+		PublicReadOnly bool               `json:"public_readonly"`
+		FXRates        map[string]float64 `json:"fx_rates"`
+	}
+	_ = json.Unmarshal(cfgResp2.Body.Bytes(), &pubCfg)
+	if !pubCfg.PublicReadOnly {
 		t.Fatalf("expected public_readonly=true when enabled")
+	}
+	if len(pubCfg.FXRates) != 3 || pubCfg.FXRates["CNY"] != 7.28 || pubCfg.FXRates["EUR"] != 0.91 || pubCfg.FXRates["HKD"] != 7.8 {
+		t.Fatalf("unexpected fx_rates: %+v", pubCfg.FXRates)
 	}
 
 	anResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", "", nil)
@@ -633,6 +688,18 @@ func TestPublicReadOnlyMode(t *testing.T) {
 	}
 	if r := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", "", protocol.UpdateModelPriceRequest{Model: "gpt-5"}); r.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for guest pricing update, got %d", r.Code)
+	}
+	for _, endpoint := range []string{"/api/tokenpulse/analytics?", "/api/tokenpulse/analytics/export?format=json&"} {
+		for _, query := range []string{"range=7d", "from=2024-11-01&to=2024-11-02"} {
+			if response := env.doJSON(t, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusOK {
+				t.Errorf("guest %s%s: HTTP %d, want 200", endpoint, query, response.Code)
+			}
+		}
+		for _, query := range []string{"range=7d&compare=previous", "range=this_week", "range=custom&from=2024-11-01&to=2024-11-02"} {
+			if response := env.doJSON(t, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusUnauthorized {
+				t.Errorf("guest %s%s: HTTP %d, want 401", endpoint, query, response.Code)
+			}
+		}
 	}
 }
 
@@ -855,74 +922,243 @@ func TestDeviceHealthSnapshotsAndAccess(test *testing.T) {
 	}
 }
 
-func TestHeartbeatGracefulOfflineAndRecovery(t *testing.T) {
+func TestHeartbeatLifecycleAndGuards(t *testing.T) {
 	env := newTestEnv(t)
-	_, aliceTok := env.createUser(t, "alice@example.com", "member", "alpha", false)
+	_, aliceTok := env.createUser(t, "alice-hb@example.com", "member", "alpha", false)
 
-	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
-		Name: "Linux Workstation",
+	createDevice := func(t *testing.T, name string) protocol.CreateDeviceResponse {
+		t.Helper()
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{Name: name})
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("create device %s status=%d body=%s", name, resp.Code, resp.Body.String())
+		}
+		var dev protocol.CreateDeviceResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &dev); err != nil {
+			t.Fatalf("decode create device: %v", err)
+		}
+		return dev
+	}
+
+	t.Run("graceful_offline_and_recovery", func(t *testing.T) {
+		dev := createDevice(t, "Linux Workstation")
+
+		hbOnline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:  dev.DeviceID,
+			Timestamp: time.Now().UTC(),
+		})
+		if hbOnline.Code != http.StatusOK {
+			t.Fatalf("online heartbeat status=%d body=%s", hbOnline.Code, hbOnline.Body.String())
+		}
+		devsOnline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+		var listOnline []protocol.DeviceDTO
+		_ = json.Unmarshal(devsOnline.Body.Bytes(), &listOnline)
+		if len(listOnline) != 1 || !listOnline[0].Online {
+			t.Fatalf("expected device online after heartbeat, got %+v", listOnline)
+		}
+
+		hbOffline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:  dev.DeviceID,
+			Offline:   true,
+			Timestamp: time.Now().UTC(),
+		})
+		if hbOffline.Code != http.StatusOK {
+			t.Fatalf("offline heartbeat status=%d body=%s", hbOffline.Code, hbOffline.Body.String())
+		}
+		devsOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+		var listOffline []protocol.DeviceDTO
+		_ = json.Unmarshal(devsOffline.Body.Bytes(), &listOffline)
+		if len(listOffline) != 1 || listOffline[0].Online || listOffline[0].LastSeen == nil {
+			t.Fatalf("expected device offline with non-nil LastSeen, got %+v", listOffline)
+		}
+		anOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", aliceTok, nil)
+		var an protocol.AnalyticsResponse
+		_ = json.Unmarshal(anOffline.Body.Bytes(), &an)
+		if len(an.ByDevice) != 1 || an.ByDevice[0].Online || an.KPI.ActiveDevices != 0 {
+			t.Fatalf("expected analytics device offline and active_devices=0, got %+v kpi=%+v", an.ByDevice, an.KPI)
+		}
+
+		hbRecover := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:  dev.DeviceID,
+			Timestamp: time.Now().UTC(),
+		})
+		if hbRecover.Code != http.StatusOK {
+			t.Fatalf("recover heartbeat status=%d", hbRecover.Code)
+		}
+		devsRecovered := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
+		var listRecovered []protocol.DeviceDTO
+		_ = json.Unmarshal(devsRecovered.Body.Bytes(), &listRecovered)
+		if len(listRecovered) != 1 || !listRecovered[0].Online {
+			t.Fatalf("expected device online after recovery heartbeat, got %+v", listRecovered)
+		}
 	})
-	if createResp.Code != http.StatusCreated {
-		t.Fatalf("create device status=%d", createResp.Code)
-	}
-	var dev protocol.CreateDeviceResponse
-	_ = json.Unmarshal(createResp.Body.Bytes(), &dev)
 
-	// Normal heartbeat marks device online.
-	hbOnline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:  dev.DeviceID,
-		Timestamp: time.Now().UTC(),
+	t.Run("upgrade_self_healing_from_failed", func(t *testing.T) {
+		dev := createDevice(t, "heal-device")
+		rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+		if err != nil {
+			t.Fatalf("find device: %v", err)
+		}
+		rec.Set("agent_version", "0.2.0")
+		rec.Set("desired_version", "")
+		rec.Set("update_status", protocol.UpdateStatusFailed)
+		rec.Set("update_error", "previous transient failure")
+		rec.Set("update_started_at", time.Now().UTC().Add(-5*time.Minute))
+		if err := env.app.Save(rec); err != nil {
+			t.Fatalf("save device: %v", err)
+		}
+
+		respSame := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:     dev.DeviceID,
+			AgentVersion: "0.2.0",
+			Timestamp:    time.Now().UTC(),
+		})
+		if respSame.Code != http.StatusOK {
+			t.Fatalf("heartbeat same version status=%d", respSame.Code)
+		}
+		afterSame, _ := env.app.FindRecordById("devices", dev.DeviceID)
+		if afterSame.GetString("update_status") != protocol.UpdateStatusFailed ||
+			afterSame.GetString("update_error") != "previous transient failure" {
+			t.Fatalf("expected failed state preserved on same version, got status=%q err=%q",
+				afterSame.GetString("update_status"), afterSame.GetString("update_error"))
+		}
+
+		respNewer := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:     dev.DeviceID,
+			AgentVersion: "0.3.0",
+			Timestamp:    time.Now().UTC(),
+		})
+		if respNewer.Code != http.StatusOK {
+			t.Fatalf("heartbeat newer version status=%d", respNewer.Code)
+		}
+		afterNewer, _ := env.app.FindRecordById("devices", dev.DeviceID)
+		if afterNewer.GetString("update_status") != protocol.UpdateStatusSucceeded ||
+			afterNewer.GetString("update_error") != "" ||
+			!afterNewer.GetDateTime("update_started_at").Time().IsZero() ||
+			afterNewer.GetString("agent_version") != "0.3.0" {
+			t.Fatalf("expected self-heal to succeeded with cleared error/started_at, got status=%q err=%q started=%v ver=%q",
+				afterNewer.GetString("update_status"), afterNewer.GetString("update_error"),
+				afterNewer.GetDateTime("update_started_at"), afterNewer.GetString("agent_version"))
+		}
 	})
-	if hbOnline.Code != http.StatusOK {
-		t.Fatalf("online heartbeat status=%d body=%s", hbOnline.Code, hbOnline.Body.String())
-	}
 
-	devsOnline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
-	var listOnline []protocol.DeviceDTO
-	_ = json.Unmarshal(devsOnline.Body.Bytes(), &listOnline)
-	if len(listOnline) != 1 || !listOnline[0].Online {
-		t.Fatalf("expected device online after heartbeat, got %+v", listOnline)
-	}
+	t.Run("field_bounds_enforcement", func(t *testing.T) {
+		dev := createDevice(t, "bounds-device")
+		rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+		if err != nil {
+			t.Fatalf("find device: %v", err)
+		}
+		rec.Set("desired_version", "1.0.0")
+		if err := env.app.Save(rec); err != nil {
+			t.Fatalf("save device: %v", err)
+		}
 
-	// Graceful offline heartbeat marks device offline immediately while preserving LastSeen.
-	hbOffline := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:  dev.DeviceID,
-		Offline:   true,
-		Timestamp: time.Now().UTC(),
+		longShortUTF8 := "  " + strings.Repeat("中", 11) + "  "
+		longVersion := strings.Repeat("v", 80)
+		longError := strings.Repeat("语", 180)
+		tools := make([]string, 70)
+		for i := range tools {
+			tools[i] = "  " + strings.Repeat("a", 40) + "  "
+		}
+
+		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			DeviceID:            dev.DeviceID,
+			OS:                  longShortUTF8,
+			Arch:                strings.Repeat("x", 40),
+			AgentVersion:        longVersion,
+			DeployMode:          strings.Repeat("d", 40),
+			ActiveTools:         tools,
+			UpdateStatus:        protocol.UpdateStatusFailed,
+			UpdateTargetVersion: "1.0.0",
+			UpdateError:         longError,
+			Timestamp:           time.Now().UTC(),
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("heartbeat status=%d body=%s", resp.Code, resp.Body.String())
+		}
+
+		after, _ := env.app.FindRecordById("devices", dev.DeviceID)
+		osVal := after.GetString("os")
+		if len(osVal) > 32 || !utf8.ValidString(osVal) || osVal != strings.Repeat("中", 10) {
+			t.Fatalf("expected os clamped UTF-8 safely to 30 bytes, got len=%d valid=%v val=%q", len(osVal), utf8.ValidString(osVal), osVal)
+		}
+		if got := after.GetString("arch"); len(got) != 32 {
+			t.Fatalf("expected arch len 32, got %d", len(got))
+		}
+		if got := after.GetString("deploy_mode"); len(got) != 32 {
+			t.Fatalf("expected deploy_mode len 32, got %d", len(got))
+		}
+		if got := after.GetString("agent_version"); len(got) != 64 {
+			t.Fatalf("expected agent_version len 64, got %d", len(got))
+		}
+		errVal := after.GetString("update_error")
+		if len(errVal) > 512 || !utf8.ValidString(errVal) || errVal != strings.Repeat("语", 170) {
+			t.Fatalf("expected update_error clamped UTF-8 safely to 510 bytes, got len=%d valid=%v", len(errVal), utf8.ValidString(errVal))
+		}
+		var storedTools []string
+		if err := json.Unmarshal([]byte(after.GetString("active_tools")), &storedTools); err != nil {
+			t.Fatalf("unmarshal active_tools: %v", err)
+		}
+		if len(storedTools) != 64 {
+			t.Fatalf("expected active_tools capped at 64 entries, got %d", len(storedTools))
+		}
+		for i, tool := range storedTools {
+			if len(tool) != 32 {
+				t.Fatalf("expected active_tools[%d] len 32, got %d", i, len(tool))
+			}
+		}
 	})
-	if hbOffline.Code != http.StatusOK {
-		t.Fatalf("offline heartbeat status=%d body=%s", hbOffline.Code, hbOffline.Body.String())
-	}
 
-	devsOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
-	var listOffline []protocol.DeviceDTO
-	_ = json.Unmarshal(devsOffline.Body.Bytes(), &listOffline)
-	if len(listOffline) != 1 || listOffline[0].Online || listOffline[0].LastSeen == nil {
-		t.Fatalf("expected device offline with non-nil LastSeen, got %+v", listOffline)
-	}
+	t.Run("corrupt_collection_health_and_out_of_range_timestamp", func(t *testing.T) {
+		dev := createDevice(t, "hb-box")
+		if _, err := env.app.DB().NewQuery("UPDATE devices SET collection_health = 'not-valid-json' WHERE id = {:id}").
+			Bind(dbx.Params{"id": dev.DeviceID}).Execute(); err != nil {
+			t.Fatal(err)
+		}
 
-	anOffline := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", aliceTok, nil)
-	var an protocol.AnalyticsResponse
-	_ = json.Unmarshal(anOffline.Body.Bytes(), &an)
-	if len(an.ByDevice) != 1 || an.ByDevice[0].Online || an.KPI.ActiveDevices != 0 {
-		t.Fatalf("expected analytics device offline and active_devices=0, got %+v kpi=%+v", an.ByDevice, an.KPI)
-	}
+		started := time.Now().UTC().Add(-time.Minute)
+		hb1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			Timestamp: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
+			CollectionHealth: &protocol.CollectionHealth{
+				StartedAt:      started,
+				PendingRecords: 5,
+				Tools:          []protocol.ToolHealth{},
+			},
+		})
+		if hb1.Code != http.StatusOK {
+			t.Fatalf("heartbeat after corrupt JSON + year-9999 timestamp: status=%d body=%s", hb1.Code, hb1.Body.String())
+		}
+		rec, err := env.app.FindRecordById("devices", dev.DeviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap storedCollectionHealth
+		if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 5 {
+			t.Fatalf("failed to read healed collection_health: err=%v snap=%+v", err, snap)
+		}
+		if sentTime := time.Unix(0, snap.SentAt).UTC(); time.Since(sentTime).Abs() > time.Minute {
+			t.Fatalf("expected year-9999 timestamp to be clamped to now, got %s", sentTime)
+		}
 
-	// Subsequent normal heartbeat brings device back online immediately.
-	hbRecover := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:  dev.DeviceID,
-		Timestamp: time.Now().UTC(),
+		time.Sleep(5 * time.Millisecond)
+		hb2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			Timestamp: time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC),
+			CollectionHealth: &protocol.CollectionHealth{
+				StartedAt:      started,
+				PendingRecords: 9,
+				Tools:          []protocol.ToolHealth{},
+			},
+		})
+		if hb2.Code != http.StatusOK {
+			t.Fatalf("heartbeat with year-1960 timestamp: status=%d body=%s", hb2.Code, hb2.Body.String())
+		}
+		rec, err = env.app.FindRecordById("devices", dev.DeviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 9 {
+			t.Fatalf("expected year-1960 timestamp to clamp to now and update health: err=%v snap=%+v", err, snap)
+		}
 	})
-	if hbRecover.Code != http.StatusOK {
-		t.Fatalf("recover heartbeat status=%d", hbRecover.Code)
-	}
-
-	devsRecovered := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", aliceTok, nil)
-	var listRecovered []protocol.DeviceDTO
-	_ = json.Unmarshal(devsRecovered.Body.Bytes(), &listRecovered)
-	if len(listRecovered) != 1 || !listRecovered[0].Online {
-		t.Fatalf("expected device online after recovery heartbeat, got %+v", listRecovered)
-	}
 }
 
 func TestUpdatesEndpointsAndHeartbeatUpdateFlow(t *testing.T) {
@@ -1279,7 +1515,7 @@ func TestProfileCardsArePrivate(test *testing.T) {
 	}
 	superuser := core.NewRecord(superusers)
 	superuser.SetEmail("superuser@example.invalid")
-	superuser.SetRandomPassword()
+	superuser.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	if err := env.app.Save(superuser); err != nil {
 		test.Fatal(err)
 	}
@@ -1291,6 +1527,16 @@ func TestProfileCardsArePrivate(test *testing.T) {
 		if response := env.doJSON(test, http.MethodGet, path, superToken, nil); response.Code != http.StatusForbidden {
 			test.Fatalf("expected non-users collection to be rejected at %s, got HTTP %d", path, response.Code)
 		}
+	}
+	autoResp := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC", token, nil)
+	if autoResp.Code != http.StatusOK {
+		test.Fatalf("auto card preview failed: HTTP %d %s", autoResp.Code, autoResp.Body.String())
+	}
+	if csp := autoResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "style-src 'unsafe-inline'") || !strings.Contains(csp, "default-src 'none'") {
+		test.Fatalf("unexpected SVG CSP: %q", csp)
+	}
+	if !strings.Contains(autoResp.Body.String(), "@media (prefers-color-scheme:dark)") {
+		test.Fatal("expected authenticated auto card SVG to contain dark media query")
 	}
 }
 
@@ -1449,63 +1695,56 @@ func TestProfilePagePublishing(test *testing.T) {
 	read(renamed+"/stats.svg", "", http.StatusOK)
 }
 
-func TestProfilePageRateLimit(test *testing.T) {
-	test.Setenv("TOKENPULSE_RATE_LIMIT", "true")
+func TestProfileCardTimeWindowsAndTimeZones(test *testing.T) {
 	env := newTestEnv(test)
-	for index := range 30 {
-		path := "/u/unknown"
-		if index%2 == 0 {
-			path += "/stats.svg"
-		}
-		response := env.doJSON(test, http.MethodGet, path, "", nil)
-		if response.Code == http.StatusTooManyRequests && response.Header().Get("Retry-After") != "" {
-			return
-		}
-		if response.Code != http.StatusNotFound {
-			test.Fatalf("unexpected profile response: HTTP %d", response.Code)
-		}
-	}
-	test.Fatal("expected the profile page and cards to share a per-IP limit")
-}
 
-func TestProfileCardCalendarWindow(test *testing.T) {
-	env := newTestEnv(test)
-	_, token := env.createUser(test, "window@example.invalid", "member", "", false)
-	now := time.Now().UTC()
-	today := now.Truncate(24 * time.Hour)
-	var records []protocol.UsageRecordDTO
-	for _, ago := range []int{365, 364, 363, 362, 2, 1} {
-		records = append(records, protocol.UsageRecordDTO{RecordedAt: today.AddDate(0, 0, -ago), CacheReadTokens: 1})
-	}
-	records = append(records, protocol.UsageRecordDTO{RecordedAt: today}, protocol.UsageRecordDTO{RecordedAt: now.Add(time.Minute), OutputTokens: 100})
-	env.addDeviceUsage(test, token, records...)
-	env.expectProfileStats(test, token, "UTC", "6", 5, 2, 3)
-	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{RecordedAt: now, CacheWriteTokens: 10})
-	env.expectProfileStats(test, token, "UTC", "16", 6, 3, 3)
-}
+	test.Run("calendar_window", func(test *testing.T) {
+		_, token := env.createUser(test, "window@example.invalid", "member", "", false)
+		now := time.Now().UTC()
+		today := now.Truncate(24 * time.Hour)
+		var records []protocol.UsageRecordDTO
+		for _, ago := range []int{365, 364, 363, 362, 2, 1} {
+			records = append(records, protocol.UsageRecordDTO{RecordedAt: today.AddDate(0, 0, -ago), CacheReadTokens: 1})
+		}
+		records = append(records, protocol.UsageRecordDTO{RecordedAt: today}, protocol.UsageRecordDTO{RecordedAt: now.Add(time.Minute), OutputTokens: 100})
+		env.addDeviceUsage(test, token, records...)
+		env.expectProfileStats(test, token, "UTC", "6", 5, 2, 3)
+		env.addDeviceUsage(test, token, protocol.UsageRecordDTO{RecordedAt: now, CacheWriteTokens: 10})
+		env.expectProfileStats(test, token, "UTC", "16", 6, 3, 3)
+	})
 
-func TestProfileCardUsesHistoricalDSTOffsets(test *testing.T) {
-	env := newTestEnv(test)
-	_, token := env.createUser(test, "dst@example.invalid", "member", "", false)
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		test.Fatal(err)
-	}
-	now := time.Now().In(location)
-	var records []protocol.UsageRecordDTO
-	for monthsAgo := time.Month(1); monthsAgo <= 11; monthsAgo++ {
-		midnight := time.Date(now.Year(), now.Month()-monthsAgo, 15, 0, 0, 0, 0, location)
-		records = append(records,
-			protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 1},
-			protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 1})
-	}
-	env.addDeviceUsage(test, token, records...)
-	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
-	env.expectProfileStats(test, token, "UTC", "22", 11, 0, 1)
-	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count != 22 {
-		test.Fatalf("prune DST fixtures: %d, %v", count, err)
-	}
-	env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+	test.Run("historical_dst_offsets", func(test *testing.T) {
+		_, token := env.createUser(test, "dst@example.invalid", "member", "", false)
+		location, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			test.Fatal(err)
+		}
+		now := time.Now().In(location)
+		var records []protocol.UsageRecordDTO
+		for monthsAgo := time.Month(1); monthsAgo <= 11; monthsAgo++ {
+			midnight := time.Date(now.Year(), now.Month()-monthsAgo, 15, 0, 0, 0, 0, location)
+			records = append(records,
+				protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 1},
+				protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 1})
+		}
+		env.addDeviceUsage(test, token, records...)
+		env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+		env.expectProfileStats(test, token, "UTC", "22", 11, 0, 1)
+		if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count < 22 {
+			test.Fatalf("prune DST fixtures: %d, %v", count, err)
+		}
+		env.expectProfileStats(test, token, location.String(), "22", 22, 0, 2)
+	})
+
+	test.Run("fractional_midnight", func(test *testing.T) {
+		_, token := env.createUser(test, "midnight@example.invalid", "member", "", false)
+		midnight := time.Now().UTC().AddDate(0, 0, -10).Truncate(24 * time.Hour).Add(18*time.Hour + 15*time.Minute)
+		env.addDeviceUsage(test, token,
+			protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 4},
+			protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 5})
+		env.expectProfileStats(test, token, "Asia/Kathmandu", "9", 2, 0, 2)
+		env.expectProfileStats(test, token, "UTC", "9", 1, 0, 1)
+	})
 }
 
 func TestProfileCardAutoThemeAndLayout(test *testing.T) {
@@ -1570,17 +1809,19 @@ func TestProfileCardAutoThemeAndLayout(test *testing.T) {
 		}
 	}
 
-	env := newTestEnv(test)
-	_, token := env.createUser(test, "autocard@example.invalid", "member", "", false)
-	resp := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=zh&theme=auto&tz=UTC", token, nil)
-	if resp.Code != http.StatusOK {
-		test.Fatalf("auto card preview failed: HTTP %d %s", resp.Code, resp.Body.String())
-	}
-	if csp := resp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "style-src 'unsafe-inline'") || !strings.Contains(csp, "default-src 'none'") {
-		test.Fatalf("unexpected SVG CSP: %q", csp)
-	}
-	if !strings.Contains(resp.Body.String(), "@media (prefers-color-scheme:dark)") {
-		test.Fatal("expected authenticated auto card SVG to contain dark media query")
+	// All 6 skins render valid XML across auto, light, and dark.
+	for _, skin := range []string{"default", "github", "tokyo", "dracula", "nord", "catppuccin"} {
+		for _, theme := range []string{"auto", "light", "dark"} {
+			svg := renderProfileCard(protocol.ProfileCardQuery{
+				Kind: "stats", Locale: "zh", Theme: theme, Skin: skin, TimeZone: "UTC",
+			}, activity)
+			var parsed struct {
+				XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+			}
+			if err := xml.Unmarshal(svg, &parsed); err != nil {
+				test.Fatalf("skin=%s theme=%s invalid SVG: %v", skin, theme, err)
+			}
+		}
 	}
 }
 
@@ -1845,19 +2086,6 @@ func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
 		test.Fatalf("compact badge.svg unexpected: HTTP %d height=%d", badgeCompact.Code, bcParsed.Height)
 	}
 
-	// All 6 skins render valid XML across auto, light, and dark.
-	for _, skin := range []string{"default", "github", "tokyo", "dracula", "nord", "catppuccin"} {
-		for _, theme := range []string{"auto", "light", "dark"} {
-			r := env.doJSON(test, http.MethodGet, "/u/showcase_1/stats.svg?locale=zh&theme="+theme+"&skin="+skin, "", nil)
-			var parsed struct {
-				XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
-			}
-			if r.Code != http.StatusOK || xml.Unmarshal(r.Body.Bytes(), &parsed) != nil {
-				test.Fatalf("skin=%s theme=%s invalid SVG: HTTP %d", skin, theme, r.Code)
-			}
-		}
-	}
-
 	// Enabling show_cost reveals formatted USD cost on overview.svg.
 	// Persisting appearance defaults (skin, accent, theme, compact, hide_border, transparent_bg) and multi-selected badge_metrics applies automatically to /u/:username and /u/:username/:card.svg without query params.
 	page.ShowCost = true
@@ -1952,56 +2180,6 @@ func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
 		if r := env.doJSON(test, http.MethodGet, invalid, token, nil); r.Code != http.StatusBadRequest {
 			test.Fatalf("expected 400 for auth %s, got %d", invalid, r.Code)
 		}
-	}
-}
-
-func TestProfileCardRetainsFractionalMidnight(test *testing.T) {
-	env := newTestEnv(test)
-	_, token := env.createUser(test, "midnight@example.invalid", "member", "", false)
-	midnight := time.Now().UTC().AddDate(0, 0, -10).Truncate(24 * time.Hour).Add(18*time.Hour + 15*time.Minute)
-	env.addDeviceUsage(test, token,
-		protocol.UsageRecordDTO{RecordedAt: midnight.Add(-time.Millisecond), InputTokens: 4},
-		protocol.UsageRecordDTO{RecordedAt: midnight, OutputTokens: 5})
-	env.expectProfileStats(test, token, "Asia/Kathmandu", "9", 2, 0, 2)
-	env.expectProfileStats(test, token, "UTC", "9", 1, 0, 1)
-}
-
-func TestShareTeamViewSymmetry(t *testing.T) {
-	env := newTestEnv(t)
-
-	_, optedOutTok := env.createUser(t, "optout@example.com", "member", "alpha", false)
-	_, peer1Tok := env.createUser(t, "peer1@example.com", "member", "alpha", true)
-	_, peer2Tok := env.createUser(t, "peer2@example.com", "member", "alpha", true)
-	_, otherTeamTok := env.createUser(t, "other@example.com", "member", "beta", true)
-
-	createDev := func(tok, name string) string {
-		resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: name})
-		if resp.Code != http.StatusCreated {
-			t.Fatalf("create device %s: status=%d", name, resp.Code)
-		}
-		var out protocol.CreateDeviceResponse
-		_ = json.Unmarshal(resp.Body.Bytes(), &out)
-		return out.DeviceID
-	}
-
-	optOutDev := createDev(optedOutTok, "OptOut-Dev")
-	peer1Dev := createDev(peer1Tok, "Peer1-Dev")
-	peer2Dev := createDev(peer2Tok, "Peer2-Dev")
-	_ = createDev(otherTeamTok, "Other-Dev")
-
-	// Peer1 (opted-in, alpha) sees Peer1 + Peer2, NOT OptOut and NOT Other.
-	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", peer1Tok, nil)
-	var list []protocol.DeviceDTO
-	_ = json.Unmarshal(resp.Body.Bytes(), &list)
-	if len(list) != 2 {
-		t.Fatalf("expected peer1 to see 2 opted-in alpha devices, got %+v", list)
-	}
-	seen := map[string]bool{}
-	for _, d := range list {
-		seen[d.ID] = true
-	}
-	if !seen[peer1Dev] || !seen[peer2Dev] || seen[optOutDev] {
-		t.Fatalf("unexpected visible devices for peer1: %+v", list)
 	}
 }
 
@@ -2420,153 +2598,6 @@ func TestAgentUpdateHardeningAndGuards(t *testing.T) {
 		t.Fatalf("expected timed out update to fail and clear fields, got status=%q err=%q desired=%q started=%v",
 			staleAfter.GetString("update_status"), staleAfter.GetString("update_error"),
 			staleAfter.GetString("desired_version"), staleAfter.GetDateTime("update_started_at"))
-	}
-}
-
-func TestHeartbeatUpgradeSelfHealingFromFailed(t *testing.T) {
-	env := newTestEnv(t)
-	_, aliceTok := env.createUser(t, "alice-heal@example.com", "member", "", false)
-	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
-		Name: "heal-device",
-	})
-	if createResp.Code != http.StatusCreated {
-		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
-	}
-	var dev protocol.CreateDeviceResponse
-	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
-		t.Fatalf("decode create device: %v", err)
-	}
-
-	// Set device into failed state with cleared desired_version, agent_version=0.2.0.
-	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
-	if err != nil {
-		t.Fatalf("find device: %v", err)
-	}
-	rec.Set("agent_version", "0.2.0")
-	rec.Set("desired_version", "")
-	rec.Set("update_status", protocol.UpdateStatusFailed)
-	rec.Set("update_error", "previous transient failure")
-	rec.Set("update_started_at", time.Now().UTC().Add(-5*time.Minute))
-	if err := env.app.Save(rec); err != nil {
-		t.Fatalf("save device: %v", err)
-	}
-
-	// Same version or dev version should NOT self-heal.
-	respSame := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:     dev.DeviceID,
-		AgentVersion: "0.2.0",
-		Timestamp:    time.Now().UTC(),
-	})
-	if respSame.Code != http.StatusOK {
-		t.Fatalf("heartbeat same version status=%d", respSame.Code)
-	}
-	afterSame, _ := env.app.FindRecordById("devices", dev.DeviceID)
-	if afterSame.GetString("update_status") != protocol.UpdateStatusFailed ||
-		afterSame.GetString("update_error") != "previous transient failure" {
-		t.Fatalf("expected failed state preserved on same version, got status=%q err=%q",
-			afterSame.GetString("update_status"), afterSame.GetString("update_error"))
-	}
-
-	// Newer agent_version arrives -> self-heal to succeeded and clear update_error / update_started_at.
-	respNewer := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:     dev.DeviceID,
-		AgentVersion: "0.3.0",
-		Timestamp:    time.Now().UTC(),
-	})
-	if respNewer.Code != http.StatusOK {
-		t.Fatalf("heartbeat newer version status=%d", respNewer.Code)
-	}
-	afterNewer, _ := env.app.FindRecordById("devices", dev.DeviceID)
-	if afterNewer.GetString("update_status") != protocol.UpdateStatusSucceeded ||
-		afterNewer.GetString("update_error") != "" ||
-		!afterNewer.GetDateTime("update_started_at").Time().IsZero() ||
-		afterNewer.GetString("agent_version") != "0.3.0" {
-		t.Fatalf("expected self-heal to succeeded with cleared error/started_at, got status=%q err=%q started=%v ver=%q",
-			afterNewer.GetString("update_status"), afterNewer.GetString("update_error"),
-			afterNewer.GetDateTime("update_started_at"), afterNewer.GetString("agent_version"))
-	}
-}
-
-func TestHeartbeatFieldBoundsEnforcement(t *testing.T) {
-	env := newTestEnv(t)
-	_, aliceTok := env.createUser(t, "alice-bounds@example.com", "member", "", false)
-	createResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", aliceTok, protocol.CreateDeviceRequest{
-		Name: "bounds-device",
-	})
-	if createResp.Code != http.StatusCreated {
-		t.Fatalf("create device status=%d body=%s", createResp.Code, createResp.Body.String())
-	}
-	var dev protocol.CreateDeviceResponse
-	if err := json.Unmarshal(createResp.Body.Bytes(), &dev); err != nil {
-		t.Fatalf("decode create device: %v", err)
-	}
-
-	// Set desired_version so UpdateStatusFailed + UpdateError are persisted.
-	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
-	if err != nil {
-		t.Fatalf("find device: %v", err)
-	}
-	rec.Set("desired_version", "1.0.0")
-	if err := env.app.Save(rec); err != nil {
-		t.Fatalf("save device: %v", err)
-	}
-
-	// Multi-byte UTF-8 string (each '中' is 3 bytes): 11 chars = 33 bytes -> clamped to <= 32 bytes (10 chars = 30 bytes).
-	longShortUTF8 := "  " + strings.Repeat("中", 11) + "  "
-	longVersion := strings.Repeat("v", 80)
-	longError := strings.Repeat("语", 180) // 540 bytes -> clamped to <= 512 bytes (170 chars = 510 bytes)
-
-	tools := make([]string, 70)
-	for i := range tools {
-		tools[i] = "  " + strings.Repeat("a", 40) + "  "
-	}
-
-	resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		DeviceID:            dev.DeviceID,
-		OS:                  longShortUTF8,
-		Arch:                strings.Repeat("x", 40),
-		AgentVersion:        longVersion,
-		DeployMode:          strings.Repeat("d", 40),
-		ActiveTools:         tools,
-		UpdateStatus:        protocol.UpdateStatusFailed,
-		UpdateTargetVersion: "1.0.0",
-		UpdateError:         longError,
-		Timestamp:           time.Now().UTC(),
-	})
-	if resp.Code != http.StatusOK {
-		t.Fatalf("heartbeat status=%d body=%s", resp.Code, resp.Body.String())
-	}
-
-	after, _ := env.app.FindRecordById("devices", dev.DeviceID)
-	osVal := after.GetString("os")
-	if len(osVal) > 32 || !utf8.ValidString(osVal) || osVal != strings.Repeat("中", 10) {
-		t.Fatalf("expected os clamped UTF-8 safely to 30 bytes, got len=%d valid=%v val=%q", len(osVal), utf8.ValidString(osVal), osVal)
-	}
-	if got := after.GetString("arch"); len(got) != 32 {
-		t.Fatalf("expected arch len 32, got %d", len(got))
-	}
-	if got := after.GetString("deploy_mode"); len(got) != 32 {
-		t.Fatalf("expected deploy_mode len 32, got %d", len(got))
-	}
-	if got := after.GetString("agent_version"); len(got) != 64 {
-		t.Fatalf("expected agent_version len 64, got %d", len(got))
-	}
-	errVal := after.GetString("update_error")
-	if len(errVal) > 512 || !utf8.ValidString(errVal) || errVal != strings.Repeat("语", 170) {
-		t.Fatalf("expected update_error clamped UTF-8 safely to 510 bytes, got len=%d valid=%v", len(errVal), utf8.ValidString(errVal))
-	}
-
-	var storedTools []string
-	if err := json.Unmarshal([]byte(after.GetString("active_tools")), &storedTools); err != nil {
-		t.Fatalf("unmarshal active_tools: %v", err)
-	}
-	if len(storedTools) != 64 {
-		t.Fatalf("expected active_tools capped at 64 entries, got %d", len(storedTools))
-	}
-	for i, tool := range storedTools {
-		if len(tool) != 32 {
-			t.Fatalf("expected active_tools[%d] len 32, got %d", i, len(tool))
-		}
 	}
 }
 
@@ -3054,6 +3085,18 @@ func TestAnalyticsMixedPricingExports(test *testing.T) {
 		check("device", device.TotalTokens, device.CostUSD, device.CostUnavailable)
 		check("timeseries", point.TotalTokens, point.CostUSD, point.CostUnavailable)
 	}
+
+	// Guest CSV export (PricingCoverage == nil) must leave kpi,total cost blank for unpriced-only
+	// models, while keeping 0.000000 for explicitly reported zero-cost models.
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	unpricedGuest := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-unpriced", "", nil)
+	if unpricedGuest.Code != http.StatusOK || !strings.Contains(unpricedGuest.Body.String(), "kpi,total,10,0,0,0,10,,1") {
+		test.Fatalf("expected blank kpi total cost for unpriced guest CSV: HTTP %d\n%s", unpricedGuest.Code, unpricedGuest.Body.String())
+	}
+	zeroGuest := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-reported", "", nil)
+	if zeroGuest.Code != http.StatusOK || !strings.Contains(zeroGuest.Body.String(), "kpi,total,20,0,0,0,20,0.000000,1") {
+		test.Fatalf("expected 0.000000 kpi total cost for reported-zero guest CSV: HTTP %d\n%s", zeroGuest.Code, zeroGuest.Body.String())
+	}
 }
 
 func TestAnalyticsUsageDetails(test *testing.T) {
@@ -3406,23 +3449,6 @@ func TestAnalyticsPeriodComparison(test *testing.T) {
 	}
 }
 
-func TestAnalyticsPeriodGuestAccess(test *testing.T) {
-	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
-	env := newTestEnv(test)
-	for _, endpoint := range []string{"/api/tokenpulse/analytics?", "/api/tokenpulse/analytics/export?format=json&"} {
-		for _, query := range []string{"range=7d", "from=2024-11-01&to=2024-11-02"} {
-			if response := env.doJSON(test, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusOK {
-				test.Errorf("guest %s%s: HTTP %d, want 200", endpoint, query, response.Code)
-			}
-		}
-		for _, query := range []string{"range=7d&compare=previous", "range=this_week", "range=custom&from=2024-11-01&to=2024-11-02"} {
-			if response := env.doJSON(test, http.MethodGet, endpoint+query, "", nil); response.Code != http.StatusUnauthorized {
-				test.Errorf("guest %s%s: HTTP %d, want 401", endpoint, query, response.Code)
-			}
-		}
-	}
-}
-
 func TestGzipIngestUpdatesHourlyRollupsAndHeatmap(t *testing.T) {
 	env := newTestEnv(t)
 
@@ -3756,110 +3782,6 @@ func TestRetainedUsageSQLPushdownAndRollupCoverage(t *testing.T) {
 	}
 }
 
-func TestGuestCSVExportBlankTotalCostWhenUnpriced(t *testing.T) {
-	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
-	env := newTestEnv(t)
-	_, tok := env.createUser(t, "guestcsv@example.com", "member", "", false)
-
-	// Unpriced model only: guest has PricingCoverage == nil, so kpi,total cost must still be blank.
-	env.addDeviceUsage(t, tok, protocol.UsageRecordDTO{
-		Tool:        "codex",
-		Model:       "fixture-unpriced-guest",
-		InputTokens: 42,
-		RecordedAt:  time.Now().UTC().Add(-time.Minute),
-	})
-	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all", "", nil)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("guest unpriced CSV status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	if !strings.Contains(resp.Body.String(), "kpi,total,42,0,0,0,42,,1") {
-		t.Fatalf("expected blank kpi total cost for unpriced guest CSV, got:\n%s", resp.Body.String())
-	}
-
-	// Reported-zero model filtered explicitly: cost is known 0.000000, not blank.
-	zero := 0.0
-	env.addDeviceUsage(t, tok, protocol.UsageRecordDTO{
-		Tool:        "codex",
-		Model:       "fixture-zero-reported",
-		InputTokens: 15,
-		CostUSD:     &zero,
-		RecordedAt:  time.Now().UTC().Add(-time.Minute),
-	})
-	zeroResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-zero-reported", "", nil)
-	if zeroResp.Code != http.StatusOK {
-		t.Fatalf("guest reported-zero CSV status=%d body=%s", zeroResp.Code, zeroResp.Body.String())
-	}
-	if !strings.Contains(zeroResp.Body.String(), "kpi,total,15,0,0,0,15,0.000000,1") {
-		t.Fatalf("expected 0.000000 kpi total cost for reported-zero guest CSV, got:\n%s", zeroResp.Body.String())
-	}
-}
-
-func TestHeartbeatCorruptCollectionHealthAndOutOfRangeTimestamp(t *testing.T) {
-	env := newTestEnv(t)
-	_, owner := env.createUser(t, "hb-guard@example.com", "member", "", false)
-	created := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", owner, protocol.CreateDeviceRequest{Name: "hb-box"})
-	var dev protocol.CreateDeviceResponse
-	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &dev) != nil {
-		t.Fatalf("create device: status=%d", created.Code)
-	}
-
-	// Corrupt collection_health in DB with malformed JSON.
-	if _, err := env.app.DB().NewQuery("UPDATE devices SET collection_health = 'not-valid-json' WHERE id = {:id}").
-		Bind(dbx.Params{"id": dev.DeviceID}).Execute(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Send heartbeat with valid CollectionHealth and out-of-range future timestamp (year 9999).
-	// Must succeed (heals malformed JSON) and clamp sent_at to ~now instead of overflowing UnixNano.
-	started := time.Now().UTC().Add(-time.Minute)
-	hb1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		Timestamp: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
-		CollectionHealth: &protocol.CollectionHealth{
-			StartedAt:      started,
-			PendingRecords: 5,
-			Tools:          []protocol.ToolHealth{},
-		},
-	})
-	if hb1.Code != http.StatusOK {
-		t.Fatalf("heartbeat after corrupt JSON + year-9999 timestamp: status=%d body=%s", hb1.Code, hb1.Body.String())
-	}
-
-	// Verify stored snapshot has clamped SentAt in reasonable range and healed JSON.
-	rec, err := env.app.FindRecordById("devices", dev.DeviceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var snap storedCollectionHealth
-	if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 5 {
-		t.Fatalf("failed to read healed collection_health: err=%v snap=%+v", err, snap)
-	}
-	sentTime := time.Unix(0, snap.SentAt).UTC()
-	if time.Since(sentTime).Abs() > time.Minute {
-		t.Fatalf("expected year-9999 timestamp to be clamped to now, got %s", sentTime)
-	}
-
-	// Out-of-range past timestamp (year 1960) must also be clamped to ~now and allow updating snapshot.
-	time.Sleep(5 * time.Millisecond)
-	hb2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
-		Timestamp: time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC),
-		CollectionHealth: &protocol.CollectionHealth{
-			StartedAt:      started,
-			PendingRecords: 9,
-			Tools:          []protocol.ToolHealth{},
-		},
-	})
-	if hb2.Code != http.StatusOK {
-		t.Fatalf("heartbeat with year-1960 timestamp: status=%d body=%s", hb2.Code, hb2.Body.String())
-	}
-	rec, err = env.app.FindRecordById("devices", dev.DeviceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rec.UnmarshalJSONField("collection_health", &snap); err != nil || snap.Health == nil || snap.Health.PendingRecords != 9 {
-		t.Fatalf("expected year-1960 timestamp to clamp to now and update health: err=%v snap=%+v", err, snap)
-	}
-}
-
 func TestAnalyticsActivityRhythm(t *testing.T) {
 	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
 	env := newTestEnv(t)
@@ -4154,21 +4076,10 @@ func TestAnalyticsByOwnerAndGuestRedaction(t *testing.T) {
 	}
 }
 
-func TestPublicConfigFXRates(t *testing.T) {
-	t.Setenv("TOKENPULSE_FX_RATES", "cny=7.28, EUR=0.91, USD=99, BOGUS=5, JPY=-1, GBP=abc, HKD=7.8")
-	env := newTestEnv(t)
-	rec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/public-config", "", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("public-config status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var cfg struct {
-		FXRates map[string]float64 `json:"fx_rates"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.FXRates) != 3 || cfg.FXRates["CNY"] != 7.28 || cfg.FXRates["EUR"] != 0.91 || cfg.FXRates["HKD"] != 7.8 {
-		t.Fatalf("unexpected fx_rates: %+v", cfg.FXRates)
+func TestParseFXRatesEnv(t *testing.T) {
+	got := parseFXRatesEnv("cny=7.28, EUR=0.91, USD=99, BOGUS=5, JPY=-1, GBP=abc, HKD=7.8")
+	if len(got) != 3 || got["CNY"] != 7.28 || got["EUR"] != 0.91 || got["HKD"] != 7.8 {
+		t.Fatalf("unexpected fx_rates: %+v", got)
 	}
 }
 

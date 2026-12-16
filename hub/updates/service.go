@@ -81,10 +81,12 @@ type Service struct {
 	webhookURL   string
 	webhookToken string
 
-	execPathFunc   func() (string, error)
-	exitFunc       func()
-	exitFuncCustom bool
-	execFunc       func(argv0 string, argv []string, envv []string) error
+	execPathFunc       func() (string, error)
+	exitFunc           func()
+	exitFuncCustom     bool
+	execFunc           func(argv0 string, argv []string, envv []string) error
+	webhookGraceWindow time.Duration
+	restartDelay       time.Duration
 
 	mu               sync.RWMutex
 	releases         []protocol.ReleaseNoteDTO
@@ -137,6 +139,8 @@ func NewService(currentVersion string) *Service {
 			os.Exit(0)
 		},
 	}
+	svc.webhookGraceWindow = webhookGraceWindow
+	svc.restartDelay = defaultRestartDelay
 	svc.httpClient = &http.Client{
 		CheckRedirect: svc.checkRedirect,
 	}
@@ -198,6 +202,20 @@ func (s *Service) SetExitFunc(fn func()) {
 // SetExecFunc overrides syscall.Exec after self-update on Unix (for tests).
 func (s *Service) SetExecFunc(fn func(argv0 string, argv []string, envv []string) error) {
 	s.execFunc = fn
+}
+
+// SetWebhookGraceWindow overrides the synchronous wait window for Docker webhook triggers (for tests).
+func (s *Service) SetWebhookGraceWindow(d time.Duration) {
+	if d > 0 {
+		s.webhookGraceWindow = d
+	}
+}
+
+// SetRestartDelay overrides the pre-restart flush delay during binary self-update (for tests).
+func (s *Service) SetRestartDelay(d time.Duration) {
+	if d >= 0 {
+		s.restartDelay = d
+	}
 }
 
 // CleanupOldBinary removes any leftover <exe>.old file from a previous self-update.

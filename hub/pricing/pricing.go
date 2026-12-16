@@ -150,26 +150,28 @@ func (s *Service) SeedDefaults() error {
 	}
 
 	now := time.Now().UTC()
-	for _, r := range FallbackRates() {
-		existing, err := s.app.FindFirstRecordByData("model_prices", "model", r.Model)
-		if err == nil && existing != nil {
-			continue
+	return s.app.RunInTransaction(func(txApp core.App) error {
+		for _, r := range FallbackRates() {
+			existing, err := txApp.FindFirstRecordByData("model_prices", "model", r.Model)
+			if err == nil && existing != nil {
+				continue
+			}
+			rec := core.NewRecord(col)
+			rec.Set("model", r.Model)
+			rec.Set("input_cost_per_token", r.InputCostPerToken)
+			rec.Set("output_cost_per_token", r.OutputCostPerToken)
+			rec.Set("cache_read_cost_per_token", r.CacheReadCostPerToken)
+			rec.Set("cache_read_price_set", r.CacheReadPriceSet)
+			rec.Set("cache_write_cost_per_token", r.CacheWriteCostPerToken)
+			rec.Set("source", "litellm")
+			rec.Set("is_override", false)
+			rec.Set("updated_at", now)
+			if err := txApp.Save(rec); err != nil {
+				return fmt.Errorf("seed default price for %s: %w", r.Model, err)
+			}
 		}
-		rec := core.NewRecord(col)
-		rec.Set("model", r.Model)
-		rec.Set("input_cost_per_token", r.InputCostPerToken)
-		rec.Set("output_cost_per_token", r.OutputCostPerToken)
-		rec.Set("cache_read_cost_per_token", r.CacheReadCostPerToken)
-		rec.Set("cache_read_price_set", r.CacheReadPriceSet)
-		rec.Set("cache_write_cost_per_token", r.CacheWriteCostPerToken)
-		rec.Set("source", "litellm")
-		rec.Set("is_override", false)
-		rec.Set("updated_at", now)
-		if err := s.app.Save(rec); err != nil {
-			return fmt.Errorf("seed default price for %s: %w", r.Model, err)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // LoadFromDB refreshes the in-memory pricing cache from the model_prices collection.

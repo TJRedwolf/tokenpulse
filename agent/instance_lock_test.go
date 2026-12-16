@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -8,7 +6,7 @@ import (
 	"time"
 )
 
-func TestAcquireInstanceLockWindows(t *testing.T) {
+func TestAcquireInstanceLock(t *testing.T) {
 	dir := t.TempDir()
 	stateA := filepath.Join(dir, "a", "state.json")
 	stateB := filepath.Join(dir, "b", "state.json")
@@ -28,7 +26,9 @@ func TestAcquireInstanceLockWindows(t *testing.T) {
 		t.Fatalf("acquireInstanceLock(dup) failed: %v", err)
 	}
 	if !alreadyRunningDup {
-		releaseDup()
+		if releaseDup != nil {
+			releaseDup()
+		}
 		releaseA()
 		t.Fatal("expected alreadyRunning=true while first lock is held")
 	}

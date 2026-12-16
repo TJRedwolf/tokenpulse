@@ -62,6 +62,7 @@ type Client struct {
 	batchSize  int
 	maxRetries int
 	baseDelay  time.Duration
+	sleepFunc  func(ctx context.Context, d time.Duration) error
 }
 
 // New creates a new Hub API client with default transport settings.
@@ -224,12 +225,18 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 			wait = retryAfter
 		}
 
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if c.sleepFunc != nil {
+			if err := c.sleepFunc(ctx, wait); err != nil {
+				return err
+			}
+		} else {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 		delay *= 2
 	}

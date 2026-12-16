@@ -230,6 +230,7 @@ func TestTriggerHubSelfUpdate_BinarySuccess(t *testing.T) {
 	svc.SetReleaseDownloadBaseURL(srv.URL)
 	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
 	svc.SetExitFunc(func() { exited <- struct{}{} })
+	svc.SetRestartDelay(0)
 
 	if err := svc.TriggerHubSelfUpdate(context.Background(), "v0.3.0"); err != nil {
 		t.Fatalf("TriggerHubSelfUpdate: %v", err)
@@ -463,8 +464,9 @@ func TestTriggerHubUpdate_DockerWebhookAsyncAndLock(t *testing.T) {
 	svc := updates.NewService("0.2.0")
 	svc.SetDeployInfo(protocol.DeployModeDocker, false)
 	svc.SetWebhook(srv.URL, "secret")
+	svc.SetWebhookGraceWindow(25 * time.Millisecond)
 
-	// Exceeds 2s grace window -> returns applying and holds lock until webhook finishes.
+	// Exceeds grace window -> returns applying and holds lock until webhook finishes.
 	resp, err := svc.TriggerHubUpdate(context.Background(), "0.3.0")
 	if err != nil {
 		t.Fatalf("TriggerHubUpdate slow webhook: %v", err)
@@ -564,6 +566,7 @@ func TestTriggerHubSelfUpdate_ExecAndRollback(t *testing.T) {
 	svc.SetDeployInfo(protocol.DeployModeBinary, true)
 	svc.SetReleaseDownloadBaseURL(srv.URL)
 	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
+	svc.SetRestartDelay(0)
 	svc.SetExecFunc(func(argv0 string, argv []string, envv []string) error {
 		execCalled <- argv0
 		return errors.New("simulated exec failure")

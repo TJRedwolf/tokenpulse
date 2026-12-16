@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,24 +18,56 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 )
 
-func TestPricingFallbackSyncAndOverride(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
+const testPasswordHash = "$2a$10$.5Elh8fgxypNUWhpUUr/xOa2sZm0VIaE0qWuGGl9otUfobb46T1Pq"
+
+var pricingTemplateDir string
+
+func TestMain(m *testing.M) {
+	emptyDir, err := os.MkdirTemp("", "tokenpulse-pricing-tpl-*")
+	if err != nil {
+		panic(err)
+	}
+	app, err := tests.NewTestApp(emptyDir)
+	_ = os.RemoveAll(emptyDir)
+	if err != nil {
+		panic(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		app.Cleanup()
+		panic(err)
+	}
+	pricingTemplateDir = app.DataDir()
+	_, _ = app.DB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	_, _ = app.AuxDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	app.ClearBootstrap()
+
+	code := m.Run()
+	_ = os.RemoveAll(pricingTemplateDir)
+	os.Exit(code)
+}
+
+func newPricingTestEnv(t *testing.T, seed bool) (*tests.TestApp, *pricing.Service) {
+	t.Helper()
+	app, err := tests.NewTestApp(pricingTemplateDir)
 	if err != nil {
 		t.Fatalf("NewTestApp: %v", err)
 	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
+	t.Cleanup(app.Cleanup)
 
 	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
+	if seed {
+		if err := svc.SeedDefaults(); err != nil {
+			t.Fatalf("SeedDefaults: %v", err)
+		}
+		if err := svc.LoadFromDB(); err != nil {
+			t.Fatalf("LoadFromDB: %v", err)
+		}
 	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	return app, svc
+}
+
+func TestPricingFallbackSyncAndOverride(t *testing.T) {
+	_, svc := newPricingTestEnv(t, true)
 
 	// Fallback cost calculation: claude-sonnet-4-20250514 ($3/1M in, $15/1M out, $0.30/1M cache_read, $3.75/1M cache_write)
 	cost := svc.CalculateCost("anthropic/claude-sonnet-4-20250514", 1_000_000, 100_000, 500_000, 0)
@@ -50,7 +83,7 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 	}
 
 	// Manual override for gpt-4o should survive LiteLLM sync.
-	_, err = svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+	_, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
 		Model:              "gpt-4o",
 		InputCostPerToken:  0.000099,
 		OutputCostPerToken: 0.000199,
@@ -112,23 +145,7 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 }
 
 func TestFuzzyMatchingAndBackfillZeroCosts(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
-	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	app, svc := newPricingTestEnv(t, false)
 
 	models := []string{
 		"gemini-4-neon-high",
@@ -154,39 +171,8 @@ func TestFuzzyMatchingAndBackfillZeroCosts(t *testing.T) {
 	}
 
 	// Insert a user, device, and zero-cost usage_record to verify BackfillZeroCosts.
-	usersCol, _ := app.FindCollectionByNameOrId("users")
-	u := core.NewRecord(usersCol)
-	u.SetEmail("backfill@example.com")
-	u.SetPassword("password123456")
-	u.Set("role", "admin")
-	if err := app.Save(u); err != nil {
-		t.Fatalf("save user: %v", err)
-	}
-
-	devCol, _ := app.FindCollectionByNameOrId("devices")
-	d := core.NewRecord(devCol)
-	d.Set("name", "test-box")
-	d.Set("owner", u.Id)
-	d.Set("token_hash", "hash-backfill")
-	if err := app.Save(d); err != nil {
-		t.Fatalf("save device: %v", err)
-	}
-
-	recCol, _ := app.FindCollectionByNameOrId("usage_records")
-	r := core.NewRecord(recCol)
-	r.Set("dedup_key", "dedup-backfill-1")
-	r.Set("device", d.Id)
-	r.Set("owner", u.Id)
-	r.Set("tool", "antigravity")
-	r.Set("model", "gemini-4-neon-high")
-	r.Set("input_tokens", 100_000)
-	r.Set("output_tokens", 10_000)
-	r.Set("cache_read_tokens", 50_000)
-	r.Set("cost_usd", 0)
-	r.Set("recorded_at", time.Now().UTC())
-	if err := app.Save(r); err != nil {
-		t.Fatalf("save usage_record: %v", err)
-	}
+	userID, deviceID := seedTestUserAndDevice(t, app, "backfill")
+	recID := insertUsageRecord(t, app, "dedup-backfill-1", userID, deviceID, "gemini-4-neon-high", 100_000, 10_000, 50_000, 0, 0)
 
 	filled, err := svc.BackfillZeroCosts()
 	if err != nil {
@@ -196,7 +182,7 @@ func TestFuzzyMatchingAndBackfillZeroCosts(t *testing.T) {
 		t.Fatalf("expected 1 backfilled record, got %d", filled)
 	}
 
-	updated, err := app.FindRecordById("usage_records", r.Id)
+	updated, err := app.FindRecordById("usage_records", recID)
 	if err != nil {
 		t.Fatalf("FindRecordById: %v", err)
 	}
@@ -213,7 +199,7 @@ func seedTestUserAndDevice(t *testing.T, app core.App, suffix string) (userID, d
 	}
 	u := core.NewRecord(usersCol)
 	u.SetEmail("user-" + suffix + "@example.com")
-	u.SetPassword("password123456")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
 	u.Set("role", "admin")
 	if err := app.Save(u); err != nil {
 		t.Fatalf("save user: %v", err)
@@ -258,23 +244,7 @@ func insertUsageRecord(t *testing.T, app core.App, dedupKey, userID, deviceID, m
 }
 
 func TestRecalculateModelCostsSQL(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
-	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	app, svc := newPricingTestEnv(t, false)
 
 	userID, deviceID := seedTestUserAndDevice(t, app, "recalc")
 
@@ -359,14 +329,7 @@ func TestRecalculateModelCostsSQL(t *testing.T) {
 }
 
 func TestPricingWithPartiallyArchivedHour(test *testing.T) {
-	app, err := tests.NewTestApp(test.TempDir())
-	if err != nil {
-		test.Fatal(err)
-	}
-	defer app.Cleanup()
-	if err := migrations.EnsureSchema(app); err != nil {
-		test.Fatal(err)
-	}
+	app, _ := newPricingTestEnv(test, false)
 
 	const model = "gpt-4o"
 	userID, deviceID := seedTestUserAndDevice(test, app, "partial-hour")
@@ -413,23 +376,7 @@ func TestPricingWithPartiallyArchivedHour(test *testing.T) {
 }
 
 func TestLookupRateIndexedEquivalence(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
-	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	_, svc := newPricingTestEnv(t, false)
 
 	// Sync prefixed, mixed-case, and prefix-overlapping models to exercise all index tiers.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,7 +407,7 @@ func TestLookupRateIndexedEquivalence(t *testing.T) {
 	}
 
 	// Manual override on a longer prefix variant to test override preference in prefix lookup.
-	_, err = svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+	_, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
 		Model:              "prefix-model-ultra",
 		InputCostPerToken:  0.000077,
 		OutputCostPerToken: 0.000088,
@@ -514,23 +461,7 @@ func TestLookupRateIndexedEquivalence(t *testing.T) {
 }
 
 func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
-	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	app, svc := newPricingTestEnv(t, false)
 
 	// Inject a failure on saving a specific model to verify transaction rollback.
 	app.OnRecordCreate("model_prices").BindFunc(func(e *core.RecordEvent) error {
@@ -595,15 +526,7 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 }
 
 func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
+	app, svc := newPricingTestEnv(t, false)
 
 	userID, deviceID := seedTestUserAndDevice(t, app, "async-bf")
 	recID := insertUsageRecord(t, app, "async-bf-1", userID, deviceID, "claude-sonnet-4-20250514", 100_000, 10_000, 0, 0, 0)
@@ -618,7 +541,6 @@ func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := pricing.NewService(app)
 	svc.SetSourceURL(srv.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -690,21 +612,7 @@ func TestNormalizeDisplayModel(t *testing.T) {
 		}
 	}
 
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-	svc := pricing.NewService(app)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
+	_, svc := newPricingTestEnv(t, false)
 
 	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
 		Model:              "deepseek-v4.1-flash",
@@ -725,15 +633,8 @@ func TestNormalizeDisplayModel(t *testing.T) {
 	}
 }
 
-func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
-	app, err := tests.NewTestApp()
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
+func TestPricingETagPrefixAndOverrideReset(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
 
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -747,16 +648,13 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 			"acme-model-7-32k": {"input_cost_per_token": 0.00006, "output_cost_per_token": 0.00012, "mode": "chat"},
 			"acme-model-7-base": {"input_cost_per_token": 0.00003, "output_cost_per_token": 0.00006, "mode": "chat"},
 			"acme-model-7-turbo-preview": {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.00003, "mode": "chat"},
-			"acme-model-7x": {"input_cost_per_token": 0.00002, "output_cost_per_token": 0.00004, "mode": "chat"}
+			"acme-model-7x": {"input_cost_per_token": 0.00002, "output_cost_per_token": 0.00004, "mode": "chat"},
+			"synced-etag-model": {"input_cost_per_token": 0.000004, "output_cost_per_token": 0.000008, "mode": "chat"}
 		}`))
 	}))
 	defer srv.Close()
 
-	svc := pricing.NewService(app)
 	svc.SetSourceURL(srv.URL)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
 	// SeedDefaults must mark cache_read_price_set=true.
 	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
 	if err != nil || !rec.GetBool("cache_read_price_set") {
@@ -764,11 +662,11 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 	}
 
 	// First sync fetches 200; second sync sends If-None-Match and receives 304.
-	n1, err := svc.SyncFromLiteLLM(context.Background())
-	if err != nil || n1 != 4 {
+	n1, err := svc.SyncFromLiteLLM(t.Context())
+	if err != nil || n1 != 5 {
 		t.Fatalf("first sync = %d, err=%v", n1, err)
 	}
-	n2, err := svc.SyncFromLiteLLM(context.Background())
+	n2, err := svc.SyncFromLiteLLM(t.Context())
 	if err != nil || n2 != 0 || calls != 2 {
 		t.Fatalf("second sync (304) = %d, err=%v, calls=%d", n2, err, calls)
 	}
@@ -779,6 +677,7 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 		t.Fatalf("LookupRate(acme-model-7) = ok:%v model:%q, want shortest match acme-model-7x", ok, rate.Model)
 	}
 
+	// Override -> reset clears ETag and restores LiteLLM rate on next sync.
 	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: rate.Model, InputCostPerToken: 0.00009}); err != nil {
 		t.Fatal(err)
 	}
@@ -792,46 +691,12 @@ func TestPricingETagAndShortestPrefixPreference(t *testing.T) {
 	if !found || restored.Model != rate.Model || restored.IsOverride || restored.InputCostPerToken != rate.InputCostPerToken || restored.OutputCostPerToken != rate.OutputCostPerToken {
 		t.Fatalf("expected original LiteLLM rate after reset and sync, got %+v", restored)
 	}
-}
 
-func TestResetManualOverrideRecalculatesVariantsAndUpsertNonOverrideClearsETag(t *testing.T) {
-	app, err := tests.NewTestApp(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewTestApp: %v", err)
-	}
-	defer app.Cleanup()
-	if err := migrations.EnsureSchema(app); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
-	}
-
-	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.Header.Get("If-None-Match") == `"etag-v2"` {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		w.Header().Set("ETag", `"etag-v2"`)
-		_, _ = w.Write([]byte(`{
-			"synced-etag-model": {"input_cost_per_token": 0.000004, "output_cost_per_token": 0.000008, "mode": "chat"}
-		}`))
-	}))
-	defer srv.Close()
-
-	svc := pricing.NewService(app)
-	svc.SetSourceURL(srv.URL)
-	if err := svc.SeedDefaults(); err != nil {
-		t.Fatalf("SeedDefaults: %v", err)
-	}
-	if err := svc.LoadFromDB(); err != nil {
-		t.Fatalf("LoadFromDB: %v", err)
-	}
-
+	// Manual override reprices variants and resetting recalculates them back to 0.
 	userID, deviceID := seedTestUserAndDevice(t, app, "reset-variants")
 	datedID := insertUsageRecord(t, app, "var-dated", userID, deviceID, "my-custom-model-20250514", 1_000_000, 0, 0, 0, 0)
 	highID := insertUsageRecord(t, app, "var-high", userID, deviceID, "provider/my-custom-model-high", 1_000_000, 0, 0, 0, 0)
 
-	// 1. Add manual override for base model; both variants must be repriced.
 	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
 		Model:              "my-custom-model",
 		InputCostPerToken:  0.000010,
@@ -848,8 +713,6 @@ func TestResetManualOverrideRecalculatesVariantsAndUpsertNonOverrideClearsETag(t
 			t.Fatalf("record %s after override cost_usd = %v, want 10.0", id, rec.GetFloat("cost_usd"))
 		}
 	}
-
-	// 2. Reset manual override; variants that previously resolved to my-custom-model must recalculate to 0.
 	if err := svc.ResetManualOverride("my-custom-model"); err != nil {
 		t.Fatalf("ResetManualOverride: %v", err)
 	}
@@ -863,16 +726,10 @@ func TestResetManualOverrideRecalculatesVariantsAndUpsertNonOverrideClearsETag(t
 		}
 	}
 
-	// 3. UpsertManualPrice with is_override=false must clear ETag so next sync re-fetches instead of 304.
-	n1, err := svc.SyncFromLiteLLM(t.Context())
-	if err != nil || n1 != 1 {
-		t.Fatalf("initial sync: n=%d err=%v", n1, err)
+	// UpsertManualPrice with is_override=false must clear ETag so next sync re-fetches instead of 304.
+	if n, err := svc.SyncFromLiteLLM(t.Context()); err != nil || n != 0 {
+		t.Fatalf("pre-non-override sync: n=%d err=%v", n, err)
 	}
-	n2, err := svc.SyncFromLiteLLM(t.Context())
-	if err != nil || n2 != 0 || calls != 2 {
-		t.Fatalf("cached 304 sync: n=%d err=%v calls=%d", n2, err, calls)
-	}
-
 	overrideFalse := false
 	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
 		Model:              "synced-etag-model",
@@ -882,12 +739,11 @@ func TestResetManualOverrideRecalculatesVariantsAndUpsertNonOverrideClearsETag(t
 	}); err != nil {
 		t.Fatalf("UpsertManualPrice non-override: %v", err)
 	}
-	n3, err := svc.SyncFromLiteLLM(t.Context())
-	if err != nil || n3 != 1 {
-		t.Fatalf("sync after non-override upsert: n=%d err=%v, want 1 (must bypass stale ETag)", n3, err)
+	if n, err := svc.SyncFromLiteLLM(t.Context()); err != nil || n != 1 {
+		t.Fatalf("sync after non-override upsert: n=%d err=%v, want 1 (must bypass stale ETag)", n, err)
 	}
-	restored, ok := svc.LookupRate("synced-etag-model")
-	if !ok || math.Abs(restored.InputCostPerToken-0.000004) > 1e-12 || restored.IsOverride {
-		t.Fatalf("expected LiteLLM rate restored after sync, got ok=%v rate=%+v", ok, restored)
+	restoredSync, ok := svc.LookupRate("synced-etag-model")
+	if !ok || math.Abs(restoredSync.InputCostPerToken-0.000004) > 1e-12 || restoredSync.IsOverride {
+		t.Fatalf("expected LiteLLM rate restored after sync, got ok=%v rate=%+v", ok, restoredSync)
 	}
 }
