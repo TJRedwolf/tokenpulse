@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { splitDimensionValues } from '@/lib/analyticsQuery';
 import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type { OwnerSummary } from '@/types/api';
@@ -11,7 +12,7 @@ import type { OwnerSummary } from '@/types/api';
 interface TeamBreakdownProps {
   owners: OwnerSummary[];
   selectedOwner?: string;
-  onSelectOwner?: (ownerId: string) => void;
+  onSelectOwner?: (ownerId: string, additive?: boolean) => void;
 }
 
 type Metric = 'tokens' | 'cost';
@@ -45,6 +46,11 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
   if (owners.length <= 1 && !selectedOwner) {
     return null;
   }
+
+  const selectedOwners = React.useMemo(
+    () => new Set(splitDimensionValues(selectedOwner)),
+    [selectedOwner]
+  );
 
   const palette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
 
@@ -84,7 +90,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
           {sorted.map((owner, idx) => {
             const val = metric === 'tokens' ? owner.total_tokens : knownCost(owner);
             const pct = totalValue > 0 ? (val / totalValue) * 100 : 0;
-            const isSelected = selectedOwner === owner.owner_id;
+            const isSelected = selectedOwners.has(owner.owner_id);
             const barColor = palette[idx % palette.length];
             const costText = owner.cost_unavailable ? '—' : formatCost(owner.cost_usd);
             const primaryText = metric === 'tokens' ? formatTokens(owner.total_tokens) : costText;
@@ -97,7 +103,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                 key={owner.owner_id}
                 type="button"
                 aria-pressed={isSelected}
-                onClick={() => onSelectOwner?.(owner.owner_id)}
+                onClick={(e) => onSelectOwner?.(owner.owner_id, e.ctrlKey || e.metaKey || e.shiftKey)}
                 className={cn(
                   'group flex w-full items-stretch gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                   onSelectOwner ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',

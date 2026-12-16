@@ -6,7 +6,13 @@ import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { getModelFamily, TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
+import { splitDimensionValues } from '@/lib/analyticsQuery';
+import {
+  aggregateModelsByFamily,
+  getModelFamily,
+  TOOL_PALETTE_DARK,
+  TOOL_PALETTE_LIGHT,
+} from '@/lib/modelFamily';
 import { cn, formatTokens } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
 
@@ -15,11 +21,13 @@ interface BreakdownChartsProps {
   byModel: BreakdownItem[];
   selectedTool?: string;
   selectedModel?: string;
-  onSelectTool?: (tool: string) => void;
-  onSelectModel?: (model: string) => void;
+  onSelectTool?: (tool: string, additive?: boolean) => void;
+  onSelectModel?: (model: string, additive?: boolean) => void;
+  onSelectModels?: (models: string[], additive?: boolean) => void;
 }
 
 type BreakdownMetric = 'tokens' | 'cost';
+type ModelViewMode = 'model' | 'family';
 
 function knownCost(item: BreakdownItem): number {
   return item.cost_unavailable ? 0 : item.cost_usd;
@@ -78,6 +86,7 @@ export function BreakdownCharts({
   selectedModel,
   onSelectTool,
   onSelectModel,
+  onSelectModels,
 }: BreakdownChartsProps) {
   const { theme } = useTheme();
   const { t } = useI18n();
@@ -93,14 +102,24 @@ export function BreakdownCharts({
   );
 
   const formatItemCost = React.useCallback(
-    (item: BreakdownItem & { partialCost?: boolean }): string =>
+    (item: { cost_usd: number; cost_unavailable?: boolean; partialCost?: boolean }): string =>
       item.cost_unavailable ? '—' : formatSubtotal(item.cost_usd, !!item.partialCost),
     [formatSubtotal]
   );
   const [toolMetric, setToolMetric] = React.useState<BreakdownMetric>('tokens');
   const [modelMetric, setModelMetric] = React.useState<BreakdownMetric>('tokens');
+  const [modelView, setModelView] = React.useState<ModelViewMode>('model');
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
+
+  const selectedTools = React.useMemo(
+    () => new Set(splitDimensionValues(selectedTool)),
+    [selectedTool]
+  );
+  const selectedModels = React.useMemo(
+    () => new Set(splitDimensionValues(selectedModel)),
+    [selectedModel]
+  );
 
   const totalToolValue = React.useMemo(
     () =>
@@ -177,6 +196,22 @@ export function BreakdownCharts({
     [sortedModels, showAllModels]
   );
 
+  const sortedFamilies = React.useMemo(() => {
+    const families = aggregateModelsByFamily(byModel, isDark);
+    return [...families].sort((left, right) =>
+      modelMetric === 'tokens'
+        ? right.total_tokens - left.total_tokens || left.family.localeCompare(right.family)
+        : (right.cost_unavailable ? 0 : right.cost_usd) -
+            (left.cost_unavailable ? 0 : left.cost_usd) ||
+          right.total_tokens - left.total_tokens
+    );
+  }, [byModel, isDark, modelMetric]);
+
+  const visibleFamilies = React.useMemo(
+    () => (showAllModels ? sortedFamilies : sortedFamilies.slice(0, DEFAULT_VISIBLE_MODELS)),
+    [sortedFamilies, showAllModels]
+  );
+
   const totalModelValue = React.useMemo(
     () =>
       byModel.reduce(
@@ -243,7 +278,11 @@ export function BreakdownCharts({
 
   const handleToolClick = React.useCallback(
     (params: unknown) => {
-      const idx = (params as { dataIndex?: number })?.dataIndex;
+      const ev = params as {
+        dataIndex?: number;
+        event?: { event?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean } };
+      };
+      const idx = ev?.dataIndex;
       if (typeof idx !== 'number') return;
       const row = displayTools[idx];
       if (!row) return;
@@ -251,7 +290,9 @@ export function BreakdownCharts({
         setShowOtherDetails((prev) => !prev);
         return;
       }
-      onSelectTool?.(row.key);
+      const nativeEvent = ev.event?.event;
+      const additive = Boolean(nativeEvent?.ctrlKey || nativeEvent?.metaKey || nativeEvent?.shiftKey);
+      onSelectTool?.(row.key, additive);
     },
     [displayTools, onSelectTool]
   );
@@ -259,7 +300,7 @@ export function BreakdownCharts({
   const formattedToolTotal =
     toolMetric === 'tokens' ? formatTokens(totalToolValue) : formatSubtotal(totalToolValue, byTool.some((item) => item.cost_unavailable));
 
-  const hasSelectedInTail = Boolean(selectedTool && tailTools.some((tl) => tl.key === selectedTool));
+  const hasSelectedInTail = tailTools.some((tl) => selectedTools.has(tl.key));
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -303,7 +344,7 @@ export function BreakdownCharts({
                 <div className="w-full min-w-0 flex-1 space-y-1.5">
                   {displayTools.map((item, idx) => {
                     const isOther = item.key === OTHER_KEY;
-                    const isSelected = isOther ? hasSelectedInTail : selectedTool === item.key;
+                    const isSelected = isOther ? hasSelectedInTail : selectedTools.has(item.key);
                     const val = toolMetric === 'tokens' ? item.total_tokens : knownCost(item);
                     const pct = totalToolValue > 0 ? (val / totalToolValue) * 100 : 0;
                     const color = toolColors[idx];
@@ -316,11 +357,11 @@ export function BreakdownCharts({
                         type="button"
                         aria-pressed={isOther ? showOtherDetails : isSelected}
                         title={`${item.label || item.key} · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
-                        onClick={() => {
+                        onClick={(e) => {
                           if (isOther) {
                             setShowOtherDetails((prev) => !prev);
                           } else {
-                            onSelectTool?.(item.key);
+                            onSelectTool?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey);
                           }
                         }}
                         className={cn(
@@ -364,13 +405,13 @@ export function BreakdownCharts({
                   <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                     {tailTools.map((tl) => {
                       const formattedVal = toolMetric === 'tokens' ? formatTokens(tl.total_tokens) : formatItemCost(tl);
-                      const isSelected = selectedTool === tl.key;
+                      const isSelected = selectedTools.has(tl.key);
                       return (
                         <button
                           key={tl.key}
                           type="button"
                           aria-pressed={isSelected}
-                          onClick={() => onSelectTool?.(tl.key)}
+                          onClick={(e) => onSelectTool?.(tl.key, e.ctrlKey || e.metaKey || e.shiftKey)}
                           className={cn(
                             'flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong cursor-pointer',
                             isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
@@ -394,19 +435,138 @@ export function BreakdownCharts({
       </Card>
 
       <Card className="flex flex-col lg:col-span-7">
-        <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
-          <MetricToggle
-            metric={modelMetric}
-            onChange={setModelMetric}
-            tokensLabel={t('common.tokens')}
-            costLabel={t('common.cost')}
-          />
+          <div className="flex items-center gap-1.5">
+            <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-xs">
+              {(['model', 'family'] as const).map((view) => (
+                <button
+                  key={view}
+                  type="button"
+                  aria-pressed={modelView === view}
+                  onClick={() => {
+                    setModelView(view);
+                    setShowAllModels(false);
+                  }}
+                  className={cn(
+                    'rounded-sm px-2 py-0.5 font-medium transition-colors cursor-pointer',
+                    modelView === view
+                      ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {t(`chart.modelView.${view}`)}
+                </button>
+              ))}
+            </div>
+            <MetricToggle
+              metric={modelMetric}
+              onChange={setModelMetric}
+              tokensLabel={t('common.tokens')}
+              costLabel={t('common.cost')}
+            />
+          </div>
         </CardHeader>
         <CardContent className="flex-1">
           {byModel.length === 0 ? (
             <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.modelEmpty')}
+            </div>
+          ) : modelView === 'family' ? (
+            <div className="space-y-1.5">
+              {visibleFamilies.map((fam) => {
+                const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
+                const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(fam);
+                const secondaryVal =
+                  modelMetric === 'tokens' ? formatItemCost(fam) : formatTokens(fam.total_tokens);
+                const allSelected =
+                  fam.models.length > 0 && fam.models.every((m) => selectedModels.has(m));
+                const someSelected =
+                  !allSelected && fam.models.some((m) => selectedModels.has(m));
+                const canDrill = Boolean(onSelectModels || onSelectModel);
+                return (
+                  <button
+                    key={fam.family}
+                    type="button"
+                    aria-pressed={allSelected}
+                    title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${formatTokens(fam.total_tokens)} · ${formatItemCost(fam)}`}
+                    onClick={(e) => {
+                      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+                      if (onSelectModels) {
+                        onSelectModels(fam.models, additive);
+                      } else if (fam.models.length === 1) {
+                        onSelectModel?.(fam.models[0], additive);
+                      }
+                    }}
+                    className={cn(
+                      'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                      canDrill ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
+                      allSelected &&
+                        'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15',
+                      someSelected &&
+                        'bg-emerald-500/5 ring-1 ring-emerald-500/25 hover:bg-emerald-500/10'
+                    )}
+                  >
+                    <span
+                      className="w-0.5 shrink-0 self-stretch rounded-full"
+                      style={{ backgroundColor: fam.color }}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-xs font-medium text-foreground">
+                            {fam.family}
+                          </span>
+                          <span className="shrink-0 rounded border border-border/80 bg-muted/60 px-1.5 py-0.25 font-mono text-[10px] text-muted-foreground tabular-nums">
+                            {t('chart.familyModelCount', { count: fam.models.length })}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                          <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                            {secondaryVal}
+                          </span>
+                          <span className="font-medium text-foreground">{formattedVal}</span>
+                          <span className="w-12 text-right text-muted-foreground">
+                            {modelMetric === 'cost' && fam.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+                        <div
+                          className="h-full rounded-full transition-all group-hover:opacity-100"
+                          style={{
+                            width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
+                            backgroundColor: fam.color,
+                            opacity: isDark ? 0.8 : 0.85,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+
+              {sortedFamilies.length > DEFAULT_VISIBLE_MODELS && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllModels((prev) => !prev)}
+                  className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                >
+                  {showAllModels ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>{t('chart.showLessModels')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>{t('chart.showAllModels', { count: sortedFamilies.length })}</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -417,14 +577,14 @@ export function BreakdownCharts({
                 const secondaryVal =
                   modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
                 const { family, color: familyColor } = getModelFamily(item.key, isDark);
-                const isSelected = selectedModel === item.key;
+                const isSelected = selectedModels.has(item.key);
                 return (
                   <button
                     key={item.key}
                     type="button"
                     aria-pressed={isSelected}
                     title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
-                    onClick={() => onSelectModel?.(item.key)}
+                    onClick={(e) => onSelectModel?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey)}
                     className={cn(
                       'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                       onSelectModel ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',

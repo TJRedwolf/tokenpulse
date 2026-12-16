@@ -10,24 +10,30 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n } from '@/contexts/I18nContext';
 import {
   fetchBudgets,
+  fetchDeviceAlerts,
+  fetchDevices,
   fetchNotificationChannels,
   fetchReportSchedules,
 } from '@/lib/api';
 import type {
   BudgetDTO,
+  DeviceAlertDTO,
+  DeviceRecord,
   NotificationChannelDTO,
   ReportScheduleDTO,
 } from '@/types/api';
 import { BudgetsTab } from './BudgetsTab';
 import { ChannelsTab } from './ChannelsTab';
+import { DeviceAlertsTab } from './DeviceAlertsTab';
 import { ReportsTab } from './ReportsTab';
 
-export type NotificationsTabKey = 'channels' | 'budgets' | 'reports';
+export type NotificationsTabKey = 'channels' | 'budgets' | 'reports' | 'deviceAlerts';
 
 interface NotificationsModalProps {
   open: boolean;
   initialTab?: NotificationsTabKey;
   onOpenChange: (open: boolean) => void;
+  currentUserId: string;
   isAdmin: boolean;
   userTeamGroup?: string;
   userShareTeamView?: boolean;
@@ -38,6 +44,7 @@ export function NotificationsModal({
   open,
   initialTab = 'budgets',
   onOpenChange,
+  currentUserId,
   isAdmin,
   userTeamGroup,
   userShareTeamView,
@@ -48,6 +55,8 @@ export function NotificationsModal({
   const [channels, setChannels] = React.useState<NotificationChannelDTO[]>([]);
   const [budgets, setBudgets] = React.useState<BudgetDTO[]>([]);
   const [reports, setReports] = React.useState<ReportScheduleDTO[]>([]);
+  const [deviceAlerts, setDeviceAlerts] = React.useState<DeviceAlertDTO[]>([]);
+  const [devices, setDevices] = React.useState<DeviceRecord[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
 
@@ -61,15 +70,19 @@ export function NotificationsModal({
     setLoading(true);
     setLoadError(null);
     try {
-      const [ch, bg, rp] = await Promise.all([
+      const [ch, bg, rp, da, dv] = await Promise.all([
         fetchNotificationChannels(signal),
         fetchBudgets(signal),
         fetchReportSchedules(signal),
+        fetchDeviceAlerts(signal),
+        fetchDevices(signal).catch(() => [] as DeviceRecord[]),
       ]);
       if (signal?.aborted) return;
       setChannels(ch);
       setBudgets(bg);
       setReports(rp);
+      setDeviceAlerts(da);
+      setDevices(dv);
     } catch (err) {
       if (signal?.aborted) return;
       setLoadError(err instanceof Error ? err.message : t('notify.loadFailed'));
@@ -112,19 +125,26 @@ export function NotificationsModal({
         )}
 
         <Tabs value={tab} onValueChange={setTab} className="mt-2">
-          <TabsList aria-label={t('notify.title')}>
+          <TabsList aria-label={t('notify.title')} className="h-auto flex-wrap gap-0.5">
             <TabsTrigger value="budgets">
               {t('notify.tabBudgets')} ({budgets.length})
             </TabsTrigger>
             <TabsTrigger value="reports">
               {t('notify.tabReports')} ({reports.length})
             </TabsTrigger>
+            <TabsTrigger value="deviceAlerts">
+              {t('notify.tabDeviceAlerts')} ({deviceAlerts.length})
+            </TabsTrigger>
             <TabsTrigger value="channels">
               {t('notify.tabChannels')} ({channels.length})
             </TabsTrigger>
           </TabsList>
 
-          {loading && channels.length === 0 && budgets.length === 0 && reports.length === 0 ? (
+          {loading &&
+          channels.length === 0 &&
+          budgets.length === 0 &&
+          reports.length === 0 &&
+          deviceAlerts.length === 0 ? (
             <div className="mt-4 space-y-2">
               <div className="h-14 animate-pulse rounded-lg bg-muted/60" />
               <div className="h-14 animate-pulse rounded-lg bg-muted/60" />
@@ -148,6 +168,16 @@ export function NotificationsModal({
                   isAdmin={isAdmin}
                   userTeamGroup={userTeamGroup}
                   userShareTeamView={userShareTeamView}
+                  onReload={handleReloadAll}
+                />
+              </TabsContent>
+              <TabsContent value="deviceAlerts">
+                <DeviceAlertsTab
+                  alerts={deviceAlerts}
+                  channels={channels}
+                  devices={devices}
+                  currentUserId={currentUserId}
+                  isAdmin={isAdmin}
                   onReload={handleReloadAll}
                 />
               </TabsContent>

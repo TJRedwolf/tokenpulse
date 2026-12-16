@@ -3,18 +3,21 @@ import { CalendarDays, ChevronDown, ChevronRight, Download, Filter, GitCompareAr
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
+import { MultiSelect } from '@/components/ui/multi-select';
 import { useI18n } from '@/contexts/I18nContext';
 import {
-  CALENDAR_RANGES, FIRST_DATE, ROLLING_RANGES, browserTimeZone, clearDimensions, formatPeriod, queryInZone,
-  validDateRange, withDimension, withPreset, zonedDate,
+  CALENDAR_RANGES, FIRST_DATE, MAX_MULTI_FILTER_ITEMS, ROLLING_RANGES, browserTimeZone, clearDimensions,
+  formatPeriod, queryInZone, setDimensionValues, splitDimensionValues, validDateRange, withDimension,
+  withPreset, zonedDate, type MultiDimensionKey,
 } from '@/lib/analyticsQuery';
+import { resolveProjectFilterLabel } from '@/lib/projectAliases';
 import type { AnalyticsPeriod, AnalyticsPrevious, AnalyticsQuery, FilterOptions } from '@/types/api';
 
 export interface FilterBarProps {
   selection: AnalyticsQuery;
   query: AnalyticsQuery;
   filters?: FilterOptions;
+  projectAliases?: Record<string, string>;
   allowCalendar: boolean;
   showCompare?: boolean;
   period?: AnalyticsPeriod;
@@ -28,10 +31,12 @@ export interface FilterBarProps {
 type FilterChipKey = 'group' | 'tag' | 'owner' | 'device' | 'tool' | 'model' | 'project' | 'session';
 
 interface FilterChip {
+  id: string;
   key: FilterChipKey;
   prefix?: string;
   valueLabel: string;
   ariaLabel: string;
+  onRemove: () => void;
 }
 
 function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChange'>) {
@@ -129,7 +134,7 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
 }
 
 export function FilterBar({
-  selection, query, filters, allowCalendar, showCompare = true, period, previous, onChange, onExport, exporting, modalOpen,
+  selection, query, filters, projectAliases, allowCalendar, showCompare = true, period, previous, onChange, onExport, exporting, modalOpen,
 }: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -201,91 +206,134 @@ export function FilterBar({
     deviceNameMap.set(d.device_id, d.device_name || d.device_id);
   }
 
-  const showGroup = groups.length > 0 || Boolean(query.group);
-  const showTag = tags.length > 0 || Boolean(query.tag);
-  const showOwner = ownerMap.size > 1 || Boolean(query.owner);
+  const selectedGroups = React.useMemo(() => splitDimensionValues(query.group), [query.group]);
+  const selectedTags = React.useMemo(() => splitDimensionValues(query.tag), [query.tag]);
+  const selectedOwners = React.useMemo(() => splitDimensionValues(query.owner), [query.owner]);
+  const selectedDevices = React.useMemo(() => splitDimensionValues(query.device), [query.device]);
+  const selectedTools = React.useMemo(() => splitDimensionValues(query.tool), [query.tool]);
+  const selectedModels = React.useMemo(() => splitDimensionValues(query.model), [query.model]);
+
+  const showGroup = groups.length > 0 || selectedGroups.length > 0;
+  const showTag = tags.length > 0 || selectedTags.length > 0;
+  const showOwner = ownerMap.size > 1 || selectedOwners.length > 0;
   const hasExtraDimensions = showGroup || showTag || showOwner;
 
-  const activeExtraFilterCount = [query.group, query.tag, query.owner].filter(Boolean).length;
+  const activeExtraFilterCount =
+    selectedGroups.length + selectedTags.length + selectedOwners.length;
+
+  const removeSingleValue = (key: MultiDimensionKey, val: string) => {
+    const current = splitDimensionValues(selection[key]);
+    onChange(setDimensionValues(selection, key, current.filter((item) => item !== val)));
+  };
 
   const activeChips: FilterChip[] = [];
-  if (query.group) {
+  for (const val of selectedGroups) {
     const prefix = t('filter.chip.group');
     activeChips.push({
+      id: `group:${val}`,
       key: 'group',
       prefix,
-      valueLabel: query.group,
-      ariaLabel: `${prefix}: ${query.group}`,
+      valueLabel: val,
+      ariaLabel: `${prefix}: ${val}`,
+      onRemove: () => removeSingleValue('group', val),
     });
   }
-  if (query.tag) {
+  for (const val of selectedTags) {
     const prefix = t('filter.chip.tag');
-    const valueLabel = `#${query.tag}`;
+    const valueLabel = `#${val}`;
     activeChips.push({
+      id: `tag:${val}`,
       key: 'tag',
       prefix,
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
+      onRemove: () => removeSingleValue('tag', val),
     });
   }
-  if (query.owner) {
+  for (const val of selectedOwners) {
     const prefix = t('filter.chip.owner');
-    const valueLabel = ownerMap.get(query.owner) ?? query.owner;
+    const valueLabel = ownerMap.get(val) ?? val;
     activeChips.push({
+      id: `owner:${val}`,
       key: 'owner',
       prefix,
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
+      onRemove: () => removeSingleValue('owner', val),
     });
   }
-  if (query.device) {
+  for (const val of selectedDevices) {
     const prefix = t('filter.chip.device');
-    const valueLabel = deviceNameMap.get(query.device) ?? query.device;
+    const valueLabel = deviceNameMap.get(val) ?? val;
     activeChips.push({
+      id: `device:${val}`,
       key: 'device',
       prefix,
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
+      onRemove: () => removeSingleValue('device', val),
     });
   }
-  if (query.tool) {
+  for (const val of selectedTools) {
     const prefix = t('filter.chip.tool');
     activeChips.push({
+      id: `tool:${val}`,
       key: 'tool',
       prefix,
-      valueLabel: query.tool,
-      ariaLabel: `${prefix}: ${query.tool}`,
+      valueLabel: val,
+      ariaLabel: `${prefix}: ${val}`,
+      onRemove: () => removeSingleValue('tool', val),
     });
   }
-  if (query.model) {
+  for (const val of selectedModels) {
     const prefix = t('filter.chip.model');
     activeChips.push({
+      id: `model:${val}`,
       key: 'model',
       prefix,
-      valueLabel: query.model,
-      ariaLabel: `${prefix}: ${query.model}`,
+      valueLabel: val,
+      ariaLabel: `${prefix}: ${val}`,
+      onRemove: () => removeSingleValue('model', val),
     });
   }
   if (query.project) {
-    const count = query.project.split(',').length;
-    const label =
-      query.project === 'unknown'
-        ? t('details.unknown')
-        : count > 1
-          ? t('filter.projectGroup', { count })
-          : t('filter.project', { hash: query.project.slice(0, 8) });
-    activeChips.push({
-      key: 'project',
-      valueLabel: label,
-      ariaLabel: label,
-    });
+    const resolved = resolveProjectFilterLabel(query.project, projectAliases ?? {});
+    if (resolved.alias) {
+      const prefix = t('filter.chip.project');
+      const valueLabel =
+        resolved.count > 1 ? `${resolved.alias} (${resolved.count})` : resolved.alias;
+      activeChips.push({
+        id: `project:${query.project}`,
+        key: 'project',
+        prefix,
+        valueLabel,
+        ariaLabel: `${prefix}: ${valueLabel}`,
+        onRemove: () => onChange(withDimension(selection, 'project', '')),
+      });
+    } else {
+      const label =
+        query.project === 'unknown'
+          ? t('details.unknown')
+          : resolved.count > 1
+            ? t('filter.projectGroup', { count: resolved.count })
+            : t('filter.project', { hash: (resolved.hashes[0] ?? query.project).slice(0, 8) });
+      activeChips.push({
+        id: `project:${query.project}`,
+        key: 'project',
+        valueLabel: label,
+        ariaLabel: label,
+        onRemove: () => onChange(withDimension(selection, 'project', '')),
+      });
+    }
   }
   if (query.session) {
     const label = t('filter.session', { hash: query.session.slice(0, 8) });
     activeChips.push({
+      id: `session:${query.session}`,
       key: 'session',
       valueLabel: label,
       ariaLabel: label,
+      onRemove: () => onChange(withDimension(selection, 'session', '')),
     });
   }
 
@@ -413,47 +461,48 @@ export function FilterBar({
 
   const withSelected = (
     opts: Array<{ value: string; label: string }>,
-    selected?: string
+    selected: string[],
+    formatFallback: (val: string) => string = (val) => val
   ) => {
-    if (!selected || opts.some((o) => o.value === selected)) return opts;
-    return [...opts, { value: selected, label: selected }];
+    const existing = new Set(opts.map((o) => o.value));
+    const missing = selected
+      .filter((val) => !existing.has(val))
+      .map((val) => ({ value: val, label: formatFallback(val) }));
+    return missing.length > 0 ? [...opts, ...missing] : opts;
   };
 
   const groupOptions = withSelected(
-    [{ value: '', label: t('filter.allGroups') }, ...groups.map((g) => ({ value: g, label: g }))],
-    query.group
+    groups.map((g) => ({ value: g, label: g })),
+    selectedGroups
   );
   const tagOptions = withSelected(
-    [{ value: '', label: t('filter.allTags') }, ...tags.map((tag) => ({ value: tag, label: `#${tag}` }))],
-    query.tag
+    tags.map((tag) => ({ value: tag, label: `#${tag}` })),
+    selectedTags,
+    (tag) => `#${tag}`
   );
   const memberOptions = withSelected(
-    [
-      { value: '', label: t('filter.allMembers') },
-      ...Array.from(ownerMap.entries()).map(([id, label]) => ({
-        value: id,
-        label,
-      })),
-    ],
-    query.owner
+    Array.from(ownerMap.entries()).map(([id, label]) => ({
+      value: id,
+      label,
+    })),
+    selectedOwners,
+    (id) => ownerMap.get(id) ?? id
   );
   const deviceOptions = withSelected(
-    [
-      { value: '', label: t('filter.allDevices') },
-      ...devices.map((d) => ({
-        value: d.device_id,
-        label: d.device_name || d.device_id,
-      })),
-    ],
-    query.device
+    devices.map((d) => ({
+      value: d.device_id,
+      label: d.device_name || d.device_id,
+    })),
+    selectedDevices,
+    (id) => deviceNameMap.get(id) ?? id
   );
   const toolOptions = withSelected(
-    [{ value: '', label: t('filter.allTools') }, ...tools.map((tool) => ({ value: tool, label: tool }))],
-    query.tool
+    tools.map((tool) => ({ value: tool, label: tool })),
+    selectedTools
   );
   const modelOptions = withSelected(
-    [{ value: '', label: t('filter.allModels') }, ...models.map((m) => ({ value: m, label: m }))],
-    query.model
+    models.map((m) => ({ value: m, label: m })),
+    selectedModels
   );
 
   const renderRangePills = () => (
@@ -493,33 +542,46 @@ export function FilterBar({
     </div>
   );
 
+  const multiCommonProps = {
+    searchPlaceholder: t('filter.search'),
+    clearLabel: t('filter.clear'),
+    emptyLabel: t('filter.noMatches'),
+    maxSelected: MAX_MULTI_FILTER_ITEMS,
+  };
+
   const renderExtraSelects = (fullWidth?: boolean) => (
     <>
       {showGroup && (
-        <Select
+        <MultiSelect
+          {...multiCommonProps}
           aria-label={t('filter.groupAria')}
-          value={query.group ?? ''}
-          onValueChange={(val) => onChange(withDimension(selection, 'group', val))}
+          placeholder={t('filter.allGroups')}
+          values={selectedGroups}
+          onValuesChange={(vals) => onChange(setDimensionValues(selection, 'group', vals))}
           options={groupOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[152px]'}
         />
       )}
 
       {showTag && (
-        <Select
+        <MultiSelect
+          {...multiCommonProps}
           aria-label={t('filter.tagAria')}
-          value={query.tag ?? ''}
-          onValueChange={(val) => onChange(withDimension(selection, 'tag', val))}
+          placeholder={t('filter.allTags')}
+          values={selectedTags}
+          onValuesChange={(vals) => onChange(setDimensionValues(selection, 'tag', vals))}
           options={tagOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[144px]'}
         />
       )}
 
       {showOwner && (
-        <Select
+        <MultiSelect
+          {...multiCommonProps}
           aria-label={t('filter.memberAria')}
-          value={query.owner ?? ''}
-          onValueChange={(val) => onChange(withDimension(selection, 'owner', val))}
+          placeholder={t('filter.allMembers')}
+          values={selectedOwners}
+          onValuesChange={(vals) => onChange(setDimensionValues(selection, 'owner', vals))}
           options={memberOptions}
           wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[152px]'}
         />
@@ -529,28 +591,35 @@ export function FilterBar({
 
   const renderCoreSelects = (fullWidth?: boolean) => (
     <>
-      <Select
+      <MultiSelect
+        {...multiCommonProps}
         aria-label={t('filter.deviceAria')}
-        value={query.device ?? ''}
-        onValueChange={(val) => onChange(withDimension(selection, 'device', val))}
+        placeholder={t('filter.allDevices')}
+        values={selectedDevices}
+        onValuesChange={(vals) => onChange(setDimensionValues(selection, 'device', vals))}
         options={deviceOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[156px]'}
       />
 
-      <Select
+      <MultiSelect
+        {...multiCommonProps}
         aria-label={t('filter.toolAria')}
-        value={query.tool ?? ''}
-        onValueChange={(val) => onChange(withDimension(selection, 'tool', val))}
+        placeholder={t('filter.allTools')}
+        values={selectedTools}
+        onValuesChange={(vals) => onChange(setDimensionValues(selection, 'tool', vals))}
         options={toolOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[156px]'}
       />
 
-      <Select
+      <MultiSelect
+        {...multiCommonProps}
         aria-label={t('filter.modelAria')}
-        value={query.model ?? ''}
-        onValueChange={(val) => onChange(withDimension(selection, 'model', val))}
+        placeholder={t('filter.allModels')}
+        values={selectedModels}
+        onValuesChange={(vals) => onChange(setDimensionValues(selection, 'model', vals))}
         options={modelOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[126px] 2xl:max-w-[152px]'}
+        dropdownAlign={fullWidth ? 'left' : 'right'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[144px] 2xl:max-w-[164px]'}
       />
     </>
   );
@@ -771,10 +840,10 @@ export function FilterBar({
             <div className="flex flex-wrap items-center gap-1.5">
               {activeChips.map((chip) => (
                 <button
-                  key={chip.key}
+                  key={chip.id}
                   type="button"
                   aria-label={t('filter.remove', { label: chip.ariaLabel })}
-                  onClick={() => onChange(withDimension(selection, chip.key, ''))}
+                  onClick={chip.onRemove}
                   className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/70 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-strong hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
                   {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}:</span>}

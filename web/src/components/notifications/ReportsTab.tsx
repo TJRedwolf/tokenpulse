@@ -64,6 +64,7 @@ export function ReportsTab({
   const [frequency, setFrequency] = React.useState<ReportFrequency>('daily');
   const [hour, setHour] = React.useState('9');
   const [weekday, setWeekday] = React.useState('1');
+  const [monthDay, setMonthDay] = React.useState('1');
   const [tz, setTz] = React.useState(browserTimeZone);
   const [locale, setLocale] = React.useState<'zh' | 'en'>(appLocale);
   const [includeCost, setIncludeCost] = React.useState(true);
@@ -108,6 +109,15 @@ export function ReportsTab({
     [t]
   );
 
+  const monthDayOptions = React.useMemo(
+    () =>
+      Array.from({ length: 28 }, (_, idx) => ({
+        value: String(idx + 1),
+        label: t('report.monthDayOption', { day: idx + 1 }),
+      })),
+    [t]
+  );
+
   const openCreate = () => {
     setEditing(null);
     setCreating(true);
@@ -117,6 +127,7 @@ export function ReportsTab({
     setFrequency('daily');
     setHour('9');
     setWeekday('1');
+    setMonthDay('1');
     setTz(browserTimeZone());
     setLocale(appLocale);
     setIncludeCost(true);
@@ -134,6 +145,7 @@ export function ReportsTab({
     setFrequency(r.frequency);
     setHour(String(r.hour));
     setWeekday(String(r.weekday || 1));
+    setMonthDay(String(r.month_day || 1));
     setTz(r.tz || browserTimeZone());
     setLocale(r.locale === 'en' ? 'en' : 'zh');
     setIncludeCost(r.include_cost);
@@ -164,6 +176,7 @@ export function ReportsTab({
         frequency,
         hour: Number(hour),
         weekday: frequency === 'weekly' ? Number(weekday) : 1,
+        month_day: frequency === 'monthly' ? Number(monthDay) : 1,
         tz: tz.trim() || 'UTC',
         include_cost: includeCost,
         locale,
@@ -308,6 +321,7 @@ export function ReportsTab({
                 options={[
                   { value: 'daily', label: t('report.freqDaily') },
                   { value: 'weekly', label: t('report.freqWeekly') },
+                  { value: 'monthly', label: t('report.freqMonthly') },
                 ]}
               />
             </div>
@@ -323,6 +337,15 @@ export function ReportsTab({
                   {t('report.weekday')}
                 </span>
                 <Select wrapperClassName="w-full" className="w-full" value={weekday} onValueChange={setWeekday} options={weekdayOptions} />
+              </div>
+            )}
+
+            {frequency === 'monthly' && (
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-muted-foreground">
+                  {t('report.monthDay')}
+                </span>
+                <Select wrapperClassName="w-full" className="w-full" value={monthDay} onValueChange={setMonthDay} options={monthDayOptions} />
               </div>
             )}
 
@@ -420,10 +443,19 @@ export function ReportsTab({
         <div className="space-y-2">
           {reports.map((r) => {
             const wdIdx = Math.max(0, Math.min(6, (r.weekday || 1) - 1));
+            const dayOfMonth = Math.max(1, Math.min(28, r.month_day || 1));
             const scheduleText =
-              r.frequency === 'weekly'
-                ? `${t(WEEKDAY_KEYS[wdIdx])} ${String(r.hour).padStart(2, '0')}:00`
-                : `${String(r.hour).padStart(2, '0')}:00`;
+              r.frequency === 'monthly'
+                ? `${t('report.monthDayOption', { day: dayOfMonth })} ${String(r.hour).padStart(2, '0')}:00`
+                : r.frequency === 'weekly'
+                  ? `${t(WEEKDAY_KEYS[wdIdx])} ${String(r.hour).padStart(2, '0')}:00`
+                  : `${String(r.hour).padStart(2, '0')}:00`;
+            const freqLabel =
+              r.frequency === 'monthly'
+                ? t('report.freqMonthly')
+                : r.frequency === 'weekly'
+                  ? t('report.freqWeekly')
+                  : t('report.freqDaily');
             return (
               <div
                 key={r.id}
@@ -438,7 +470,7 @@ export function ReportsTab({
                         {r.scope === 'team' && r.team_group ? `: ${r.team_group}` : ''}
                       </Badge>
                       <Badge variant="outline" className="text-[10px]">
-                        {r.frequency === 'weekly' ? t('report.freqWeekly') : t('report.freqDaily')}
+                        {freqLabel}
                       </Badge>
                       <Badge variant="outline" className="text-[10px]">
                         {t(r.locale === 'en' ? 'notify.langBadgeEn' : 'notify.langBadgeZh')}

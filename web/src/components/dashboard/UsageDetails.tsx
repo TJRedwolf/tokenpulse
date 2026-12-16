@@ -7,7 +7,11 @@ import { Input } from '@/components/ui/input';
 import { useI18n } from '@/contexts/I18nContext';
 import { MAX_PROJECTS, withDimension } from '@/lib/analyticsQuery';
 import {
-  groupProjects, MAX_ALIAS_LENGTH, projectAliasKey, readProjectAliases, updateProjectAliases,
+  groupProjects,
+  isValidAliasValue,
+  MAX_ALIAS_LENGTH,
+  MAX_PROJECT_ALIASES,
+  validateProjectAliasUpdate,
 } from '@/lib/projectAliases';
 import { formatTokens } from '@/lib/utils';
 import type { AnalyticsQuery, AnalyticsResponse } from '@/types/api';
@@ -16,44 +20,86 @@ interface UsageDetailsProps {
   data: AnalyticsResponse;
   query: AnalyticsQuery;
   userId: string;
+  projectAliases: Record<string, string>;
+  onSaveAliases: (edits: Record<string, string>) => Promise<void>;
   onChange: (next: AnalyticsQuery) => void;
 }
 
 const rowClass = 'flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 rounded-md p-2 text-left text-xs hover:bg-muted/60 aria-pressed:bg-emerald-500/10 aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-emerald-500/40';
 
-function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
+function Projects({ data, query, userId, projectAliases, onSaveAliases, onChange }: UsageDetailsProps) {
   const { t: translate } = useI18n();
-  const [aliases, setAliases] = React.useState(() => readProjectAliases(userId));
   const [editingHashes, setEditingHashes] = React.useState<string[] | null>(null);
-  const [error, setError] = React.useState<'details.limit' | 'details.storageError'>();
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
   const userIdRef = React.useRef(userId);
+
   React.useEffect(() => {
     if (userIdRef.current === userId) return;
     userIdRef.current = userId;
-    setAliases(readProjectAliases(userId));
     setEditingHashes(null);
-    setError(undefined);
+    setSaving(false);
+    setError(null);
   }, [userId]);
-  const rows = groupProjects(data.by_project ?? [], aliases);
+
+  const rows = groupProjects(data.by_project ?? [], projectAliases);
   const selected = query.project?.split(',').sort().join(',');
   const listId = React.useId();
+  const aliasSuggestions = React.useMemo(() => {
+    const names = new Set<string>();
+    for (const row of rows) {
+      if (row.alias) names.add(row.alias);
+    }
+    for (const alias of Object.values(projectAliases)) {
+      const trimmed = alias.trim();
+      if (trimmed) names.add(trimmed);
+    }
+    return Array.from(names).sort();
+  }, [rows, projectAliases]);
 
-  function save(event: React.FormEvent<HTMLFormElement>) {
+  async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editingHashes?.length) return;
+    if (!editingHashes?.length || saving) return;
     const form = new FormData(event.currentTarget);
-    const edits = Object.fromEntries(editingHashes.map((hash) => [hash, form.get(hash)]));
-    const next = updateProjectAliases(readProjectAliases(userId), edits);
-    if (!next) {
-      setError('details.limit');
+    const edits: Record<string, string> = {};
+    for (const hash of editingHashes) {
+      const raw = form.get(hash);
+      const value = typeof raw === 'string' ? raw : '';
+      if (!isValidAliasValue(value)) {
+        setError(translate('details.invalidAlias', { count: MAX_ALIAS_LENGTH }));
+        return;
+      }
+      edits[hash] = value.trim();
+    }
+
+    const validated = validateProjectAliasUpdate(projectAliases, edits);
+    if ('error' in validated) {
+      setError(
+        validated.error === 'total_limit'
+          ? translate('details.maxAliases', { count: MAX_PROJECT_ALIASES })
+          : translate('details.limit', { count: MAX_PROJECTS })
+      );
       return;
     }
-    try {
-      localStorage.setItem(projectAliasKey(userId), JSON.stringify(next));
-      setAliases(next);
+
+    const hasChange = editingHashes.some((hash) => (projectAliases[hash] ?? '') !== edits[hash]);
+    if (!hasChange) {
       setEditingHashes(null);
-    } catch {
-      setError('details.storageError');
+      setError(null);
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    try {
+      await onSaveAliases(edits);
+      setEditingHashes(null);
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : translate('details.saveFailed')
+      );
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -82,7 +128,7 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
               {key === 'unknown' ? <span className="w-8" /> : (
                 <Button variant="ghost" size="icon" aria-haspopup="dialog" title={translate('details.alias')}
                   aria-label={`${translate('details.alias')} · ${label}`}
-                  onClick={() => { setError(undefined); setEditingHashes([...hashes]); }}
+                  onClick={() => { setError(null); setEditingHashes([...hashes]); }}
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </Button>
@@ -92,28 +138,54 @@ function Projects({ data, query, userId, onChange }: UsageDetailsProps) {
         })}
       </div>
       {data.detail?.projects_truncated && <p className="mt-2 text-[11px] text-muted-foreground">{translate('details.projectLimit')}</p>}
-      <Dialog open={Boolean(editingHashes)} onOpenChange={(open) => { if (!open) setEditingHashes(null); }}>
-        <DialogContent className="max-w-sm p-5" onClose={() => setEditingHashes(null)}>
+      <Dialog
+        open={Boolean(editingHashes)}
+        onOpenChange={(open) => {
+          if (!open && !saving) setEditingHashes(null);
+        }}
+      >
+        <DialogContent
+          className="max-w-sm p-5"
+          onClose={() => {
+            if (!saving) setEditingHashes(null);
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{translate('details.alias')}</DialogTitle>
             <DialogDescription>{translate('details.aliasHint')}</DialogDescription>
           </DialogHeader>
           <form onSubmit={save} autoComplete="off">
             <datalist id={listId}>
-              {rows.map(({ alias }) => alias && <option key={alias} value={alias} />)}
+              {aliasSuggestions.map((alias) => <option key={alias} value={alias} />)}
             </datalist>
             <div className="space-y-3">
               {editingHashes?.map((hash) => (
                 <label key={hash} className="block space-y-1 text-xs">
                   <span className="font-mono">{hash}</span>
-                  <Input name={hash} defaultValue={aliases[hash]} list={listId} maxLength={MAX_ALIAS_LENGTH} spellCheck={false} />
+                  <Input
+                    name={hash}
+                    defaultValue={projectAliases[hash] ?? ''}
+                    list={listId}
+                    maxLength={MAX_ALIAS_LENGTH}
+                    disabled={saving}
+                    spellCheck={false}
+                  />
                 </label>
               ))}
             </div>
-            {error && <p role="alert" className="mt-2 text-xs text-destructive">{translate(error, { count: MAX_PROJECTS })}</p>}
+            {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
             <DialogFooter>
-              <Button variant="outline" size="sm" onClick={() => setEditingHashes(null)}>{translate('common.cancel')}</Button>
-              <Button type="submit" size="sm">{translate('common.save')}</Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={saving}
+                onClick={() => setEditingHashes(null)}
+              >
+                {translate('common.cancel')}
+              </Button>
+              <Button type="submit" size="sm" disabled={saving}>
+                {saving ? translate('common.saving') : translate('common.save')}
+              </Button>
             </DialogFooter>
           </form>
         </DialogContent>

@@ -21,6 +21,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { splitDimensionValues } from '@/lib/analyticsQuery';
 import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
 import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens } from '@/lib/utils';
 import type { BreakdownItem, DeviceSummary } from '@/types/api';
@@ -38,7 +39,7 @@ interface DeviceGridProps {
   currentUserId?: string;
   isAdmin?: boolean;
   canAdd?: boolean;
-  onSelectDevice?: (deviceId: string) => void;
+  onSelectDevice?: (deviceId: string, additive?: boolean) => void;
 }
 
 const MAX_VISIBLE_TOOLS = 4;
@@ -89,6 +90,10 @@ export function DeviceGrid({
   const [openMenuId, setOpenMenuId] = React.useState<string | null>(null);
   const [expandedToolsId, setExpandedToolsId] = React.useState<string | null>(null);
   const toolPalette = theme === 'dark' ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
+  const selectedDevices = React.useMemo(
+    () => new Set(splitDimensionValues(selectedDeviceId)),
+    [selectedDeviceId]
+  );
 
   React.useEffect(() => {
     if (!openMenuId && !expandedToolsId) return;
@@ -195,7 +200,7 @@ export function DeviceGrid({
                 !enforcePermissions ||
                 Boolean(isAdmin) ||
                 (Boolean(currentUserId) && d.owner === currentUserId);
-              const isSelected = selectedDeviceId === d.device_id;
+              const isSelected = selectedDevices.has(d.device_id);
 
               const sortedTools = [...(d.active_tools ?? [])].sort((a, b) => {
                 const diff = (toolUsageMap.get(b) ?? 0) - (toolUsageMap.get(a) ?? 0);
@@ -238,12 +243,12 @@ export function DeviceGrid({
                   role={onSelectDevice ? 'button' : undefined}
                   tabIndex={onSelectDevice ? 0 : undefined}
                   aria-pressed={onSelectDevice ? isSelected : undefined}
-                  onClick={() => onSelectDevice?.(d.device_id)}
+                  onClick={(e) => onSelectDevice?.(d.device_id, e.ctrlKey || e.metaKey || e.shiftKey)}
                   onKeyDown={(e) => {
                     if (!onSelectDevice || e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      onSelectDevice(d.device_id);
+                      onSelectDevice(d.device_id, e.ctrlKey || e.metaKey || e.shiftKey);
                     }
                   }}
                   className={cn(

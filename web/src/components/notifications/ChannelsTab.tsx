@@ -22,7 +22,22 @@ const CHANNEL_TYPE_LABEL: Record<NotificationChannelType, TranslationKey> = {
   webhook: 'notify.typeWebhook',
   telegram: 'notify.typeTelegram',
   feishu: 'notify.typeFeishu',
+  wecom: 'notify.typeWeCom',
+  dingtalk: 'notify.typeDingTalk',
+  discord: 'notify.typeDiscord',
 };
+
+const CHANNEL_URL_PLACEHOLDER: Record<Exclude<NotificationChannelType, 'telegram'>, TranslationKey> = {
+  webhook: 'notify.webhookUrlPlaceholder',
+  feishu: 'notify.feishuUrlPlaceholder',
+  wecom: 'notify.wecomUrlPlaceholder',
+  dingtalk: 'notify.dingtalkUrlPlaceholder',
+  discord: 'notify.discordUrlPlaceholder',
+};
+
+function supportsOptionalSecret(t: NotificationChannelType): boolean {
+  return t === 'webhook' || t === 'feishu' || t === 'dingtalk';
+}
 
 export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
   const { t } = useI18n();
@@ -92,19 +107,22 @@ export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
         } else if (url.trim() !== '') {
           payload.url = url.trim();
         }
-        if (clearSecret && editing.type !== 'telegram') {
-          payload.secret = '';
-        } else if (secret.trim() !== '') {
-          payload.secret = secret.trim();
+        if (editing.type === 'telegram' || supportsOptionalSecret(editing.type)) {
+          if (clearSecret && editing.type !== 'telegram') {
+            payload.secret = '';
+          } else if (secret.trim() !== '') {
+            payload.secret = secret.trim();
+          }
         }
         await updateNotificationChannel(editing.id, payload);
       } else {
+        const allowSecret = type === 'telegram' || supportsOptionalSecret(type);
         await createNotificationChannel({
           name: name.trim(),
           type,
           url: type === 'telegram' ? undefined : url.trim(),
           chat_id: type === 'telegram' ? chatId.trim() : undefined,
-          secret: secret.trim() !== '' ? secret.trim() : undefined,
+          secret: allowSecret && secret.trim() !== '' ? secret.trim() : undefined,
           enabled,
         });
       }
@@ -214,11 +232,21 @@ export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
                 className="w-full"
                 disabled={Boolean(editing)}
                 value={type}
-                onValueChange={(v) => setType(v as NotificationChannelType)}
+                onValueChange={(v) => {
+                  const nextType = v as NotificationChannelType;
+                  setType(nextType);
+                  if (nextType !== 'telegram' && !supportsOptionalSecret(nextType)) {
+                    setSecret('');
+                    setClearSecret(false);
+                  }
+                }}
                 options={[
                   { value: 'webhook', label: t('notify.typeWebhook') },
                   { value: 'telegram', label: t('notify.typeTelegram') },
                   { value: 'feishu', label: t('notify.typeFeishu') },
+                  { value: 'wecom', label: t('notify.typeWeCom') },
+                  { value: 'dingtalk', label: t('notify.typeDingTalk') },
+                  { value: 'discord', label: t('notify.typeDiscord') },
                 ]}
               />
             </div>
@@ -273,46 +301,50 @@ export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
                   placeholder={
                     editing?.url_masked
                       ? `${editing.url_masked} (${t('notify.secretPlaceholderKeep')})`
-                      : type === 'feishu'
-                      ? t('notify.feishuUrlPlaceholder')
-                      : t('notify.webhookUrlPlaceholder')
+                      : t(CHANNEL_URL_PLACEHOLDER[type])
                   }
                 />
               </label>
 
-              <div className="space-y-1.5">
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    {type === 'feishu' ? t('notify.feishuSecret') : t('notify.hmacSecret')}
-                  </span>
-                  <Input
-                    type="password"
-                    autoComplete="new-password"
-                    disabled={clearSecret}
-                    maxLength={256}
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    placeholder={
-                      editing?.secret_set
-                        ? t('notify.secretPlaceholderKeep')
-                        : t('notify.secretPlaceholderNew')
-                    }
-                  />
-                </label>
-                {editing?.secret_set && (
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={clearSecret}
-                      onChange={(e) => {
-                        setClearSecret(e.target.checked);
-                        if (e.target.checked) setSecret('');
-                      }}
+              {supportsOptionalSecret(type) && (
+                <div className="space-y-1.5">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {type === 'feishu'
+                        ? t('notify.feishuSecret')
+                        : type === 'dingtalk'
+                          ? t('notify.dingtalkSecret')
+                          : t('notify.hmacSecret')}
+                    </span>
+                    <Input
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={clearSecret}
+                      maxLength={256}
+                      value={secret}
+                      onChange={(e) => setSecret(e.target.value)}
+                      placeholder={
+                        editing?.secret_set
+                          ? t('notify.secretPlaceholderKeep')
+                          : t('notify.secretPlaceholderNew')
+                      }
                     />
-                    <span>{t('notify.secretClear')}</span>
                   </label>
-                )}
-              </div>
+                  {editing?.secret_set && (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={clearSecret}
+                        onChange={(e) => {
+                          setClearSecret(e.target.checked);
+                          if (e.target.checked) setSecret('');
+                        }}
+                      />
+                      <span>{t('notify.secretClear')}</span>
+                    </label>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

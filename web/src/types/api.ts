@@ -323,11 +323,13 @@ export interface UserProfileResponse {
   role: string;
   team_group?: string;
   share_team_view: boolean;
+  project_aliases?: Record<string, string>;
 }
 
 export interface UpdateProfileRequest {
   name?: string;
   share_team_view?: boolean;
+  project_aliases?: Record<string, string>;
 }
 
 export type ProfileCardKind = 'overview' | 'stats' | 'heatmap' | 'trend' | 'tools' | 'models' | 'badge';
@@ -438,11 +440,18 @@ export interface TriggerUpdateResponse {
   skipped: number;
 }
 
-export type NotificationChannelType = 'webhook' | 'telegram' | 'feishu';
+export type NotificationChannelType =
+  | 'webhook'
+  | 'telegram'
+  | 'feishu'
+  | 'wecom'
+  | 'dingtalk'
+  | 'discord';
 export type NotifyScope = 'personal' | 'team' | 'global';
+export type DeviceAlertScope = 'personal' | 'global';
 export type BudgetMetric = 'tokens' | 'cost';
 export type BudgetPeriod = 'day' | 'week' | 'month';
-export type ReportFrequency = 'daily' | 'weekly';
+export type ReportFrequency = 'daily' | 'weekly' | 'monthly';
 
 export interface NotificationChannelDTO {
   id: string;
@@ -524,6 +533,7 @@ export interface ReportScheduleDTO {
   frequency: ReportFrequency;
   hour: number;
   weekday: number;
+  month_day?: number;
   tz: string;
   include_cost: boolean;
   locale: 'zh' | 'en';
@@ -540,8 +550,38 @@ export interface UpsertReportScheduleRequest {
   frequency?: ReportFrequency;
   hour?: number;
   weekday?: number;
+  month_day?: number;
   tz?: string;
   include_cost?: boolean;
+  locale?: 'zh' | 'en';
+  channel_ids?: string[];
+  enabled?: boolean;
+}
+
+export interface DeviceAlertDTO {
+  id: string;
+  name: string;
+  scope: DeviceAlertScope;
+  device_ids: string[];
+  offline_minutes: number;
+  notify_recovery: boolean;
+  include_health_errors: boolean;
+  tz: string;
+  locale: 'zh' | 'en';
+  channel_ids: string[];
+  enabled: boolean;
+  last_triggered_at?: string;
+  last_error?: string;
+}
+
+export interface UpsertDeviceAlertRequest {
+  name?: string;
+  scope?: DeviceAlertScope;
+  device_ids?: string[];
+  offline_minutes?: number;
+  notify_recovery?: boolean;
+  include_health_errors?: boolean;
+  tz?: string;
   locale?: 'zh' | 'en';
   channel_ids?: string[];
   enabled?: boolean;

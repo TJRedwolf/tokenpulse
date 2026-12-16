@@ -6,7 +6,12 @@ import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
+import {
+  aggregateModelSeriesByFamily,
+  getFamilyColor,
+  TOOL_PALETTE_DARK,
+  TOOL_PALETTE_LIGHT,
+} from '@/lib/modelFamily';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '@/lib/trend';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type {
@@ -30,7 +35,7 @@ interface TrendChartProps {
 }
 
 type SeriesKey = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cost';
-type StackMode = 'breakdown' | 'tool' | 'model';
+type StackMode = 'breakdown' | 'tool' | 'model' | 'family';
 type DimensionMetric = 'tokens' | 'cost';
 
 const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
@@ -332,7 +337,19 @@ function StackedTrend({
     [palette, t, currency]
   );
 
-  const rawDimSeries = mode === 'tool' ? toolTimeseries : mode === 'model' ? modelTimeseries : [];
+  const familyTimeseries = React.useMemo(
+    () => aggregateModelSeriesByFamily(modelTimeseries, isDark),
+    [modelTimeseries, isDark]
+  );
+
+  const rawDimSeries =
+    mode === 'tool'
+      ? toolTimeseries
+      : mode === 'model'
+        ? modelTimeseries
+        : mode === 'family'
+          ? familyTimeseries
+          : [];
   const alignedDim = React.useMemo(
     () => (mode === 'breakdown' ? [] : alignDimensionSeries(buckets, rawDimSeries, dimMetric)),
     [mode, buckets, rawDimSeries, dimMetric]
@@ -346,10 +363,15 @@ function StackedTrend({
       alignedDim.map((item, idx) => ({
         key: item.key,
         label: item.key === OTHER_SERIES_KEY ? t('chart.otherTools') : item.label,
-        color: item.key === OTHER_SERIES_KEY ? otherColor : dimPalette[idx % dimPalette.length],
+        color:
+          item.key === OTHER_SERIES_KEY
+            ? otherColor
+            : mode === 'family'
+              ? getFamilyColor(item.key, isDark)
+              : dimPalette[idx % dimPalette.length],
         series: item,
       })),
-    [alignedDim, dimPalette, otherColor, t]
+    [alignedDim, dimPalette, otherColor, mode, isDark, t]
   );
 
   const breakdownOption = React.useMemo<EChartsOption>(() => {
@@ -626,7 +648,7 @@ function StackedTrend({
 
           <div className="flex flex-wrap items-center justify-between gap-2 sm:justify-end">
             <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-[11px]">
-              {(['breakdown', 'tool', 'model'] as const).map((m) => (
+              {(['breakdown', 'tool', 'model', 'family'] as const).map((m) => (
                 <button
                   key={m}
                   type="button"

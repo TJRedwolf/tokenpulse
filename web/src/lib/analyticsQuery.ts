@@ -6,10 +6,42 @@ export const CALENDAR_RANGES = [
 ] as const;
 export const FIRST_DATE = '1970-01-01';
 export const MAX_PROJECTS = 32;
+export const MAX_MULTI_FILTER_ITEMS = 16;
 
 const RANGES = new Set<TimeRange>([...ROLLING_RANGES, ...CALENDAR_RANGES, 'custom']);
 const DIMENSIONS = ['group', 'tag', 'owner', 'device', 'tool', 'model'] as const;
+const MULTI_DIMENSION_SET = new Set<string>(DIMENSIONS);
 const HASH = /^[0-9a-f]{16}$/;
+
+export type MultiDimensionKey = (typeof DIMENSIONS)[number];
+
+export function splitDimensionValues(raw?: string): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_MULTI_FILTER_ITEMS) break;
+  }
+  return out;
+}
+
+export function joinDimensionValues(values: string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_MULTI_FILTER_ITEMS) break;
+  }
+  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out.join(',');
+}
 
 function validProjects(value: string) {
   if (value === 'unknown') return true;
@@ -95,13 +127,23 @@ export function parseAnalyticsQuery(search: string, now = Date.now()): Analytics
   }
   if (query.range !== 'all' && params.get('compare') === 'previous') query.compare = 'previous';
   for (const key of DIMENSIONS) {
-    const value = params.get(key);
-    if (value) query[key] = value;
+    const values = params.getAll(key);
+    if (values.length === 1) {
+      const normalized = joinDimensionValues(splitDimensionValues(values[0]));
+      if (normalized) query[key] = normalized;
+    }
   }
   const projects = params.getAll('project');
   const sessions = params.getAll('session');
   if (projects.length === 1 && validProjects(projects[0])) query.project = projects[0];
-  if (sessions.length === 1 && query.device && query.tool && HASH.test(sessions[0])) query.session = sessions[0];
+  if (
+    sessions.length === 1 &&
+    splitDimensionValues(query.device).length === 1 &&
+    splitDimensionValues(query.tool).length === 1 &&
+    HASH.test(sessions[0])
+  ) {
+    query.session = sessions[0];
+  }
   return query;
 }
 
@@ -113,12 +155,63 @@ export function withPreset(query: AnalyticsQuery, range: Exclude<TimeRange, 'cus
   return next;
 }
 
-export function withDimension(selection: AnalyticsQuery, key: typeof DIMENSIONS[number] | 'project' | 'session', value: string): AnalyticsQuery {
+export function withDimension(
+  selection: AnalyticsQuery,
+  key: MultiDimensionKey | 'project' | 'session',
+  value: string
+): AnalyticsQuery {
   const next = { ...selection };
-  if ((key === 'device' || key === 'tool') && value !== selection[key]) delete next.session;
-  if (value) next[key] = value;
+  const normalized = MULTI_DIMENSION_SET.has(key)
+    ? joinDimensionValues(splitDimensionValues(value))
+    : value;
+  if ((key === 'device' || key === 'tool') && normalized !== (selection[key] ?? '')) {
+    delete next.session;
+  }
+  if (normalized) next[key] = normalized;
   else delete next[key];
+  if (
+    next.session &&
+    (splitDimensionValues(next.device).length !== 1 || splitDimensionValues(next.tool).length !== 1)
+  ) {
+    delete next.session;
+  }
   return next;
+}
+
+export function setDimensionValues(
+  selection: AnalyticsQuery,
+  key: MultiDimensionKey,
+  values: string[]
+): AnalyticsQuery {
+  return withDimension(selection, key, joinDimensionValues(values));
+}
+
+export function toggleDimensionValue(
+  selection: AnalyticsQuery,
+  key: MultiDimensionKey,
+  value: string,
+  additive = false
+): AnalyticsQuery {
+  const trimmed = value.trim();
+  if (!trimmed) return withDimension(selection, key, '');
+  const current = splitDimensionValues(selection[key]);
+  if (additive) {
+    if (current.includes(trimmed)) {
+      return setDimensionValues(
+        selection,
+        key,
+        current.filter((item) => item !== trimmed)
+      );
+    }
+    if (current.length >= MAX_MULTI_FILTER_ITEMS) {
+      return selection;
+    }
+    return setDimensionValues(selection, key, [...current, trimmed]);
+  }
+  if (current.length === 1 && current[0] === trimmed) {
+    return setDimensionValues(selection, key, []);
+  }
+  return setDimensionValues(selection, key, [trimmed]);
 }
 
 export function clearDimensions(selection: AnalyticsQuery): AnalyticsQuery {
@@ -149,10 +242,17 @@ export function buildAnalyticsParams(query: AnalyticsQuery, target: 'url' | 'api
   if (target !== 'export' && query.range !== 'all' && query.compare) params.set('compare', query.compare);
   if (query.tz) params.set('tz', ianaZone(query.tz) ?? browserTimeZone());
   for (const key of DIMENSIONS) {
-    const value = query[key];
-    if (value) params.set(key, value);
+    const normalized = joinDimensionValues(splitDimensionValues(query[key]));
+    if (normalized) params.set(key, normalized);
   }
   if (query.project && validProjects(query.project)) params.set('project', query.project);
-  if (query.session && query.device && query.tool && HASH.test(query.session)) params.set('session', query.session);
+  if (
+    query.session &&
+    splitDimensionValues(query.device).length === 1 &&
+    splitDimensionValues(query.tool).length === 1 &&
+    HASH.test(query.session)
+  ) {
+    params.set('session', query.session);
+  }
   return params;
 }

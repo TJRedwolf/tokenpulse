@@ -1,5 +1,11 @@
 import * as React from 'react';
-import { ApiError, fetchPublicConfig, loginWithPassword, refreshAuth } from '@/lib/api';
+import {
+  ApiError,
+  clearAnalyticsEtagCache,
+  fetchPublicConfig,
+  loginWithPassword,
+  refreshAuth,
+} from '@/lib/api';
 import type { UserRecord } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -42,6 +48,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const generation = ++sessionGeneration.current;
     const res = await loginWithPassword(identity, password);
     if (sessionGeneration.current !== generation) return;
+    clearAnalyticsEtagCache();
     localStorage.setItem(TOKEN_KEY, res.token);
     localStorage.setItem(USER_KEY, JSON.stringify(res.record));
     setToken(res.token);
@@ -50,6 +57,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = React.useCallback(() => {
     sessionGeneration.current++;
+    clearAnalyticsEtagCache();
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     setToken(null);
@@ -98,6 +106,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshAuth()
       .then((res) => {
         if (!isCurrent()) return;
+        if (res.token !== originalToken) {
+          clearAnalyticsEtagCache();
+        }
         localStorage.setItem(TOKEN_KEY, res.token);
         localStorage.setItem(USER_KEY, JSON.stringify(res.record));
         setToken(res.token);
@@ -119,10 +130,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const onStorage = (e: StorageEvent) => {
       if (e.key === TOKEN_KEY) {
         sessionGeneration.current++;
+        clearAnalyticsEtagCache();
         setToken(e.newValue);
         if (!e.newValue) {
           setUser(null);
         }
+      } else if (e.key === null) {
+        clearAnalyticsEtagCache();
       } else if (e.key === USER_KEY) {
         if (!e.newValue) {
           setUser(null);

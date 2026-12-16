@@ -1,7 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
-import { groupProjects, projectAliasKey, updateProjectAliases } from '../.tmp-test/lib/projectAliases.js';
+import {
+  groupProjects,
+  MAX_PROJECT_ALIASES,
+  mergeProjectAliases,
+  projectAliasKey,
+  resolveProjectFilterLabel,
+  updateProjectAliases,
+  validateProjectAliasUpdate,
+} from '../.tmp-test/lib/projectAliases.js';
 import {
   computeRhythmThresholds, formatHourRange, isShortRhythmPeriod, isoWeekdayToJsDay, summarizeRhythm,
 } from '../.tmp-test/lib/rhythm.js';
@@ -12,12 +20,17 @@ import {
   computeEfficiencyRows, sortEfficiencyRows, summarizeEfficiency,
 } from '../.tmp-test/lib/efficiency.js';
 import {
-  buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, parseAnalyticsQuery, queryInZone,
-  validDateRange, withDimension, withPreset, zonedDate,
+  buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, joinDimensionValues,
+  MAX_MULTI_FILTER_ITEMS, parseAnalyticsQuery, queryInZone, setDimensionValues, splitDimensionValues,
+  toggleDimensionValue, validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
+import {
+  aggregateModelsByFamily, aggregateModelSeriesByFamily, getFamilyColor, getModelFamily,
+} from '../.tmp-test/lib/modelFamily.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
+import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -482,6 +495,69 @@ describe('local project aliases', () => {
     assert.equal(updateProjectAliases(full, { [first]: 'demo' }), null);
     assert.equal(full[first], undefined);
   });
+
+  it('enforces MAX_PROJECT_ALIASES total capacity and rejects control characters', () => {
+    const entries = Object.fromEntries(
+      Array.from({ length: MAX_PROJECT_ALIASES }, (_, index) => [
+        index.toString(16).padStart(16, '0'),
+        `proj-${index}`,
+      ])
+    );
+    assert.equal(Object.keys(updateProjectAliases({}, entries)).length, MAX_PROJECT_ALIASES);
+    const extraHash = 'fedcba9876543210';
+    assert.equal(updateProjectAliases(entries, { [extraHash]: 'overflow' }), null);
+    assert.deepEqual(validateProjectAliasUpdate(entries, { [extraHash]: 'overflow' }), {
+      error: 'total_limit',
+    });
+    // Replacing an existing key at capacity is allowed
+    const replaced = updateProjectAliases(entries, { ['0'.repeat(16)]: 'renamed' });
+    assert.equal(replaced['0'.repeat(16)], 'renamed');
+    // Control characters are rejected
+    assert.deepEqual(updateProjectAliases({}, { [first]: 'bad\nname', [second]: 'ok\x00' }), {});
+  });
+
+  it('merges cloud and local aliases with server-wins precedence and respects quotas', () => {
+    const server = { [first]: 'cloud-name' };
+    const local = { [first]: 'local-stale', [second]: '  local-only  ', invalid: 'ignored', [hidden]: 'a\tb' };
+    const { merged, toUpload } = mergeProjectAliases(server, local);
+    assert.deepEqual(merged, { [first]: 'cloud-name', [second]: 'local-only' });
+    assert.deepEqual(toUpload, { [second]: 'local-only' });
+
+    // Respects MAX_PROJECTS per alias when merging local entries into a full server group
+    const fullGroupServer = Object.fromEntries(
+      Array.from({ length: 32 }, (_, index) => [index.toString(16).padStart(16, '0'), 'same'])
+    );
+    const capped = mergeProjectAliases(fullGroupServer, { [first]: 'same', [second]: 'other' });
+    assert.equal(capped.merged[first], undefined);
+    assert.equal(capped.merged[second], 'other');
+    assert.deepEqual(capped.toUpload, { [second]: 'other' });
+  });
+
+  it('resolves unified project filter labels for single and merged hashes', () => {
+    const aliases = { [first]: 'tokenpulse', [second]: 'tokenpulse', [hidden]: 'other-repo' };
+    assert.deepEqual(resolveProjectFilterLabel(first, aliases), {
+      alias: 'tokenpulse',
+      count: 1,
+      hashes: [first],
+    });
+    assert.deepEqual(resolveProjectFilterLabel(`${first},${second}`, aliases), {
+      alias: 'tokenpulse',
+      count: 2,
+      hashes: [first, second],
+    });
+    assert.deepEqual(resolveProjectFilterLabel(`${first},${hidden}`, aliases), {
+      count: 2,
+      hashes: [first, hidden],
+    });
+    assert.deepEqual(resolveProjectFilterLabel('unknown', aliases), {
+      count: 1,
+      hashes: ['unknown'],
+    });
+    assert.deepEqual(resolveProjectFilterLabel(first, {}), {
+      count: 1,
+      hashes: [first],
+    });
+  });
 });
 
 describe('pricing coverage across periods', () => {
@@ -740,5 +816,213 @@ describe('budget helpers', () => {
     assert.equal(parseThresholdsInput('80.5, 100').valid, false);
     assert.equal(parseThresholdsInput('80, abc').valid, false);
     assert.equal(parseThresholdsInput('50, 70, 80, 90, 100, 120').valid, false);
+  });
+});
+
+describe('analytics ETag cache', () => {
+  it('isolates cache keys by auth token vs guest and query string', () => {
+    assert.equal(buildAnalyticsEtagKey(null, 'range=30d'), 'guest|range=30d');
+    assert.equal(buildAnalyticsEtagKey('', 'range=30d'), 'guest|range=30d');
+    assert.equal(buildAnalyticsEtagKey('tok-a', 'range=30d'), 'tok-a|range=30d');
+    assert.notEqual(
+      buildAnalyticsEtagKey('tok-a', 'range=30d'),
+      buildAnalyticsEtagKey('tok-b', 'range=30d')
+    );
+  });
+
+  it('evicts least-recently-used entries at capacity, trims tags, deletes blanks and bumps generation on clear', () => {
+    const cache = new BoundedEtagCache(2);
+    assert.equal(cache.generation, 0);
+
+    cache.set('k1', '  W/"aaaa1111bbbb2222"  ');
+    cache.set('k2', 'W/"cccc3333dddd4444"');
+    assert.equal(cache.size, 2);
+    // Access k1 so k2 becomes least-recently-used
+    assert.equal(cache.get('k1'), 'W/"aaaa1111bbbb2222"');
+
+    cache.set('k3', 'W/"eeee5555ffff6666"');
+    assert.equal(cache.size, 2);
+    assert.equal(cache.get('k2'), undefined);
+    assert.equal(cache.get('k1'), 'W/"aaaa1111bbbb2222"');
+    assert.equal(cache.get('k3'), 'W/"eeee5555ffff6666"');
+
+    // Setting null/blank removes stale entry
+    cache.set('k1', '   ');
+    assert.equal(cache.get('k1'), undefined);
+    assert.equal(cache.size, 1);
+
+    cache.clear();
+    assert.equal(cache.size, 0);
+    assert.equal(cache.generation, 1);
+    assert.equal(cache.get('k3'), undefined);
+  });
+});
+
+describe('multi-select dimension query helpers', () => {
+  it('splits, deduplicates, sorts and caps multi-dimension filter values', () => {
+    assert.deepEqual(splitDimensionValues(undefined), []);
+    assert.deepEqual(splitDimensionValues(' codex , claude-code , codex , '), ['codex', 'claude-code']);
+    assert.equal(joinDimensionValues(['codex', 'claude-code', 'codex', '']), 'claude-code,codex');
+
+    const overflow = Array.from({ length: 20 }, (_, i) => `item-${String(i).padStart(2, '0')}`);
+    assert.equal(splitDimensionValues(overflow.join(',')).length, MAX_MULTI_FILTER_ITEMS);
+    assert.equal(joinDimensionValues(overflow).split(',').length, MAX_MULTI_FILTER_ITEMS);
+  });
+
+  it('toggles single vs additive selections and clears session when device/tool is not singleton', () => {
+    const base = { range: '30d', tz: 'UTC', device: 'd1', tool: 'claude-code', session: '0123456789abcdef' };
+
+    // Normal click switches to single value and clears session when tool changes
+    const single = toggleDimensionValue(base, 'tool', 'codex', false);
+    assert.equal(single.tool, 'codex');
+    assert.equal(single.session, undefined);
+    // Normal click on the sole selected value clears it
+    assert.equal(toggleDimensionValue(single, 'tool', 'codex', false).tool, undefined);
+
+    // Additive click builds sorted multi-value selection and clears session
+    const multi = toggleDimensionValue(base, 'tool', 'codex', true);
+    assert.equal(multi.tool, 'claude-code,codex');
+    assert.equal(multi.session, undefined);
+    // Additive click on an already selected value removes only that value
+    const removed = toggleDimensionValue(multi, 'tool', 'claude-code', true);
+    assert.equal(removed.tool, 'codex');
+
+    // URL round-trip normalizes order and drops session when device/tool has multiple values
+    const parsed = parseAnalyticsQuery('?tz=UTC&tool=codex,claude-code&device=d2,d1&session=0123456789abcdef');
+    assert.equal(parsed.tool, 'claude-code,codex');
+    assert.equal(parsed.device, 'd1,d2');
+    assert.equal(parsed.session, undefined);
+    const rebuilt = buildAnalyticsParams(setDimensionValues(parsed, 'model', ['gpt-5', 'claude-sonnet-4-5']));
+    assert.equal(rebuilt.get('model'), 'claude-sonnet-4-5,gpt-5');
+    assert.equal(rebuilt.has('session'), false);
+  });
+});
+
+describe('model family classification and aggregation', () => {
+  it('classifies all supported provider families with distinct dark/light colors', () => {
+    const cases = [
+      ['claude-sonnet-4-5', 'Claude'],
+      ['gpt-5', 'OpenAI'],
+      ['o3-mini', 'OpenAI'],
+      ['gemini-2.5-pro', 'Gemini'],
+      ['deepseek-reasoner', 'DeepSeek'],
+      ['qwen3-coder', 'Qwen'],
+      ['glm-4.5', 'GLM'],
+      ['kimi-k2', 'Kimi'],
+      ['minimax-m1', 'MiniMax'],
+      ['grok-3', 'Grok'],
+      ['doubao-pro', 'Doubao'],
+      ['codestral-latest', 'Mistral'],
+      ['llama-3.3-70b', 'Llama'],
+      ['custom-local-model', 'Other'],
+    ];
+    for (const [model, expected] of cases) {
+      const dark = getModelFamily(model, true);
+      const light = getModelFamily(model, false);
+      assert.equal(dark.family, expected);
+      assert.equal(light.family, expected);
+      assert.equal(dark.color, getFamilyColor(expected, true));
+      assert.equal(light.color, getFamilyColor(expected, false));
+    }
+  });
+
+  it('aggregates model breakdown items by family preserving models list and partial cost semantics', () => {
+    const rows = aggregateModelsByFamily(
+      [
+        {
+          key: 'claude-sonnet-4-5',
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_read_tokens: 200,
+          cache_write_tokens: 10,
+          total_tokens: 360,
+          cost_usd: 1.5,
+          cache_savings_usd: 0.4,
+          record_count: 3,
+        },
+        {
+          key: 'claude-opus-4-1',
+          input_tokens: 50,
+          output_tokens: 50,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 100,
+          cost_usd: 0,
+          cost_unavailable: true,
+          record_count: 1,
+        },
+        {
+          key: 'gpt-5',
+          input_tokens: 80,
+          output_tokens: 20,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 100,
+          cost_usd: 0.8,
+          record_count: 2,
+        },
+        {
+          key: 'unpriced-custom',
+          input_tokens: 40,
+          output_tokens: 10,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 50,
+          cost_usd: 0,
+          cost_unavailable: true,
+          record_count: 1,
+        },
+      ],
+      true
+    );
+
+    assert.deepEqual(
+      rows.map((r) => r.family),
+      ['Claude', 'OpenAI', 'Other']
+    );
+    assert.deepEqual(rows[0].models, ['claude-sonnet-4-5', 'claude-opus-4-1']);
+    assert.equal(rows[0].total_tokens, 460);
+    assert.equal(rows[0].cost_usd, 1.5);
+    assert.equal(rows[0].partialCost, true);
+    assert.equal(rows[0].cost_unavailable, false);
+    assert.equal(rows[0].cache_savings_usd, 0.4);
+    assert.equal(rows[2].cost_unavailable, true);
+  });
+
+  it('aggregates model timeseries by family and keeps __other__ intact and last', () => {
+    const series = aggregateModelSeriesByFamily(
+      [
+        {
+          key: 'claude-sonnet-4-5',
+          points: [
+            { timestamp: '2026-03-01', total_tokens: 100, cost_usd: 0.5 },
+            { timestamp: '2026-03-02', total_tokens: 50, cost_usd: 0.25 },
+          ],
+        },
+        {
+          key: 'claude-opus-4-1',
+          points: [{ timestamp: '2026-03-01', total_tokens: 200, cost_usd: 1.5 }],
+        },
+        {
+          key: 'gpt-5',
+          points: [{ timestamp: '2026-03-01', total_tokens: 80, cost_usd: 0.4 }],
+        },
+        {
+          key: '__other__',
+          points: [{ timestamp: '2026-03-01', total_tokens: 500, cost_usd: 0, cost_unavailable: true }],
+        },
+      ],
+      false
+    );
+
+    assert.deepEqual(
+      series.map((s) => s.key),
+      ['Claude', 'OpenAI', '__other__']
+    );
+    assert.deepEqual(series[0].points, [
+      { timestamp: '2026-03-01', total_tokens: 300, cost_usd: 2.0, cost_unavailable: false },
+      { timestamp: '2026-03-02', total_tokens: 50, cost_usd: 0.25, cost_unavailable: false },
+    ]);
+    assert.equal(series[2].points[0].cost_unavailable, true);
   });
 });

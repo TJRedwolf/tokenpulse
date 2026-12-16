@@ -5,6 +5,7 @@ import { Select } from '@/components/ui/select';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { splitDimensionValues } from '@/lib/analyticsQuery';
 import {
   computeEfficiencyRows,
   sortEfficiencyRows,
@@ -22,8 +23,8 @@ interface EfficiencyPanelProps {
   coverage?: PricingCoverage;
   selectedModel?: string;
   selectedTool?: string;
-  onSelectModel?: (model: string) => void;
-  onSelectTool?: (tool: string) => void;
+  onSelectModel?: (model: string, additive?: boolean) => void;
+  onSelectTool?: (tool: string, additive?: boolean) => void;
 }
 
 type DimensionTab = 'model' | 'tool';
@@ -56,6 +57,15 @@ export function EfficiencyPanel({
   const [showAll, setShowAll] = React.useState(false);
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
+
+  const selectedModels = React.useMemo(
+    () => new Set(splitDimensionValues(selectedModel)),
+    [selectedModel]
+  );
+  const selectedTools = React.useMemo(
+    () => new Set(splitDimensionValues(selectedTool)),
+    [selectedTool]
+  );
 
   const updateScrollEdge = React.useCallback(() => {
     if (!scrollEl) return;
@@ -229,12 +239,14 @@ export function EfficiencyPanel({
                 <div className="space-y-2 sm:hidden">
                   {visibleRows.map((row) => {
                     const isSelected =
-                      tab === 'model' ? selectedModel === row.key : selectedTool === row.key;
+                      tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
                     const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
                     const onClick =
                       tab === 'model'
-                        ? () => onSelectModel?.(row.key)
-                        : () => onSelectTool?.(row.key);
+                        ? (e: React.MouseEvent) =>
+                            onSelectModel?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey)
+                        : (e: React.MouseEvent) =>
+                            onSelectTool?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey);
                     const familyColor =
                       tab === 'model' ? getModelFamily(row.key, isDark).color : undefined;
                     const hitPct = row.cacheHitRate !== null ? row.cacheHitRate * 100 : 0;
@@ -369,17 +381,19 @@ export function EfficiencyPanel({
                       <tbody className="divide-y divide-border/50 font-mono tabular-nums">
                         {visibleRows.map((row) => {
                           const isSelected =
-                            tab === 'model' ? selectedModel === row.key : selectedTool === row.key;
+                            tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
                           const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
-                          const onClick =
-                            tab === 'model'
-                              ? () => onSelectModel?.(row.key)
-                              : () => onSelectTool?.(row.key);
+                          const selectRow = (additive?: boolean) => {
+                            if (tab === 'model') onSelectModel?.(row.key, additive);
+                            else onSelectTool?.(row.key, additive);
+                          };
+                          const onClick = (e: React.MouseEvent) =>
+                            selectRow(e.ctrlKey || e.metaKey || e.shiftKey);
                           const handleKeyDown = canSelect
                             ? (e: React.KeyboardEvent<HTMLTableRowElement>) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  onClick();
+                                  selectRow(e.ctrlKey || e.metaKey || e.shiftKey);
                                 }
                               }
                             : undefined;

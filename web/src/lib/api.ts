@@ -1,4 +1,5 @@
 import { buildAnalyticsParams } from '@/lib/analyticsQuery';
+import { BoundedEtagCache, buildAnalyticsEtagKey } from '@/lib/etagCache';
 import type {
   AnalyticsQuery,
   AnalyticsResponse,
@@ -7,6 +8,7 @@ import type {
   BudgetStatus,
   CreateDeviceRequest,
   CreateDeviceResponse,
+  DeviceAlertDTO,
   DeviceHealthResponse,
   DeviceRecord,
   ModelPrice,
@@ -24,6 +26,7 @@ import type {
   UpdateProfileRequest,
   UpdatesResponse,
   UpsertBudgetRequest,
+  UpsertDeviceAlertRequest,
   UpsertNotificationChannelRequest,
   UpsertReportScheduleRequest,
   UserProfileResponse,
@@ -46,6 +49,8 @@ export function getStoredToken(): string | null {
 type RequestOptions = RequestInit & {
   auth?: boolean;
   timeoutMs?: number;
+  allowNotModified?: boolean;
+  authToken?: string | null;
 };
 
 async function request<T>(
@@ -53,8 +58,15 @@ async function request<T>(
   init: RequestOptions = {},
   readBody?: (response: Response) => Promise<T>
 ): Promise<T> {
-  const { auth = true, timeoutMs = 20000, signal: callerSignal, ...fetchInit } = init;
-  const token = auth ? getStoredToken() : null;
+  const {
+    auth = true,
+    timeoutMs = 20000,
+    allowNotModified = false,
+    authToken,
+    signal: callerSignal,
+    ...fetchInit
+  } = init;
+  const token = auth ? (authToken !== undefined ? authToken : getStoredToken()) : null;
   const headers = new Headers(fetchInit.headers);
   if (!headers.has('Content-Type') && fetchInit.body) {
     headers.set('Content-Type', 'application/json');
@@ -80,7 +92,7 @@ async function request<T>(
 
   try {
     const res = await fetch(path, { ...fetchInit, headers, signal: timeoutCtrl.signal });
-    if (!res.ok) {
+    if (!res.ok && !(allowNotModified && res.status === 304)) {
       let msg = `Request failed (${res.status})`;
       try {
         const data = (await res.json()) as { message?: string; error?: string };
@@ -136,15 +148,75 @@ export async function refreshAuth(): Promise<AuthResponse> {
   });
 }
 
+const analyticsEtagCache = new BoundedEtagCache();
+
+export function clearAnalyticsEtagCache(): void {
+  analyticsEtagCache.clear();
+}
+
+export type AnalyticsFetchResult =
+  | { notModified: true }
+  | { notModified: false; data: AnalyticsResponse };
+
+export async function fetchAnalyticsConditional(
+  query: AnalyticsQuery,
+  signal?: AbortSignal,
+  options?: { allowNotModified?: boolean }
+): Promise<AnalyticsFetchResult> {
+  const params = buildAnalyticsParams(query);
+  const queryString = params.toString();
+  const token = getStoredToken();
+  const cacheKey = buildAnalyticsEtagKey(token, queryString);
+  const startGeneration = analyticsEtagCache.generation;
+  const cachedEtag = options?.allowNotModified ? analyticsEtagCache.get(cacheKey) : undefined;
+  const conditional = Boolean(cachedEtag);
+  const headers = new Headers();
+  if (cachedEtag) {
+    headers.set('If-None-Match', cachedEtag);
+  }
+
+  return request<AnalyticsFetchResult>(
+    `/api/tokenpulse/analytics?${queryString}`,
+    {
+      cache: 'no-store',
+      signal,
+      headers,
+      allowNotModified: conditional,
+      authToken: token,
+    },
+    async (res) => {
+      const canUpdateCache =
+        analyticsEtagCache.generation === startGeneration && getStoredToken() === token;
+      if (res.status === 304) {
+        const refreshedEtag = res.headers.get('ETag');
+        if (canUpdateCache && refreshedEtag) {
+          analyticsEtagCache.set(cacheKey, refreshedEtag);
+        }
+        return { notModified: true as const };
+      }
+      let data: AnalyticsResponse;
+      try {
+        data = (await res.json()) as AnalyticsResponse;
+      } catch {
+        throw new ApiError(res.status, 'Invalid JSON response');
+      }
+      if (canUpdateCache) {
+        analyticsEtagCache.set(cacheKey, res.headers.get('ETag'));
+      }
+      return { notModified: false as const, data };
+    }
+  );
+}
+
 export async function fetchAnalytics(
   query: AnalyticsQuery,
   signal?: AbortSignal
 ): Promise<AnalyticsResponse> {
-  const params = buildAnalyticsParams(query);
-  return request<AnalyticsResponse>(`/api/tokenpulse/analytics?${params.toString()}`, {
-    cache: 'no-store',
-    signal,
-  });
+  const res = await fetchAnalyticsConditional(query, signal, { allowNotModified: false });
+  if (res.notModified) {
+    throw new ApiError(304, 'Unexpected 304 Not Modified');
+  }
+  return res.data;
 }
 
 export async function downloadAnalyticsExport(
@@ -174,9 +246,10 @@ export async function downloadAnalyticsExport(
   URL.revokeObjectURL(url);
 }
 
-export async function fetchDevices(): Promise<DeviceRecord[]> {
+export async function fetchDevices(signal?: AbortSignal): Promise<DeviceRecord[]> {
   const data = await request<DeviceRecord[] | { devices?: DeviceRecord[]; items?: DeviceRecord[] }>(
-    '/api/tokenpulse/devices'
+    '/api/tokenpulse/devices',
+    { cache: 'no-store', signal }
   );
   if (Array.isArray(data)) return data;
   return data.devices ?? data.items ?? [];
@@ -214,6 +287,13 @@ export async function rotateDeviceToken(id: string): Promise<RotateDeviceTokenRe
     `/api/tokenpulse/devices/${encodeURIComponent(id)}/rotate-token`,
     { method: 'POST' }
   );
+}
+
+export async function fetchProfile(signal?: AbortSignal): Promise<UserProfileResponse> {
+  return request<UserProfileResponse>('/api/tokenpulse/me', {
+    cache: 'no-store',
+    signal,
+  });
 }
 
 export async function updateProfile(payload: UpdateProfileRequest): Promise<UserProfileResponse> {
@@ -473,4 +553,39 @@ export async function sendReportScheduleNow(
     `/api/tokenpulse/notify/reports/${encodeURIComponent(id)}/send`,
     { method: 'POST' }
   );
+}
+
+export async function fetchDeviceAlerts(signal?: AbortSignal): Promise<DeviceAlertDTO[]> {
+  return request<DeviceAlertDTO[]>('/api/tokenpulse/notify/device-alerts', {
+    cache: 'no-store',
+    signal,
+  });
+}
+
+export async function createDeviceAlert(
+  payload: UpsertDeviceAlertRequest
+): Promise<DeviceAlertDTO> {
+  return request<DeviceAlertDTO>('/api/tokenpulse/notify/device-alerts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateDeviceAlert(
+  id: string,
+  payload: UpsertDeviceAlertRequest
+): Promise<DeviceAlertDTO> {
+  return request<DeviceAlertDTO>(
+    `/api/tokenpulse/notify/device-alerts/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteDeviceAlert(id: string): Promise<void> {
+  await request<void>(`/api/tokenpulse/notify/device-alerts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }

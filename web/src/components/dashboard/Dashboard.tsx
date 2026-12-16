@@ -31,6 +31,7 @@ import { FilterBar } from '@/components/dashboard/FilterBar';
 import { KpiCards } from '@/components/dashboard/KpiCards';
 import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
 import { TrendChart } from '@/components/dashboard/TrendChart';
+import { UsageDetails } from '@/components/dashboard/UsageDetails';
 import { UsageRhythm } from '@/components/dashboard/UsageRhythm';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { BrandLogo } from '@/components/ui/brand-logo';
@@ -54,15 +55,26 @@ import {
   ApiError,
   deleteDevice,
   downloadAnalyticsExport,
-  fetchAnalytics,
+  fetchAnalyticsConditional,
   fetchBudgetStatus,
+  fetchProfile,
   fetchUpdates,
   rotateDeviceToken,
   updateDevice,
   updateProfile,
 } from '@/lib/api';
-import { buildAnalyticsParams, guestAnalyticsQuery, parseAnalyticsQuery, withDimension } from '@/lib/analyticsQuery';
+import {
+  buildAnalyticsParams,
+  guestAnalyticsQuery,
+  joinDimensionValues,
+  MAX_MULTI_FILTER_ITEMS,
+  parseAnalyticsQuery,
+  setDimensionValues,
+  splitDimensionValues,
+  toggleDimensionValue,
+} from '@/lib/analyticsQuery';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { mergeProjectAliases, readProjectAliases, writeProjectAliases } from '@/lib/projectAliases';
 import { canViewDeviceHealth } from '@/lib/utils';
 import type {
   AnalyticsQuery,
@@ -200,6 +212,9 @@ export function Dashboard() {
   const [cardsOpen, setCardsOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [budgetStatuses, setBudgetStatuses] = React.useState<BudgetStatus[]>([]);
+  const [projectAliases, setProjectAliases] = React.useState<Record<string, string>>({});
+  const projectAliasVersionRef = React.useRef(0);
+  const profileAbortRef = React.useRef<AbortController | null>(null);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [healthDevice, setHealthDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
@@ -333,12 +348,16 @@ export function Dashboard() {
         setError(null);
       }
       try {
-        const res = await fetchAnalytics(query, controller.signal);
+        const res = await fetchAnalyticsConditional(query, controller.signal, {
+          allowNotModified: silent && lastDataJsonRef.current !== null,
+        });
         if (controller.signal.aborted) return;
-        const serialized = JSON.stringify(res);
-        if (serialized !== lastDataJsonRef.current) {
-          lastDataJsonRef.current = serialized;
-          setResult({ query, data: res });
+        if (!res.notModified) {
+          const serialized = JSON.stringify(res.data);
+          if (serialized !== lastDataJsonRef.current) {
+            lastDataJsonRef.current = serialized;
+            setResult({ query, data: res.data });
+          }
         }
         setError(null);
         setSyncError(null);
@@ -437,6 +456,63 @@ export function Dashboard() {
     };
   }, [loadBudgetStatusQuiet, user?.share_team_view]);
 
+  React.useEffect(() => {
+    profileAbortRef.current?.abort();
+    if (!isAuthenticated || !user?.id) {
+      setProjectAliases({});
+      return;
+    }
+    const userId = user.id;
+    const syncVersion = ++projectAliasVersionRef.current;
+    const localCached = readProjectAliases(userId);
+    setProjectAliases(localCached);
+
+    const controller = new AbortController();
+    profileAbortRef.current = controller;
+
+    (async () => {
+      try {
+        const profile = await fetchProfile(controller.signal);
+        if (controller.signal.aborted || syncVersion !== projectAliasVersionRef.current) return;
+        const serverAliases = profile.project_aliases ?? {};
+        const { merged, toUpload } = mergeProjectAliases(serverAliases, localCached);
+        let finalAliases = merged;
+        if (Object.keys(toUpload).length > 0) {
+          try {
+            const updated = await updateProfile({ project_aliases: toUpload });
+            if (controller.signal.aborted || syncVersion !== projectAliasVersionRef.current) return;
+            finalAliases = updated.project_aliases ?? merged;
+          } catch {
+            // Keep merged aliases locally if one-time cloud migration fails transiently
+          }
+        }
+        setProjectAliases(finalAliases);
+        writeProjectAliases(userId, finalAliases);
+      } catch {
+        // Non-blocking profile fetch; keep localStorage fallback
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [isAuthenticated, user?.id]);
+
+  const handleSaveProjectAliases = React.useCallback(
+    async (edits: Record<string, string>) => {
+      if (!isAuthenticated || !user?.id) {
+        throw new Error(tRef.current('details.saveFailed'));
+      }
+      const userId = user.id;
+      projectAliasVersionRef.current++;
+      const updated = await updateProfile({ project_aliases: edits });
+      const nextAliases = updated.project_aliases ?? {};
+      setProjectAliases(nextAliases);
+      writeProjectAliases(userId, nextAliases);
+    },
+    [isAuthenticated, user?.id]
+  );
+
   usePolling(loadUpdatesQuiet, {
     intervalMs: 10 * 60 * 1000,
     paused: anyModalOpen,
@@ -454,16 +530,52 @@ export function Dashboard() {
     }
   );
 
-  const handleSelectTool = React.useCallback((tool: string) => {
-    setQuery((prev) => withDimension(prev, 'tool', prev.tool === tool ? '' : tool));
+  const handleSelectTool = React.useCallback((tool: string, additive?: boolean) => {
+    setQuery((prev) => toggleDimensionValue(prev, 'tool', tool, additive));
   }, []);
 
-  const handleSelectModel = React.useCallback((model: string) => {
-    setQuery((prev) => withDimension(prev, 'model', prev.model === model ? '' : model));
+  const handleSelectModel = React.useCallback((model: string, additive?: boolean) => {
+    setQuery((prev) => toggleDimensionValue(prev, 'model', model, additive));
   }, []);
 
-  const handleSelectOwner = React.useCallback((ownerId: string) => {
-    setQuery((prev) => withDimension(prev, 'owner', prev.owner === ownerId ? '' : ownerId));
+  const handleSelectModels = React.useCallback((models: string[], additive?: boolean) => {
+    const normalized = splitDimensionValues(joinDimensionValues(models));
+    if (normalized.length === 0) return;
+    setQuery((prev) => {
+      const current = splitDimensionValues(prev.model);
+      const currentSet = new Set(current);
+      const allPresent = normalized.every((m) => currentSet.has(m));
+      if (additive) {
+        if (allPresent) {
+          const removeSet = new Set(normalized);
+          return setDimensionValues(
+            prev,
+            'model',
+            current.filter((m) => !removeSet.has(m))
+          );
+        }
+        const merged = [...current];
+        for (const m of normalized) {
+          if (!currentSet.has(m) && merged.length < MAX_MULTI_FILTER_ITEMS) {
+            merged.push(m);
+            currentSet.add(m);
+          }
+        }
+        return setDimensionValues(prev, 'model', merged);
+      }
+      if (allPresent && current.length === normalized.length) {
+        return setDimensionValues(prev, 'model', []);
+      }
+      return setDimensionValues(prev, 'model', normalized);
+    });
+  }, []);
+
+  const handleSelectOwner = React.useCallback((ownerId: string, additive?: boolean) => {
+    setQuery((prev) => toggleDimensionValue(prev, 'owner', ownerId, additive));
+  }, []);
+
+  const handleSelectDevice = React.useCallback((deviceId: string, additive?: boolean) => {
+    setQuery((prev) => toggleDimensionValue(prev, 'device', deviceId, additive));
   }, []);
 
   async function confirmDelete() {
@@ -481,8 +593,15 @@ export function Dashboard() {
       setUninstallTab(deletingDevice.deploy_mode === 'binary' ? 'binary' : 'docker');
       setCopiedKey(null);
       setDeletedDeviceName(removedName);
-      if (query.device === removedId) {
-        setQuery((prev) => withDimension(prev, 'device', ''));
+      const selectedDevices = splitDimensionValues(query.device);
+      if (selectedDevices.includes(removedId)) {
+        setQuery((prev) =>
+          setDimensionValues(
+            prev,
+            'device',
+            splitDimensionValues(prev.device).filter((id) => id !== removedId)
+          )
+        );
       } else {
         loadAnalytics();
       }
@@ -921,6 +1040,7 @@ export function Dashboard() {
             selection={selection}
             query={query}
             filters={result?.data.filters}
+            projectAliases={isAuthenticated ? projectAliases : undefined}
             period={isStale ? undefined : data?.period}
             previous={isStale ? undefined : data?.previous}
             allowCalendar={isAuthenticated}
@@ -1063,6 +1183,7 @@ export function Dashboard() {
                       selectedModel={query.model}
                       onSelectTool={handleSelectTool}
                       onSelectModel={handleSelectModel}
+                      onSelectModels={handleSelectModels}
                     />
 
                     <TeamBreakdown
@@ -1141,6 +1262,17 @@ export function Dashboard() {
                     period={data?.period}
                     tz={dataQuery.tz}
                   />
+
+                  {isAuthenticated && user?.id && data?.detail && (
+                    <UsageDetails
+                      userId={user.id}
+                      data={data}
+                      query={query}
+                      projectAliases={projectAliases}
+                      onSaveAliases={handleSaveProjectAliases}
+                      onChange={setQuery}
+                    />
+                  )}
                 </>
               )
             )}
@@ -1187,9 +1319,7 @@ export function Dashboard() {
                   isAdmin={isAdmin}
                   canAdd={isAuthenticated}
                   onViewHealth={isAuthenticated ? setHealthDevice : undefined}
-                  onSelectDevice={(deviceId) =>
-                    setQuery((prev) => withDimension(prev, 'device', prev.device === deviceId ? '' : deviceId))
-                  }
+                  onSelectDevice={handleSelectDevice}
                   onAddDevice={() => {
                     if (isAuthenticated) {
                       setMenuOpen(false);
@@ -1337,6 +1467,7 @@ export function Dashboard() {
             <NotificationsModal
               open={notificationsOpen}
               onOpenChange={setNotificationsOpen}
+              currentUserId={user.id}
               isAdmin={isAdmin}
               userTeamGroup={user?.team_group}
               userShareTeamView={user?.share_team_view}
