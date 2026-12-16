@@ -35,14 +35,14 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 		t.Fatalf("EnsureSchema (second): %v", err)
 	}
 
-	for _, name := range []string{"users", "devices", "usage_records", "model_prices", "profile_pages", "notification_channels", "budgets", "report_schedules"} {
+	for _, name := range []string{"users", "devices", "usage_records", "model_prices", "profile_pages", "notification_channels", "budgets", "report_schedules", "device_alerts"} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil || col == nil {
 			t.Fatalf("expected collection %q to exist, err=%v", name, err)
 		}
 	}
 
-	for _, name := range []string{"notification_channels", "budgets", "report_schedules"} {
+	for _, name := range []string{"notification_channels", "budgets", "report_schedules", "device_alerts"} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil || col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
 			t.Fatalf("%s must not be exposed through the records API", name)
@@ -51,6 +51,10 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 		if !ok || !ownerField.CascadeDelete || !ownerField.Required {
 			t.Fatalf("%s requires cascading owner relation", name)
 		}
+	}
+	deviceAlertsCol, _ := app.FindCollectionByNameOrId("device_alerts")
+	if statesField, ok := deviceAlertsCol.Fields.GetByName("device_states").(*core.JSONField); !ok || !statesField.Hidden {
+		t.Fatalf("device_alerts.device_states must be a hidden JSONField")
 	}
 	channelsCol, _ := app.FindCollectionByNameOrId("notification_channels")
 	for _, hiddenName := range []string{"url", "secret"} {
@@ -113,10 +117,14 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 	}
 
 	usersCol, _ := app.FindCollectionByNameOrId("users")
-	for _, field := range []string{"role", "team_group", "share_team_view"} {
+	for _, field := range []string{"role", "team_group", "share_team_view", "project_aliases"} {
 		if usersCol.Fields.GetByName(field) == nil {
 			t.Fatalf("expected users field %q to exist", field)
 		}
+	}
+	aliasField, ok := usersCol.Fields.GetByName("project_aliases").(*core.JSONField)
+	if !ok || !aliasField.Hidden || aliasField.MaxSize != 16384 {
+		t.Fatalf("expected users.project_aliases to be hidden JSONField with MaxSize=16384, got %+v", usersCol.Fields.GetByName("project_aliases"))
 	}
 
 	// Verify OnRecordCreate hook sets default role="member" when omitted.
@@ -314,10 +322,38 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 
-	// Verify usage_hourly_rollups table exists.
+	// Verify usage_hourly_rollups table and composite indexes exist.
 	var tbl string
 	if err := app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_hourly_rollups'").Row(&tbl); err != nil || tbl != "usage_hourly_rollups" {
 		t.Fatalf("expected usage_hourly_rollups table, got %q (err=%v)", tbl, err)
+	}
+	expectedRollupIndexes := []string{
+		"idx_usage_hourly_rollups_owner_hour",
+		"idx_usage_hourly_rollups_device_hour",
+		"idx_usage_hourly_rollups_hour",
+		"idx_usage_hourly_rollups_owner_tool",
+		"idx_usage_hourly_rollups_owner_model",
+		"idx_usage_hourly_rollups_tool_hour",
+		"idx_usage_hourly_rollups_model_hour",
+	}
+	for _, idx := range expectedRollupIndexes {
+		var name string
+		if err := app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_hourly_rollups' AND name={:name}").
+			Bind(map[string]any{"name": idx}).Row(&name); err != nil || name != idx {
+			t.Fatalf("expected rollup index %q to exist, got %q (err=%v)", idx, name, err)
+		}
+	}
+	// Dropping a rollup index and re-running EnsureSchema must idempotently recreate it.
+	if _, err := app.DB().NewQuery("DROP INDEX idx_usage_hourly_rollups_owner_tool").Execute(); err != nil {
+		t.Fatalf("drop rollup index: %v", err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema after dropping rollup index: %v", err)
+	}
+	var restoredIdx string
+	if err := app.DB().NewQuery("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_hourly_rollups' AND name='idx_usage_hourly_rollups_owner_tool'").
+		Row(&restoredIdx); err != nil || restoredIdx != "idx_usage_hourly_rollups_owner_tool" {
+		t.Fatalf("expected idx_usage_hourly_rollups_owner_tool to be recreated, got %q (err=%v)", restoredIdx, err)
 	}
 
 	usersCol, _ := app.FindCollectionByNameOrId("users")
@@ -526,5 +562,80 @@ func TestDeviceDirectDeleteCleanupAndProfilePageUsernameSchema(t *testing.T) {
 	}
 	if rawCnt != 0 || rawCost != 0 || rollupCnt != 1 || rollupCost != 0.5 {
 		t.Fatalf("usage_table_stats = (%d, %v, %d, %v), want (0, 0, 1, 0.5)", rawCnt, rawCost, rollupCnt, rollupCost)
+	}
+}
+
+func TestNotificationSchemaIdempotentUpgrade(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema initial: %v", err)
+	}
+
+	// Simulate an older database with only 3 channel types and 2 report frequencies (no month_day).
+	chCol, err := app.FindCollectionByNameOrId("notification_channels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	typeField := chCol.Fields.GetByName("type").(*core.SelectField)
+	typeField.Values = []string{"webhook", "telegram", "feishu"}
+	if err := app.Save(chCol); err != nil {
+		t.Fatalf("downgrade notification_channels: %v", err)
+	}
+
+	repCol, err := app.FindCollectionByNameOrId("report_schedules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freqField := repCol.Fields.GetByName("frequency").(*core.SelectField)
+	freqField.Values = []string{"daily", "weekly"}
+	repCol.Fields.RemoveByName("month_day")
+	if err := app.Save(repCol); err != nil {
+		t.Fatalf("downgrade report_schedules: %v", err)
+	}
+
+	// Re-running EnsureSchema must upgrade both SelectFields and restore month_day.
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("EnsureSchema upgrade: %v", err)
+	}
+
+	usersCol, _ := app.FindCollectionByNameOrId("users")
+	u := core.NewRecord(usersCol)
+	u.SetEmail("upgrade@example.com")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
+	if err := app.Save(u); err != nil {
+		t.Fatal(err)
+	}
+
+	chCol, _ = app.FindCollectionByNameOrId("notification_channels")
+	for _, typ := range []string{"wecom", "dingtalk", "discord"} {
+		rec := core.NewRecord(chCol)
+		rec.Set("owner", u.Id)
+		rec.Set("name", "ch-"+typ)
+		rec.Set("type", typ)
+		if err := app.Save(rec); err != nil {
+			t.Fatalf("expected upgraded notification_channels to accept type=%q: %v", typ, err)
+		}
+	}
+
+	repCol, _ = app.FindCollectionByNameOrId("report_schedules")
+	if repCol.Fields.GetByName("month_day") == nil {
+		t.Fatalf("expected upgraded report_schedules to have month_day field")
+	}
+	repRec := core.NewRecord(repCol)
+	repRec.Set("owner", u.Id)
+	repRec.Set("name", "Monthly Summary")
+	repRec.Set("scope", "personal")
+	repRec.Set("frequency", "monthly")
+	repRec.Set("hour", 9)
+	repRec.Set("month_day", 1)
+	repRec.Set("tz", "UTC")
+	repRec.Set("locale", "en")
+	if err := app.Save(repRec); err != nil {
+		t.Fatalf("expected upgraded report_schedules to accept frequency=monthly: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package migrations
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/pocketbase/dbx"
@@ -122,6 +123,9 @@ func EnsureSchema(app core.App) error {
 	if err := ensureReportSchedulesCollection(app, usersCol.Id, channelsCol.Id); err != nil {
 		return err
 	}
+	if err := ensureDeviceAlertsCollection(app, usersCol.Id, channelsCol.Id); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -154,6 +158,14 @@ func ensureUsersFields(app core.App) (*core.Collection, error) {
 	if col.Fields.GetByName("share_team_view") == nil {
 		col.Fields.Add(&core.BoolField{
 			Name: "share_team_view",
+		})
+		changed = true
+	}
+	if col.Fields.GetByName("project_aliases") == nil {
+		col.Fields.Add(&core.JSONField{
+			Name:    "project_aliases",
+			Hidden:  true,
+			MaxSize: 16384,
 		})
 		changed = true
 	}
@@ -461,6 +473,10 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_owner_hour ON usage_hourly_rollups (owner, bucket_hour)`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_device_hour ON usage_hourly_rollups (device, bucket_hour)`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_hour ON usage_hourly_rollups (bucket_hour)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_owner_tool ON usage_hourly_rollups (owner, tool)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_owner_model ON usage_hourly_rollups (owner, model)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_tool_hour ON usage_hourly_rollups (tool, bucket_hour)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_model_hour ON usage_hourly_rollups (model, bucket_hour)`,
 		`CREATE TRIGGER IF NOT EXISTS usage_records_adjust_hourly_cost
 		AFTER UPDATE OF cost_usd ON usage_records WHEN NEW.cost_usd != OLD.cost_usd
 		BEGIN
@@ -610,11 +626,12 @@ func ensureNotificationChannelsCollection(app core.App, usersColID string) (*cor
 		col = core.NewBaseCollection("notification_channels")
 	}
 
+	channelTypes := []string{"webhook", "telegram", "feishu", "wecom", "dingtalk", "discord"}
 	changed := isNew
 	for _, field := range []core.Field{
 		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
 		&core.TextField{Name: "name", Required: true, Max: 64},
-		&core.SelectField{Name: "type", Values: []string{"webhook", "telegram", "feishu"}, MaxSelect: 1, Required: true},
+		&core.SelectField{Name: "type", Values: channelTypes, MaxSelect: 1, Required: true},
 		&core.TextField{Name: "url", Max: 512, Hidden: true},
 		&core.TextField{Name: "chat_id", Max: 64},
 		&core.TextField{Name: "secret", Max: 256, Hidden: true},
@@ -627,6 +644,10 @@ func ensureNotificationChannelsCollection(app core.App, usersColID string) (*cor
 			col.Fields.Add(field)
 			changed = true
 		}
+	}
+	if f, ok := col.Fields.GetByName("type").(*core.SelectField); ok && !slices.Equal(f.Values, channelTypes) {
+		f.Values = channelTypes
+		changed = true
 	}
 	if addIndexIfMissing(col, "idx_notification_channels_owner", false, "owner", "") {
 		changed = true
@@ -693,15 +714,17 @@ func ensureReportSchedulesCollection(app core.App, usersColID, channelsColID str
 		col = core.NewBaseCollection("report_schedules")
 	}
 
+	frequencies := []string{"daily", "weekly", "monthly"}
 	changed := isNew
 	for _, field := range []core.Field{
 		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
 		&core.TextField{Name: "name", Required: true, Max: 64},
 		&core.SelectField{Name: "scope", Values: []string{"personal", "team", "global"}, MaxSelect: 1, Required: true},
 		&core.TextField{Name: "team_group", Max: 64},
-		&core.SelectField{Name: "frequency", Values: []string{"daily", "weekly"}, MaxSelect: 1, Required: true},
+		&core.SelectField{Name: "frequency", Values: frequencies, MaxSelect: 1, Required: true},
 		&core.NumberField{Name: "hour", OnlyInt: true},
 		&core.NumberField{Name: "weekday", OnlyInt: true},
+		&core.NumberField{Name: "month_day", OnlyInt: true},
 		&core.TextField{Name: "tz", Required: true, Max: 64},
 		&core.BoolField{Name: "include_cost"},
 		&core.SelectField{Name: "locale", Values: []string{"zh", "en"}, MaxSelect: 1, Required: true},
@@ -716,6 +739,10 @@ func ensureReportSchedulesCollection(app core.App, usersColID, channelsColID str
 			changed = true
 		}
 	}
+	if f, ok := col.Fields.GetByName("frequency").(*core.SelectField); ok && !slices.Equal(f.Values, frequencies) {
+		f.Values = frequencies
+		changed = true
+	}
 	if addIndexIfMissing(col, "idx_report_schedules_owner", false, "owner", "") {
 		changed = true
 	}
@@ -726,6 +753,50 @@ func ensureReportSchedulesCollection(app core.App, usersColID, channelsColID str
 	if changed {
 		if err := app.Save(col); err != nil {
 			return fmt.Errorf("save report_schedules collection: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureDeviceAlertsCollection(app core.App, usersColID, channelsColID string) error {
+	col, err := app.FindCollectionByNameOrId("device_alerts")
+	isNew := err != nil
+	if isNew {
+		col = core.NewBaseCollection("device_alerts")
+	}
+
+	changed := isNew
+	for _, field := range []core.Field{
+		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
+		&core.TextField{Name: "name", Required: true, Max: 64},
+		&core.SelectField{Name: "scope", Values: []string{"personal", "global"}, MaxSelect: 1, Required: true},
+		&core.JSONField{Name: "device_ids"},
+		&core.NumberField{Name: "offline_minutes", OnlyInt: true},
+		&core.BoolField{Name: "notify_recovery"},
+		&core.BoolField{Name: "include_health_errors"},
+		&core.TextField{Name: "tz", Required: true, Max: 64},
+		&core.SelectField{Name: "locale", Values: []string{"zh", "en"}, MaxSelect: 1, Required: true},
+		&core.RelationField{Name: "channels", CollectionId: channelsColID, MaxSelect: 10},
+		&core.BoolField{Name: "enabled"},
+		&core.JSONField{Name: "device_states", Hidden: true, MaxSize: 65536},
+		&core.DateField{Name: "last_triggered_at"},
+		&core.TextField{Name: "last_error", Max: 200},
+	} {
+		if col.Fields.GetByName(field.GetName()) == nil {
+			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	if addIndexIfMissing(col, "idx_device_alerts_owner", false, "owner", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_device_alerts_enabled", false, "enabled", "") {
+		changed = true
+	}
+
+	if changed {
+		if err := app.Save(col); err != nil {
+			return fmt.Errorf("save device_alerts collection: %w", err)
 		}
 	}
 	return nil
