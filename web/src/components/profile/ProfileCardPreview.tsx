@@ -241,9 +241,9 @@ export function ProfileCardPreview(props: PreviewProps) {
         )}
       </div>
       {download && (
-        <DialogFooter className="mt-3 flex-wrap items-start justify-between gap-3">
-          <details className="min-w-0 flex-1 basis-52 text-xs leading-relaxed text-muted-foreground">
-            <summary className="cursor-pointer break-words py-2 hover:text-foreground">{translate('cards.rules', { tz })}</summary>
+        <DialogFooter className="sticky bottom-0 z-10 -mx-4 mt-3 flex-wrap items-center justify-between gap-2.5 border-t border-border/80 bg-card/95 px-4 pt-2.5 pb-1 backdrop-blur-xs sm:-mx-6 sm:px-6">
+          <details className="min-w-0 flex-1 basis-48 text-xs leading-relaxed text-muted-foreground">
+            <summary className="cursor-pointer break-words py-1.5 hover:text-foreground">{translate('cards.rules', { tz })}</summary>
             <p>{translate('cards.activity')}</p>
             <p className="mt-1.5">{translate('cards.archive')}</p>
           </details>
@@ -255,9 +255,9 @@ export function ProfileCardPreview(props: PreviewProps) {
               variant="outline"
               disabled={!ready}
               onClick={handleCopySvg}
-              className="h-9 flex-1 gap-1.5 sm:flex-none"
+              className="h-9 flex-1 gap-1.5 whitespace-nowrap px-2.5 text-xs sm:flex-none sm:px-3"
             >
-              {copyState ? <Check className="size-4" /> : <Code2 className="size-4" />}
+              {copyState ? <Check className="size-3.5 shrink-0" /> : <Code2 className="size-3.5 shrink-0" />}
               {copyState ? translate('common.copied') : translate('cards.copySvg')}
             </Button>
             <Button
@@ -266,18 +266,18 @@ export function ProfileCardPreview(props: PreviewProps) {
               variant="outline"
               disabled={!ready || exportingPng}
               onClick={handleExportPng}
-              className="h-9 flex-1 gap-1.5 sm:flex-none"
+              className="h-9 flex-1 gap-1.5 whitespace-nowrap px-2.5 text-xs sm:flex-none sm:px-3"
             >
-              {exportingPng ? <Loader2 className="size-4 animate-spin" /> : <ImageDown className="size-4" />}
+              {exportingPng ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : <ImageDown className="size-3.5 shrink-0" />}
               {exportingPng ? translate('cards.exportingPng') : translate('cards.exportPng')}
             </Button>
             <a
               href={ready ? url : undefined}
               download={`${fileStem}.svg`}
               aria-disabled={!ready}
-              className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:opacity-90 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:flex-none"
+              className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:opacity-90 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:flex-none sm:px-4 sm:text-sm"
             >
-              <Download className="size-4" />
+              <Download className="size-3.5 shrink-0" />
               {translate('cards.export')}
             </a>
           </div>

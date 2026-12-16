@@ -735,7 +735,7 @@ export function UpdatesModal({
           </div>
         </DialogHeader>
 
-        <div className="flex-1 overflow-y-auto space-y-5 pr-1">
+        <div className="min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto pr-1">
           {error && (
             <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
               {error}
@@ -774,7 +774,7 @@ export function UpdatesModal({
           ) : (
             <>
               {/* Hub Update Section */}
-              <section className="rounded-lg border border-border bg-card p-4">
+              <section className="min-w-0 rounded-lg border border-border bg-card p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Server className="h-4 w-4 text-muted-foreground" />
@@ -870,14 +870,14 @@ export function UpdatesModal({
                 )}
 
                 {hub?.deploy_mode === 'docker' && !hub?.webhook_enabled && (
-                  <div className="mt-3 space-y-1.5">
-                    <p className="text-xs text-muted-foreground">{t('updates.hubDockerHint')}</p>
-                    <div className="relative rounded-md border border-border bg-muted/60 p-2.5">
+                  <div className="mt-3 min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-muted-foreground">{t('updates.hubDockerHint')}</p>
                       <Button
                         variant="outline"
                         size="sm"
                         onClick={() => copyCommand('hub-docker', HUB_DOCKER_CMD)}
-                        className="absolute right-2 top-1.5 h-6 px-2 text-[11px]"
+                        className="h-6 shrink-0 whitespace-nowrap px-2 text-[11px]"
                       >
                         {copiedKey === 'hub-docker' ? (
                           <>
@@ -891,16 +891,16 @@ export function UpdatesModal({
                           </>
                         )}
                       </Button>
-                      <pre className="overflow-x-auto pr-16 font-mono text-[11px] text-foreground">
-                        {HUB_DOCKER_CMD}
-                      </pre>
                     </div>
+                    <pre className="w-full max-w-full overflow-x-auto rounded-md border border-border bg-muted/60 p-2.5 font-mono text-[11px] text-foreground">
+                      {HUB_DOCKER_CMD}
+                    </pre>
                   </div>
                 )}
               </section>
 
               {/* Agent Updates Section */}
-              <section className="rounded-lg border border-border bg-card p-4">
+              <section className="min-w-0 rounded-lg border border-border bg-card p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Laptop className="h-4 w-4 text-muted-foreground" />
@@ -945,14 +945,18 @@ export function UpdatesModal({
                       const inProgress = isUpdateInProgress(d.update_status);
                       const canPush =
                         canManage &&
+                        !d.disabled &&
                         (isBinary || isDocker) &&
                         canSelf &&
                         d.online &&
                         !inProgress &&
                         outdated;
                       const isPushing = Boolean(updatingDeviceIds[d.device_id]);
-                      const binaryDisabledReason =
-                        isBinary && outdated && !inProgress
+                      const binaryDisabledReason = d.disabled
+                        ? outdated
+                          ? t('updates.deviceDisabledHint')
+                          : undefined
+                        : isBinary && outdated && !inProgress
                           ? !d.online
                             ? t('updates.binaryOfflineHint')
                             : !canSelf
@@ -963,7 +967,7 @@ export function UpdatesModal({
                       return (
                         <div
                           key={d.device_id}
-                          className="rounded-md border border-border bg-background/50 p-3"
+                          className={`min-w-0 rounded-md border border-border bg-background/50 p-3 ${d.disabled ? 'opacity-70' : ''}`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -981,6 +985,9 @@ export function UpdatesModal({
                               <span className="font-mono text-[11px] text-muted-foreground">
                                 {formatVersionLabel(d.agent_version)}
                               </span>
+                              {d.disabled && (
+                                <Badge variant="destructive">{t('device.disabledBadge')}</Badge>
+                              )}
                               <DeployModeBadge mode={d.deploy_mode} />
                               {isDocker && canSelf && (
                                 <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
@@ -991,8 +998,8 @@ export function UpdatesModal({
                               />
                             </div>
 
-                            <div className="flex items-center gap-2">
-                              {canManage && isDocker && !canSelf ? (
+                            <div className="flex shrink-0 items-center gap-2">
+                              {d.disabled ? null : canManage && isDocker && !canSelf ? (
                                 <Button size="sm" variant="outline" disabled>
                                   {t('updates.selfUpdateDisabled')}
                                 </Button>
@@ -1028,8 +1035,8 @@ export function UpdatesModal({
                             </p>
                           )}
 
-                          {canManage && isDocker && !canSelf && outdated && (
-                            <div className="mt-2.5 space-y-2">
+                          {canManage && !d.disabled && isDocker && !canSelf && outdated && (
+                            <div className="mt-2.5 min-w-0 space-y-2">
                               <p className="text-[11px] text-muted-foreground">
                                 {t('updates.dockerNoSelfUpdate')}
                               </p>
@@ -1047,16 +1054,16 @@ export function UpdatesModal({
                               ].map((item) => {
                                 const key = `agent-${d.device_id}-${item.suffix}`;
                                 return (
-                                  <div key={item.suffix} className="space-y-1">
-                                    <p className="text-[11px] font-medium text-muted-foreground">
-                                      {item.label}
-                                    </p>
-                                    <div className="relative rounded border border-border bg-muted/60 p-2">
+                                  <div key={item.suffix} className="min-w-0 space-y-1">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <p className="text-[11px] font-medium text-muted-foreground">
+                                        {item.label}
+                                      </p>
                                       <Button
                                         variant="outline"
                                         size="sm"
                                         onClick={() => copyCommand(key, item.cmd)}
-                                        className="absolute right-1.5 top-1.5 h-6 px-2 text-[10px]"
+                                        className="h-6 shrink-0 whitespace-nowrap px-2 text-[10px]"
                                       >
                                         {copiedKey === key ? (
                                           <>
@@ -1070,10 +1077,10 @@ export function UpdatesModal({
                                           </>
                                         )}
                                       </Button>
-                                      <pre className="overflow-x-auto pr-14 font-mono text-[11px] text-foreground">
-                                        {item.cmd}
-                                      </pre>
                                     </div>
+                                    <pre className="w-full max-w-full overflow-x-auto rounded border border-border bg-muted/60 p-2 font-mono text-[11px] text-foreground">
+                                      {item.cmd}
+                                    </pre>
                                   </div>
                                 );
                               })}

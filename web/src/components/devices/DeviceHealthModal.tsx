@@ -34,12 +34,18 @@ export function DeviceHealthModal({ device, onClose }: DeviceHealthModalProps) {
   return (
     <Dialog open onOpenChange={onClose}>
       <DialogContent className="max-w-3xl p-4 sm:p-6" onClose={onClose}>
-        <DialogHeader className="flex items-center justify-between gap-2 space-y-0 pr-8">
-          <DialogTitle className="min-w-0 break-all leading-snug">
+        <DialogHeader className="flex flex-row items-center justify-between gap-2 space-y-0 pr-8">
+          <DialogTitle className="min-w-0 break-words leading-snug">
             {t('health.title')} · {device.device_name || device.device_id}
           </DialogTitle>
-          <Button size="sm" variant="outline" disabled={result === 'loading'} onClick={() => setRefresh((prev) => prev + 1)}>
-            <RefreshCw className="h-3.5 w-3.5" />
+          <Button
+            size="sm"
+            variant="outline"
+            className="shrink-0 whitespace-nowrap"
+            disabled={result === 'loading'}
+            onClick={() => setRefresh((prev) => prev + 1)}
+          >
+            <RefreshCw className="h-3.5 w-3.5 shrink-0" />
             {t('common.refresh')}
           </Button>
         </DialogHeader>

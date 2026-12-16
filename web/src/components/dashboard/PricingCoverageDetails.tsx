@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, Plus } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useI18n } from '@/contexts/I18nContext';
 import { cn, formatPercent } from '@/lib/utils';
@@ -13,7 +14,13 @@ function coverageLabel(coverage: PricingCoverage): string {
   return formatPercent(rate);
 }
 
-export function PricingCoverageDetails({ coverage }: { coverage: PricingCoverage }) {
+export function PricingCoverageDetails({
+  coverage,
+  onAddModelPrice,
+}: {
+  coverage: PricingCoverage;
+  onAddModelPrice?: (model: string) => void;
+}) {
   const { locale, t: translate } = useI18n();
   const [open, setOpen] = useState(false);
   const retained = coverage.reported_tokens + coverage.estimated_tokens + coverage.unpriced_tokens;
@@ -79,9 +86,26 @@ export function PricingCoverageDetails({ coverage }: { coverage: PricingCoverage
                 <p className="text-muted-foreground">{translate('coverage.warning')}</p>
                 <ul className="divide-y divide-border">
                   {coverage.unpriced_models.map(({ model, total_tokens }) => (
-                    <li key={model} className="flex flex-wrap justify-between gap-x-3 py-2 font-mono tabular-nums">
-                      <span className="min-w-0 break-all">{model}</span>
-                      <span>{total_tokens.toLocaleString(locale)}</span>
+                    <li key={model} className="flex flex-wrap items-center justify-between gap-2 py-2 font-mono tabular-nums">
+                      <span className="min-w-0 flex-1 break-all">{model}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span>{total_tokens.toLocaleString(locale)}</span>
+                        {onAddModelPrice && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 gap-1 px-2 font-sans text-[11px]"
+                            onClick={() => {
+                              setOpen(false);
+                              onAddModelPrice(model);
+                            }}
+                          >
+                            <Plus className="h-3 w-3" />
+                            {translate('coverage.addPrice')}
+                          </Button>
+                        )}
+                      </div>
                     </li>
                   ))}
                 </ul>

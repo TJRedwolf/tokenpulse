@@ -19,6 +19,7 @@ interface PricingModalProps {
   onOpenChange: (open: boolean) => void;
   onUpdated?: () => void;
   canEdit?: boolean;
+  initialModel?: string;
 }
 
 const PAGE_SIZE = 100;
@@ -36,6 +37,7 @@ export function PricingModal({
   onOpenChange,
   onUpdated,
   canEdit = true,
+  initialModel,
 }: PricingModalProps) {
   const { t } = useI18n();
   const [prices, setPrices] = React.useState<ModelPrice[]>([]);
@@ -78,6 +80,14 @@ export function PricingModal({
       load();
     }
   }, [open, load]);
+
+  React.useEffect(() => {
+    if (open && canEdit && initialModel) {
+      setAddingNew(true);
+      setNewModelName(initialModel);
+      setSearch('');
+    }
+  }, [open, canEdit, initialModel]);
 
   React.useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -339,14 +349,172 @@ export function PricingModal({
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
         <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
-          <table className="w-full min-w-[680px] text-left text-xs">
+          {/* Mobile Card List (<md): show all 4 prices and edit controls without horizontal table scrolling */}
+          <div className="divide-y divide-border md:hidden">
+            {loading && prices.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-muted-foreground">
+                {t('pricing.loading')}
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-muted-foreground">
+                {t('pricing.empty')}
+              </div>
+            ) : (
+              visibleItems.map((p) => {
+                const isEditing = canEdit && editingModel === p.model;
+                return (
+                  <div key={p.model} className="space-y-2 p-3 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="break-all font-mono font-medium text-foreground">
+                          {p.model}
+                        </div>
+                        <div>
+                          {p.is_override ? (
+                            <Badge variant="warning">{t('pricing.override')}</Badge>
+                          ) : (
+                            <Badge variant="secondary">{p.source || 'litellm'}</Badge>
+                          )}
+                        </div>
+                      </div>
+                      {canEdit && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          {isEditing ? (
+                            <>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-emerald-700 dark:text-emerald-400"
+                                disabled={saving}
+                                onClick={() => saveEdit(p.model)}
+                                title={t('common.save')}
+                                aria-label={t('common.save')}
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                onClick={() => setEditingModel(null)}
+                                title={t('pricing.cancelEdit')}
+                                aria-label={t('pricing.cancelEdit')}
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                onClick={() => startEdit(p)}
+                                title={t('pricing.overrideRate')}
+                                aria-label={t('pricing.overrideRate')}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                              {p.is_override && (
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                                  disabled={saving}
+                                  onClick={() => handleResetOverride(p.model)}
+                                  title={t('pricing.resetOverride')}
+                                  aria-label={t('pricing.resetOverride')}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 rounded-md bg-muted/40 p-2 font-mono tabular-nums">
+                      <div>
+                        <span className="block font-sans text-[10px] text-muted-foreground">
+                          {t('pricing.colInput')}
+                        </span>
+                        {isEditing ? (
+                          <Input
+                            value={inPerM}
+                            onChange={(e) => setInPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colInput')}`}
+                            className="mt-0.5 h-7 text-xs"
+                          />
+                        ) : (
+                          <span>${perMillion(p.input_cost_per_token)}</span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-muted-foreground">
+                          {t('pricing.colOutput')}
+                        </span>
+                        {isEditing ? (
+                          <Input
+                            value={outPerM}
+                            onChange={(e) => setOutPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colOutput')}`}
+                            className="mt-0.5 h-7 text-xs"
+                          />
+                        ) : (
+                          <span>${perMillion(p.output_cost_per_token)}</span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-muted-foreground">
+                          {t('pricing.colCacheRead')}
+                        </span>
+                        {isEditing ? (
+                          <Input
+                            value={cacheReadPerM}
+                            placeholder={t('pricing.cacheEstimate')}
+                            onChange={(e) => setCacheReadPerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colCacheRead')}`}
+                            className="mt-0.5 h-7 text-xs"
+                          />
+                        ) : hasCacheReadPrice(p) ? (
+                          <span>${perMillion(p.cache_read_cost_per_token)}</span>
+                        ) : (
+                          <span title={t('pricing.cacheEstimate')}>
+                            ≈${perMillion(p.input_cost_per_token * 0.25)}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-muted-foreground">
+                          {t('pricing.colCacheWrite')}
+                        </span>
+                        {isEditing ? (
+                          <Input
+                            value={cacheWritePerM}
+                            onChange={(e) => setCacheWritePerM(e.target.value)}
+                            aria-label={`${p.model} ${t('pricing.colCacheWrite')}`}
+                            className="mt-0.5 h-7 text-xs"
+                          />
+                        ) : (
+                          <span>${perMillion(p.cache_write_cost_per_token)}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <table className="hidden w-full min-w-[680px] text-left text-xs md:table">
             <thead className="sticky top-0 z-10 bg-muted text-muted-foreground">
               <tr>
                 <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colModel')}</th>
-                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colInput')}</th>
-                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colOutput')}</th>
-                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colCacheRead')}</th>
-                <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colCacheWrite')}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colInput')}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colOutput')}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colCacheRead')}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colCacheWrite')}</th>
                 <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colSource')}</th>
                 {canEdit && (
                   <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colAction')}</th>
@@ -372,38 +540,38 @@ export function PricingModal({
                   return (
                     <tr key={p.model} className="hover:bg-accent/40">
                       <td className="px-3 py-2 font-mono font-medium">{p.model}</td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {isEditing ? (
                           <Input
                             value={inPerM}
                             onChange={(e) => setInPerM(e.target.value)}
                             aria-label={`${p.model} ${t('pricing.colInput')}`}
-                            className="h-7 w-20 text-xs"
+                            className="ml-auto h-7 w-20 text-right text-xs"
                           />
                         ) : (
                           `$${perMillion(p.input_cost_per_token)}`
                         )}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {isEditing ? (
                           <Input
                             value={outPerM}
                             onChange={(e) => setOutPerM(e.target.value)}
                             aria-label={`${p.model} ${t('pricing.colOutput')}`}
-                            className="h-7 w-20 text-xs"
+                            className="ml-auto h-7 w-20 text-right text-xs"
                           />
                         ) : (
                           `$${perMillion(p.output_cost_per_token)}`
                         )}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {isEditing ? (
                           <Input
                             value={cacheReadPerM}
                             placeholder={t('pricing.cacheEstimate')}
                             onChange={(e) => setCacheReadPerM(e.target.value)}
                             aria-label={`${p.model} ${t('pricing.colCacheRead')}`}
-                            className="h-7 w-20 text-xs"
+                            className="ml-auto h-7 w-20 text-right text-xs"
                           />
                         ) : (
                           hasCacheReadPrice(p) ? `$${perMillion(p.cache_read_cost_per_token)}` : (
@@ -411,13 +579,13 @@ export function PricingModal({
                           )
                         )}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {isEditing ? (
                           <Input
                             value={cacheWritePerM}
                             onChange={(e) => setCacheWritePerM(e.target.value)}
                             aria-label={`${p.model} ${t('pricing.colCacheWrite')}`}
-                            className="h-7 w-20 text-xs"
+                            className="ml-auto h-7 w-20 text-right text-xs"
                           />
                         ) : (
                           `$${perMillion(p.cache_write_cost_per_token)}`

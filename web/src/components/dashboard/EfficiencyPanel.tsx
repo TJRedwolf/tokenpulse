@@ -197,7 +197,7 @@ export function EfficiencyPanel({
                   {t('efficiency.topSaver')}
                 </div>
                 <div
-                  className="mt-0.5 flex min-w-0 items-baseline gap-1 font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 sm:text-[13px]"
+                  className="mt-0.5 flex min-w-0 flex-col font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 sm:flex-row sm:items-baseline sm:gap-1 sm:text-[13px]"
                   title={
                     overview.topSaver
                       ? `${overview.topSaver.label} (${formatCost(overview.topSaver.cacheSavingsUSD)})`
@@ -207,7 +207,9 @@ export function EfficiencyPanel({
                   {overview.topSaver ? (
                     <>
                       <span className="min-w-0 truncate">{overview.topSaver.label}</span>
-                      <span className="shrink-0">({formatCost(overview.topSaver.cacheSavingsUSD)})</span>
+                      <span className="shrink-0 text-[11px] opacity-90 sm:text-xs sm:opacity-100">
+                        ({formatCost(overview.topSaver.cacheSavingsUSD)})
+                      </span>
                     </>
                   ) : (
                     <span>—</span>
@@ -223,7 +225,113 @@ export function EfficiencyPanel({
               </div>
             ) : (
               <div>
-                <div className="relative">
+                {/* Mobile Card List (<sm): show all efficiency metrics cleanly with zero horizontal scrolling */}
+                <div className="space-y-2 sm:hidden">
+                  {visibleRows.map((row) => {
+                    const isSelected =
+                      tab === 'model' ? selectedModel === row.key : selectedTool === row.key;
+                    const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
+                    const onClick =
+                      tab === 'model'
+                        ? () => onSelectModel?.(row.key)
+                        : () => onSelectTool?.(row.key);
+                    const familyColor =
+                      tab === 'model' ? getModelFamily(row.key, isDark).color : undefined;
+                    const hitPct = row.cacheHitRate !== null ? row.cacheHitRate * 100 : 0;
+
+                    return (
+                      <button
+                        key={row.key}
+                        type="button"
+                        disabled={!canSelect}
+                        aria-pressed={canSelect ? isSelected : undefined}
+                        onClick={canSelect ? onClick : undefined}
+                        className={cn(
+                          'w-full rounded-lg border border-border/70 bg-background/40 p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                          canSelect ? 'cursor-pointer hover:bg-muted/45' : 'cursor-default',
+                          isSelected && 'border-emerald-500/50 bg-emerald-500/10'
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            {familyColor && (
+                              <span
+                                className="h-3.5 w-0.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: familyColor }}
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span
+                              className="truncate font-mono text-xs font-medium text-foreground"
+                              title={row.label}
+                            >
+                              {row.label}
+                            </span>
+                          </div>
+                          {row.cacheSavingsUSD > 0 ? (
+                            <span className="shrink-0 font-mono text-xs font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+                              {formatCost(row.cacheSavingsUSD)}
+                            </span>
+                          ) : (
+                            <span className="shrink-0 font-mono text-xs text-muted-foreground">—</span>
+                          )}
+                        </div>
+
+                        <div className="mt-2 flex items-center gap-2">
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            {t('efficiency.colCacheRate')}
+                          </span>
+                          {row.cacheHitRate !== null ? (
+                            <>
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-track">
+                                <div
+                                  className="h-full rounded-full bg-emerald-500/80"
+                                  style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
+                                />
+                              </div>
+                              <span className="shrink-0 font-mono text-[11px] text-foreground tabular-nums">
+                                {formatPercent(row.cacheHitRate)}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="font-mono text-[11px] text-muted-foreground">—</span>
+                          )}
+                        </div>
+
+                        <div className="mt-2 grid grid-cols-3 gap-2 border-t border-border/50 pt-2 font-mono text-[11px] tabular-nums">
+                          <div>
+                            <div className="font-sans text-[10px] text-muted-foreground">
+                              {t('efficiency.colIoRatio')}
+                            </div>
+                            <div className="text-foreground">{formatRatio(row.ioRatio)}</div>
+                          </div>
+                          <div>
+                            <div className="font-sans text-[10px] text-muted-foreground">
+                              {t('efficiency.colAvgRecord')}
+                            </div>
+                            <div className="text-foreground">
+                              {row.recordCount > 0
+                                ? formatTokens(Math.round(row.avgTokensPerRecord))
+                                : '—'}
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <div className="font-sans text-[10px] text-muted-foreground">
+                              {t('efficiency.colCostPerM')}
+                            </div>
+                            <div className="text-foreground">
+                              {row.effectiveCostPerMillion !== null
+                                ? formatCost(row.effectiveCostPerMillion)
+                                : '—'}
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="relative hidden sm:block">
                   {scrollEdge.right && (
                     <div
                       aria-hidden="true"

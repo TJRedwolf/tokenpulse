@@ -14,6 +14,7 @@ interface KpiCardsProps {
   previous?: AnalyticsPrevious;
   coverage?: PricingCoverage;
   onOpenDevices?: () => void;
+  onAddModelPrice?: (model: string) => void;
 }
 
 export function KpiCards({
@@ -23,6 +24,7 @@ export function KpiCards({
   previous,
   coverage,
   onOpenDevices,
+  onAddModelPrice,
 }: KpiCardsProps) {
   const { t } = useI18n();
   const { formatCost } = useCurrency();
@@ -147,9 +149,15 @@ export function KpiCards({
         </div>
         <div
           title={tokenSubtitle}
-          className="mt-1 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:truncate"
+          className="mt-1 flex flex-wrap items-center gap-x-1.5 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:flex-nowrap sm:truncate"
         >
-          {tokenSubtitle}
+          <span className="whitespace-nowrap">
+            {t('kpi.regularSegment', { value: formatTokens(regularTokens) })}
+          </span>
+          <span aria-hidden="true" className="opacity-60">·</span>
+          <span className="whitespace-nowrap">
+            {t('kpi.cacheSegment', { value: formatTokens(cacheTokens) })}
+          </span>
         </div>
         {change(formatChange(totalTokens, prior?.total_tokens, formatTokens))}
 
@@ -200,7 +208,9 @@ export function KpiCards({
         >
           {recordsSubtitle}
         </div>
-        {coverage && <PricingCoverageDetails coverage={coverage} />}
+        {coverage && (
+          <PricingCoverageDetails coverage={coverage} onAddModelPrice={onAddModelPrice} />
+        )}
         {change(canCompareCosts(coverage, previous) ? formatChange(totalCost, prior?.total_cost_usd, formatCost) : undefined)}
       </div>
 

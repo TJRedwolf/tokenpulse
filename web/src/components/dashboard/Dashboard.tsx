@@ -175,6 +175,7 @@ export function Dashboard() {
 
   const [addOpen, setAddOpen] = React.useState(false);
   const [pricingOpen, setPricingOpen] = React.useState(false);
+  const [pricingInitialModel, setPricingInitialModel] = React.useState<string | undefined>(undefined);
   const [currencyOpen, setCurrencyOpen] = React.useState(false);
   const [updatesOpen, setUpdatesOpen] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
@@ -869,6 +870,7 @@ export function Dashboard() {
             period={isStale ? undefined : data?.period}
             previous={isStale ? undefined : data?.previous}
             allowCalendar={isAuthenticated}
+            showCompare={activeTab !== 'devices'}
             onChange={setQuery}
             exporting={exporting}
             modalOpen={anyModalOpen}
@@ -929,6 +931,14 @@ export function Dashboard() {
                     devices={data?.by_device}
                     loading={loading && !result}
                     onOpenDevices={() => selectTab('devices')}
+                    onAddModelPrice={
+                      isAdmin
+                        ? (model) => {
+                            setPricingInitialModel(model);
+                            setPricingOpen(true);
+                          }
+                        : undefined
+                    }
                   />
                 )}
 
@@ -1228,9 +1238,13 @@ export function Dashboard() {
           {pricingOpen && (
             <PricingModal
               open={pricingOpen}
-              onOpenChange={setPricingOpen}
+              onOpenChange={(open) => {
+                setPricingOpen(open);
+                if (!open) setPricingInitialModel(undefined);
+              }}
               onUpdated={() => loadAnalytics()}
               canEdit={isAdmin}
+              initialModel={pricingInitialModel}
             />
           )}
 
@@ -1352,14 +1366,14 @@ export function Dashboard() {
                   cmd: '$c = \'tokenpulse-agent\'; $dir = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\' 2>$null; $files = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\' 2>$null; $svc = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.service"}}\' 2>$null; if ($dir -and (Test-Path $dir) -and $svc) { Push-Location $dir; $env:COMPOSE_PATH_SEPARATOR = \',\'; if ($files) { $env:COMPOSE_FILE = $files }; docker compose rm -sfv $svc; Pop-Location } else { docker rm -f $c }; if (Test-Path "$HOME\\tokenpulse-agent") { Remove-Item -Recurse -Force "$HOME\\tokenpulse-agent" -ErrorAction SilentlyContinue }',
                 },
               ].map((item) => (
-                <div key={item.key}>
-                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">{item.label}</p>
-                  <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+                <div key={item.key} className="min-w-0 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-muted-foreground">{item.label}</p>
                     <Button
                       variant="outline"
                       size="sm"
                       onClick={() => copyUninstallCmd(item.key, item.cmd)}
-                      className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+                      className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
                     >
                       {copiedKey === item.key ? (
                         <>
@@ -1373,10 +1387,10 @@ export function Dashboard() {
                         </>
                       )}
                     </Button>
-                    <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
-                      {item.cmd}
-                    </pre>
                   </div>
+                  <pre className="w-full max-w-full overflow-x-auto rounded-lg border border-border bg-muted/60 p-3 text-[11px] leading-relaxed font-mono text-foreground">
+                    {item.cmd}
+                  </pre>
                 </div>
               ))}
             </TabsContent>
@@ -1394,14 +1408,14 @@ export function Dashboard() {
                   cmd: 'Stop-ScheduledTask -TaskName "TokenPulseAgent" -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName "TokenPulseAgent" -Confirm:$false -ErrorAction SilentlyContinue; Stop-Process -Name "tokenpulse-agent" -Force -ErrorAction SilentlyContinue; [Environment]::SetEnvironmentVariable("TOKENPULSE_WINDOWS_TASK_NAME", $null, "User"); Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\Programs\\tokenpulse", "$env:LOCALAPPDATA\\tokenpulse", "$env:USERPROFILE\\.config\\tokenpulse", "$env:USERPROFILE\\.local\\state\\tokenpulse" -ErrorAction SilentlyContinue',
                 },
               ].map((item) => (
-                <div key={item.key}>
-                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">{item.label}</p>
-                  <div className="relative rounded-lg border border-border bg-muted/60 p-3">
+                <div key={item.key} className="min-w-0 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-muted-foreground">{item.label}</p>
                     <Button
                       variant="outline"
                       size="sm"
                       onClick={() => copyUninstallCmd(item.key, item.cmd)}
-                      className="absolute right-2 top-2 h-7 px-2 text-[11px]"
+                      className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
                     >
                       {copiedKey === item.key ? (
                         <>
@@ -1415,10 +1429,10 @@ export function Dashboard() {
                         </>
                       )}
                     </Button>
-                    <pre className="overflow-x-auto pr-16 text-[11px] leading-relaxed font-mono text-foreground">
-                      {item.cmd}
-                    </pre>
                   </div>
+                  <pre className="w-full max-w-full overflow-x-auto rounded-lg border border-border bg-muted/60 p-3 text-[11px] leading-relaxed font-mono text-foreground">
+                    {item.cmd}
+                  </pre>
                 </div>
               ))}
             </TabsContent>

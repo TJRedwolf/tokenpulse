@@ -110,8 +110,8 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                       <span
                         title={owner.owner_name}
                         className="truncate text-xs font-medium text-foreground"
@@ -119,12 +119,12 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                         {owner.owner_name}
                       </span>
                       {owner.team_group && (
-                        <span className="rounded border border-border bg-muted/60 px-1.5 py-0.25 text-[10px] text-muted-foreground">
+                        <span className="max-w-full truncate rounded border border-border bg-muted/60 px-1.5 py-0.25 text-[10px] text-muted-foreground">
                           {owner.team_group}
                         </span>
                       )}
                       {owner.device_count > 0 && (
-                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                        <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
                           {t('team.devicesOnline', {
                             online: owner.online_devices,
                             total: owner.device_count,
@@ -132,18 +132,18 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
                         </span>
                       )}
                       {cacheRate !== null && (
-                        <span className="hidden rounded bg-emerald-500/10 px-1.5 py-0.25 font-mono text-[10px] text-emerald-700 dark:text-emerald-400 sm:inline">
+                        <span className="hidden whitespace-nowrap rounded bg-emerald-500/10 px-1.5 py-0.25 font-mono text-[10px] text-emerald-700 dark:text-emerald-400 sm:inline">
                           {t('team.cacheRate', { pct: formatPercent(cacheRate) })}
                         </span>
                       )}
                     </div>
 
-                    <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                    <span className="flex shrink-0 items-center gap-2 whitespace-nowrap font-mono text-xs tabular-nums">
                       <span className="hidden text-[11px] text-muted-foreground sm:inline">
                         {secondaryText}
                       </span>
                       <span className="font-medium text-foreground">{primaryText}</span>
-                      <span className="w-12 text-right text-muted-foreground">
+                      <span className="w-11 text-right text-muted-foreground sm:w-12">
                         {metric === 'cost' && owner.cost_unavailable ? '—' : `${pct.toFixed(1)}%`}
                       </span>
                     </span>

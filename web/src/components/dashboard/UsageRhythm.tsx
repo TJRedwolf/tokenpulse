@@ -107,14 +107,16 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
     return () => ro.disconnect();
   }, [scrollEl, updateScrollEdge]);
 
+  const matrixGridLeft = containerWidth < 460 ? 32 : MATRIX_GRID_LEFT;
+  const matrixGridRight = containerWidth < 460 ? 4 : MATRIX_GRID_RIGHT;
   const cellSize = Math.min(
     32,
-    Math.max(18, Math.floor((containerWidth - MATRIX_GRID_LEFT - MATRIX_GRID_RIGHT) / MATRIX_COLS))
+    Math.max(11, Math.floor((containerWidth - matrixGridLeft - matrixGridRight) / MATRIX_COLS))
   );
-  const cellGap = cellSize >= 22 ? 3 : 2;
+  const cellGap = cellSize >= 22 ? 3 : cellSize >= 15 ? 2 : 1;
   const gridWidth = MATRIX_COLS * cellSize;
   const gridHeight = MATRIX_ROWS * cellSize;
-  const innerWidth = MATRIX_GRID_LEFT + gridWidth + MATRIX_GRID_RIGHT;
+  const innerWidth = matrixGridLeft + gridWidth + matrixGridRight;
   const chartHeight = MATRIX_GRID_TOP + gridHeight + MATRIX_GRID_BOTTOM;
 
   React.useEffect(() => {
@@ -206,7 +208,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         },
       },
       grid: {
-        left: MATRIX_GRID_LEFT,
+        left: matrixGridLeft,
         top: MATRIX_GRID_TOP,
         width: gridWidth,
         height: gridHeight,
@@ -219,8 +221,8 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         axisTick: { show: false },
         axisLabel: {
           color: chartTheme.textColor,
-          fontSize: 10,
-          interval: 1,
+          fontSize: cellSize < 15 ? 9 : 10,
+          interval: cellSize < 15 ? 3 : 1,
         },
       },
       yAxis: {
@@ -232,7 +234,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
         axisTick: { show: false },
         axisLabel: {
           color: chartTheme.textColor,
-          fontSize: 11,
+          fontSize: cellSize < 15 ? 10 : 11,
         },
       },
       visualMap: {

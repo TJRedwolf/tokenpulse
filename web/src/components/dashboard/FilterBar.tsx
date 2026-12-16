@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { CalendarDays, ChevronDown, Download, Filter, GitCompareArrows, RotateCcw, X } from 'lucide-react';
+import { CalendarDays, ChevronDown, ChevronRight, Download, Filter, GitCompareArrows, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -16,6 +16,7 @@ export interface FilterBarProps {
   query: AnalyticsQuery;
   filters?: FilterOptions;
   allowCalendar: boolean;
+  showCompare?: boolean;
   period?: AnalyticsPeriod;
   previous?: AnalyticsPrevious;
   onChange: (next: AnalyticsQuery) => void;
@@ -128,7 +129,7 @@ function DatePicker({ query, onChange }: Pick<FilterBarProps, 'query' | 'onChang
 }
 
 export function FilterBar({
-  selection, query, filters, allowCalendar, period, previous, onChange, onExport, exporting, modalOpen,
+  selection, query, filters, allowCalendar, showCompare = true, period, previous, onChange, onExport, exporting, modalOpen,
 }: FilterBarProps) {
   const { t } = useI18n();
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -484,8 +485,10 @@ export function FilterBar({
       {rangeCanScrollRight && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-muted via-muted/85 to-transparent md:hidden"
-        />
+          className="pointer-events-none absolute inset-y-0 right-0 flex w-8 items-center justify-end bg-gradient-to-l from-muted via-muted/95 to-transparent pr-1 text-muted-foreground/80 md:hidden"
+        >
+          <ChevronRight className="h-3.5 w-3.5" />
+        </span>
       )}
     </div>
   );
@@ -567,7 +570,7 @@ export function FilterBar({
 
         {/* Right: Compare Toggle + Dimension Controls + Export Menu */}
         <div className="flex flex-wrap items-center justify-between gap-1.5 md:ml-auto md:justify-end md:gap-2">
-          {allowCalendar && (
+          {allowCalendar && showCompare && (
             <button
               type="button"
               aria-pressed={compareActive}
@@ -585,7 +588,7 @@ export function FilterBar({
             </button>
           )}
 
-          <div className={`flex items-center gap-1.5 ${allowCalendar ? 'ml-auto md:ml-0' : ''}`}>
+          <div className={`flex items-center gap-1.5 ${allowCalendar && showCompare ? 'ml-auto md:ml-0' : 'ml-auto md:ml-0'}`}>
             {/* Wide Desktop (>=1280px): Inline core selects */}
             <div className="hidden xl:flex items-center gap-1.5">
               {renderCoreSelects(false)}

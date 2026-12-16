@@ -13,6 +13,7 @@ import {
   Server,
   Stethoscope,
   Trash2,
+  User,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -135,6 +136,14 @@ export function DeviceGrid({
 
   const onlineCount = devices.filter((d) => d.online).length;
   const enforcePermissions = currentUserId !== undefined || isAdmin !== undefined;
+  const showOwnerBadges = React.useMemo(() => {
+    const owners = new Set(devices.map((d) => d.owner).filter(Boolean));
+    if (owners.size > 1) return true;
+    if (currentUserId) {
+      return devices.some((d) => d.owner && d.owner !== currentUserId);
+    }
+    return false;
+  }, [devices, currentUserId]);
 
   return (
     <Card>
@@ -375,8 +384,9 @@ export function DeviceGrid({
                       )}
                     </div>
 
-                    {/* Group, Tags & Update Status (no deploy mode badge here) */}
+                    {/* Group, Owner, Tags & Update Status (no deploy mode badge here) */}
                     {(d.disabled ||
+                      (showOwnerBadges && d.owner_name) ||
                       d.group_name ||
                       (d.tags && d.tags.length > 0) ||
                       d.update_status === 'pending' ||
@@ -387,6 +397,12 @@ export function DeviceGrid({
                       <div className={cn('mt-2 flex flex-wrap items-center gap-1.5', offlineMutedCls)}>
                         {d.disabled && (
                           <Badge variant="destructive">{t('device.disabledBadge')}</Badge>
+                        )}
+                        {showOwnerBadges && d.owner_name && (
+                          <Badge variant="secondary" className="gap-1">
+                            <User className="h-2.5 w-2.5 shrink-0 opacity-75" aria-hidden="true" />
+                            <span>{d.owner_name}</span>
+                          </Badge>
                         )}
                         {d.update_status === 'downloading' && (
                           <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>

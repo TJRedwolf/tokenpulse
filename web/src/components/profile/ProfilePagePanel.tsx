@@ -355,7 +355,7 @@ export function ProfilePagePanel({
         />
       )}
       <div className="grid items-start gap-4 sm:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]">
-        <fieldset disabled={saving} className="min-w-0 space-y-3">
+        <fieldset disabled={saving} className="min-w-0 space-y-3 sm:sticky sm:top-0">
           <label className="block space-y-1">
             <span className="font-medium">{translate('page.address')}</span>
             <span className="flex items-center gap-2 font-mono">/u/
@@ -573,39 +573,55 @@ function PublishedLinks({
 
   function copyButton(label: string, value: string) {
     return (
-      <Button size="sm" variant="outline" onClick={async () => {
-        const success = await copyTextToClipboard(value);
-        setCopied(success ? value : undefined);
-        setFallback(success ? undefined : value);
-      }}>
-        {copied === value ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+      <Button
+        size="sm"
+        variant="outline"
+        className="shrink-0 whitespace-nowrap"
+        onClick={async () => {
+          const success = await copyTextToClipboard(value);
+          setCopied(success ? value : undefined);
+          setFallback(success ? undefined : value);
+        }}
+      >
+        {copied === value ? <Check className="size-3.5 shrink-0" /> : <Copy className="size-3.5 shrink-0" />}
         {copied === value ? translate('common.copied') : label}
       </Button>
     );
   }
 
   return (
-    <section className="space-y-1.5 rounded-lg bg-muted/60 p-3">
+    <section className="space-y-2 rounded-lg bg-muted/60 p-3">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <a href={links.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-mono wrap-anywhere hover:underline">
           /u/{page.username}<ExternalLink className="size-3.5 shrink-0" />
         </a>
         {copyButton(translate('page.copyLink'), links.link)}
       </div>
-      {links.cards.map(({ kind, markdown, html }) => (
-        <div key={kind} className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-auto flex flex-wrap items-center gap-1.5">
-            <span>{translate(`cards.${kind}`)}</span>
-            {kind === 'badge' && page.badge_metrics && page.badge_metrics.length > 0 && (
-              <span className="text-[11px] text-muted-foreground">
-                ({page.badge_metrics.map((m) => translate(`cards.metric.${m}`)).join(' / ')})
-              </span>
-            )}
-          </span>
-          {copyButton('Markdown', markdown)}
-          {copyButton('GitHub / HTML', html)}
-        </div>
-      ))}
+      {links.cards.length > 0 && (
+        <details className="border-t border-border/60 pt-1.5">
+          <summary className="cursor-pointer select-none py-1 text-xs font-medium text-muted-foreground hover:text-foreground">
+            {translate('page.embedCodes', { count: links.cards.length })}
+          </summary>
+          <div className="mt-1.5 space-y-2">
+            {links.cards.map(({ kind, markdown, html }) => (
+              <div key={kind} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                <span className="min-w-0 flex flex-wrap items-center gap-1.5">
+                  <span>{translate(`cards.${kind}`)}</span>
+                  {kind === 'badge' && page.badge_metrics && page.badge_metrics.length > 0 && (
+                    <span className="text-[11px] text-muted-foreground">
+                      ({page.badge_metrics.map((m) => translate(`cards.metric.${m}`)).join(' / ')})
+                    </span>
+                  )}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {copyButton('Markdown', markdown)}
+                  {copyButton('GitHub / HTML', html)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
       {fallback && (
         <label className="block">
           {translate('page.manualCopy')}
