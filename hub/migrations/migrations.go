@@ -112,6 +112,16 @@ func EnsureSchema(app core.App) error {
 	if err := ensureUsageHourlyRollupsTable(app); err != nil {
 		return err
 	}
+	channelsCol, err := ensureNotificationChannelsCollection(app, usersCol.Id)
+	if err != nil {
+		return err
+	}
+	if err := ensureBudgetsCollection(app, usersCol.Id, channelsCol.Id); err != nil {
+		return err
+	}
+	if err := ensureReportSchedulesCollection(app, usersCol.Id, channelsCol.Id); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -588,6 +598,134 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 			if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
 				return fmt.Errorf("ensure usage_table_stats triggers: %w", err)
 			}
+		}
+	}
+	return nil
+}
+
+func ensureNotificationChannelsCollection(app core.App, usersColID string) (*core.Collection, error) {
+	col, err := app.FindCollectionByNameOrId("notification_channels")
+	isNew := err != nil
+	if isNew {
+		col = core.NewBaseCollection("notification_channels")
+	}
+
+	changed := isNew
+	for _, field := range []core.Field{
+		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
+		&core.TextField{Name: "name", Required: true, Max: 64},
+		&core.SelectField{Name: "type", Values: []string{"webhook", "telegram", "feishu"}, MaxSelect: 1, Required: true},
+		&core.TextField{Name: "url", Max: 512, Hidden: true},
+		&core.TextField{Name: "chat_id", Max: 64},
+		&core.TextField{Name: "secret", Max: 256, Hidden: true},
+		&core.BoolField{Name: "enabled"},
+		&core.TextField{Name: "last_status", Max: 16},
+		&core.TextField{Name: "last_error", Max: 200},
+		&core.DateField{Name: "last_sent_at"},
+	} {
+		if col.Fields.GetByName(field.GetName()) == nil {
+			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	if addIndexIfMissing(col, "idx_notification_channels_owner", false, "owner", "") {
+		changed = true
+	}
+
+	if changed {
+		if err := app.Save(col); err != nil {
+			return nil, fmt.Errorf("save notification_channels collection: %w", err)
+		}
+	}
+	return col, nil
+}
+
+func ensureBudgetsCollection(app core.App, usersColID, channelsColID string) error {
+	col, err := app.FindCollectionByNameOrId("budgets")
+	isNew := err != nil
+	if isNew {
+		col = core.NewBaseCollection("budgets")
+	}
+
+	changed := isNew
+	for _, field := range []core.Field{
+		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
+		&core.TextField{Name: "name", Required: true, Max: 64},
+		&core.SelectField{Name: "scope", Values: []string{"personal", "team", "global"}, MaxSelect: 1, Required: true},
+		&core.TextField{Name: "team_group", Max: 64},
+		&core.SelectField{Name: "metric", Values: []string{"tokens", "cost"}, MaxSelect: 1, Required: true},
+		&core.SelectField{Name: "period", Values: []string{"day", "week", "month"}, MaxSelect: 1, Required: true},
+		&core.NumberField{Name: "limit_value", Required: true},
+		&core.JSONField{Name: "thresholds"},
+		&core.TextField{Name: "tz", Required: true, Max: 64},
+		&core.SelectField{Name: "locale", Values: []string{"zh", "en"}, MaxSelect: 1},
+		&core.RelationField{Name: "channels", CollectionId: channelsColID, MaxSelect: 10},
+		&core.BoolField{Name: "enabled"},
+		&core.TextField{Name: "alert_period", Max: 32},
+		&core.NumberField{Name: "alert_level", OnlyInt: true},
+		&core.TextField{Name: "last_error", Max: 200},
+		&core.DateField{Name: "last_evaluated_at"},
+	} {
+		if col.Fields.GetByName(field.GetName()) == nil {
+			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	if addIndexIfMissing(col, "idx_budgets_owner", false, "owner", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_budgets_enabled", false, "enabled", "") {
+		changed = true
+	}
+
+	if changed {
+		if err := app.Save(col); err != nil {
+			return fmt.Errorf("save budgets collection: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureReportSchedulesCollection(app core.App, usersColID, channelsColID string) error {
+	col, err := app.FindCollectionByNameOrId("report_schedules")
+	isNew := err != nil
+	if isNew {
+		col = core.NewBaseCollection("report_schedules")
+	}
+
+	changed := isNew
+	for _, field := range []core.Field{
+		&core.RelationField{Name: "owner", CollectionId: usersColID, MaxSelect: 1, Required: true, CascadeDelete: true},
+		&core.TextField{Name: "name", Required: true, Max: 64},
+		&core.SelectField{Name: "scope", Values: []string{"personal", "team", "global"}, MaxSelect: 1, Required: true},
+		&core.TextField{Name: "team_group", Max: 64},
+		&core.SelectField{Name: "frequency", Values: []string{"daily", "weekly"}, MaxSelect: 1, Required: true},
+		&core.NumberField{Name: "hour", OnlyInt: true},
+		&core.NumberField{Name: "weekday", OnlyInt: true},
+		&core.TextField{Name: "tz", Required: true, Max: 64},
+		&core.BoolField{Name: "include_cost"},
+		&core.SelectField{Name: "locale", Values: []string{"zh", "en"}, MaxSelect: 1, Required: true},
+		&core.RelationField{Name: "channels", CollectionId: channelsColID, MaxSelect: 10},
+		&core.BoolField{Name: "enabled"},
+		&core.TextField{Name: "last_period", Max: 32},
+		&core.DateField{Name: "last_sent_at"},
+		&core.TextField{Name: "last_error", Max: 200},
+	} {
+		if col.Fields.GetByName(field.GetName()) == nil {
+			col.Fields.Add(field)
+			changed = true
+		}
+	}
+	if addIndexIfMissing(col, "idx_report_schedules_owner", false, "owner", "") {
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_report_schedules_enabled", false, "enabled", "") {
+		changed = true
+	}
+
+	if changed {
+		if err := app.Save(col); err != nil {
+			return fmt.Errorf("save report_schedules collection: %w", err)
 		}
 	}
 	return nil

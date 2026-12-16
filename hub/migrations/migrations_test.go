@@ -33,10 +33,28 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 		t.Fatalf("EnsureSchema (second): %v", err)
 	}
 
-	for _, name := range []string{"users", "devices", "usage_records", "model_prices", "profile_pages"} {
+	for _, name := range []string{"users", "devices", "usage_records", "model_prices", "profile_pages", "notification_channels", "budgets", "report_schedules"} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil || col == nil {
 			t.Fatalf("expected collection %q to exist, err=%v", name, err)
+		}
+	}
+
+	for _, name := range []string{"notification_channels", "budgets", "report_schedules"} {
+		col, err := app.FindCollectionByNameOrId(name)
+		if err != nil || col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
+			t.Fatalf("%s must not be exposed through the records API", name)
+		}
+		ownerField, ok := col.Fields.GetByName("owner").(*core.RelationField)
+		if !ok || !ownerField.CascadeDelete || !ownerField.Required {
+			t.Fatalf("%s requires cascading owner relation", name)
+		}
+	}
+	channelsCol, _ := app.FindCollectionByNameOrId("notification_channels")
+	for _, hiddenName := range []string{"url", "secret"} {
+		f, ok := channelsCol.Fields.GetByName(hiddenName).(*core.TextField)
+		if !ok || !f.Hidden {
+			t.Fatalf("notification_channels.%s must be a hidden TextField", hiddenName)
 		}
 	}
 

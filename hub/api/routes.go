@@ -102,6 +102,31 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	webGroup.POST("/updates/check", handleCheckUpdates(updatesSvc))
 	webGroup.POST("/updates/hub", handleTriggerHubUpdate(updatesSvc))
 	webGroup.POST("/updates/agents", handleTriggerAgentsUpdate(updatesSvc))
+
+	// Notification channels, budget alerts, and scheduled reports (users only).
+	notifySendLimit := rateLimitMiddleware("tp_rl_notify_send", 0.1, 1, func(event *core.RequestEvent) (string, bool) {
+		if event.Auth == nil {
+			return "", false
+		}
+		return event.Auth.Id, true
+	})
+	notifyGroup := webGroup.Group("/notify")
+	notifyGroup.Bind(apis.RequireAuth("users"))
+	notifyGroup.GET("/channels", handleListNotificationChannels)
+	notifyGroup.POST("/channels", handleCreateNotificationChannel)
+	notifyGroup.PATCH("/channels/{id}", handleUpdateNotificationChannel)
+	notifyGroup.DELETE("/channels/{id}", handleDeleteNotificationChannel)
+	notifyGroup.POST("/channels/{id}/test", handleTestNotificationChannel).Bind(notifySendLimit)
+	notifyGroup.GET("/budgets", handleListBudgets)
+	notifyGroup.POST("/budgets", handleCreateBudget)
+	notifyGroup.GET("/budgets/status", handleBudgetStatus(pricingSvc))
+	notifyGroup.PATCH("/budgets/{id}", handleUpdateBudget)
+	notifyGroup.DELETE("/budgets/{id}", handleDeleteBudget)
+	notifyGroup.GET("/reports", handleListReportSchedules)
+	notifyGroup.POST("/reports", handleCreateReportSchedule)
+	notifyGroup.PATCH("/reports/{id}", handleUpdateReportSchedule)
+	notifyGroup.DELETE("/reports/{id}", handleDeleteReportSchedule)
+	notifyGroup.POST("/reports/{id}/send", handleSendReportNow(pricingSvc)).Bind(notifySendLimit)
 }
 
 var allowedFXCurrencies = map[string]struct{}{

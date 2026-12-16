@@ -3,9 +3,11 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -16,11 +18,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
+	"github.com/TJRedwolf/tokenpulse/hub/notify"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -4165,5 +4169,439 @@ func TestPublicConfigFXRates(t *testing.T) {
 	}
 	if len(cfg.FXRates) != 3 || cfg.FXRates["CNY"] != 7.28 || cfg.FXRates["EUR"] != 0.91 || cfg.FXRates["HKD"] != 7.8 {
 		t.Fatalf("unexpected fx_rates: %+v", cfg.FXRates)
+	}
+}
+
+func TestNotificationChannelsCRUDAndSecrets(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-notify@example.com", "member", "core", false)
+	_, bobTok := env.createUser(t, "bob-notify@example.com", "member", "core", false)
+
+	var mu sync.Mutex
+	var received []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Create webhook channel with secret.
+	secret := "my-top-secret-hmac-key"
+	rawURL := srv.URL + "/hooks/secret-token-9999"
+	createRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":   "My Hook",
+		"type":   "webhook",
+		"url":    rawURL,
+		"secret": secret,
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create channel status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), secret) || strings.Contains(createRec.Body.String(), "secret-token-9999") {
+		t.Fatalf("channel response leaked secret or raw URL: %s", createRec.Body.String())
+	}
+	var ch protocol.NotificationChannelDTO
+	if err := json.Unmarshal(createRec.Body.Bytes(), &ch); err != nil {
+		t.Fatal(err)
+	}
+	if !ch.SecretSet || !strings.HasSuffix(ch.URLMasked, "****9999") {
+		t.Fatalf("unexpected channel DTO: %+v", ch)
+	}
+
+	// Bob cannot view, modify, test, or delete Alice's channel (must return 404).
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPatch, "/api/tokenpulse/notify/channels/" + ch.ID, map[string]any{"name": "Hack"}},
+		{http.MethodPost, "/api/tokenpulse/notify/channels/" + ch.ID + "/test", nil},
+		{http.MethodDelete, "/api/tokenpulse/notify/channels/" + ch.ID, nil},
+	} {
+		rec := env.doJSON(t, tc.method, tc.path, bobTok, tc.body)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for bob %s %s, got %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Alice tests the channel successfully.
+	testRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels/"+ch.ID+"/test", aliceTok, nil)
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("test channel status=%d body=%s", testRec.Code, testRec.Body.String())
+	}
+	var action protocol.NotificationActionResponse
+	if err := json.Unmarshal(testRec.Body.Bytes(), &action); err != nil || !action.OK {
+		t.Fatalf("expected test OK, got %+v (%v)", action, err)
+	}
+	mu.Lock()
+	if len(received) != 1 || !strings.Contains(received[0], `"event":"test"`) {
+		t.Fatalf("unexpected test webhook payload: %v", received)
+	}
+	mu.Unlock()
+
+	// Link channel to a budget, then delete the channel and verify PocketBase cleans the relation.
+	bRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":        "Daily Tokens",
+		"scope":       "personal",
+		"metric":      "tokens",
+		"period":      "day",
+		"limit":       10000,
+		"thresholds":  []int{80, 100},
+		"tz":          "UTC",
+		"channel_ids": []string{ch.ID},
+	})
+	if bRec.Code != http.StatusCreated {
+		t.Fatalf("create budget status=%d body=%s", bRec.Code, bRec.Body.String())
+	}
+	var budget protocol.BudgetDTO
+	if err := json.Unmarshal(bRec.Body.Bytes(), &budget); err != nil {
+		t.Fatal(err)
+	}
+	delRec := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/notify/channels/"+ch.ID, aliceTok, nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete channel status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	listBudgetsRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets", aliceTok, nil)
+	var budgets []protocol.BudgetDTO
+	if err := json.Unmarshal(listBudgetsRec.Body.Bytes(), &budgets); err != nil {
+		t.Fatal(err)
+	}
+	if len(budgets) != 1 || len(budgets[0].ChannelIDs) != 0 {
+		t.Fatalf("expected budget channels to be cleared after channel delete, got %+v", budgets)
+	}
+}
+
+func TestBudgetThresholdAlerts(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-budget@example.com", "member", "core", false)
+
+	var mu sync.Mutex
+	var events []map[string]any
+	failMode := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		shouldFail := failMode
+		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		events = append(events, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	chRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name": "Hook",
+		"type": "webhook",
+		"url":  srv.URL + "/alerts",
+	})
+	var ch protocol.NotificationChannelDTO
+	_ = json.Unmarshal(chRec.Body.Bytes(), &ch)
+
+	// Create daily token budget of 1000 with thresholds [80, 100] and locale="en".
+	bRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":        "Daily Cap",
+		"scope":       "personal",
+		"metric":      "tokens",
+		"period":      "day",
+		"limit":       1000,
+		"thresholds":  []int{80, 100},
+		"tz":          "UTC",
+		"locale":      "en",
+		"channel_ids": []string{ch.ID},
+	})
+	if bRec.Code != http.StatusCreated {
+		t.Fatalf("create budget failed: %d %s", bRec.Code, bRec.Body.String())
+	}
+
+	day1 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return day1 },
+	}
+
+	// Add 850 tokens (85% -> crosses 80%). First simulate failure so alert_level must NOT advance.
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "claude-sonnet-4-5-20250929",
+		InputTokens: 800, OutputTokens: 50, RecordedAt: day1.Add(-10 * time.Minute),
+	})
+	mu.Lock()
+	failMode = true
+	mu.Unlock()
+	n.runOnce(context.Background())
+
+	mu.Lock()
+	failMode = false
+	mu.Unlock()
+	// Retry succeeds and fires 80% alert once.
+	n.runOnce(context.Background())
+	// Re-run in same period without crossing 100% -> must NOT duplicate.
+	n.runOnce(context.Background())
+
+	mu.Lock()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 alert after retry+dedup, got %d", len(events))
+	}
+	data0, _ := events[0]["data"].(map[string]any)
+	if data0["threshold"] != float64(80) {
+		t.Fatalf("expected threshold 80, got %v", data0["threshold"])
+	}
+	if title0, _ := events[0]["title"].(string); !strings.Contains(title0, `Budget "Daily Cap" reached`) {
+		t.Fatalf("expected English budget alert title, got %q", title0)
+	}
+	mu.Unlock()
+
+	// Next day: jump directly to 1200 tokens (120%) -> crosses both 80% and 100%, must send ONLY 100%.
+	day2 := day1.AddDate(0, 0, 1)
+	n.now = func() time.Time { return day2 }
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "claude-sonnet-4-5-20250929",
+		InputTokens: 1100, OutputTokens: 100, RecordedAt: day2.Add(-5 * time.Minute),
+	})
+	n.runOnce(context.Background())
+
+	mu.Lock()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 total alerts after rollover jump, got %d", len(events))
+	}
+	data1, _ := events[1]["data"].(map[string]any)
+	if data1["threshold"] != float64(100) {
+		t.Fatalf("expected threshold 100 on jump, got %v", data1["threshold"])
+	}
+	mu.Unlock()
+
+	// Verify cost budget matches /analytics KPI (including zero-cost fallback pricing).
+	nowLive := time.Now().UTC().Add(-2 * time.Minute)
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "codex", Model: "gpt-4o",
+		InputTokens: 100_000, OutputTokens: 20_000, RecordedAt: nowLive,
+	})
+	costBudgetRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":       "Today Cost",
+		"scope":      "personal",
+		"metric":     "cost",
+		"period":     "day",
+		"limit":      100,
+		"thresholds": []int{80},
+		"tz":         "UTC",
+	})
+	if costBudgetRec.Code != http.StatusCreated {
+		t.Fatalf("create cost budget failed: %d %s", costBudgetRec.Code, costBudgetRec.Body.String())
+	}
+	statusRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets/status", aliceTok, nil)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("budget status failed: %d %s", statusRec.Code, statusRec.Body.String())
+	}
+	var statuses []protocol.BudgetStatus
+	_ = json.Unmarshal(statusRec.Body.Bytes(), &statuses)
+
+	analyticsRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=today&tz=UTC", aliceTok, nil)
+	var analytics protocol.AnalyticsResponse
+	_ = json.Unmarshal(analyticsRec.Body.Bytes(), &analytics)
+
+	var foundCost *protocol.BudgetStatus
+	for i := range statuses {
+		if statuses[i].Name == "Today Cost" {
+			foundCost = &statuses[i]
+		}
+	}
+	if foundCost == nil || math.Abs(foundCost.Used-analytics.KPI.TotalCostUSD) > 1e-6 || foundCost.Used <= 0 {
+		t.Fatalf("cost budget status %+v did not match analytics KPI cost %v", foundCost, analytics.KPI.TotalCostUSD)
+	}
+}
+
+func TestBudgetScopePermissions(t *testing.T) {
+	env := newTestEnv(t)
+
+	aliceRec, aliceTok := env.createUser(t, "alice-scope@example.com", "member", "core", true)
+	_, bobTok := env.createUser(t, "bob-scope@example.com", "member", "core", true)
+	_, carolTok := env.createUser(t, "carol-scope@example.com", "member", "other", true)
+	_, adminTok := env.createUser(t, "admin-scope@example.com", "admin", "", false)
+
+	// Member cannot create global budget.
+	rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name": "Global", "scope": "global", "metric": "tokens", "period": "day", "limit": 1000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member global budget, got %d", rec.Code)
+	}
+
+	// Member cannot create budget for another team_group.
+	rec = env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name": "Other Team", "scope": "team", "team_group": "other", "metric": "tokens", "period": "day", "limit": 1000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-team budget, got %d", rec.Code)
+	}
+
+	// Member with share_team_view can create budget for own team_group.
+	rec = env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name": "Core Team", "scope": "team", "team_group": "core", "metric": "tokens", "period": "day", "limit": 1000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for own team budget, got %d %s", rec.Code, rec.Body.String())
+	}
+	var teamBudget protocol.BudgetDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &teamBudget)
+
+	// Admin creates global budget.
+	rec = env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", adminTok, map[string]any{
+		"name": "Global Cap", "scope": "global", "metric": "tokens", "period": "day", "limit": 5000, "thresholds": []int{80}, "tz": "UTC",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for admin global budget, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Bob (same team, sharing) sees Core Team but NOT Global Cap.
+	bobStatusRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets/status", bobTok, nil)
+	var bobStatuses []protocol.BudgetStatus
+	_ = json.Unmarshal(bobStatusRec.Body.Bytes(), &bobStatuses)
+	if len(bobStatuses) != 1 || bobStatuses[0].Name != "Core Team" {
+		t.Fatalf("unexpected bob budget statuses: %+v", bobStatuses)
+	}
+
+	// Carol (different team) sees neither.
+	carolStatusRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets/status", carolTok, nil)
+	var carolStatuses []protocol.BudgetStatus
+	_ = json.Unmarshal(carolStatusRec.Body.Bytes(), &carolStatuses)
+	if len(carolStatuses) != 0 {
+		t.Fatalf("expected 0 statuses for carol, got %+v", carolStatuses)
+	}
+
+	// Alice disables share_team_view -> next evaluation skips team budget and records last_error.
+	aliceRec.Set("share_team_view", false)
+	if err := env.app.Save(aliceRec); err != nil {
+		t.Fatal(err)
+	}
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return time.Now().UTC() },
+	}
+	n.runOnce(context.Background())
+
+	updated, err := env.app.FindRecordById("budgets", teamBudget.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.GetString("last_error") == "" {
+		t.Fatal("expected last_error to be populated after creator disabled share_team_view")
+	}
+}
+
+func TestReportScheduleDispatch(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-report@example.com", "member", "core", false)
+
+	var mu sync.Mutex
+	var rawBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawBodies = append(rawBodies, string(b))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	chRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name": "Digest Hook",
+		"type": "webhook",
+		"url":  srv.URL + "/digest",
+	})
+	var ch protocol.NotificationChannelDTO
+	_ = json.Unmarshal(chRec.Body.Bytes(), &ch)
+
+	// Schedule daily report at 09:00 UTC.
+	repRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/reports", aliceTok, map[string]any{
+		"name":         "Morning Digest",
+		"scope":        "personal",
+		"frequency":    "daily",
+		"hour":         9,
+		"tz":           "UTC",
+		"include_cost": true,
+		"locale":       "en",
+		"channel_ids":  []string{ch.ID},
+	})
+	if repRec.Code != http.StatusCreated {
+		t.Fatalf("create report failed: %d %s", repRec.Code, repRec.Body.String())
+	}
+	var rep protocol.ReportScheduleDTO
+	_ = json.Unmarshal(repRec.Body.Bytes(), &rep)
+
+	// Insert usage on Dec 15 (yesterday relative to Dec 16) with project/session hashes.
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool: "claude-code", Model: "claude-sonnet-4-5-20250929",
+		InputTokens: 50_000, OutputTokens: 10_000, CacheReadTokens: 20_000,
+		ProjectHash: protocol.HashOneWay("/secret/repo"),
+		SessionHash: protocol.HashOneWay("sess-secret"),
+		RecordedAt:  time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC),
+	})
+
+	// Before scheduled hour (08:30 UTC on Dec 16) -> must NOT send.
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return time.Date(2026, 12, 16, 8, 30, 0, 0, time.UTC) },
+	}
+	n.runOnce(context.Background())
+	mu.Lock()
+	if len(rawBodies) != 0 {
+		t.Fatalf("expected 0 reports before scheduled hour, got %d", len(rawBodies))
+	}
+	mu.Unlock()
+
+	// Immediate send-now works without advancing last_period.
+	sendNowRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/reports/"+rep.ID+"/send", aliceTok, nil)
+	if sendNowRec.Code != http.StatusOK {
+		t.Fatalf("send report now status=%d body=%s", sendNowRec.Code, sendNowRec.Body.String())
+	}
+	mu.Lock()
+	if len(rawBodies) != 1 {
+		t.Fatalf("expected 1 report after send-now, got %d", len(rawBodies))
+	}
+	mu.Unlock()
+
+	// Missed 09:00, now 11:15 UTC on Dec 16 -> backfills once within the period.
+	n.now = func() time.Time { return time.Date(2026, 12, 16, 11, 15, 0, 0, time.UTC) }
+	n.runOnce(context.Background())
+	// Running again at 12:00 UTC -> must NOT send a duplicate for Dec 15.
+	n.now = func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) }
+	n.runOnce(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rawBodies) != 2 {
+		t.Fatalf("expected 2 total deliveries (1 send-now + 1 scheduled), got %d", len(rawBodies))
+	}
+	payload := rawBodies[1]
+	if !strings.Contains(payload, `"event":"report.daily"`) || !strings.Contains(payload, `"total_tokens":80000`) {
+		t.Fatalf("unexpected report payload: %s", payload)
+	}
+	for _, forbidden := range []string{"alice-report@example.com", "project_hash", "session_hash", protocol.HashOneWay("/secret/repo"), protocol.HashOneWay("sess-secret")} {
+		if strings.Contains(payload, forbidden) {
+			t.Fatalf("report payload leaked forbidden value %q: %s", forbidden, payload)
+		}
 	}
 }

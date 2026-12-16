@@ -79,6 +79,7 @@ func setupApp(app core.App) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
 		migrations.StartRetentionLoop(ctx, app)
+		api.StartNotificationLoop(ctx, app, pricingSvc)
 
 		api.Register(se.Router, pricingSvc, updatesSvc)
 
