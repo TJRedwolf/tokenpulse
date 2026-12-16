@@ -505,6 +505,7 @@ export interface BudgetStatus {
   budget_id: string;
   name: string;
   scope: NotifyScope;
+  team_group?: string;
   metric: BudgetMetric;
   period: BudgetPeriod;
   limit: number;

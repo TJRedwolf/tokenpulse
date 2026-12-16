@@ -98,6 +98,7 @@ export function BudgetProgress({ statuses, onManage }: BudgetProgressProps) {
                   <span className="truncate text-xs font-medium text-foreground">{item.name}</span>
                   <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
                     {t(SCOPE_KEY[item.scope] ?? 'notify.scopePersonal')}
+                    {item.scope === 'team' && item.team_group ? `: ${item.team_group}` : ''}
                   </Badge>
                   <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
                     {t(PERIOD_KEY[item.period] ?? 'budget.periodMonth')}

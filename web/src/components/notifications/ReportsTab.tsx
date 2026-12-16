@@ -12,6 +12,7 @@ import {
   sendReportScheduleNow,
   updateReportSchedule,
 } from '@/lib/api';
+import { formatRelativeTime } from '@/lib/utils';
 import type {
   NotificationChannelDTO,
   NotifyScope,
@@ -80,14 +81,14 @@ export function ReportsTab({
 
   const scopeOptions = React.useMemo(() => {
     const opts = [{ value: 'personal', label: t('notify.scopePersonal') }];
-    if (canUseTeam) {
+    if (canUseTeam || editing?.scope === 'team') {
       opts.push({ value: 'team', label: t('notify.scopeTeam') });
     }
-    if (isAdmin) {
+    if (isAdmin || editing?.scope === 'global') {
       opts.push({ value: 'global', label: t('notify.scopeGlobal') });
     }
     return opts;
-  }, [canUseTeam, isAdmin, t]);
+  }, [canUseTeam, editing?.scope, isAdmin, t]);
 
   const hourOptions = React.useMemo(
     () =>
@@ -452,6 +453,14 @@ export function ReportsTab({
                       <span>{r.tz}</span>
                       <span>·</span>
                       <span>{t('notify.channelsLinked', { count: r.channel_ids.length })}</span>
+                      {r.last_sent_at && (
+                        <>
+                          <span>·</span>
+                          <span className="font-sans">
+                            {t('report.lastSent', { time: formatRelativeTime(r.last_sent_at, appLocale) })}
+                          </span>
+                        </>
+                      )}
                     </div>
                     {r.last_error && (
                       <div className="text-[11px] text-rose-600 dark:text-rose-400">

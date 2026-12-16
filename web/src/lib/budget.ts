@@ -25,6 +25,34 @@ export function formatBudgetValue(
   return formatTokens(Math.round(Number.isFinite(value) ? value : 0));
 }
 
+export function parseThresholdsInput(input: string): { thresholds: number[]; valid: boolean } {
+  const parts = input
+    .split(/[,，\s]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  if (parts.length === 0) {
+    return { thresholds: [], valid: false };
+  }
+
+  const seen = new Set<number>();
+  const valid: number[] = [];
+  for (const part of parts) {
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 1 || n > 200) {
+      return { thresholds: [], valid: false };
+    }
+    if (seen.has(n)) continue;
+    seen.add(n);
+    valid.push(n);
+  }
+  if (valid.length === 0 || valid.length > 5) {
+    return { thresholds: [], valid: false };
+  }
+  valid.sort((a, b) => a - b);
+  return { thresholds: valid, valid: true };
+}
+
 export function normalizeThresholds(input: readonly number[] | string): number[] {
   const nums =
     typeof input === 'string'

@@ -8,7 +8,7 @@ import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { browserTimeZone } from '@/lib/analyticsQuery';
 import { createBudget, deleteBudget, updateBudget } from '@/lib/api';
-import { normalizeThresholds } from '@/lib/budget';
+import { parseThresholdsInput } from '@/lib/budget';
 import { formatTokens, formatUSD } from '@/lib/utils';
 import type {
   BudgetDTO,
@@ -74,14 +74,14 @@ export function BudgetsTab({
 
   const scopeOptions = React.useMemo(() => {
     const opts = [{ value: 'personal', label: t('notify.scopePersonal') }];
-    if (canUseTeam) {
+    if (canUseTeam || editing?.scope === 'team') {
       opts.push({ value: 'team', label: t('notify.scopeTeam') });
     }
-    if (isAdmin) {
+    if (isAdmin || editing?.scope === 'global') {
       opts.push({ value: 'global', label: t('notify.scopeGlobal') });
     }
     return opts;
-  }, [canUseTeam, isAdmin, t]);
+  }, [canUseTeam, editing?.scope, isAdmin, t]);
 
   const openCreate = () => {
     setEditing(null);
@@ -131,15 +131,16 @@ export function BudgetsTab({
     e.preventDefault();
     setError(null);
     const limit = Number(limitInput);
-    const thresholds = normalizeThresholds(thresholdsInput);
+    const parsedThresholds = parseThresholdsInput(thresholdsInput);
     if (!Number.isFinite(limit) || limit <= 0) {
       setError(t('budget.limit'));
       return;
     }
-    if (thresholds.length === 0) {
+    if (!parsedThresholds.valid) {
       setError(t('budget.thresholdsHint'));
       return;
     }
+    const thresholds = parsedThresholds.thresholds;
     setSaving(true);
     try {
       const payload = {

@@ -17,7 +17,7 @@ import {
 } from '../.tmp-test/lib/analyticsQuery.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
-import { budgetLevel, formatBudgetValue, normalizeThresholds } from '../.tmp-test/lib/budget.js';
+import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -730,5 +730,15 @@ describe('budget helpers', () => {
   it('normalizes threshold strings and arrays (dedup, sort, range 1..200, max 5)', () => {
     assert.deepEqual(normalizeThresholds('100, 80，80 50, 0, 201, abc, 120, 150, 180'), [50, 80, 100, 120, 150]);
     assert.deepEqual(normalizeThresholds([90, 50, 90, 100.5]), [50, 90]);
+  });
+
+  it('strictly validates threshold input strings without silently dropping invalid values', () => {
+    assert.deepEqual(parseThresholdsInput('100, 80，80 50'), { thresholds: [50, 80, 100], valid: true });
+    assert.equal(parseThresholdsInput('').valid, false);
+    assert.equal(parseThresholdsInput('80, 250').valid, false);
+    assert.equal(parseThresholdsInput('0, 80').valid, false);
+    assert.equal(parseThresholdsInput('80.5, 100').valid, false);
+    assert.equal(parseThresholdsInput('80, abc').valid, false);
+    assert.equal(parseThresholdsInput('50, 70, 80, 90, 100, 120').valid, false);
   });
 });
