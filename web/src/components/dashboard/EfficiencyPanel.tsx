@@ -413,7 +413,8 @@ export function EfficiencyPanel({
                                 canSelect
                                   ? 'cursor-pointer hover:bg-muted/45 focus-visible:bg-muted/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong'
                                   : 'cursor-default',
-                                isSelected && 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                                isSelected &&
+                                  'bg-emerald-500/10 shadow-[inset_0_1px_0_0_rgb(16_185_129/0.45),inset_0_-1px_0_0_rgb(16_185_129/0.45),inset_-1px_0_0_0_rgb(16_185_129/0.45)] hover:bg-emerald-500/15'
                               )}
                             >
                               <td
@@ -423,13 +424,16 @@ export function EfficiencyPanel({
                                     'shadow-[4px_0_8px_-4px_rgba(0,0,0,0.18)] dark:shadow-[4px_0_10px_-4px_rgba(0,0,0,0.55)]'
                                 )}
                               >
-                                <div
-                                  className={cn(
-                                    'flex items-center gap-2 py-2.5 pl-2.5 pr-3 transition-colors',
-                                    canSelect && 'group-hover/row:bg-muted/45 group-focus-visible/row:bg-muted/55',
-                                    isSelected && 'bg-emerald-500/10 group-hover/row:bg-emerald-500/15'
-                                  )}
-                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                      'pointer-events-none absolute inset-0 transition-colors',
+                                      canSelect && 'group-hover/row:bg-muted/45 group-focus-visible/row:bg-muted/55',
+                                      isSelected &&
+                                        'bg-emerald-500/10 shadow-[inset_2px_0_0_0_rgb(16_185_129),inset_0_1px_0_0_rgb(16_185_129/0.45),inset_0_-1px_0_0_rgb(16_185_129/0.45)] group-hover/row:bg-emerald-500/15'
+                                    )}
+                                  />
+                                <div className="relative z-10 flex items-center gap-2 py-2.5 pl-2.5 pr-3">
                                   {familyColor && (
                                     <span
                                       className="h-3.5 w-0.5 shrink-0 rounded-full"

@@ -31,7 +31,7 @@ import { FilterBar } from '@/components/dashboard/FilterBar';
 import { KpiCards } from '@/components/dashboard/KpiCards';
 import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
 import { TrendChart } from '@/components/dashboard/TrendChart';
-import { UsageDetails } from '@/components/dashboard/UsageDetails';
+import { ToolModelMatrix } from '@/components/dashboard/ToolModelMatrix';
 import { UsageRhythm } from '@/components/dashboard/UsageRhythm';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { BrandLogo } from '@/components/ui/brand-logo';
@@ -172,11 +172,19 @@ export function Dashboard() {
   }, [t]);
 
   const [selection, setQuery] = React.useState<AnalyticsQuery>(parseQueryFromUrl);
+  const [stagedSelection, setStagedSelection] = React.useState<AnalyticsQuery | null>(null);
+  const stagedSelectionRef = React.useRef<AnalyticsQuery | null>(null);
+  const selectionRef = React.useRef(selection);
+  selectionRef.current = selection;
   const [activeTab, setActiveTab] = React.useState<DashboardTab>(parseTabFromUrl);
   const restoringUrl = React.useRef(true);
   const query = React.useMemo(
     () => (isGuest ? guestAnalyticsQuery(selection) : selection),
     [selection, isGuest]
+  );
+  const visualQuery = React.useMemo(
+    () => (stagedSelection ? (isGuest ? guestAnalyticsQuery(stagedSelection) : stagedSelection) : query),
+    [stagedSelection, isGuest, query]
   );
   const [result, setResult] = React.useState<{ query: AnalyticsQuery; data: AnalyticsResponse } | null>(null);
   const data = result?.data ?? null;
@@ -498,21 +506,6 @@ export function Dashboard() {
     };
   }, [isAuthenticated, user?.id]);
 
-  const handleSaveProjectAliases = React.useCallback(
-    async (edits: Record<string, string>) => {
-      if (!isAuthenticated || !user?.id) {
-        throw new Error(tRef.current('details.saveFailed'));
-      }
-      const userId = user.id;
-      projectAliasVersionRef.current++;
-      const updated = await updateProfile({ project_aliases: edits });
-      const nextAliases = updated.project_aliases ?? {};
-      setProjectAliases(nextAliases);
-      writeProjectAliases(userId, nextAliases);
-    },
-    [isAuthenticated, user?.id]
-  );
-
   usePolling(loadUpdatesQuiet, {
     intervalMs: 10 * 60 * 1000,
     paused: anyModalOpen,
@@ -530,49 +523,173 @@ export function Dashboard() {
     }
   );
 
-  const handleSelectTool = React.useCallback((tool: string, additive?: boolean) => {
-    setQuery((prev) => toggleDimensionValue(prev, 'tool', tool, additive));
+  const updateStagedSelection = React.useCallback((next: AnalyticsQuery | null) => {
+    stagedSelectionRef.current = next;
+    setStagedSelection(next);
   }, []);
 
-  const handleSelectModel = React.useCallback((model: string, additive?: boolean) => {
-    setQuery((prev) => toggleDimensionValue(prev, 'model', model, additive));
+  const commitStagedSelection = React.useCallback(() => {
+    const pending = stagedSelectionRef.current;
+    if (!pending) return;
+    stagedSelectionRef.current = null;
+    setStagedSelection(null);
+    setQuery(pending);
   }, []);
 
-  const handleSelectModels = React.useCallback((models: string[], additive?: boolean) => {
-    const normalized = splitDimensionValues(joinDimensionValues(models));
-    if (normalized.length === 0) return;
-    setQuery((prev) => {
-      const current = splitDimensionValues(prev.model);
-      const currentSet = new Set(current);
-      const allPresent = normalized.every((m) => currentSet.has(m));
+  const applyInteractiveQuery = React.useCallback(
+    (updater: (prev: AnalyticsQuery) => AnalyticsQuery, additive?: boolean) => {
       if (additive) {
-        if (allPresent) {
-          const removeSet = new Set(normalized);
-          return setDimensionValues(
-            prev,
-            'model',
-            current.filter((m) => !removeSet.has(m))
-          );
-        }
-        const merged = [...current];
-        for (const m of normalized) {
-          if (!currentSet.has(m) && merged.length < MAX_MULTI_FILTER_ITEMS) {
-            merged.push(m);
-            currentSet.add(m);
-          }
-        }
-        return setDimensionValues(prev, 'model', merged);
+        const base = stagedSelectionRef.current ?? selectionRef.current;
+        updateStagedSelection(updater(base));
+        return;
       }
-      if (allPresent && current.length === normalized.length) {
-        return setDimensionValues(prev, 'model', []);
+      if (stagedSelectionRef.current) {
+        stagedSelectionRef.current = null;
+        setStagedSelection(null);
       }
-      return setDimensionValues(prev, 'model', normalized);
-    });
-  }, []);
+      setQuery(updater);
+    },
+    [updateStagedSelection]
+  );
 
-  const handleSelectOwner = React.useCallback((ownerId: string, additive?: boolean) => {
-    setQuery((prev) => toggleDimensionValue(prev, 'owner', ownerId, additive));
-  }, []);
+  React.useEffect(() => {
+    if (!stagedSelection) return;
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (
+        (e.key === 'Control' || e.key === 'Meta' || e.key === 'Shift') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
+        commitStagedSelection();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        updateStagedSelection(null);
+      }
+    };
+    const onBlur = () => commitStagedSelection();
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [stagedSelection, commitStagedSelection, updateStagedSelection]);
+
+  const handleSelectTool = React.useCallback(
+    (tool: string, additive?: boolean) => {
+      applyInteractiveQuery((prev) => toggleDimensionValue(prev, 'tool', tool, additive), additive);
+    },
+    [applyInteractiveQuery]
+  );
+
+  const handleSelectModel = React.useCallback(
+    (model: string, additive?: boolean) => {
+      applyInteractiveQuery((prev) => toggleDimensionValue(prev, 'model', model, additive), additive);
+    },
+    [applyInteractiveQuery]
+  );
+
+  const handleSelectModels = React.useCallback(
+    (models: string[], additive?: boolean) => {
+      const normalized = splitDimensionValues(joinDimensionValues(models));
+      if (normalized.length === 0) return;
+      applyInteractiveQuery((prev) => {
+        const current = splitDimensionValues(prev.model);
+        const currentSet = new Set(current);
+        const allPresent = normalized.every((m) => currentSet.has(m));
+        if (additive) {
+          if (allPresent) {
+            const removeSet = new Set(normalized);
+            return setDimensionValues(
+              prev,
+              'model',
+              current.filter((m) => !removeSet.has(m))
+            );
+          }
+          const merged = [...current];
+          for (const m of normalized) {
+            if (!currentSet.has(m) && merged.length < MAX_MULTI_FILTER_ITEMS) {
+              merged.push(m);
+              currentSet.add(m);
+            }
+          }
+          return setDimensionValues(prev, 'model', merged);
+        }
+        if (allPresent && current.length === normalized.length) {
+          return setDimensionValues(prev, 'model', []);
+        }
+        return setDimensionValues(prev, 'model', normalized);
+      }, additive);
+    },
+    [applyInteractiveQuery]
+  );
+
+  const handleSelectToolModel = React.useCallback(
+    (tool: string, models: string[], additive?: boolean) => {
+      const normalizedModels = splitDimensionValues(joinDimensionValues(models));
+      const trimmedTool = tool.trim();
+      if (!trimmedTool || normalizedModels.length === 0) return;
+      applyInteractiveQuery((prev) => {
+        const curTools = splitDimensionValues(prev.tool);
+        const curModels = splitDimensionValues(prev.model);
+        const curToolSet = new Set(curTools);
+        const curModelSet = new Set(curModels);
+        const sameTool = curTools.length === 1 && curTools[0] === trimmedTool;
+        const allModelsPresent = normalizedModels.every((m) => curModelSet.has(m));
+        const exactMatch = sameTool && allModelsPresent && curModels.length === normalizedModels.length;
+
+        if (additive) {
+          let next = prev;
+          if (!curToolSet.has(trimmedTool) && curTools.length < MAX_MULTI_FILTER_ITEMS) {
+            next = setDimensionValues(next, 'tool', [...curTools, trimmedTool]);
+          }
+          if (allModelsPresent && curToolSet.has(trimmedTool)) {
+            const removeSet = new Set(normalizedModels);
+            next = setDimensionValues(
+              next,
+              'model',
+              curModels.filter((m) => !removeSet.has(m))
+            );
+            return next;
+          }
+          const mergedModels = [...curModels];
+          for (const m of normalizedModels) {
+            if (!curModelSet.has(m) && mergedModels.length < MAX_MULTI_FILTER_ITEMS) {
+              mergedModels.push(m);
+              curModelSet.add(m);
+            }
+          }
+          return setDimensionValues(next, 'model', mergedModels);
+        }
+
+        if (exactMatch) {
+          let next = setDimensionValues(prev, 'tool', []);
+          next = setDimensionValues(next, 'model', []);
+          return next;
+        }
+        let next = setDimensionValues(prev, 'tool', [trimmedTool]);
+        next = setDimensionValues(next, 'model', normalizedModels);
+        return next;
+      }, additive);
+    },
+    [applyInteractiveQuery]
+  );
+
+  const handleSelectOwner = React.useCallback(
+    (ownerId: string, additive?: boolean) => {
+      applyInteractiveQuery(
+        (prev) => toggleDimensionValue(prev, 'owner', ownerId, additive),
+        additive
+      );
+    },
+    [applyInteractiveQuery]
+  );
 
   const handleSelectDevice = React.useCallback((deviceId: string, additive?: boolean) => {
     setQuery((prev) => toggleDimensionValue(prev, 'device', deviceId, additive));
@@ -1179,8 +1296,8 @@ export function Dashboard() {
                     <BreakdownCharts
                       byTool={data?.by_tool ?? []}
                       byModel={data?.by_model ?? []}
-                      selectedTool={query.tool}
-                      selectedModel={query.model}
+                      selectedTool={visualQuery.tool}
+                      selectedModel={visualQuery.model}
                       onSelectTool={handleSelectTool}
                       onSelectModel={handleSelectModel}
                       onSelectModels={handleSelectModels}
@@ -1188,7 +1305,7 @@ export function Dashboard() {
 
                     <TeamBreakdown
                       owners={data?.by_owner ?? []}
-                      selectedOwner={query.owner}
+                      selectedOwner={visualQuery.owner}
                       onSelectOwner={handleSelectOwner}
                     />
 
@@ -1251,8 +1368,8 @@ export function Dashboard() {
                     byTool={data?.by_tool ?? []}
                     kpi={data?.kpi}
                     coverage={data?.pricing_coverage}
-                    selectedModel={query.model}
-                    selectedTool={query.tool}
+                    selectedModel={visualQuery.model}
+                    selectedTool={visualQuery.tool}
                     onSelectModel={handleSelectModel}
                     onSelectTool={handleSelectTool}
                   />
@@ -1263,16 +1380,14 @@ export function Dashboard() {
                     tz={dataQuery.tz}
                   />
 
-                  {isAuthenticated && user?.id && data?.detail && (
-                    <UsageDetails
-                      userId={user.id}
-                      data={data}
-                      query={query}
-                      projectAliases={projectAliases}
-                      onSaveAliases={handleSaveProjectAliases}
-                      onChange={setQuery}
-                    />
-                  )}
+                  <ToolModelMatrix
+                    items={data?.by_tool_model ?? []}
+                    selectedTool={visualQuery.tool}
+                    selectedModel={visualQuery.model}
+                    onSelectToolModel={handleSelectToolModel}
+                    onSelectTool={handleSelectTool}
+                    onSelectModels={handleSelectModels}
+                  />
                 </>
               )
             )}
@@ -1384,6 +1499,40 @@ export function Dashboard() {
           </div>
         </footer>
       </main>
+
+      {stagedSelection && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-emerald-500/45 bg-card/95 px-3.5 py-2 text-xs text-foreground shadow-lg backdrop-blur-sm"
+        >
+          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+          <span className="whitespace-nowrap font-medium">
+            {t('filter.multiSelectStaging', {
+              count:
+                splitDimensionValues(stagedSelection.tool).length +
+                splitDimensionValues(stagedSelection.model).length +
+                splitDimensionValues(stagedSelection.owner).length +
+                splitDimensionValues(stagedSelection.device).length,
+            })}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            className="h-6 rounded-full px-2.5 text-[11px]"
+            onClick={commitStagedSelection}
+          >
+            {t('filter.apply')}
+          </Button>
+          <button
+            type="button"
+            onClick={() => updateStagedSelection(null)}
+            className="cursor-pointer rounded-full px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            {t('common.cancel')}
+          </button>
+        </div>
+      )}
 
       {/* Lazy-loaded Modals */}
       <ErrorBoundary
