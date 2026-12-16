@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -387,6 +388,9 @@ func TestMaskURL(t *testing.T) {
 		want string
 	}{
 		{"https://open.feishu.cn/open-apis/bot/v2/hook/abcdef1234", "https://open.feishu.cn/…/****1234"},
+		{"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdefgh1234", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****1234"},
+		{"https://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef9876", "https://oapi.dingtalk.com/robot/send?access_token=****9876"},
+		{"https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz9999", "https://discord.com/…/****9999"},
 		{"https://hooks.example.com/v1/notify?token=secret", "https://hooks.example.com/…/****tify"},
 		{"https://hooks.example.com/abc", "https://hooks.example.com/…/****"},
 		{"https://hooks.example.com", "https://hooks.example.com"},
@@ -396,5 +400,298 @@ func TestMaskURL(t *testing.T) {
 		if got := MaskURL(tc.raw); got != tc.want {
 			t.Errorf("MaskURL(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestWeComValidationAndDelivery(t *testing.T) {
+	const validURL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa"
+	for _, bad := range []Channel{
+		{Type: protocol.NotifyChannelWeCom, URL: "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://evil.example.com/cgi-bin/webhook/send?key=12345678"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=12345678"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://qyapi.weixin.qq.com/other/path?key=12345678"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=short"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678&extra=1"},
+		{Type: protocol.NotifyChannelWeCom, URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678#frag"},
+		{Type: protocol.NotifyChannelWeCom, URL: validURL, Secret: "not-allowed"},
+	} {
+		if err := ValidateChannel(bad, true); err == nil {
+			t.Errorf("expected ValidateChannel to reject WeCom channel %+v", bad)
+		}
+	}
+
+	var gotBody map[string]any
+	sender := NewSender(false)
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	pct := 92.5
+	err := sender.Send(context.Background(), Channel{
+		Type: protocol.NotifyChannelWeCom,
+		URL:  validURL,
+	}, Message{
+		Event:       "device.offline",
+		Locale:      "zh",
+		Severity:    "critical",
+		CardTitle:   "设备离线告警：<macbook>",
+		Subtitle:    "个人 · Asia/Shanghai",
+		ProgressPct: &pct,
+		Fields:      []MessageField{{Label: "设备", Value: "macbook", Code: true}},
+		Sections:    []MessageSection{{Title: "异常项", Items: []MessageSectionItem{{Name: "claude-code", Value: "read_error"}}}},
+		Note:        "请检查设备连接",
+		Link:        "https://pulse.example.com",
+	})
+	if err != nil {
+		t.Fatalf("WeCom send failed: %v", err)
+	}
+	if gotBody["msgtype"] != "markdown" {
+		t.Fatalf("expected msgtype=markdown, got %v", gotBody["msgtype"])
+	}
+	md, _ := gotBody["markdown"].(map[string]any)
+	content, _ := md["content"].(string)
+	for _, want := range []string{
+		`<font color="warning">设备离线告警：&lt;macbook&gt;</font>`,
+		`<font color="comment">个人 · Asia/Shanghai</font>`,
+		`92.5%`,
+		`**设备**：` + "`macbook`",
+		`[打开 TokenPulse 看板](https://pulse.example.com)`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("WeCom markdown missing %q in:\n%s", want, content)
+		}
+	}
+
+	// Non-zero errcode must return error without leaking key/URL.
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":93000,"errmsg":"invalid webhook"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if err := sender.Send(context.Background(), Channel{Type: protocol.NotifyChannelWeCom, URL: validURL}, Message{Event: "test", Title: "Test"}); err == nil || !strings.Contains(err.Error(), "errcode 93000") || strings.Contains(err.Error(), "693a91f6") {
+		t.Fatalf("unexpected WeCom errcode error: %v", err)
+	}
+}
+
+func TestDingTalkValidationSigningAndDelivery(t *testing.T) {
+	const validURL = "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789abcdef0123456789"
+	const secret = "SEC1234567890abcdef"
+	const tsMs = "1700000000000"
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(tsMs + "\n" + secret))
+	wantSign := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if got := SignDingTalk(secret, tsMs); got != wantSign {
+		t.Fatalf("SignDingTalk = %q, want %q", got, wantSign)
+	}
+
+	for _, bad := range []Channel{
+		{Type: protocol.NotifyChannelDingTalk, URL: "http://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789"},
+		{Type: protocol.NotifyChannelDingTalk, URL: "https://evil.example.com/robot/send?access_token=abcdef0123456789"},
+		{Type: protocol.NotifyChannelDingTalk, URL: "https://oapi.dingtalk.com/other?access_token=abcdef0123456789"},
+		{Type: protocol.NotifyChannelDingTalk, URL: "https://oapi.dingtalk.com/robot/send?access_token=tooshort"},
+		{Type: protocol.NotifyChannelDingTalk, URL: "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789&foo=1"},
+		{Type: protocol.NotifyChannelDingTalk, URL: "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789#frag"},
+	} {
+		if err := ValidateChannel(bad, true); err == nil {
+			t.Errorf("expected ValidateChannel to reject DingTalk channel %+v", bad)
+		}
+	}
+
+	fixedTime := time.UnixMilli(1700000000000).UTC()
+	var gotReqURL *url.URL
+	var gotBody map[string]any
+	sender := NewSender(false)
+	sender.now = func() time.Time { return fixedTime }
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotReqURL = r.URL
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	err := sender.Send(context.Background(), Channel{
+		Type:   protocol.NotifyChannelDingTalk,
+		URL:    validURL,
+		Secret: secret,
+	}, Message{
+		Event:     "report.monthly",
+		Locale:    "en",
+		Severity:  "info",
+		CardTitle: "Monthly Report · 2026-11",
+		Subtitle:  "Personal · UTC",
+		Fields:    []MessageField{{Label: "Total Tokens", Value: "2.50M", Code: true}},
+		Link:      "https://pulse.example.com",
+	})
+	if err != nil {
+		t.Fatalf("DingTalk send failed: %v", err)
+	}
+	if gotReqURL.Query().Get("timestamp") != tsMs || gotReqURL.Query().Get("sign") != wantSign {
+		t.Fatalf("unexpected DingTalk signed query: %s", gotReqURL.RawQuery)
+	}
+	if gotBody["msgtype"] != "markdown" {
+		t.Fatalf("expected msgtype=markdown, got %v", gotBody["msgtype"])
+	}
+	md, _ := gotBody["markdown"].(map[string]any)
+	text, _ := md["text"].(string)
+	if md["title"] != "Monthly Report · 2026-11" || !strings.Contains(text, "📊") || !strings.Contains(text, "**Total Tokens**: `2.50M`") {
+		t.Fatalf("unexpected DingTalk markdown payload: %+v", md)
+	}
+
+	// Error response must fail and never leak secret or access_token.
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":310000,"errmsg":"sign not match"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if err := sender.Send(context.Background(), Channel{Type: protocol.NotifyChannelDingTalk, URL: validURL, Secret: secret}, Message{Event: "test", Title: "Test"}); err == nil || !strings.Contains(err.Error(), "errcode 310000") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("unexpected DingTalk errcode error: %v", err)
+	}
+}
+
+func TestDiscordValidationAndEmbedDelivery(t *testing.T) {
+	const validURL = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789"
+	const legacyURL = "https://discordapp.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789"
+
+	if err := ValidateChannel(Channel{Type: protocol.NotifyChannelDiscord, URL: legacyURL}, false); err != nil {
+		t.Fatalf("expected discordapp.com webhook to be accepted: %v", err)
+	}
+	for _, bad := range []Channel{
+		{Type: protocol.NotifyChannelDiscord, URL: "http://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789"},
+		{Type: protocol.NotifyChannelDiscord, URL: "https://evil.example.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789"},
+		{Type: protocol.NotifyChannelDiscord, URL: "https://discord.com/api/webhooks/shortid/abcdefghijklmnopqrstuvwxyz0123456789"},
+		{Type: protocol.NotifyChannelDiscord, URL: "https://discord.com/api/webhooks/123456789012345678/tooshort"},
+		{Type: protocol.NotifyChannelDiscord, URL: validURL + "?wait=true"},
+		{Type: protocol.NotifyChannelDiscord, URL: validURL + "#frag"},
+		{Type: protocol.NotifyChannelDiscord, URL: validURL + "/extra"},
+		{Type: protocol.NotifyChannelDiscord, URL: validURL, Secret: "nope"},
+	} {
+		if err := ValidateChannel(bad, true); err == nil {
+			t.Errorf("expected ValidateChannel to reject Discord channel %+v", bad)
+		}
+	}
+
+	var gotBody map[string]any
+	sender := NewSender(false)
+	sender.now = func() time.Time { return time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC) }
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	err := sender.Send(context.Background(), Channel{
+		Type: protocol.NotifyChannelDiscord,
+		URL:  validURL,
+	}, Message{
+		Event:     "device.recovered",
+		Locale:    "en",
+		Severity:  "ok",
+		CardTitle: "Device Back Online: macbook-pro",
+		Subtitle:  "Personal · UTC",
+		Fields:    []MessageField{{Label: "Offline Duration", Value: "18m", Code: true, Short: true}},
+		Sections:  []MessageSection{{Title: "Top Tools", Items: []MessageSectionItem{{Name: "claude-code", Value: "100K"}}}},
+		Note:      "TokenPulse Device Monitor",
+		Link:      "https://pulse.example.com",
+	})
+	if err != nil {
+		t.Fatalf("Discord send failed (204): %v", err)
+	}
+	embeds, _ := gotBody["embeds"].([]any)
+	if len(embeds) != 1 {
+		t.Fatalf("expected 1 Discord embed, got %+v", gotBody)
+	}
+	embed, _ := embeds[0].(map[string]any)
+	if embed["title"] != "Device Back Online: macbook-pro" || embed["color"] != float64(0x10B981) || embed["url"] != "https://pulse.example.com" {
+		t.Fatalf("unexpected Discord embed metadata: %+v", embed)
+	}
+	fields, _ := embed["fields"].([]any)
+	if len(fields) != 2 {
+		t.Fatalf("expected 2 embed fields (metric + section), got %+v", fields)
+	}
+
+	// Verify event icon & Feishu header mapping for monthly report & device events.
+	if got := telegramIcon(Message{Event: "report.monthly"}); got != "📊" {
+		t.Fatalf("telegramIcon(report.monthly)=%q, want 📊", got)
+	}
+	if got := feishuHeaderTemplate(Message{Event: "device.offline"}); got != "red" {
+		t.Fatalf("feishuHeaderTemplate(device.offline)=%q, want red", got)
+	}
+	if got := feishuHeaderTemplate(Message{Event: "device.health_error"}); got != "orange" {
+		t.Fatalf("feishuHeaderTemplate(device.health_error)=%q, want orange", got)
+	}
+	if got := feishuHeaderTemplate(Message{Event: "device.recovered"}); got != "green" {
+		t.Fatalf("feishuHeaderTemplate(device.recovered)=%q, want green", got)
+	}
+}
+
+func TestSanitizeDashboardLinkAndTelegramOmission(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"http://localhost:8090", ""},
+		{"https://localhost", ""},
+		{"http://app.localhost:8090", ""},
+		{"http://127.0.0.1:8090", ""},
+		{"http://[::1]:8090", ""},
+		{"http://0.0.0.0:8090", ""},
+		{"http://tokenpulse-hub:8090", ""},
+		{"ftp://pulse.example.com", ""},
+		{"https://user:pass@pulse.example.com", ""},
+		{"https://pulse.example.com/", "https://pulse.example.com"},
+		{"http://192.168.1.10:8090/", "http://192.168.1.10:8090"},
+		{"http://100.64.1.2:8090", "http://100.64.1.2:8090"},
+	}
+	for _, tc := range cases {
+		if got := SanitizeDashboardLink(tc.raw); got != tc.want {
+			t.Errorf("SanitizeDashboardLink(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	omitted := renderTelegramHTML(Message{
+		Event:     "test",
+		Locale:    "zh",
+		CardTitle: "测试",
+		Link:      "http://localhost:8090",
+	})
+	if strings.Contains(omitted, "打开 TokenPulse 看板") || strings.Contains(omitted, "<a href=") {
+		t.Fatalf("expected localhost dashboard link to be omitted in Telegram HTML, got: %s", omitted)
+	}
+
+	included := renderTelegramHTML(Message{
+		Event:     "test",
+		Locale:    "zh",
+		CardTitle: "测试",
+		Link:      "https://pulse.example.com/",
+	})
+	if !strings.Contains(included, `<a href="https://pulse.example.com">打开 TokenPulse 看板 →</a>`) {
+		t.Fatalf("expected valid dashboard link in Telegram HTML, got: %s", included)
 	}
 }

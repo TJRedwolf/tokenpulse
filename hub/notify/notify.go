@@ -53,6 +53,10 @@ var (
 	docIPv6Prefix        = netip.MustParsePrefix("2001:db8::/32")
 	urlRedactionRE       = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	feishuHookIDRE       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	wecomKeyRE           = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+	dingTalkTokenRE      = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+	discordIDRE          = regexp.MustCompile(`^[0-9]{15,24}$`)
+	discordTokenRE       = regexp.MustCompile(`^[A-Za-z0-9_-]{20,128}$`)
 )
 
 // Channel holds the credentials and destination for a notification channel.
@@ -219,6 +223,30 @@ func ValidateChannel(ch Channel, allowPrivate bool) error {
 			return fmt.Errorf("secret exceeds %d characters", maxSecretLen)
 		}
 		return nil
+	case protocol.NotifyChannelWeCom:
+		if _, err := validateWeComURL(ch.URL); err != nil {
+			return err
+		}
+		if strings.TrimSpace(ch.Secret) != "" {
+			return fmt.Errorf("wecom channel does not accept a signing secret")
+		}
+		return nil
+	case protocol.NotifyChannelDingTalk:
+		if _, err := validateDingTalkURL(ch.URL); err != nil {
+			return err
+		}
+		if len(ch.Secret) > maxSecretLen {
+			return fmt.Errorf("secret exceeds %d characters", maxSecretLen)
+		}
+		return nil
+	case protocol.NotifyChannelDiscord:
+		if _, err := validateDiscordURL(ch.URL); err != nil {
+			return err
+		}
+		if strings.TrimSpace(ch.Secret) != "" {
+			return fmt.Errorf("discord channel does not accept a signing secret")
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported channel type %q", ch.Type)
 	}
@@ -288,6 +316,93 @@ func validateFeishuURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
+func validateWeComURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxURLLen || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return nil, fmt.Errorf("valid wecom webhook URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User != nil || !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, fmt.Errorf("wecom webhook URL must use https")
+	}
+	if !strings.EqualFold(parsed.Hostname(), "qyapi.weixin.qq.com") {
+		return nil, fmt.Errorf("wecom webhook host must be qyapi.weixin.qq.com")
+	}
+	if parsed.Port() != "" && parsed.Port() != "443" {
+		return nil, fmt.Errorf("wecom webhook URL must use standard HTTPS port")
+	}
+	if parsed.Fragment != "" {
+		return nil, fmt.Errorf("wecom webhook URL must not contain fragments")
+	}
+	if parsed.EscapedPath() != "/cgi-bin/webhook/send" {
+		return nil, fmt.Errorf("wecom webhook path must be /cgi-bin/webhook/send")
+	}
+	q, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(q) != 1 || len(q["key"]) != 1 || !wecomKeyRE.MatchString(q.Get("key")) {
+		return nil, fmt.Errorf("wecom webhook URL must specify a single valid key query parameter")
+	}
+	return parsed, nil
+}
+
+func validateDingTalkURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxURLLen || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return nil, fmt.Errorf("valid dingtalk webhook URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User != nil || !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, fmt.Errorf("dingtalk webhook URL must use https")
+	}
+	if !strings.EqualFold(parsed.Hostname(), "oapi.dingtalk.com") {
+		return nil, fmt.Errorf("dingtalk webhook host must be oapi.dingtalk.com")
+	}
+	if parsed.Port() != "" && parsed.Port() != "443" {
+		return nil, fmt.Errorf("dingtalk webhook URL must use standard HTTPS port")
+	}
+	if parsed.Fragment != "" {
+		return nil, fmt.Errorf("dingtalk webhook URL must not contain fragments")
+	}
+	if parsed.EscapedPath() != "/robot/send" {
+		return nil, fmt.Errorf("dingtalk webhook path must be /robot/send")
+	}
+	q, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(q) != 1 || len(q["access_token"]) != 1 || !dingTalkTokenRE.MatchString(q.Get("access_token")) {
+		return nil, fmt.Errorf("dingtalk webhook URL must specify a single valid access_token query parameter")
+	}
+	return parsed, nil
+}
+
+func validateDiscordURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxURLLen || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return nil, fmt.Errorf("valid discord webhook URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User != nil || !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, fmt.Errorf("discord webhook URL must use https")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "discord.com" && host != "discordapp.com" {
+		return nil, fmt.Errorf("discord webhook host must be discord.com or discordapp.com")
+	}
+	if parsed.Port() != "" && parsed.Port() != "443" {
+		return nil, fmt.Errorf("discord webhook URL must use standard HTTPS port")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("discord webhook URL must not contain query parameters or fragments")
+	}
+	const prefix = "/api/webhooks/"
+	escapedPath := parsed.EscapedPath()
+	if !strings.HasPrefix(escapedPath, prefix) {
+		return nil, fmt.Errorf("discord webhook path must start with %s", prefix)
+	}
+	parts := strings.Split(strings.TrimPrefix(escapedPath, prefix), "/")
+	if len(parts) != 2 || !discordIDRE.MatchString(parts[0]) || !discordTokenRE.MatchString(parts[1]) {
+		return nil, fmt.Errorf("discord webhook id or token is invalid")
+	}
+	return parsed, nil
+}
+
 // MaskURL returns a redacted representation of a webhook URL suitable for UI display.
 func MaskURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -299,6 +414,16 @@ func MaskURL(raw string) string {
 		return ""
 	}
 	base := parsed.Scheme + "://" + parsed.Host
+	q := parsed.Query()
+	for _, param := range []string{"key", "access_token"} {
+		if val := strings.TrimSpace(q.Get(param)); val != "" {
+			masked := "****"
+			if len(val) > 4 {
+				masked = "****" + val[len(val)-4:]
+			}
+			return base + parsed.Path + "?" + param + "=" + masked
+		}
+	}
 	p := strings.TrimSuffix(parsed.Path, "/")
 	if p == "" {
 		return base
@@ -329,6 +454,14 @@ func SignFeishu(secret, timestamp string) string {
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// SignDingTalk computes the DingTalk custom robot signature:
+// base64(HMAC-SHA256(key=secret, msg=timestampMs+"\n"+secret)).
+func SignDingTalk(secret, timestampMs string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestampMs + "\n" + secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
 // Send formats and dispatches msg to ch. Any returned error is already sanitized.
 func (s *Sender) Send(ctx context.Context, ch Channel, msg Message) error {
 	if err := ValidateChannel(ch, s.allowPrivate); err != nil {
@@ -342,6 +475,12 @@ func (s *Sender) Send(ctx context.Context, ch Channel, msg Message) error {
 		err = s.sendTelegram(ctx, ch, msg)
 	case protocol.NotifyChannelFeishu:
 		err = s.sendFeishu(ctx, ch, msg)
+	case protocol.NotifyChannelWeCom:
+		err = s.sendWeCom(ctx, ch, msg)
+	case protocol.NotifyChannelDingTalk:
+		err = s.sendDingTalk(ctx, ch, msg)
+	case protocol.NotifyChannelDiscord:
+		err = s.sendDiscord(ctx, ch, msg)
 	default:
 		err = fmt.Errorf("unsupported channel type %q", ch.Type)
 	}
@@ -519,16 +658,39 @@ func renderProgressBar(pct float64) string {
 	return strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
 }
 
-func safeHTTPURL(raw string) string {
+// SanitizeDashboardLink validates an optional dashboard URL for notification links.
+// It rejects PocketBase's default localhost/loopback URLs and single-label hostnames
+// (which Telegram's HTML parser strips into unclickable plain text).
+func SanitizeDashboardLink(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || parsed.User != nil || parsed.Host == "" {
 		return ""
 	}
-	return parsed.String()
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+			return ""
+		}
+	} else if !strings.Contains(host, ".") {
+		return ""
+	}
+	return strings.TrimRight(parsed.String(), "/")
+}
+
+func safeHTTPURL(raw string) string {
+	return SanitizeDashboardLink(raw)
 }
 
 func dashboardLinkLabel(locale string) string {
@@ -548,8 +710,14 @@ func telegramIcon(msg Message) string {
 		return "✅"
 	}
 	switch msg.Event {
-	case "report.daily", "report.weekly":
+	case "report.daily", "report.weekly", "report.monthly":
 		return "📊"
+	case "device.offline":
+		return "🔴"
+	case "device.health_error":
+		return "🟠"
+	case "device.recovered", "device.health_recovered":
+		return "✅"
 	case "test":
 		return "✅"
 	default:
@@ -678,10 +846,17 @@ func feishuHeaderTemplate(msg Message) string {
 		return "orange"
 	case "ok":
 		return "green"
+	}
+	switch msg.Event {
+	case "test", "device.recovered", "device.health_recovered":
+		return "green"
+	case "device.offline":
+		return "red"
+	case "device.health_error":
+		return "orange"
+	case "report.daily", "report.weekly", "report.monthly":
+		return "blue"
 	default:
-		if msg.Event == "test" {
-			return "green"
-		}
 		return "blue"
 	}
 }
@@ -886,6 +1061,393 @@ func (s *Sender) sendFeishu(ctx context.Context, ch Channel, msg Message) error 
 	}
 	if fsResp.StatusCode != nil && *fsResp.StatusCode != 0 {
 		return fmt.Errorf("feishu rejected message (code %d)", *fsResp.StatusCode)
+	}
+	return nil
+}
+
+func messageHeading(msg Message) string {
+	if h := strings.TrimSpace(msg.CardTitle); h != "" {
+		return h
+	}
+	return strings.TrimSpace(msg.Title)
+}
+
+func wecomSeverityColor(msg Message) string {
+	switch msg.Severity {
+	case "critical", "warn":
+		return "warning"
+	case "ok":
+		return "info"
+	}
+	switch msg.Event {
+	case "device.offline", "device.health_error":
+		return "warning"
+	case "test", "device.recovered", "device.health_recovered":
+		return "info"
+	default:
+		return "info"
+	}
+}
+
+func renderWeComMarkdown(msg Message) string {
+	var b strings.Builder
+	heading := escapeFeishuMD(messageHeading(msg))
+	color := wecomSeverityColor(msg)
+	fmt.Fprintf(&b, `### <font color="%s">%s</font>`, color, heading)
+
+	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
+		fmt.Fprintf(&b, "\n<font color=\"comment\">%s</font>", escapeFeishuMD(sub))
+	}
+
+	if msg.ProgressPct != nil {
+		pct := *msg.ProgressPct
+		fmt.Fprintf(&b, "\n> `%s` **%.1f%%**", renderProgressBar(pct), pct)
+		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
+			fmt.Fprintf(&b, " (%s)", escapeFeishuMD(sub))
+		}
+	}
+
+	sep := "："
+	if msg.Locale == "en" {
+		sep = ": "
+	}
+
+	if len(msg.Fields) > 0 {
+		b.WriteString("\n")
+		for _, f := range msg.Fields {
+			fmt.Fprintf(&b, "\n> **%s**%s", escapeFeishuMD(f.Label), sep)
+			if f.Code {
+				fmt.Fprintf(&b, "`%s`", strings.ReplaceAll(escapeFeishuMD(f.Value), "\\`", "'"))
+			} else {
+				b.WriteString(escapeFeishuMD(f.Value))
+			}
+		}
+	} else if len(msg.Lines) > 0 {
+		b.WriteString("\n")
+		for _, line := range msg.Lines {
+			if line == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "\n> %s", escapeFeishuMD(line))
+		}
+	}
+
+	for _, sec := range msg.Sections {
+		if len(sec.Items) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "\n\n**%s**", escapeFeishuMD(sec.Title))
+		for idx, item := range sec.Items {
+			fmt.Fprintf(&b, "\n%d. %s", idx+1, escapeFeishuMD(item.Name))
+			if item.Value != "" {
+				fmt.Fprintf(&b, " — `%s`", strings.ReplaceAll(escapeFeishuMD(item.Value), "\\`", "'"))
+			}
+		}
+	}
+
+	if note := strings.TrimSpace(msg.Note); note != "" {
+		fmt.Fprintf(&b, "\n\n<font color=\"comment\">%s</font>", escapeFeishuMD(note))
+	}
+
+	if link := safeHTTPURL(msg.Link); link != "" {
+		fmt.Fprintf(&b, "\n\n[%s](%s)", escapeFeishuMD(dashboardLinkLabel(msg.Locale)), link)
+	}
+	return b.String()
+}
+
+func (s *Sender) sendWeCom(ctx context.Context, ch Channel, msg Message) error {
+	payload := map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"content": renderWeComMarkdown(msg),
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode wecom payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(ch.URL), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", "TokenPulse-Notifier")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("redirects are not allowed (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("wecom returned HTTP %d", resp.StatusCode)
+	}
+	var wcResp struct {
+		ErrCode *int `json:"errcode"`
+	}
+	if err := json.Unmarshal(rawBody, &wcResp); err != nil || wcResp.ErrCode == nil {
+		return fmt.Errorf("invalid wecom response")
+	}
+	if *wcResp.ErrCode != 0 {
+		return fmt.Errorf("wecom rejected message (errcode %d)", *wcResp.ErrCode)
+	}
+	return nil
+}
+
+func renderDingTalkMarkdown(msg Message) string {
+	var b strings.Builder
+	heading := escapeFeishuMD(messageHeading(msg))
+	fmt.Fprintf(&b, "### %s %s", telegramIcon(msg), heading)
+
+	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
+		fmt.Fprintf(&b, "\n\n> %s", escapeFeishuMD(sub))
+	}
+
+	if msg.ProgressPct != nil {
+		pct := *msg.ProgressPct
+		fmt.Fprintf(&b, "\n\n> `%s` **%.1f%%**", renderProgressBar(pct), pct)
+		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
+			fmt.Fprintf(&b, " (%s)", escapeFeishuMD(sub))
+		}
+	}
+
+	sep := "："
+	if msg.Locale == "en" {
+		sep = ": "
+	}
+
+	if len(msg.Fields) > 0 {
+		b.WriteString("\n")
+		for _, f := range msg.Fields {
+			fmt.Fprintf(&b, "\n- **%s**%s", escapeFeishuMD(f.Label), sep)
+			if f.Code {
+				fmt.Fprintf(&b, "`%s`", strings.ReplaceAll(escapeFeishuMD(f.Value), "\\`", "'"))
+			} else {
+				b.WriteString(escapeFeishuMD(f.Value))
+			}
+		}
+	} else if len(msg.Lines) > 0 {
+		b.WriteString("\n")
+		for _, line := range msg.Lines {
+			if line == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "\n- %s", escapeFeishuMD(line))
+		}
+	}
+
+	for _, sec := range msg.Sections {
+		if len(sec.Items) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "\n\n#### %s", escapeFeishuMD(sec.Title))
+		for idx, item := range sec.Items {
+			fmt.Fprintf(&b, "\n%d. %s", idx+1, escapeFeishuMD(item.Name))
+			if item.Value != "" {
+				fmt.Fprintf(&b, " — `%s`", strings.ReplaceAll(escapeFeishuMD(item.Value), "\\`", "'"))
+			}
+		}
+	}
+
+	if note := strings.TrimSpace(msg.Note); note != "" {
+		fmt.Fprintf(&b, "\n\n> %s", escapeFeishuMD(note))
+	}
+
+	if link := safeHTTPURL(msg.Link); link != "" {
+		fmt.Fprintf(&b, "\n\n[%s](%s)", escapeFeishuMD(dashboardLinkLabel(msg.Locale)), link)
+	}
+	return b.String()
+}
+
+func (s *Sender) sendDingTalk(ctx context.Context, ch Channel, msg Message) error {
+	now := s.now().UTC()
+	endpoint := strings.TrimSpace(ch.URL)
+	if ch.Secret != "" {
+		tsMs := strconv.FormatInt(now.UnixMilli(), 10)
+		sig := SignDingTalk(ch.Secret, tsMs)
+		endpoint += "&timestamp=" + tsMs + "&sign=" + url.QueryEscape(sig)
+	}
+
+	heading := messageHeading(msg)
+	if heading == "" {
+		heading = "TokenPulse"
+	}
+	payload := map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"title": heading,
+			"text":  renderDingTalkMarkdown(msg),
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode dingtalk payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", "TokenPulse-Notifier")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("redirects are not allowed (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("dingtalk returned HTTP %d", resp.StatusCode)
+	}
+	var dtResp struct {
+		ErrCode *int `json:"errcode"`
+	}
+	if err := json.Unmarshal(rawBody, &dtResp); err != nil || dtResp.ErrCode == nil {
+		return fmt.Errorf("invalid dingtalk response")
+	}
+	if *dtResp.ErrCode != 0 {
+		return fmt.Errorf("dingtalk rejected message (errcode %d)", *dtResp.ErrCode)
+	}
+	return nil
+}
+
+func discordEmbedColor(msg Message) int {
+	switch msg.Severity {
+	case "critical":
+		return 0xEF4444
+	case "warn":
+		return 0xF59E0B
+	case "ok":
+		return 0x10B981
+	}
+	switch msg.Event {
+	case "device.offline":
+		return 0xEF4444
+	case "device.health_error":
+		return 0xF59E0B
+	case "test", "device.recovered", "device.health_recovered":
+		return 0x10B981
+	default:
+		return 0x3B82F6
+	}
+}
+
+func buildDiscordEmbed(msg Message, now time.Time) map[string]any {
+	embed := map[string]any{
+		"title":     messageHeading(msg),
+		"color":     discordEmbedColor(msg),
+		"timestamp": now.UTC().Format(time.RFC3339),
+	}
+	if link := safeHTTPURL(msg.Link); link != "" {
+		embed["url"] = link
+	}
+
+	var descParts []string
+	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
+		descParts = append(descParts, sub)
+	}
+	if msg.ProgressPct != nil {
+		pct := *msg.ProgressPct
+		line := fmt.Sprintf("`%s` **%.1f%%**", renderProgressBar(pct), pct)
+		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
+			line += " (" + sub + ")"
+		}
+		descParts = append(descParts, line)
+	}
+	if len(msg.Fields) == 0 && len(msg.Lines) > 0 {
+		for _, line := range msg.Lines {
+			if line != "" {
+				descParts = append(descParts, line)
+			}
+		}
+	}
+	if len(descParts) > 0 {
+		embed["description"] = strings.Join(descParts, "\n")
+	}
+
+	fields := make([]map[string]any, 0, len(msg.Fields)+len(msg.Sections))
+	for _, f := range msg.Fields {
+		val := f.Value
+		if f.Code {
+			val = "`" + strings.ReplaceAll(val, "`", "'") + "`"
+		}
+		if val == "" {
+			val = "-"
+		}
+		fields = append(fields, map[string]any{
+			"name":   f.Label,
+			"value":  val,
+			"inline": f.Short,
+		})
+	}
+	for _, sec := range msg.Sections {
+		if len(sec.Items) == 0 {
+			continue
+		}
+		var sb strings.Builder
+		for idx, item := range sec.Items {
+			if idx > 0 {
+				sb.WriteString("\n")
+			}
+			fmt.Fprintf(&sb, "%d. `%s`", idx+1, strings.ReplaceAll(item.Name, "`", "'"))
+			if item.Value != "" {
+				fmt.Fprintf(&sb, " — `%s`", strings.ReplaceAll(item.Value, "`", "'"))
+			}
+		}
+		fields = append(fields, map[string]any{
+			"name":   sec.Title,
+			"value":  sb.String(),
+			"inline": false,
+		})
+	}
+	if len(fields) > 0 {
+		embed["fields"] = fields
+	}
+
+	footerText := "TokenPulse"
+	if note := strings.TrimSpace(msg.Note); note != "" {
+		footerText = note
+	}
+	embed["footer"] = map[string]string{"text": footerText}
+	return embed
+}
+
+func (s *Sender) sendDiscord(ctx context.Context, ch Channel, msg Message) error {
+	now := s.now().UTC()
+	payload := map[string]any{
+		"embeds": []map[string]any{buildDiscordEmbed(msg, now)},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode discord payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(ch.URL), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", "TokenPulse-Notifier")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseReadBytes))
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("redirects are not allowed (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("discord returned HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
