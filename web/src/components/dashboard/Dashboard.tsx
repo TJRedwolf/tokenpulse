@@ -1360,6 +1360,35 @@ export function Dashboard() {
                       <div className="h-52 rounded-md bg-muted/60 lg:col-span-4" />
                     </div>
                   </div>
+                  <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="h-4 w-44 rounded bg-muted" />
+                      <div className="flex gap-2">
+                        <div className="h-7 w-24 rounded-md bg-muted" />
+                        <div className="h-7 w-36 rounded-md bg-muted" />
+                      </div>
+                    </div>
+                    <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg bg-muted/40 p-3 md:grid-cols-3">
+                      {Array.from({ length: 3 }).map((_, i) => (
+                        <div key={i} className="space-y-1.5">
+                          <div className="h-3 w-24 rounded bg-muted" />
+                          <div className="h-4 w-36 rounded bg-muted" />
+                        </div>
+                      ))}
+                    </div>
+                    <div className="mt-4 space-y-2">
+                      {Array.from({ length: 4 }).map((_, i) => (
+                        <div key={i} className="grid grid-cols-6 gap-2">
+                          <div className="h-9 rounded bg-muted/50" />
+                          <div className="h-9 rounded bg-muted/60" />
+                          <div className="h-9 rounded bg-muted/40" />
+                          <div className="h-9 rounded bg-muted/55" />
+                          <div className="h-9 rounded bg-muted/45" />
+                          <div className="h-9 rounded bg-muted/50" />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <>
