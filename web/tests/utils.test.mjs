@@ -1154,8 +1154,235 @@ describe('tool x model cross-attribution matrix', () => {
     const empty = buildToolModelMatrix([], { view: 'model', metric: 'cost', isDark: false });
     assert.deepEqual(empty.columns, []);
     assert.deepEqual(empty.rows, []);
+    assert.deepEqual(empty.rankedPairs, []);
+    assert.equal(empty.hiddenModelCount, 0);
+    assert.equal(empty.minorFilter.hiddenPairCount, 0);
     assert.equal(empty.insights.topPair, null);
+    assert.equal(empty.insights.topSavingsPair, null);
     assert.equal(empty.insights.cacheGap, null);
     assert.equal(empty.insights.bestCachePair, null);
+  });
+
+  it('filters minor noise pairs by absolute tokens or records without penalizing cheap models', () => {
+    const volumeItems = [
+      {
+        tool: 'antigravity',
+        model: 'gemini-4-neon',
+        input_tokens: 100_000_000,
+        output_tokens: 10_000_000,
+        cache_read_tokens: 600_000_000,
+        cache_write_tokens: 0,
+        total_tokens: 710_000_000,
+        cost_usd: 340,
+        cache_savings_usd: 120,
+        record_count: 200,
+      },
+      // Naturally cheap model with high token & record volume ($0.15 only) -> MUST be preserved!
+      {
+        tool: 'antigravity',
+        model: 'gemini-flash-cheap',
+        input_tokens: 2_500_000,
+        output_tokens: 500_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 3_000_000,
+        cost_usd: 0.15,
+        cache_savings_usd: 0,
+        record_count: 45,
+      },
+      // Unpriced local model with 20M tokens -> MUST be preserved!
+      {
+        tool: 'opencode',
+        model: 'local-qwen-32b',
+        input_tokens: 18_000_000,
+        output_tokens: 2_000_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 20_000_000,
+        cost_usd: 0,
+        cost_unavailable: true,
+        record_count: 40,
+      },
+      // Tiny noise pair (42K tokens, 2 records) -> filtered under >=1M tokens or >=20 records
+      {
+        tool: 'qoder',
+        model: 'tiny-model-x',
+        input_tokens: 10_000,
+        output_tokens: 2_000,
+        cache_read_tokens: 30_000,
+        cache_write_tokens: 0,
+        total_tokens: 42_000,
+        cost_usd: 0.008,
+        cache_savings_usd: 0.01,
+        record_count: 2,
+      },
+    ];
+
+    const byTokens = buildToolModelMatrix(volumeItems, {
+      view: 'model',
+      metric: 'cost',
+      isDark: false,
+      thresholdMode: 'tokens',
+      minThreshold: 1_000_000,
+    });
+    assert.deepEqual(
+      byTokens.rows.map((r) => r.tool),
+      ['antigravity', 'opencode']
+    );
+    assert.equal(byTokens.minorFilter.mode, 'tokens');
+    assert.equal(byTokens.minorFilter.hiddenPairCount, 1);
+    assert.equal(byTokens.minorFilter.hiddenToolCount, 1);
+    assert.equal(byTokens.minorFilter.hiddenTokens, 42_000);
+    assert.equal(byTokens.minorFilter.hiddenRecords, 2);
+    assert.equal(byTokens.minorFilter.bypassed, false);
+
+    const byRecords = buildToolModelMatrix(volumeItems, {
+      view: 'model',
+      metric: 'cost',
+      isDark: false,
+      thresholdMode: 'records',
+      minThreshold: 20,
+    });
+    assert.deepEqual(
+      byRecords.rows.map((r) => r.tool),
+      ['antigravity', 'opencode']
+    );
+    assert.equal(byRecords.minorFilter.mode, 'records');
+    assert.equal(byRecords.minorFilter.hiddenPairCount, 1);
+
+    // Safety fallback: when all pairs are below threshold, automatically show all
+    const allTiny = [
+      {
+        tool: 'tool-a',
+        model: 'model-a',
+        input_tokens: 10_000,
+        output_tokens: 1_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 11_000,
+        cost_usd: 0.01,
+        record_count: 2,
+      },
+      {
+        tool: 'tool-b',
+        model: 'model-b',
+        input_tokens: 20_000,
+        output_tokens: 2_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 22_000,
+        cost_usd: 0.02,
+        record_count: 3,
+      },
+    ];
+    const fallback = buildToolModelMatrix(allTiny, {
+      view: 'model',
+      metric: 'cost',
+      isDark: false,
+      thresholdMode: 'tokens',
+      minThreshold: 1_000_000,
+    });
+    assert.equal(fallback.minorFilter.bypassed, true);
+    assert.equal(fallback.minorFilter.hiddenPairCount, 0);
+    assert.equal(fallback.rankedPairs.length, 2);
+  });
+
+  it('uses sqrt/power intensity scaling, exposes subModels/shares/rankedPairs and expandAllCols', () => {
+    const many = Array.from({ length: 9 }, (_, idx) => ({
+      tool: idx < 5 ? 'antigravity' : 'codex',
+      model: `model-${idx}`,
+      input_tokens: idx === 0 ? 100_000 : 10_000,
+      output_tokens: 2_000,
+      cache_read_tokens: idx === 0 ? 900_000 : 40_000,
+      cache_write_tokens: 0,
+      total_tokens: idx === 0 ? 1_002_000 : 52_000,
+      cost_usd: idx === 0 ? 100 : 4,
+      cache_savings_usd: idx === 0 ? 50 : 1.5,
+      record_count: 10,
+    }));
+
+    const folded = buildToolModelMatrix(many, {
+      view: 'model',
+      metric: 'cost',
+      isDark: true,
+      maxCols: 4,
+    });
+    assert.equal(folded.hiddenModelCount, 5);
+    assert.equal(folded.columns.length, 5);
+    assert.equal(folded.columns[4].key, MATRIX_OTHER_KEY);
+    // Sqrt intensity for $4 / $100 = sqrt(0.04) = 0.2 (instead of linear 0.04)
+    const antigravityRow = folded.rows.find((r) => r.tool === 'antigravity');
+    assert.ok(antigravityRow);
+    const cell0 = antigravityRow.cells['model-0'];
+    const cell1 = antigravityRow.cells['model-1'];
+    assert.equal(cell0.intensity, 1);
+    assert.ok(Math.abs(cell1.intensity - 0.2) < 1e-6);
+    assert.ok(cell0.costPerMillion !== null && Math.abs(cell0.costPerMillion - (100 / 1.002)) < 0.1);
+    assert.ok(cell0.shareOfRow > 0.8 && cell0.shareOfRow < 0.9);
+    assert.equal(cell0.shareOfCol, 1);
+
+    // Other column cell carries subModels breakdown for the popover
+    const codexRow = folded.rows.find((r) => r.tool === 'codex');
+    assert.ok(codexRow);
+    const codexOther = codexRow.cells[MATRIX_OTHER_KEY];
+    assert.equal(codexOther.subModels.length, 4);
+
+    // Ranking view never folds tail models
+    assert.equal(folded.rankedPairs.length, 9);
+    assert.equal(folded.rankedPairs[0].colKey, 'model-0');
+
+    // expandAllCols unfolds every column while retaining hiddenModelCount metadata
+    const expanded = buildToolModelMatrix(many, {
+      view: 'model',
+      metric: 'cost',
+      isDark: true,
+      maxCols: 4,
+      expandAllCols: true,
+    });
+    assert.equal(expanded.columns.length, 9);
+    assert.equal(expanded.columns.some((c) => c.isOther), false);
+    assert.equal(expanded.hiddenModelCount, 5);
+    assert.equal(expanded.heatLegend.length, 5);
+    assert.equal(expanded.insights.topSavingsPair?.tool, 'antigravity');
+    assert.equal(expanded.insights.topSavingsPair?.savingsUSD, 50);
+    assert.deepEqual(expanded.insights.topPair?.models, ['model-0']);
+  });
+
+  it('guards cache rate insights against tiny single-record statistical noise', () => {
+    const itemsWithTinyNoise = [
+      {
+        tool: 'claude-code',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        cache_read_tokens: 800_000,
+        cache_write_tokens: 0,
+        total_tokens: 910_000,
+        cost_usd: 15,
+        cache_savings_usd: 8,
+        record_count: 50,
+      },
+      // Tiny 1-record request with 99% cache hit should NOT beat a statistically significant workload
+      {
+        tool: 'tiny-tool',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 990,
+        cache_write_tokens: 0,
+        total_tokens: 1005,
+        cost_usd: 0.001,
+        cache_savings_usd: 0.002,
+        record_count: 1,
+      },
+    ];
+
+    const res = buildToolModelMatrix(itemsWithTinyNoise, {
+      view: 'model',
+      metric: 'cache_rate',
+      isDark: false,
+    });
+    assert.equal(res.insights.bestCachePair?.tool, 'claude-code');
+    assert.equal(res.insights.cacheGap, null);
   });
 });
