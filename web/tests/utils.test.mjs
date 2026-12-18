@@ -32,6 +32,8 @@ import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPerc
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
 import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
+import { zh } from '../.tmp-test/i18n/zh.js';
+import { en } from '../.tmp-test/i18n/en.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -1384,5 +1386,28 @@ describe('tool x model cross-attribution matrix', () => {
     });
     assert.equal(res.insights.bestCachePair?.tool, 'claude-code');
     assert.equal(res.insights.cacheGap, null);
+  });
+});
+
+describe('i18n dictionaries', () => {
+  it('keeps zh and en keys, non-empty values, and interpolation placeholders aligned', () => {
+    const zhKeys = Object.keys(zh).sort();
+    const enKeys = Object.keys(en).sort();
+    assert.deepEqual(enKeys, zhKeys);
+
+    const extractPlaceholders = (text) =>
+      Array.from(new Set(Array.from(text.matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]))).sort();
+
+    for (const key of zhKeys) {
+      assert.equal(typeof zh[key], 'string', `zh[${key}] must be a string`);
+      assert.equal(typeof en[key], 'string', `en[${key}] must be a string`);
+      assert.ok(zh[key].trim().length > 0, `zh[${key}] must be non-empty`);
+      assert.ok(en[key].trim().length > 0, `en[${key}] must be non-empty`);
+      assert.deepEqual(
+        extractPlaceholders(en[key]),
+        extractPlaceholders(zh[key]),
+        `interpolation placeholders mismatch for key "${key}"`,
+      );
+    }
   });
 });
