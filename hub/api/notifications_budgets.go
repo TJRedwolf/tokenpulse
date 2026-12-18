@@ -1,0 +1,662 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/notify"
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
+)
+
+func budgetRecordToDTO(rec *core.Record) protocol.BudgetDTO {
+	thresholds := decodeIntSlice(rec.Get("thresholds"))
+	if thresholds == nil {
+		thresholds = []int{}
+	}
+	channelIDs := rec.GetStringSlice("channels")
+	if channelIDs == nil {
+		channelIDs = []string{}
+	}
+	locale := rec.GetString("locale")
+	if locale != "en" {
+		locale = "zh"
+	}
+	return protocol.BudgetDTO{
+		ID:         rec.Id,
+		Name:       rec.GetString("name"),
+		Scope:      rec.GetString("scope"),
+		TeamGroup:  rec.GetString("team_group"),
+		Metric:     rec.GetString("metric"),
+		Period:     rec.GetString("period"),
+		Limit:      rec.GetFloat("limit_value"),
+		Thresholds: thresholds,
+		TZ:         rec.GetString("tz"),
+		Locale:     locale,
+		ChannelIDs: channelIDs,
+		Enabled:    rec.GetBool("enabled"),
+		LastError:  rec.GetString("last_error"),
+	}
+}
+
+func handleListBudgets(e *core.RequestEvent) error {
+	e.Response.Header().Set("Cache-Control", "no-store")
+	user, err := requireUserAuth(e)
+	if err != nil {
+		return err
+	}
+	recs, err := e.App.FindRecordsByFilter("budgets", "owner = {:owner}", "name", 0, 0, map[string]any{"owner": user.Id})
+	if err != nil {
+		return e.InternalServerError("Failed to list budgets.", err)
+	}
+	out := make([]protocol.BudgetDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, budgetRecordToDTO(r))
+	}
+	return e.JSON(http.StatusOK, out)
+}
+
+func handleCreateBudget(e *core.RequestEvent) error {
+	e.Response.Header().Set("Cache-Control", "no-store")
+	user, err := requireUserAuth(e)
+	if err != nil {
+		return err
+	}
+	cnt, err := countOwnedRecords(e.App, "budgets", user.Id)
+	if err != nil {
+		return e.InternalServerError("Failed to check budget quota.", err)
+	}
+	if cnt >= maxBudgetsPerUser {
+		return e.BadRequestError(fmt.Sprintf("Budget limit reached (max %d).", maxBudgetsPerUser), nil)
+	}
+
+	var req protocol.UpsertBudgetRequest
+	if err := e.BindBody(&req); err != nil {
+		return e.BadRequestError("Invalid budget payload.", err)
+	}
+
+	dto := protocol.BudgetDTO{
+		Scope:      protocol.NotifyScopePersonal,
+		Metric:     protocol.BudgetMetricCost,
+		Period:     protocol.BudgetPeriodMonth,
+		Thresholds: []int{80, 100},
+		TZ:         "UTC",
+		Locale:     "zh",
+		Enabled:    true,
+	}
+	if req.Name != nil {
+		dto.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Scope != nil {
+		dto.Scope = strings.TrimSpace(*req.Scope)
+	}
+	if req.TeamGroup != nil {
+		dto.TeamGroup = strings.TrimSpace(*req.TeamGroup)
+	}
+	if req.Metric != nil {
+		dto.Metric = strings.TrimSpace(*req.Metric)
+	}
+	if req.Period != nil {
+		dto.Period = strings.TrimSpace(*req.Period)
+	}
+	if req.Limit != nil {
+		dto.Limit = *req.Limit
+	}
+	if req.Thresholds != nil {
+		dto.Thresholds = req.Thresholds
+	}
+	if req.TZ != nil {
+		dto.TZ = strings.TrimSpace(*req.TZ)
+	}
+	if req.Locale != nil {
+		dto.Locale = strings.TrimSpace(*req.Locale)
+	}
+	if req.Enabled != nil {
+		dto.Enabled = *req.Enabled
+	}
+
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	if err != nil {
+		return scopePermissionError(e, forbidden, err)
+	}
+	dto.TeamGroup = tg
+
+	chIDs, err := validateOwnedChannels(e.App, user.Id, req.ChannelIDs)
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+	dto.ChannelIDs = chIDs
+
+	if err := protocol.ValidateBudget(dto); err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+	thresholds, err := protocol.NormalizeThresholds(dto.Thresholds)
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+
+	col, err := e.App.FindCollectionByNameOrId("budgets")
+	if err != nil {
+		return e.InternalServerError("Budgets collection not found.", err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("owner", user.Id)
+	rec.Set("name", dto.Name)
+	rec.Set("scope", dto.Scope)
+	rec.Set("team_group", dto.TeamGroup)
+	rec.Set("metric", dto.Metric)
+	rec.Set("period", dto.Period)
+	rec.Set("limit_value", dto.Limit)
+	rec.Set("thresholds", thresholds)
+	rec.Set("tz", dto.TZ)
+	rec.Set("locale", dto.Locale)
+	rec.Set("channels", dto.ChannelIDs)
+	rec.Set("enabled", dto.Enabled)
+
+	if err := e.App.Save(rec); err != nil {
+		return e.InternalServerError("Failed to create budget.", err)
+	}
+	return e.JSON(http.StatusCreated, budgetRecordToDTO(rec))
+}
+
+func handleUpdateBudget(e *core.RequestEvent) error {
+	e.Response.Header().Set("Cache-Control", "no-store")
+	user, err := requireUserAuth(e)
+	if err != nil {
+		return err
+	}
+	rec, err := e.App.FindRecordById("budgets", e.Request.PathValue("id"))
+	if err != nil || rec == nil || rec.GetString("owner") != user.Id {
+		return e.NotFoundError("Budget not found.", nil)
+	}
+
+	var req protocol.UpsertBudgetRequest
+	if err := e.BindBody(&req); err != nil {
+		return e.BadRequestError("Invalid budget payload.", err)
+	}
+
+	dto := budgetRecordToDTO(rec)
+	resetAlert := false
+	if req.Name != nil {
+		dto.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Scope != nil && strings.TrimSpace(*req.Scope) != dto.Scope {
+		dto.Scope = strings.TrimSpace(*req.Scope)
+		resetAlert = true
+	}
+	if req.TeamGroup != nil && strings.TrimSpace(*req.TeamGroup) != dto.TeamGroup {
+		dto.TeamGroup = strings.TrimSpace(*req.TeamGroup)
+		resetAlert = true
+	}
+	if req.Metric != nil && strings.TrimSpace(*req.Metric) != dto.Metric {
+		dto.Metric = strings.TrimSpace(*req.Metric)
+		resetAlert = true
+	}
+	if req.Period != nil && strings.TrimSpace(*req.Period) != dto.Period {
+		dto.Period = strings.TrimSpace(*req.Period)
+		resetAlert = true
+	}
+	if req.Limit != nil && *req.Limit != dto.Limit {
+		dto.Limit = *req.Limit
+		resetAlert = true
+	}
+	if req.Thresholds != nil {
+		dto.Thresholds = req.Thresholds
+	}
+	if req.TZ != nil && strings.TrimSpace(*req.TZ) != dto.TZ {
+		dto.TZ = strings.TrimSpace(*req.TZ)
+		resetAlert = true
+	}
+	if req.Locale != nil {
+		dto.Locale = strings.TrimSpace(*req.Locale)
+	}
+	clearErr := false
+	if req.Enabled != nil {
+		dto.Enabled = *req.Enabled
+		clearErr = true
+	}
+	if req.ChannelIDs != nil {
+		chIDs, err := validateOwnedChannels(e.App, user.Id, req.ChannelIDs)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		dto.ChannelIDs = chIDs
+		clearErr = true
+	}
+
+	tg, forbidden, err := validateScopePermission(e, user, dto.Scope, dto.TeamGroup)
+	if err != nil {
+		return scopePermissionError(e, forbidden, err)
+	}
+	dto.TeamGroup = tg
+
+	if err := protocol.ValidateBudget(dto); err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+	thresholds, err := protocol.NormalizeThresholds(dto.Thresholds)
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+
+	rec.Set("name", dto.Name)
+	rec.Set("scope", dto.Scope)
+	rec.Set("team_group", dto.TeamGroup)
+	rec.Set("metric", dto.Metric)
+	rec.Set("period", dto.Period)
+	rec.Set("limit_value", dto.Limit)
+	rec.Set("thresholds", thresholds)
+	rec.Set("tz", dto.TZ)
+	rec.Set("locale", dto.Locale)
+	rec.Set("channels", dto.ChannelIDs)
+	rec.Set("enabled", dto.Enabled)
+	if resetAlert {
+		rec.Set("alert_period", "")
+		rec.Set("alert_level", 0)
+		rec.Set("last_error", "")
+	} else if clearErr {
+		rec.Set("last_error", "")
+	}
+
+	if err := e.App.Save(rec); err != nil {
+		return e.InternalServerError("Failed to update budget.", err)
+	}
+	return e.JSON(http.StatusOK, budgetRecordToDTO(rec))
+}
+
+func handleDeleteBudget(e *core.RequestEvent) error {
+	e.Response.Header().Set("Cache-Control", "no-store")
+	user, err := requireUserAuth(e)
+	if err != nil {
+		return err
+	}
+	rec, err := e.App.FindRecordById("budgets", e.Request.PathValue("id"))
+	if err != nil || rec == nil || rec.GetString("owner") != user.Id {
+		return e.NotFoundError("Budget not found.", nil)
+	}
+	if err := e.App.Delete(rec); err != nil {
+		return e.InternalServerError("Failed to delete budget.", err)
+	}
+	return e.NoContent(http.StatusNoContent)
+}
+
+func canUserViewBudget(e *core.RequestEvent, user *core.Record, rec *core.Record) bool {
+	if rec.GetString("owner") == user.Id {
+		return true
+	}
+	isAdmin := auth.IsAdmin(e)
+	switch rec.GetString("scope") {
+	case protocol.NotifyScopeGlobal:
+		return isAdmin
+	case protocol.NotifyScopeTeam:
+		if isAdmin {
+			return true
+		}
+		tg := strings.TrimSpace(user.GetString("team_group"))
+		return user.GetBool("share_team_view") && tg != "" && tg == strings.TrimSpace(rec.GetString("team_group"))
+	default:
+		return false
+	}
+}
+
+func handleBudgetStatus(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		e.Response.Header().Set("Cache-Control", "no-store")
+		user, err := requireUserAuth(e)
+		if err != nil {
+			return err
+		}
+		recs, err := e.App.FindRecordsByFilter("budgets", "enabled = true", "", 0, 0)
+		if err != nil {
+			return e.InternalServerError("Failed to list enabled budgets.", err)
+		}
+
+		n := newNotifierWithSender(e.App, pricingSvc, nil)
+		now := time.Now().UTC()
+		out := make([]protocol.BudgetStatus, 0, len(recs))
+		for _, rec := range recs {
+			if !canUserViewBudget(e, user, rec) {
+				continue
+			}
+			limit := rec.GetFloat("limit_value")
+			if limit <= 0 {
+				continue
+			}
+			used, _, start, fullEnd, approx, err := n.computeBudgetUsage(e.Request.Context(), rec, now)
+			if err != nil {
+				continue
+			}
+			out = append(out, protocol.BudgetStatus{
+				BudgetID:    rec.Id,
+				Name:        rec.GetString("name"),
+				Scope:       rec.GetString("scope"),
+				TeamGroup:   rec.GetString("team_group"),
+				Metric:      rec.GetString("metric"),
+				Period:      rec.GetString("period"),
+				Limit:       limit,
+				Used:        used,
+				Ratio:       used / limit,
+				PeriodStart: start.UTC().Format(time.RFC3339),
+				PeriodEnd:   fullEnd.UTC().Format(time.RFC3339),
+				Approximate: approx,
+			})
+		}
+
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Ratio != out[j].Ratio {
+				return out[i].Ratio > out[j].Ratio
+			}
+			return out[i].Name < out[j].Name
+		})
+		return e.JSON(http.StatusOK, out)
+	}
+}
+
+// --- Report Schedules ---
+
+func updateBudgetEvaluationState(app core.App, id, alertPeriod string, alertLevel int, lastErr string, evaluatedAt time.Time) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE budgets
+		SET alert_period = {:alert_period},
+			alert_level = {:alert_level},
+			last_error = {:last_error},
+			last_evaluated_at = {:last_evaluated_at}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":                id,
+		"alert_period":      alertPeriod,
+		"alert_level":       alertLevel,
+		"last_error":        lastErr,
+		"last_evaluated_at": evaluatedAt.UTC().Format(sqliteTimeLayout),
+	}).Execute()
+	return err
+}
+
+func updateBudgetEvaluationError(app core.App, id, lastErr string, evaluatedAt time.Time) error {
+	_, err := app.DB().NewQuery(`
+		UPDATE budgets
+		SET last_error = {:last_error},
+			last_evaluated_at = {:last_evaluated_at}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"id":                id,
+		"last_error":        lastErr,
+		"last_evaluated_at": evaluatedAt.UTC().Format(sqliteTimeLayout),
+	}).Execute()
+	return err
+}
+
+func budgetPeriodWindow(period string, loc *time.Location, now time.Time) (analyticsWindow, string, time.Time, error) {
+	nowQuery := now.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	nowLocal := nowQuery.In(loc)
+	today := calendarDay(nowLocal)
+
+	switch period {
+	case protocol.BudgetPeriodDay:
+		win, _, err := calendarWindows("today", "", "", nowLocal)
+		if err != nil {
+			return analyticsWindow{}, "", time.Time{}, err
+		}
+		fullEnd := localTimeOn(today.AddDate(0, 0, 1), today, loc)
+		return win, "day:" + today.Format(time.DateOnly), fullEnd, nil
+	case protocol.BudgetPeriodWeek:
+		win, _, err := calendarWindows("this_week", "", "", nowLocal)
+		if err != nil {
+			return analyticsWindow{}, "", time.Time{}, err
+		}
+		weekStart := today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
+		fullEnd := localTimeOn(weekStart.AddDate(0, 0, 7), weekStart, loc)
+		return win, "week:" + weekStart.Format(time.DateOnly), fullEnd, nil
+	case protocol.BudgetPeriodMonth:
+		win, _, err := calendarWindows("this_month", "", "", nowLocal)
+		if err != nil {
+			return analyticsWindow{}, "", time.Time{}, err
+		}
+		monthStart := today.AddDate(0, 0, 1-today.Day())
+		fullEnd := localTimeOn(monthStart.AddDate(0, 1, 0), monthStart, loc)
+		return win, "month:" + monthStart.Format("2006-01"), fullEnd, nil
+	default:
+		return analyticsWindow{}, "", time.Time{}, fmt.Errorf("invalid budget period %q", period)
+	}
+}
+
+func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now time.Time) (used float64, periodKey string, start time.Time, fullEnd time.Time, approximate bool, err error) {
+	loc, err := protocol.ValidateTimeZone(rec.GetString("tz"))
+	if err != nil {
+		return 0, "", time.Time{}, time.Time{}, false, err
+	}
+	win, pKey, pEnd, err := budgetPeriodWindow(rec.GetString("period"), loc, now)
+	if err != nil {
+		return 0, "", time.Time{}, time.Time{}, false, err
+	}
+	owners, isAll, err := n.scopeOwners(rec.GetString("owner"), rec.GetString("scope"), rec.GetString("team_group"))
+	if err != nil {
+		return 0, pKey, win.from, pEnd, false, err
+	}
+	if !isAll && len(owners) == 0 {
+		return 0, pKey, win.from, pEnd, false, nil
+	}
+	_, hasArchive, err := rollupCoverage(ctx, n.app)
+	if err != nil {
+		return 0, pKey, win.from, pEnd, false, err
+	}
+	visWhere, visParams := buildVisibilityWhere(isAll, owners)
+	scope := analyticsScope{
+		app:            n.app,
+		pricing:        n.pricing,
+		where:          visWhere,
+		params:         visParams,
+		archived:       hasArchive,
+		skipTimeseries: true,
+		now:            now.UTC().Truncate(time.Millisecond).Add(time.Millisecond),
+	}
+	stats, err := scope.queryPeriod(ctx, win, false)
+	if err != nil {
+		return 0, pKey, win.from, pEnd, false, err
+	}
+	switch rec.GetString("metric") {
+	case protocol.BudgetMetricTokens:
+		used = float64(stats.kpi.TotalTokens)
+	case protocol.BudgetMetricCost:
+		used = stats.kpi.TotalCostUSD
+	default:
+		return 0, pKey, win.from, pEnd, false, fmt.Errorf("invalid budget metric")
+	}
+	return used, pKey, win.from, pEnd, stats.period.Approximate, nil
+}
+
+func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
+	now := n.now().UTC()
+	used, periodKey, _, _, approximate, err := n.computeBudgetUsage(ctx, rec, now)
+	if err != nil {
+		_ = updateBudgetEvaluationError(n.app, rec.Id, notify.SanitizeError(err), now)
+		return nil
+	}
+
+	limit := rec.GetFloat("limit_value")
+	if limit <= 0 || math.IsNaN(limit) || math.IsInf(limit, 0) {
+		return nil
+	}
+
+	alertPeriod := rec.GetString("alert_period")
+	alertLevel := rec.GetInt("alert_level")
+	if alertPeriod != periodKey {
+		alertPeriod = periodKey
+		alertLevel = 0
+	}
+
+	thresholds := decodeIntSlice(rec.Get("thresholds"))
+	sort.Ints(thresholds)
+	ratio := used / limit
+	pct := ratio * 100
+
+	highestTriggered := 0
+	for _, th := range thresholds {
+		if pct >= float64(th) && th > alertLevel {
+			highestTriggered = th
+		}
+	}
+
+	lastErr := ""
+	if highestTriggered > alertLevel {
+		channelIDs := rec.GetStringSlice("channels")
+		if len(channelIDs) > 0 {
+			msg := n.buildBudgetMessage(rec, used, limit, ratio, periodKey, highestTriggered, approximate)
+			attempted, succeeded, firstErr := n.dispatchToChannels(ctx, rec.GetString("owner"), channelIDs, msg)
+			if succeeded > 0 {
+				alertLevel = highestTriggered
+			} else if attempted == 0 {
+				lastErr = "no enabled notification channels linked"
+			} else {
+				lastErr = firstErr
+			}
+		}
+	}
+
+	return updateBudgetEvaluationState(n.app, rec.Id, alertPeriod, alertLevel, lastErr, now)
+}
+
+func (n *notifier) buildBudgetMessage(rec *core.Record, used, limit, ratio float64, periodKey string, threshold int, approximate bool) notify.Message {
+	metric := rec.GetString("metric")
+	period := rec.GetString("period")
+	name := rec.GetString("name")
+	tz := rec.GetString("tz")
+	scope := rec.GetString("scope")
+	locale := rec.GetString("locale")
+	if locale != "en" {
+		locale = "zh"
+	}
+
+	usedFmt := formatMetricValue(metric, used)
+	limitFmt := formatMetricValue(metric, limit)
+	periodLabel := formatBudgetPeriodLabel(period, periodKey, locale)
+	pct := ratio * 100
+	severity := "warn"
+	if pct >= 100 || threshold >= 100 {
+		severity = "critical"
+	}
+
+	var title, cardTitle, subtitle, progressSub, note string
+	var lines []string
+	var fields []notify.MessageField
+	scopeLabel := formatScopeLabel(scope, rec.GetString("team_group"), locale)
+
+	diff := limit - used
+	if locale == "en" {
+		title = fmt.Sprintf("[TokenPulse] Budget %q reached %.0f%% (%s / %s)", name, pct, usedFmt, limitFmt)
+		if severity == "critical" {
+			cardTitle = fmt.Sprintf("Budget Exceeded: %s", name)
+		} else {
+			cardTitle = fmt.Sprintf("Budget Alert: %s", name)
+		}
+		subtitle = fmt.Sprintf("%s · %s (%s)", scopeLabel, periodLabel, tz)
+		progressSub = fmt.Sprintf("%d%% threshold reached", threshold)
+		deltaLabel, deltaValue := "Remaining", formatMetricValue(metric, max(0, diff))
+		if diff < 0 {
+			deltaLabel, deltaValue = "Over Budget", "+"+formatMetricValue(metric, -diff)
+		}
+		fields = []notify.MessageField{
+			{Label: "Current Usage", Value: fmt.Sprintf("%s / %s", usedFmt, limitFmt), Code: true, Short: true},
+			{Label: deltaLabel, Value: deltaValue, Code: true, Short: true},
+		}
+		lines = []string{
+			fmt.Sprintf("Threshold reached: %d%% (current %.1f%%)", threshold, pct),
+			fmt.Sprintf("Current usage: %s / %s", usedFmt, limitFmt),
+			fmt.Sprintf("Period: %s (%s)", periodLabel, tz),
+			fmt.Sprintf("Scope: %s", scopeLabel),
+		}
+		if approximate {
+			note = "Note: includes hourly rollup history."
+			lines = append(lines, note)
+		}
+	} else {
+		title = fmt.Sprintf("[TokenPulse] 预算「%s」已达 %.0f%%（%s / %s）", name, pct, usedFmt, limitFmt)
+		if severity == "critical" {
+			cardTitle = fmt.Sprintf("预算超额：%s", name)
+		} else {
+			cardTitle = fmt.Sprintf("预算预警：%s", name)
+		}
+		subtitle = fmt.Sprintf("%s · %s（%s）", scopeLabel, periodLabel, tz)
+		progressSub = fmt.Sprintf("已达 %d%% 阈值", threshold)
+		deltaLabel, deltaValue := "剩余额度", formatMetricValue(metric, max(0, diff))
+		if diff < 0 {
+			deltaLabel, deltaValue = "超出额度", "+"+formatMetricValue(metric, -diff)
+		}
+		fields = []notify.MessageField{
+			{Label: "当前消耗", Value: fmt.Sprintf("%s / %s", usedFmt, limitFmt), Code: true, Short: true},
+			{Label: deltaLabel, Value: deltaValue, Code: true, Short: true},
+		}
+		lines = []string{
+			fmt.Sprintf("已达告警阈值：%d%%（当前 %.1f%%）", threshold, pct),
+			fmt.Sprintf("当前消耗：%s / %s", usedFmt, limitFmt),
+			fmt.Sprintf("统计周期：%s（%s）", periodLabel, tz),
+			fmt.Sprintf("统计范围：%s", scopeLabel),
+		}
+		if approximate {
+			note = "注：包含按小时归档历史数据。"
+			lines = append(lines, note)
+		}
+	}
+
+	return notify.Message{
+		Event:       "budget.threshold",
+		Locale:      locale,
+		Severity:    severity,
+		Title:       title,
+		CardTitle:   cardTitle,
+		Subtitle:    subtitle,
+		ProgressPct: &pct,
+		ProgressSub: progressSub,
+		Fields:      fields,
+		Note:        note,
+		Lines:       lines,
+		Link:        n.dashboardLink(),
+		Payload: map[string]any{
+			"budget_id":   rec.Id,
+			"budget_name": name,
+			"scope":       scope,
+			"metric":      metric,
+			"period":      period,
+			"period_key":  periodKey,
+			"threshold":   threshold,
+			"used":        used,
+			"limit":       limit,
+			"ratio":       ratio,
+			"tz":          tz,
+			"approximate": approximate,
+		},
+	}
+}
+
+func formatBudgetPeriodLabel(period, periodKey, locale string) string {
+	_, suffix, _ := strings.Cut(periodKey, ":")
+	if locale == "en" {
+		switch period {
+		case protocol.BudgetPeriodDay:
+			return suffix
+		case protocol.BudgetPeriodWeek:
+			return "Week of " + suffix
+		case protocol.BudgetPeriodMonth:
+			return suffix
+		default:
+			return periodKey
+		}
+	}
+	switch period {
+	case protocol.BudgetPeriodDay:
+		return suffix + " 日"
+	case protocol.BudgetPeriodWeek:
+		return suffix + " 周"
+	case protocol.BudgetPeriodMonth:
+		return suffix + " 月"
+	default:
+		return periodKey
+	}
+}
