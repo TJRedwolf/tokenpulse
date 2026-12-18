@@ -34,6 +34,19 @@ import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCa
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
 import { zh } from '../.tmp-test/i18n/zh.js';
 import { en } from '../.tmp-test/i18n/en.js';
+import {
+  CACHE_RATE_TIER_LABELS,
+  formatSharePercent,
+  formatThresholdOption,
+  getCacheRateBarClass,
+  getCacheRateTextClass,
+  getCacheRateTierIndex,
+  getHeatStyle,
+  getIntensityTierIndex,
+  getMetricAccentClass,
+  getMetricTierBarClass,
+  getMetricValueTextClass,
+} from '../.tmp-test/components/dashboard/tool-model-matrix/heatStyles.js';
 
 describe('analytics dates and shared filters', () => {
   it('round trips calendar dates, comparison, time zone and all dimensions without leaking other parameters', () => {
@@ -1409,5 +1422,51 @@ describe('i18n dictionaries', () => {
         `interpolation placeholders mismatch for key "${key}"`,
       );
     }
+  });
+});
+
+describe('toolModelMatrix heat styles helpers', () => {
+  it('classifies cache rate and intensity tiers across all 5 boundaries', () => {
+    assert.equal(CACHE_RATE_TIER_LABELS.length, 5);
+    assert.deepEqual(
+      [0, 0.499, 0.5, 0.749, 0.75, 0.899, 0.9, 0.939, 0.94, 1].map(getCacheRateTierIndex),
+      [0, 0, 1, 1, 2, 2, 3, 3, 4, 4],
+    );
+    assert.deepEqual(
+      [0, 0.119, 0.12, 0.209, 0.21, 0.449, 0.45, 0.779, 0.78, 1].map(getIntensityTierIndex),
+      [0, 0, 1, 1, 2, 2, 3, 3, 4, 4],
+    );
+  });
+
+  it('returns empty styles when unavailable or zero intensity and distinct dark/light styles otherwise', () => {
+    assert.deepEqual(getHeatStyle('cost', 0.8, false, true), {});
+    assert.deepEqual(getHeatStyle('cost', 0, false, false), {});
+    assert.deepEqual(getHeatStyle('cache_rate', 0.8, true, false, null), {});
+
+    for (const metric of ['cost', 'tokens', 'cache_rate']) {
+      const light = getHeatStyle(metric, 0.9, false, false, 0.96);
+      const dark = getHeatStyle(metric, 0.9, true, false, 0.96);
+      assert.ok(light.backgroundColor && light.borderColor);
+      assert.ok(dark.backgroundColor && dark.borderColor);
+      assert.notEqual(light.backgroundColor, dark.backgroundColor);
+    }
+  });
+
+  it('resolves metric text, bar, accent classes and formatting labels consistently', () => {
+    assert.equal(getCacheRateTextClass(null), 'text-foreground');
+    assert.equal(getCacheRateBarClass(null), 'bg-muted-foreground/30');
+    assert.equal(getMetricValueTextClass('cost', 0.9, true), 'text-muted-foreground');
+    assert.match(getMetricValueTextClass('cost', 0.9, false), /amber/);
+    assert.match(getMetricValueTextClass('tokens', 0.5, false), /sky/);
+    assert.match(getMetricTierBarClass('cache_rate', 0.5, 0.95), /emerald/);
+    assert.match(getMetricAccentClass('cost'), /amber/);
+    assert.match(getMetricAccentClass('tokens'), /sky/);
+    assert.match(getMetricAccentClass('cache_rate'), /emerald/);
+    assert.equal(formatSharePercent(0.1234), '12.3%');
+    assert.equal(formatThresholdOption('tokens', 0, 'All', (c) => `>=${c}`), 'All');
+    assert.equal(formatThresholdOption('tokens', 1_000_000, 'All', (c) => `>=${c}`), '≥1M');
+    assert.equal(formatThresholdOption('tokens', 100_000, 'All', (c) => `>=${c}`), '≥100K');
+    assert.equal(formatThresholdOption('tokens', 500, 'All', (c) => `>=${c}`), '≥500');
+    assert.equal(formatThresholdOption('records', 20, 'All', (c) => `${c} recs`), '20 recs');
   });
 });
