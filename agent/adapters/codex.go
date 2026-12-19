@@ -20,9 +20,10 @@ import (
 const maxCodexZstdDecompressedBytes = 512 * 1024 * 1024 // 512 MiB
 
 type codexUsageKey struct {
-	input     int64
-	output    int64
-	cacheRead int64
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
 }
 
 type codexFileMeta struct {
@@ -66,12 +67,15 @@ func (a *CodexAdapter) Detect(roots []string) DetectResult {
 }
 
 type codexTokenUsage struct {
-	InputTokens        int64 `json:"input_tokens"`
-	CachedInputTokens  int64 `json:"cached_input_tokens"`
-	CachedTokens       int64 `json:"cached_tokens"`
-	OutputTokens       int64 `json:"output_tokens"`
-	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+	InputTokens              int64 `json:"input_tokens"`
+	CachedInputTokens        int64 `json:"cached_input_tokens"`
+	CachedTokens             int64 `json:"cached_tokens"`
+	CacheWriteInputTokens    int64 `json:"cache_write_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	InputTokensDetails       *struct {
+		CachedTokens        int64 `json:"cached_tokens"`
+		CacheCreationTokens int64 `json:"cache_creation_tokens"`
 	} `json:"input_tokens_details"`
 }
 
@@ -132,14 +136,29 @@ func codexExtractCacheRead(u *codexTokenUsage) int64 {
 	return cacheRead
 }
 
+func codexExtractCacheWrite(u *codexTokenUsage) int64 {
+	if u == nil {
+		return 0
+	}
+	cacheWrite := u.CacheWriteInputTokens
+	if cacheWrite == 0 {
+		cacheWrite = u.CacheCreationInputTokens
+	}
+	if cacheWrite == 0 && u.InputTokensDetails != nil {
+		cacheWrite = u.InputTokensDetails.CacheCreationTokens
+	}
+	return maxInt64Zero(cacheWrite)
+}
+
 func codexUsageTuple(u *codexTokenUsage) codexUsageKey {
 	if u == nil {
 		return codexUsageKey{}
 	}
 	return codexUsageKey{
-		input:     u.InputTokens,
-		output:    u.OutputTokens,
-		cacheRead: codexExtractCacheRead(u),
+		input:      u.InputTokens,
+		output:     u.OutputTokens,
+		cacheRead:  codexExtractCacheRead(u),
+		cacheWrite: codexExtractCacheWrite(u),
 	}
 }
 
@@ -263,12 +282,13 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				usedModel = "codex"
 			}
 
-			cacheRead := codexExtractCacheRead(usage)
+			cacheRead := maxInt64Zero(codexExtractCacheRead(usage))
+			cacheWrite := codexExtractCacheWrite(usage)
 			if msgID == "" {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
 
-			uncachedInput := subtractCacheRead(usage.InputTokens, cacheRead)
+			uncachedInput := subtractCacheRead(usage.InputTokens, cacheRead+cacheWrite)
 
 			rec, ok := buildRecord(
 				deviceID,
@@ -280,7 +300,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				uncachedInput,
 				usage.OutputTokens,
 				cacheRead,
-				0,
+				cacheWrite,
 				parseTimestamp(entry.Timestamp),
 			)
 			if ok {

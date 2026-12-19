@@ -3523,3 +3523,49 @@ func TestOngoingSessionDeltaTimestamps(t *testing.T) {
 		t.Fatalf("expected zcode pass 2 to collect late-completed zm1 at %v, got %+v (err=%v)", updated2TS, zcRecs2, err)
 	}
 }
+
+func TestCodexCacheWriteTokensAndCodeBuddyXDGRoot(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rollout-cache-write.jsonl")
+	payload := strings.Join([]string{
+		`{"timestamp":"2026-12-10T21:56:02Z","type":"session_meta","payload":{"id":"codex-cw-sess","cwd":"/tmp/demo","model":"agentrouter/gpt-6.2-astra"}}`,
+		`{"timestamp":"2026-12-10T21:56:05Z","type":"token_usage_record","payload":{"response_id":"resp-cw-1","model":"agentrouter/gpt-6.2-astra","usage":{"input_tokens":13983,"cached_input_tokens":4187,"cache_write_input_tokens":9310,"output_tokens":420,"total_tokens":14403}}}`,
+		// Paired token_count event with identical usage (including cache_write_input_tokens) must be deduplicated.
+		`{"timestamp":"2026-12-10T21:56:06Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":13983,"cached_input_tokens":4187,"cache_write_input_tokens":9310,"output_tokens":420},"total_token_usage":{"input_tokens":13983,"cached_input_tokens":4187,"cache_write_input_tokens":9310,"output_tokens":420}}}}`,
+		// Standalone event_msg with cache_write_input_tokens and no preceding token_usage_record.
+		`{"timestamp":"2026-12-10T21:56:20Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18133,"cached_input_tokens":13497,"cache_write_input_tokens":3452,"output_tokens":1171},"total_token_usage":{"input_tokens":32116,"cached_input_tokens":17684,"cache_write_input_tokens":12762,"output_tokens":1591}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, logPath, payload)
+
+	adapter := &CodexAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, newMemStore())
+	if err != nil {
+		t.Fatalf("Codex Collect failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 deduplicated codex records, got %d: %+v", len(recs), recs)
+	}
+	if recs[0].InputTokens != 486 || recs[0].OutputTokens != 420 || recs[0].CacheReadTokens != 4187 || recs[0].CacheWriteTokens != 9310 {
+		t.Fatalf("unexpected codex record[0] cache_write split: %+v", recs[0])
+	}
+	if recs[1].InputTokens != 1184 || recs[1].OutputTokens != 1171 || recs[1].CacheReadTokens != 13497 || recs[1].CacheWriteTokens != 3452 {
+		t.Fatalf("unexpected codex record[1] cache_write split: %+v", recs[1])
+	}
+
+	// CodeBuddy Linux XDG data root must include CodeBuddyExtension/Data.
+	xdgDir := filepath.Join(t.TempDir(), "xdg-data")
+	t.Setenv("AGENT_HOST_HOME", "")
+	t.Setenv("XDG_DATA_HOME", xdgDir)
+	cbRoots := codeBuddyDefaultRoots()
+	wantRoot := filepath.Join(xdgDir, "CodeBuddyExtension", "Data")
+	found := false
+	for _, r := range cbRoots {
+		if r == wantRoot {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected CodeBuddy roots to include %s, got %v", wantRoot, cbRoots)
+	}
+}

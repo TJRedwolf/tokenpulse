@@ -34,6 +34,7 @@ func codeBuddyDefaultRoots() []string {
 	roots = append(roots,
 		"~/.codebuddy/projects",
 		"~/.config/CodeBuddyExtension/Data",
+		filepath.Join(xdgDataDir("CodeBuddyExtension"), "Data"),
 		"~/Library/Application Support/CodeBuddyExtension/Data",
 	)
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
