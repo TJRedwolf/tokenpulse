@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -127,9 +128,33 @@ func (a *HermesAdapter) Collect(ctx context.Context, roots []string, state Offse
 	return records, nil
 }
 
+func hermesUsageBucketID(sessionID, model, task string) string {
+	return "smu-" + protocol.HashOneWay(sessionID+"\x00"+model+"\x00"+task)
+}
+
+func isHermesMainTask(task string) bool {
+	switch strings.ToLower(strings.TrimSpace(task)) {
+	case "", "main", "chat", "conversation", "agent", "default":
+		return true
+	default:
+		return false
+	}
+}
+
+type hermesUsageBucket struct {
+	sessionID string
+	model     string
+	task      string
+	bucketID  string
+	wm        sessionTokenWatermark
+	lastSeen  time.Time
+	firstSeen time.Time
+}
+
 func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	offsetKey := "hermes-v2\x00" + dbPath
 	sig := sqliteSigHash(dbPath)
-	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
+	if sig != 0 && state != nil && state.GetOffset(offsetKey) == sig {
 		return nil
 	}
 
@@ -139,31 +164,313 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 	}
 	defer db.Close()
 
-	// Check if sessions table exists and inspect available token columns safely.
-	var tableName string
-	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&tableName); err != nil {
+	var usageTableName, sessionsTableName string
+	hasUsageTable := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='session_model_usage'").Scan(&usageTableName) == nil
+	hasSessionsTable := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&sessionsTableName) == nil
+	if !hasUsageTable && !hasSessionsTable {
 		return nil
 	}
 
-	cols := make(map[string]bool)
-	rows, err := db.QueryContext(ctx, "PRAGMA table_info(sessions)")
-	if err != nil {
-		return nil
+	a.mu.Lock()
+	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
+	for k, v := range a.seen[dbPath] {
+		prevDBSeen[k] = v
 	}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
-			cols[strings.ToLower(name)] = true
+	a.mu.Unlock()
+
+	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
+	coveredSessions := make(map[string]struct{})
+	var out []protocol.UsageRecordDTO
+
+	sessionModels := make(map[string]string)
+	var sessionCols map[string]bool
+	if hasSessionsTable {
+		sessionCols = sqliteTableColumns(ctx, db, "sessions")
+		if hasUsageTable && sessionCols["id"] && sessionCols["model"] {
+			if mRows, mErr := db.QueryContext(ctx, "SELECT id, COALESCE(model, '') FROM sessions"); mErr == nil {
+				for mRows.Next() {
+					var sid, m string
+					if mRows.Scan(&sid, &m) == nil {
+						if sid != "" && strings.TrimSpace(m) != "" {
+							sessionModels[sid] = strings.TrimSpace(m)
+						}
+					}
+				}
+				_ = mRows.Close()
+			}
 		}
 	}
-	_ = rows.Close()
 
+	queryOK := true
+	if hasUsageTable {
+		ok, recs := collectHermesModelUsageTable(ctx, db, dbPath, deviceID, state, prevDBSeen, nextSeen, coveredSessions, sessionModels)
+		if !ok {
+			queryOK = false
+		}
+		out = append(out, recs...)
+	}
+
+	if hasSessionsTable && ctx.Err() == nil {
+		ok, recs := collectHermesSessionsFallback(ctx, db, dbPath, deviceID, state, sessionCols, prevDBSeen, nextSeen, coveredSessions)
+		if !ok {
+			queryOK = false
+		}
+		out = append(out, recs...)
+	}
+
+	if queryOK && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.seen == nil {
+			a.seen = make(map[string]map[string]sessionTokenWatermark)
+		}
+		a.seen[dbPath] = nextSeen
+		a.mu.Unlock()
+		if state != nil && sig != 0 {
+			state.SetOffset(offsetKey, sig)
+		}
+	}
+	return out
+}
+
+func collectHermesModelUsageTable(
+	ctx context.Context,
+	db *sql.DB,
+	dbPath, deviceID string,
+	state OffsetStore,
+	prevDBSeen map[string]sessionTokenWatermark,
+	nextSeen map[string]sessionTokenWatermark,
+	coveredSessions map[string]struct{},
+	sessionModels map[string]string,
+) (bool, []protocol.UsageRecordDTO) {
+	cols := sqliteTableColumns(ctx, db, "session_model_usage")
+	if !cols["session_id"] || !cols["model"] || !cols["input_tokens"] || !cols["output_tokens"] {
+		return true, nil
+	}
+
+	taskExpr := "''"
+	if cols["task"] {
+		taskExpr = "COALESCE(task, '')"
+	}
+	crExpr := "0"
+	if cols["cache_read_tokens"] {
+		crExpr = "COALESCE(cache_read_tokens, 0)"
+	}
+	cwExpr := "0"
+	if cols["cache_write_tokens"] {
+		cwExpr = "COALESCE(cache_write_tokens, 0)"
+	}
+	reasonExpr := "0"
+	if cols["reasoning_tokens"] {
+		reasonExpr = "COALESCE(reasoning_tokens, 0)"
+	}
+	lastSeenExpr := "0"
+	if cols["last_seen"] {
+		lastSeenExpr = "COALESCE(last_seen, 0)"
+	}
+	firstSeenExpr := "0"
+	if cols["first_seen"] {
+		firstSeenExpr = "COALESCE(first_seen, 0)"
+	}
+
+	q := fmt.Sprintf(
+		`SELECT COALESCE(session_id, ''), COALESCE(model, ''), %s, COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), %s, %s, %s, %s, %s FROM session_model_usage`,
+		taskExpr, crExpr, cwExpr, reasonExpr, lastSeenExpr, firstSeenExpr,
+	)
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return false, nil
+	}
+	defer rows.Close()
+
+	bySession := make(map[string]map[string]*hermesUsageBucket)
+	var sessionOrder []string
+
+	for rows.Next() {
+		var sessionID, model, task string
+		var inTok, outTok, crTok, cwTok, reasonTok int64
+		var lastRaw, firstRaw any
+		if err := rows.Scan(&sessionID, &model, &task, &inTok, &outTok, &crTok, &cwTok, &reasonTok, &lastRaw, &firstRaw); err != nil {
+			continue
+		}
+		sessionID = strings.TrimSpace(sessionID)
+		model = strings.TrimSpace(model)
+		task = strings.TrimSpace(task)
+		if sessionID == "" || model == "" {
+			continue
+		}
+		inTok = maxInt64Zero(inTok)
+		outTok = outputOrReasoning(maxInt64Zero(outTok), maxInt64Zero(reasonTok))
+		crTok = maxInt64Zero(crTok)
+		cwTok = maxInt64Zero(cwTok)
+		if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+			continue
+		}
+
+		bucketID := hermesUsageBucketID(sessionID, model, task)
+		sessBuckets, exists := bySession[sessionID]
+		if !exists {
+			sessBuckets = make(map[string]*hermesUsageBucket)
+			bySession[sessionID] = sessBuckets
+			sessionOrder = append(sessionOrder, sessionID)
+		}
+		b, ok := sessBuckets[bucketID]
+		if !ok {
+			b = &hermesUsageBucket{
+				sessionID: sessionID,
+				model:     model,
+				task:      task,
+				bucketID:  bucketID,
+			}
+			sessBuckets[bucketID] = b
+		}
+		b.wm.input += inTok
+		b.wm.output += outTok
+		b.wm.cacheRead += crTok
+		b.wm.cacheWrite += cwTok
+
+		if ls := parseTimestamp(lastRaw); !ls.IsZero() && ls.After(b.lastSeen) {
+			b.lastSeen = ls
+		}
+		if fs := parseTimestamp(firstRaw); !fs.IsZero() && (b.firstSeen.IsZero() || fs.After(b.firstSeen)) {
+			b.firstSeen = fs
+		}
+	}
+	if rows.Err() != nil {
+		return false, nil
+	}
+
+	sort.Strings(sessionOrder)
+	var out []protocol.UsageRecordDTO
+
+	for _, sessionID := range sessionOrder {
+		if ctx.Err() != nil {
+			return false, out
+		}
+		coveredSessions[sessionID] = struct{}{}
+		sessBuckets := bySession[sessionID]
+		buckets := make([]*hermesUsageBucket, 0, len(sessBuckets))
+		for _, b := range sessBuckets {
+			buckets = append(buckets, b)
+		}
+
+		preferredModel := sessionModels[sessionID]
+		sort.Slice(buckets, func(i, j int) bool {
+			bi, bj := buckets[i], buckets[j]
+			mi, mj := isHermesMainTask(bi.task), isHermesMainTask(bj.task)
+			if mi != mj {
+				return mi
+			}
+			if preferredModel != "" {
+				pi, pj := bi.model == preferredModel, bj.model == preferredModel
+				if pi != pj {
+					return pi
+				}
+			}
+			ti := bi.wm.input + bi.wm.output + bi.wm.cacheRead + bi.wm.cacheWrite
+			tj := bj.wm.input + bj.wm.output + bj.wm.cacheRead + bj.wm.cacheWrite
+			if ti != tj {
+				return ti > tj
+			}
+			if bi.task != bj.task {
+				return bi.task < bj.task
+			}
+			return bi.model < bj.model
+		})
+
+		prevByBucket := make(map[string]sessionTokenWatermark, len(buckets))
+		seenByBucket := make(map[string]bool, len(buckets))
+		anyBucketSeen := false
+		for _, b := range buckets {
+			prev, seenBefore := prevDBSeen[b.bucketID]
+			if !seenBefore {
+				prev, seenBefore = loadSessionWatermark(state, "hermes:"+dbPath+":"+b.bucketID)
+			}
+			if seenBefore {
+				anyBucketSeen = true
+				prevByBucket[b.bucketID] = prev
+				seenByBucket[b.bucketID] = true
+			}
+		}
+
+		// One-time upgrade migration: if this session was previously tracked via the legacy
+		// sessions-table watermark ("hermes:<dbPath>:<sessionID>"), absorb that legacy total
+		// across the session's buckets (main conversation first) so historical main-chat usage
+		// is not double-counted while missed auxiliary tasks (e.g. background_review, approval)
+		// are cleanly backfilled.
+		var legacyRem sessionTokenWatermark
+		migratingLegacy := false
+		if !anyBucketSeen {
+			if legacyPrev, hasLegacy := prevDBSeen[sessionID]; hasLegacy {
+				legacyRem = legacyPrev
+				migratingLegacy = true
+			} else if legacyPrev, hasLegacy := loadSessionWatermark(state, "hermes:"+dbPath+":"+sessionID); hasLegacy {
+				legacyRem = legacyPrev
+				migratingLegacy = true
+			}
+		}
+
+		for _, b := range buckets {
+			curWM := b.wm
+			nextSeen[b.bucketID] = curWM
+
+			prev := prevByBucket[b.bucketID]
+			seenBefore := seenByBucket[b.bucketID]
+			if migratingLegacy {
+				base := sessionTokenWatermark{
+					input:      min(curWM.input, legacyRem.input),
+					output:     min(curWM.output, legacyRem.output),
+					cacheRead:  min(curWM.cacheRead, legacyRem.cacheRead),
+					cacheWrite: min(curWM.cacheWrite, legacyRem.cacheWrite),
+				}
+				legacyRem.input -= base.input
+				legacyRem.output -= base.output
+				legacyRem.cacheRead -= base.cacheRead
+				legacyRem.cacheWrite -= base.cacheWrite
+				prev = base
+				seenBefore = true
+			}
+
+			emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, seenBefore)
+			if changed || migratingLegacy {
+				saveSessionWatermark(state, "hermes:"+dbPath+":"+b.bucketID, curWM)
+			}
+			if !changed {
+				continue
+			}
+
+			ts := b.lastSeen
+			if ts.IsZero() {
+				if seenBefore && !migratingLegacy {
+					ts = time.Now().UTC()
+				} else {
+					ts = b.firstSeen
+				}
+			}
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			msgID := fmt.Sprintf("%s-%d-%d-%d-%d", b.bucketID, curWM.input, curWM.output, curWM.cacheRead, curWM.cacheWrite)
+			if rec, ok := buildRecord(deviceID, protocol.ToolHermes, b.model, b.sessionID, msgID, "", emitIn, emitOut, emitCR, emitCW, ts); ok {
+				out = append(out, rec)
+			}
+		}
+	}
+
+	return true, out
+}
+
+func collectHermesSessionsFallback(
+	ctx context.Context,
+	db *sql.DB,
+	dbPath, deviceID string,
+	state OffsetStore,
+	cols map[string]bool,
+	prevDBSeen map[string]sessionTokenWatermark,
+	nextSeen map[string]sessionTokenWatermark,
+	coveredSessions map[string]struct{},
+) (bool, []protocol.UsageRecordDTO) {
 	if !cols["id"] || !cols["model"] || !cols["input_tokens"] || !cols["output_tokens"] {
-		return nil
+		return true, nil
 	}
 
 	crExpr := "0"
@@ -174,51 +481,47 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 	if cols["cache_write_tokens"] {
 		cwExpr = "COALESCE(cache_write_tokens, 0)"
 	}
-	tsExpr := "0"
+	updatedExpr := "0"
+	if cols["updated_at"] {
+		updatedExpr = "COALESCE(updated_at, 0)"
+	}
+	endedExpr := "0"
 	if cols["ended_at"] {
-		tsExpr = "COALESCE(ended_at, started_at, 0)"
-	} else if cols["started_at"] {
-		tsExpr = "COALESCE(started_at, 0)"
+		endedExpr = "COALESCE(ended_at, 0)"
+	}
+	startedExpr := "0"
+	if cols["started_at"] {
+		startedExpr = "COALESCE(started_at, 0)"
 	}
 
-	q := fmt.Sprintf(`SELECT id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), %s, %s, %s FROM sessions WHERE COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0 OR %s > 0 OR %s > 0`, crExpr, cwExpr, tsExpr, crExpr, cwExpr)
+	q := fmt.Sprintf(
+		`SELECT id, COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), %s, %s, %s, %s, %s FROM sessions WHERE COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0 OR %s > 0 OR %s > 0`,
+		crExpr, cwExpr, updatedExpr, endedExpr, startedExpr, crExpr, cwExpr,
+	)
 	sRows, err := db.QueryContext(ctx, q)
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	defer sRows.Close()
 
-	a.mu.Lock()
-	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
-	for k, v := range a.seen[dbPath] {
-		prevDBSeen[k] = v
-	}
-	a.mu.Unlock()
-
-	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
 	var out []protocol.UsageRecordDTO
 	for sRows.Next() {
 		var id, model string
 		var inTok, outTok, crTok, cwTok int64
-		var tsRaw any
-		if err := sRows.Scan(&id, &model, &inTok, &outTok, &crTok, &cwTok, &tsRaw); err != nil {
+		var updatedRaw, endedRaw, startedRaw any
+		if err := sRows.Scan(&id, &model, &inTok, &outTok, &crTok, &cwTok, &updatedRaw, &endedRaw, &startedRaw); err != nil {
+			continue
+		}
+		if _, covered := coveredSessions[id]; covered {
 			continue
 		}
 		if strings.TrimSpace(model) == "" {
 			continue
 		}
-		if inTok < 0 {
-			inTok = 0
-		}
-		if outTok < 0 {
-			outTok = 0
-		}
-		if crTok < 0 {
-			crTok = 0
-		}
-		if cwTok < 0 {
-			cwTok = 0
-		}
+		inTok = maxInt64Zero(inTok)
+		outTok = maxInt64Zero(outTok)
+		crTok = maxInt64Zero(crTok)
+		cwTok = maxInt64Zero(cwTok)
 
 		curWM := sessionTokenWatermark{
 			input:      inTok,
@@ -240,7 +543,14 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 
 		totalTok := inTok + outTok + crTok + cwTok
 		msgID := fmt.Sprintf("%s-%d", id, totalTok)
-		ts := parseTimestamp(tsRaw)
+		ts := firstValidTime(updatedRaw, endedRaw)
+		if ts.IsZero() {
+			if seenBefore {
+				ts = time.Now().UTC()
+			} else {
+				ts = parseTimestamp(startedRaw)
+			}
+		}
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
@@ -248,16 +558,8 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 			out = append(out, rec)
 		}
 	}
-	if sRows.Err() == nil && ctx.Err() == nil {
-		a.mu.Lock()
-		if a.seen == nil {
-			a.seen = make(map[string]map[string]sessionTokenWatermark)
-		}
-		a.seen[dbPath] = nextSeen
-		a.mu.Unlock()
-		if state != nil && sig != 0 {
-			state.SetOffset(dbPath, sig)
-		}
+	if sRows.Err() != nil {
+		return false, out
 	}
-	return out
+	return true, out
 }

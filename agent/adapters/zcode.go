@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -107,20 +108,31 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 	var sessionTable string
 	hasSessionTable := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='session'").Scan(&sessionTable) == nil
 
-	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), COALESCE(m.started_at, 0),
+	cols := sqliteTableColumns(ctx, db, "model_usage")
+	wmExpr := "COALESCE(m.started_at, 0)"
+	switch {
+	case cols["completed_at"]:
+		wmExpr = "COALESCE(m.completed_at, m.started_at, 0)"
+	case cols["ended_at"]:
+		wmExpr = "COALESCE(m.ended_at, m.started_at, 0)"
+	case cols["updated_at"]:
+		wmExpr = "COALESCE(m.updated_at, m.started_at, 0)"
+	}
+
+	q := fmt.Sprintf(`SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), %s,
 		COALESCE(m.input_tokens, 0), COALESCE(m.output_tokens, 0), COALESCE(m.reasoning_tokens, 0),
 		COALESCE(m.cache_read_input_tokens, 0), COALESCE(m.cache_creation_input_tokens, 0), ''
 		FROM model_usage m
-		WHERE m.status = 'completed' AND COALESCE(m.started_at, 0) >= ?
-		ORDER BY COALESCE(m.started_at, 0) ASC, m.id ASC`
+		WHERE m.status = 'completed' AND %s >= ?
+		ORDER BY %s ASC, m.id ASC`, wmExpr, wmExpr, wmExpr)
 	if hasSessionTable {
-		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), COALESCE(m.started_at, 0),
+		q = fmt.Sprintf(`SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.model_id, ''), %s,
 			COALESCE(m.input_tokens, 0), COALESCE(m.output_tokens, 0), COALESCE(m.reasoning_tokens, 0),
 			COALESCE(m.cache_read_input_tokens, 0), COALESCE(m.cache_creation_input_tokens, 0), COALESCE(s.directory, '')
 			FROM model_usage m
 			LEFT JOIN session s ON s.id = m.session_id
-			WHERE m.status = 'completed' AND COALESCE(m.started_at, 0) >= ?
-			ORDER BY COALESCE(m.started_at, 0) ASC, m.id ASC`
+			WHERE m.status = 'completed' AND %s >= ?
+			ORDER BY %s ASC, m.id ASC`, wmExpr, wmExpr, wmExpr)
 	}
 
 	rows, err := db.QueryContext(ctx, q, watermark)

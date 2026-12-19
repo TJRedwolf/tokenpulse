@@ -523,7 +523,7 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, d
 	}
 	if doc.Record.Identity != nil {
 		cwd = doc.Record.Identity.CWD
-		if ts.IsZero() {
+		if ts.IsZero() && !hasPrev {
 			ts = parseTimestamp(doc.Record.Identity.CreatedAt)
 		}
 	}

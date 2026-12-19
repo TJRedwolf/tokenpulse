@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -910,8 +911,15 @@ func parseTimestamp(v any) time.Time {
 		if num, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return unixToTime(num)
 		}
+		if strings.Contains(s, ".") {
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+				return unixToTime(int64(f))
+			}
+		}
 	case float64:
-		return unixToTime(int64(val))
+		if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0 {
+			return unixToTime(int64(val))
+		}
 	case int64:
 		return unixToTime(val)
 	case json.Number:

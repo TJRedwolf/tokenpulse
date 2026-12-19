@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -127,10 +128,16 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 		return nil
 	}
 
-	rows, err := db.QueryContext(ctx,
-		`SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), data FROM message WHERE COALESCE(time_created, 0) >= ? ORDER BY COALESCE(time_created, 0) ASC, id ASC`,
-		watermark,
+	cols := sqliteTableColumns(ctx, db, "message")
+	wmExpr := "COALESCE(time_created, 0)"
+	if cols["time_updated"] {
+		wmExpr = "COALESCE(time_updated, time_created, 0)"
+	}
+	query := fmt.Sprintf(
+		`SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), %s, data FROM message WHERE %s >= ? ORDER BY %s ASC, id ASC`,
+		wmExpr, wmExpr, wmExpr,
 	)
+	rows, err := db.QueryContext(ctx, query, watermark)
 	if err != nil {
 		return nil
 	}
@@ -151,24 +158,24 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 	}
 
 	var out []protocol.UsageRecordDTO
-	maxCreated := watermark
+	maxTS := watermark
 
 	for rows.Next() {
 		var id, sessionID, rawData string
-		var timeCreated int64
-		if err := rows.Scan(&id, &sessionID, &timeCreated, &rawData); err != nil {
+		var timeCreated, wmTS int64
+		if err := rows.Scan(&id, &sessionID, &timeCreated, &wmTS, &rawData); err != nil {
 			continue
 		}
-		if timeCreated == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
+		if wmTS == watermark && prevSeen.ts == watermark && len(prevSeen.ids) > 0 {
 			if _, seen := prevSeen.ids[id]; seen {
 				continue
 			}
 		}
-		if timeCreated > maxCreated {
-			maxCreated = timeCreated
+		if wmTS > maxTS {
+			maxTS = wmTS
 			atMaxIDs = make(map[string]struct{})
 		}
-		if timeCreated == maxCreated {
+		if wmTS == maxTS {
 			atMaxIDs[id] = struct{}{}
 		}
 
@@ -176,7 +183,11 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 			Role    string  `json:"role"`
 			ModelID string  `json:"modelID"`
 			Cost    float64 `json:"cost"`
-			Model   *struct {
+			Time    *struct {
+				Created   any `json:"created"`
+				Completed any `json:"completed"`
+			} `json:"time"`
+			Model *struct {
 				ModelID string `json:"modelID"`
 			} `json:"model"`
 			Tokens *struct {
@@ -211,7 +222,13 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 		}
 		outTok := payload.Tokens.Output + payload.Tokens.Reasoning
 
-		ts := parseTimestamp(timeCreated)
+		var ts time.Time
+		if payload.Time != nil {
+			ts = firstValidTime(payload.Time.Completed, payload.Time.Created)
+		}
+		if ts.IsZero() {
+			ts = firstValidTime(wmTS, timeCreated)
+		}
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
@@ -232,17 +249,17 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 			if a.dbSeen == nil {
 				a.dbSeen = make(map[string]sqliteWatermarkSeen)
 			}
-			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxCreated, ids: atMaxIDs}
+			a.dbSeen[dbPath] = sqliteWatermarkSeen{ts: maxTS, ids: atMaxIDs}
 		}
 		if hasSig {
 			if a.dbSigs == nil {
 				a.dbSigs = make(map[string]sqliteSigCacheEntry)
 			}
-			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxCreated}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxTS}
 		}
 		a.mu.Unlock()
-		if state != nil && maxCreated > watermark {
-			state.SetOffset(dbPath, maxCreated)
+		if state != nil && maxTS > watermark {
+			state.SetOffset(dbPath, maxTS)
 		}
 	}
 	return out

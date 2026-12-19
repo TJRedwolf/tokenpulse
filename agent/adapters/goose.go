@@ -108,12 +108,17 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		}
 		return "0"
 	}
+	updatedExpr := "''"
+	if cols["updated_at"] {
+		updatedExpr = "COALESCE(updated_at, '')"
+	}
 	createdExpr := "''"
 	if cols["created_at"] {
 		createdExpr = "COALESCE(created_at, '')"
 	}
 
-	q := fmt.Sprintf(`SELECT id, model_config_json, %s, %s, %s, %s, %s, %s, %s FROM sessions WHERE model_config_json IS NOT NULL AND TRIM(model_config_json) != ''`,
+	q := fmt.Sprintf(`SELECT id, model_config_json, %s, %s, %s, %s, %s, %s, %s, %s FROM sessions WHERE model_config_json IS NOT NULL AND TRIM(model_config_json) != ''`,
+		updatedExpr,
 		createdExpr,
 		colOrZero("total_tokens"),
 		colOrZero("input_tokens"),
@@ -139,9 +144,10 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 	var out []protocol.UsageRecordDTO
 
 	for rows.Next() {
-		var id, modelConfigJSON, createdAt string
+		var id, modelConfigJSON string
+		var updatedAt, createdAt any
 		var totalTok, inTok, outTok, accTotal, accIn, accOut int64
-		if err := rows.Scan(&id, &modelConfigJSON, &createdAt, &totalTok, &inTok, &outTok, &accTotal, &accIn, &accOut); err != nil {
+		if err := rows.Scan(&id, &modelConfigJSON, &updatedAt, &createdAt, &totalTok, &inTok, &outTok, &accTotal, &accIn, &accOut); err != nil {
 			continue
 		}
 
@@ -175,7 +181,14 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 			continue
 		}
 		saveSessionWatermark(state, "goose:"+dbPath+":"+id, curWM)
-		ts := parseTimestamp(createdAt)
+		ts := parseTimestamp(updatedAt)
+		if ts.IsZero() {
+			if hasPrev {
+				ts = time.Now().UTC()
+			} else {
+				ts = parseTimestamp(createdAt)
+			}
+		}
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}

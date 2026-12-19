@@ -3095,3 +3095,431 @@ func TestSQLiteAndJSONReadFailuresSurfaceInDiagnostics(t *testing.T) {
 		t.Fatalf("expected ReadErrors=0 for unclaimed oversized json file in SharedRoots, got %+v", sharedDiag)
 	}
 }
+
+func TestHermesSessionModelUsageAndUpgradeMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+
+	startTS := time.Date(2026, 12, 13, 2, 18, 47, 0, time.UTC)
+	day1TS := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	day2TS := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	day3TS := time.Date(2026, 12, 19, 15, 30, 0, 0, time.UTC)
+
+	seedSQLite(t, dbPath, fmt.Sprintf(`
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			model TEXT,
+			input_tokens INTEGER,
+			output_tokens INTEGER,
+			cache_read_tokens INTEGER,
+			cache_write_tokens INTEGER,
+			started_at REAL,
+			ended_at REAL
+		);
+		CREATE TABLE session_model_usage (
+			session_id TEXT,
+			model TEXT,
+			billing_provider TEXT,
+			billing_base_url TEXT,
+			billing_mode TEXT,
+			task TEXT,
+			api_call_count INTEGER,
+			input_tokens INTEGER,
+			output_tokens INTEGER,
+			cache_read_tokens INTEGER,
+			cache_write_tokens INTEGER,
+			reasoning_tokens INTEGER,
+			estimated_cost_usd REAL,
+			actual_cost_usd REAL,
+			first_seen REAL,
+			last_seen REAL,
+			PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+		);
+		INSERT INTO sessions VALUES ('s-long', 'claude-opus-4', 1000, 300, 5000, 200, %d.0, NULL);
+		INSERT INTO session_model_usage VALUES ('s-long', 'claude-opus-4', 'anthropic', 'https://api.a', 'direct', '', 10, 600, 180, 3000, 120, 0, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-long', 'claude-opus-4', 'openrouter', 'https://api.b', 'proxy', '', 5, 400, 120, 2000, 80, 0, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-long', 'claude-opus-4', 'anthropic', 'https://api.a', 'direct', 'background_review', 20, 617, 209, 4000, 0, 0, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-long', 'claude-haiku-4', 'anthropic', 'https://api.a', 'direct', 'approval', 12, 60, 38, 800, 0, 0, 0, 0, %d.0, %d.0);
+		INSERT INTO sessions VALUES ('s-legacy-only', 'gpt-4o', 150, 50, 0, 0, %d.0, NULL);
+	`,
+		startTS.Unix(),
+		startTS.Unix(), day1TS.Unix(),
+		startTS.Unix(), day2TS.Unix(),
+		startTS.Unix(), day1TS.Unix(),
+		startTS.Unix(), day2TS.Unix(),
+		startTS.Unix(),
+	))
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	adapter := &HermesAdapter{}
+
+	// Pass 1: fresh collect captures all (session, model, task) buckets + legacy-only fallback.
+	cp1 := st.BeginCollection(protocol.ToolHermes, store.ToolRoots)
+	recs1, err := adapter.Collect(context.Background(), []string{dir}, cp1)
+	if err != nil {
+		t.Fatalf("Collect pass 1 failed: %v", err)
+	}
+	cp1.Commit(recs1)
+
+	if len(recs1) != 4 {
+		t.Fatalf("expected 4 records (3 session_model_usage buckets + 1 sessions fallback), got %d: %+v", len(recs1), recs1)
+	}
+
+	sLongHash := protocol.HashOneWay("s-long")
+	sLegacyHash := protocol.HashOneWay("s-legacy-only")
+	var sumIn, sumOut, sumCR, sumCW int64
+	foundLegacy := false
+	for _, r := range recs1 {
+		switch r.SessionHash {
+		case sLongHash:
+			sumIn += r.InputTokens
+			sumOut += r.OutputTokens
+			sumCR += r.CacheReadTokens
+			sumCW += r.CacheWriteTokens
+			if !r.RecordedAt.Equal(day1TS) && !r.RecordedAt.Equal(day2TS) {
+				t.Fatalf("expected s-long record timestamp to use last_seen (%v or %v), got %v", day1TS, day2TS, r.RecordedAt)
+			}
+		case sLegacyHash:
+			foundLegacy = true
+			if r.InputTokens != 150 || r.OutputTokens != 50 || !r.RecordedAt.Equal(startTS) {
+				t.Fatalf("unexpected legacy fallback record: %+v", r)
+			}
+		default:
+			t.Fatalf("unexpected session hash: %+v", r)
+		}
+	}
+	if !foundLegacy {
+		t.Fatalf("expected s-legacy-only fallback record")
+	}
+	if sumIn != 1677 || sumOut != 547 || sumCR != 9800 || sumCW != 200 {
+		t.Fatalf("unexpected s-long totals: in=%d out=%d cr=%d cw=%d", sumIn, sumOut, sumCR, sumCW)
+	}
+
+	// Pass 2: update ongoing session in both tables; verify deltas use new last_seen (and fallback doesn't pile onto started_at).
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE session_model_usage SET input_tokens = 850, output_tokens = 280, last_seen = ? WHERE session_id = 's-long' AND task = '' AND billing_provider = 'anthropic'`, float64(day3TS.Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE session_model_usage SET input_tokens = 717, output_tokens = 259, last_seen = ? WHERE session_id = 's-long' AND task = 'background_review'`, float64(day3TS.Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE sessions SET input_tokens = 200, output_tokens = 80 WHERE id = 's-legacy-only'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	cp2 := st.BeginCollection(protocol.ToolHermes, store.ToolRoots)
+	recs2, err := adapter.Collect(context.Background(), []string{dir}, cp2)
+	if err != nil {
+		t.Fatalf("Collect pass 2 failed: %v", err)
+	}
+	cp2.Commit(recs2)
+	if len(recs2) != 3 {
+		t.Fatalf("expected 3 delta records on pass 2, got %d: %+v", len(recs2), recs2)
+	}
+
+	var deltaLongIn, deltaLongOut int64
+	for _, r := range recs2 {
+		if r.SessionHash == sLongHash {
+			deltaLongIn += r.InputTokens
+			deltaLongOut += r.OutputTokens
+			if !r.RecordedAt.Equal(day3TS) {
+				t.Fatalf("expected s-long delta to use updated last_seen %v, got %v", day3TS, r.RecordedAt)
+			}
+		} else if r.SessionHash == sLegacyHash {
+			if r.InputTokens != 50 || r.OutputTokens != 30 {
+				t.Fatalf("unexpected s-legacy-only delta: %+v", r)
+			}
+			if r.RecordedAt.Equal(startTS) {
+				t.Fatalf("expected ongoing sessions-fallback delta not to pile onto started_at %v", startTS)
+			}
+		}
+	}
+	if deltaLongIn != 350 || deltaLongOut != 150 {
+		t.Fatalf("unexpected s-long deltas: in=%d out=%d", deltaLongIn, deltaLongOut)
+	}
+
+	// Pass 3: simulate upgrading an existing agent that already reported sessions-table watermarks.
+	upgradeDir := t.TempDir()
+	upgradeDB := filepath.Join(upgradeDir, "state.db")
+	seedSQLite(t, upgradeDB, fmt.Sprintf(`
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			model TEXT,
+			input_tokens INTEGER,
+			output_tokens INTEGER,
+			cache_read_tokens INTEGER,
+			cache_write_tokens INTEGER,
+			started_at REAL,
+			ended_at REAL
+		);
+		CREATE TABLE session_model_usage (
+			session_id TEXT,
+			model TEXT,
+			billing_provider TEXT,
+			billing_base_url TEXT,
+			billing_mode TEXT,
+			task TEXT,
+			api_call_count INTEGER,
+			input_tokens INTEGER,
+			output_tokens INTEGER,
+			cache_read_tokens INTEGER,
+			cache_write_tokens INTEGER,
+			reasoning_tokens INTEGER,
+			first_seen REAL,
+			last_seen REAL,
+			PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+		);
+		INSERT INTO sessions VALUES ('s-up', 'claude-opus-4', 1089854, 364618, 137350136, 0, %d.0, NULL);
+		INSERT INTO session_model_usage VALUES ('s-up', 'claude-opus-4', 'anthropic', '', '', '', 717, 1089854, 364618, 137350136, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-up', 'claude-opus-4', 'anthropic', '', '', 'background_review', 209, 617474, 209601, 40000000, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-up', 'claude-haiku-4', 'anthropic', '', '', 'approval', 127, 60787, 381, 8804736, 0, 0, %d.0, %d.0);
+		INSERT INTO sessions VALUES ('s-done', 'claude-opus-4', 500, 100, 0, 0, %d.0, %d.0);
+		INSERT INTO session_model_usage VALUES ('s-done', 'claude-opus-4', 'anthropic', '', '', '', 2, 500, 100, 0, 0, 0, %d.0, %d.0);
+	`,
+		startTS.Unix(),
+		startTS.Unix(), day3TS.Unix(),
+		startTS.Unix(), day2TS.Unix(),
+		startTS.Unix(), day3TS.Unix(),
+		startTS.Unix(), day1TS.Unix(),
+		startTS.Unix(), day1TS.Unix(),
+	))
+
+	upStore, err := store.Open(filepath.Join(t.TempDir(), "upgrade-state.json"))
+	if err != nil {
+		t.Fatalf("open upgrade store: %v", err)
+	}
+	// Pre-populate legacy offset (same file sig!) and legacy sessions watermarks.
+	upStore.SetOffset(protocol.ToolHermes+"\x00"+upgradeDB, sqliteSigHash(upgradeDB))
+	upStore.SetWatermark("hermes:"+upgradeDB+":s-up", store.TokenWatermark{
+		Input:     1088637,
+		Output:    362527,
+		CacheRead: 137350136,
+	})
+	upStore.SetWatermark("hermes:"+upgradeDB+":s-done", store.TokenWatermark{
+		Input:  500,
+		Output: 100,
+	})
+
+	upAdapter := &HermesAdapter{}
+	cpUp1 := upStore.BeginCollection(protocol.ToolHermes, store.ToolRoots)
+	upRecs1, err := upAdapter.Collect(context.Background(), []string{upgradeDir}, cpUp1)
+	if err != nil {
+		t.Fatalf("upgrade Collect failed: %v", err)
+	}
+	cpUp1.Commit(upRecs1)
+
+	if len(upRecs1) != 3 {
+		t.Fatalf("expected 3 backfilled records (main delta + background_review + approval, 0 for s-done), got %d: %+v", len(upRecs1), upRecs1)
+	}
+	sUpHash := protocol.HashOneWay("s-up")
+	var upIn, upOut, upCR int64
+	for _, r := range upRecs1 {
+		if r.SessionHash != sUpHash {
+			t.Fatalf("expected no duplicate emission for finished session s-done, got %+v", r)
+		}
+		upIn += r.InputTokens
+		upOut += r.OutputTokens
+		upCR += r.CacheReadTokens
+	}
+	wantIn := int64((1089854 - 1088637) + 617474 + 60787)
+	wantOut := int64((364618 - 362527) + 209601 + 381)
+	wantCR := int64(40000000 + 8804736)
+	if upIn != wantIn || upOut != wantOut || upCR != wantCR {
+		t.Fatalf("unexpected upgrade backfill totals: got (%d,%d,%d), want (%d,%d,%d)", upIn, upOut, upCR, wantIn, wantOut, wantCR)
+	}
+
+	// Simulate restart with a fresh adapter: must emit 0 records (watermarks persisted).
+	cpUp2 := upStore.BeginCollection(protocol.ToolHermes, store.ToolRoots)
+	upRecs2, err := (&HermesAdapter{}).Collect(context.Background(), []string{upgradeDir}, cpUp2)
+	if err != nil || len(upRecs2) != 0 {
+		t.Fatalf("expected 0 records after restart, got %d (err=%v)", len(upRecs2), err)
+	}
+
+	// Deleting state.db should let Store.PruneMissingOffsets clean up both hermes-v2 offset and smu-* watermarks.
+	if err := os.Remove(upgradeDB); err != nil {
+		t.Fatal(err)
+	}
+	if pruned := upStore.PruneMissingOffsets(); pruned < 5 {
+		t.Fatalf("expected >=5 pruned entries (offsets + smu watermarks) after removing state.db, got %d", pruned)
+	}
+}
+
+func TestOngoingSessionDeltaTimestamps(t *testing.T) {
+	createdTS := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	updated1TS := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	updated2TS := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+
+	// 1. Zed: must prefer updated_at over created_at for both initial and incremental deltas.
+	zedDir := t.TempDir()
+	zedDBPath := filepath.Join(zedDir, "threads.db")
+	seedSQLite(t, zedDBPath, `
+		CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at TEXT, created_at TEXT, data_type TEXT, data BLOB);
+		INSERT INTO threads VALUES ('th-long', ?, ?, 'json', '{"imported":false,"model":{"model":"claude-sonnet-4"},"cumulative_token_usage":{"input_tokens":100,"output_tokens":30}}');
+	`, updated1TS.Format(time.RFC3339), createdTS.Format(time.RFC3339))
+
+	zedAdapter := &ZedAdapter{}
+	zedStore := newMemStore()
+	zRecs1, err := zedAdapter.Collect(context.Background(), []string{zedDir}, zedStore)
+	if err != nil || len(zRecs1) != 1 || !zRecs1[0].RecordedAt.Equal(updated1TS) {
+		t.Fatalf("expected zed pass 1 at updated_at %v, got %+v (err=%v)", updated1TS, zRecs1, err)
+	}
+	zdb, err := sql.Open("sqlite", zedDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zdb.Exec(`UPDATE threads SET updated_at = ?, data = '{"imported":false,"model":{"model":"claude-sonnet-4"},"cumulative_token_usage":{"input_tokens":250,"output_tokens":80}}' WHERE id = 'th-long'`, updated2TS.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	_ = zdb.Close()
+	zRecs2, err := zedAdapter.Collect(context.Background(), []string{zedDir}, zedStore)
+	if err != nil || len(zRecs2) != 1 || zRecs2[0].InputTokens != 150 || !zRecs2[0].RecordedAt.Equal(updated2TS) {
+		t.Fatalf("expected zed delta at updated_at %v, got %+v (err=%v)", updated2TS, zRecs2, err)
+	}
+
+	// 2. Goose: prefer updated_at when column exists; fallback to now (not created_at) for ongoing delta without updated_at.
+	gooseDir := t.TempDir()
+	gooseDBPath := filepath.Join(gooseDir, "sessions.db")
+	seedSQLite(t, gooseDBPath, `
+		CREATE TABLE sessions (id TEXT PRIMARY KEY, model_config_json TEXT, created_at TEXT, updated_at TEXT, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
+		INSERT INTO sessions VALUES ('gs-long', '{"model_name":"claude-sonnet-4"}', ?, ?, 100, 40);
+	`, createdTS.Format("2006-01-02 15:04:05"), updated1TS.Format("2006-01-02 15:04:05"))
+
+	gooseAdapter := &GooseAdapter{}
+	gooseStore := newMemStore()
+	gRecs1, err := gooseAdapter.Collect(context.Background(), []string{gooseDir}, gooseStore)
+	if err != nil || len(gRecs1) != 1 || !gRecs1[0].RecordedAt.Equal(updated1TS) {
+		t.Fatalf("expected goose pass 1 at updated_at %v, got %+v (err=%v)", updated1TS, gRecs1, err)
+	}
+	gdb, err := sql.Open("sqlite", gooseDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gdb.Exec(`UPDATE sessions SET updated_at = ?, accumulated_input_tokens = 220, accumulated_output_tokens = 90 WHERE id = 'gs-long'`, updated2TS.Format("2006-01-02 15:04:05")); err != nil {
+		t.Fatal(err)
+	}
+	_ = gdb.Close()
+	gRecs2, err := gooseAdapter.Collect(context.Background(), []string{gooseDir}, gooseStore)
+	if err != nil || len(gRecs2) != 1 || gRecs2[0].InputTokens != 120 || !gRecs2[0].RecordedAt.Equal(updated2TS) {
+		t.Fatalf("expected goose delta at updated_at %v, got %+v (err=%v)", updated2TS, gRecs2, err)
+	}
+
+	// Goose without updated_at column: ongoing delta must not stay pinned to created_at.
+	gooseLegacyDir := t.TempDir()
+	gooseLegacyDB := filepath.Join(gooseLegacyDir, "sessions.db")
+	seedSQLite(t, gooseLegacyDB, `
+		CREATE TABLE sessions (id TEXT PRIMARY KEY, model_config_json TEXT, created_at TEXT, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
+		INSERT INTO sessions VALUES ('gs-old', '{"model_name":"claude-sonnet-4"}', ?, 100, 40);
+	`, createdTS.Format("2006-01-02 15:04:05"))
+	gooseLegacyAdapter := &GooseAdapter{}
+	gooseLegacyStore := newMemStore()
+	glRecs1, err := gooseLegacyAdapter.Collect(context.Background(), []string{gooseLegacyDir}, gooseLegacyStore)
+	if err != nil || len(glRecs1) != 1 || !glRecs1[0].RecordedAt.Equal(createdTS) {
+		t.Fatalf("expected legacy goose pass 1 at created_at %v, got %+v (err=%v)", createdTS, glRecs1, err)
+	}
+	gldb, err := sql.Open("sqlite", gooseLegacyDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gldb.Exec(`UPDATE sessions SET accumulated_input_tokens = 180 WHERE id = 'gs-old'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = gldb.Close()
+	glRecs2, err := gooseLegacyAdapter.Collect(context.Background(), []string{gooseLegacyDir}, gooseLegacyStore)
+	if err != nil || len(glRecs2) != 1 || glRecs2[0].InputTokens != 80 || glRecs2[0].RecordedAt.Equal(createdTS) {
+		t.Fatalf("expected legacy goose delta not pinned to created_at %v, got %+v (err=%v)", createdTS, glRecs2, err)
+	}
+
+	// 3. Cursor: prefer lastUpdatedAt / latest bubble timestamp over composer createdAt.
+	cursorDir := t.TempDir()
+	cursorDBPath := filepath.Join(cursorDir, "state.vscdb")
+	compVal1 := fmt.Sprintf(`{"createdAt":%d,"lastUpdatedAt":%d,"modelConfig":{"modelName":"claude-sonnet-4"},"padding":"0000000000000000000000000000000000000000"}`, createdTS.UnixMilli(), updated1TS.UnixMilli())
+	bubbleVal1 := fmt.Sprintf(`{"createdAt":%d,"tokenCount":{"inputTokens":100,"outputTokens":40}}`, updated1TS.UnixMilli())
+	seedSQLite(t, cursorDBPath, fmt.Sprintf(`
+		CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+		INSERT INTO cursorDiskKV VALUES ('composerData:c-long', '%s');
+		INSERT INTO cursorDiskKV VALUES ('bubbleId:c-long:b1', '%s');
+	`, compVal1, bubbleVal1))
+
+	cursorAdapter := &CursorAdapter{}
+	cursorStore := newMemStore()
+	cRecs1, err := cursorAdapter.Collect(context.Background(), []string{cursorDir}, cursorStore)
+	if err != nil || len(cRecs1) != 1 || !cRecs1[0].RecordedAt.Equal(updated1TS) {
+		t.Fatalf("expected cursor pass 1 at %v, got %+v (err=%v)", updated1TS, cRecs1, err)
+	}
+	cdb, err := sql.Open("sqlite", cursorDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even if composerData.lastUpdatedAt lags, a newer bubble timestamp advances RecordedAt.
+	if _, err := cdb.Exec(`INSERT INTO cursorDiskKV VALUES ('bubbleId:c-long:b2', ?)`, fmt.Sprintf(`{"createdAt":%d,"tokenCount":{"inputTokens":60,"outputTokens":20}}`, updated2TS.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	_ = cdb.Close()
+	cRecs2, err := cursorAdapter.Collect(context.Background(), []string{cursorDir}, cursorStore)
+	if err != nil || len(cRecs2) != 1 || cRecs2[0].InputTokens != 60 || !cRecs2[0].RecordedAt.Equal(updated2TS) {
+		t.Fatalf("expected cursor delta at bubble timestamp %v, got %+v (err=%v)", updated2TS, cRecs2, err)
+	}
+
+	// 4. KiloCode: out-of-order token backfill captured via time_updated watermark.
+	kiloDir := t.TempDir()
+	kiloDBPath := filepath.Join(kiloDir, "kilo.db")
+	seedSQLite(t, kiloDBPath, fmt.Sprintf(`
+		CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+		INSERT INTO message VALUES ('m1', 'ks1', %d, %d, '{"role":"assistant","modelID":"claude-sonnet-4"}');
+		INSERT INTO message VALUES ('m2', 'ks1', %d, %d, '{"role":"assistant","modelID":"claude-sonnet-4","tokens":{"input":80,"output":20}}');
+	`, createdTS.UnixMilli(), createdTS.UnixMilli(), updated1TS.UnixMilli(), updated1TS.UnixMilli()))
+
+	kiloAdapter := &KiloCodeAdapter{}
+	kiloStore := newMemStore()
+	kRecs1, err := kiloAdapter.Collect(context.Background(), []string{kiloDir}, kiloStore)
+	if err != nil || len(kRecs1) != 1 || kRecs1[0].InputTokens != 80 {
+		t.Fatalf("expected kilo pass 1 to collect m2, got %+v (err=%v)", kRecs1, err)
+	}
+	kdb, err := sql.Open("sqlite", kiloDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kdb.Exec(`UPDATE message SET time_updated = ?, data = '{"role":"assistant","modelID":"claude-sonnet-4","tokens":{"input":120,"output":40}}' WHERE id = 'm1'`, updated2TS.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	_ = kdb.Close()
+	kRecs2, err := kiloAdapter.Collect(context.Background(), []string{kiloDir}, kiloStore)
+	if err != nil || len(kRecs2) != 1 || kRecs2[0].InputTokens != 120 || !kRecs2[0].RecordedAt.Equal(updated2TS) {
+		t.Fatalf("expected kilo pass 2 to catch backfilled m1 at %v, got %+v (err=%v)", updated2TS, kRecs2, err)
+	}
+
+	// 5. ZCode: out-of-order completion captured via completed_at watermark.
+	zcodeDir := t.TempDir()
+	zcodeDBPath := filepath.Join(zcodeDir, "db.sqlite")
+	seedSQLite(t, zcodeDBPath, fmt.Sprintf(`
+		CREATE TABLE model_usage (id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+		INSERT INTO model_usage VALUES ('zm1', 'zs1', 'GLM-5', 'running', %d, NULL, 0, 0, 0, 0, 0);
+		INSERT INTO model_usage VALUES ('zm2', 'zs1', 'GLM-5', 'completed', %d, %d, 50, 10, 0, 0, 0);
+	`, createdTS.UnixMilli(), updated1TS.UnixMilli(), updated1TS.UnixMilli()))
+
+	zcodeAdapter := &ZCodeAdapter{}
+	zcodeStore := newMemStore()
+	zcRecs1, err := zcodeAdapter.Collect(context.Background(), []string{zcodeDir}, zcodeStore)
+	if err != nil || len(zcRecs1) != 1 || zcRecs1[0].InputTokens != 50 {
+		t.Fatalf("expected zcode pass 1 to collect zm2, got %+v (err=%v)", zcRecs1, err)
+	}
+	zcdb, err := sql.Open("sqlite", zcodeDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zcdb.Exec(`UPDATE model_usage SET status = 'completed', completed_at = ?, input_tokens = 90, output_tokens = 30 WHERE id = 'zm1'`, updated2TS.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	_ = zcdb.Close()
+	zcRecs2, err := zcodeAdapter.Collect(context.Background(), []string{zcodeDir}, zcodeStore)
+	if err != nil || len(zcRecs2) != 1 || zcRecs2[0].InputTokens != 90 || !zcRecs2[0].RecordedAt.Equal(updated2TS) {
+		t.Fatalf("expected zcode pass 2 to collect late-completed zm1 at %v, got %+v (err=%v)", updated2TS, zcRecs2, err)
+	}
+}

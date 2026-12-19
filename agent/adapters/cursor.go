@@ -92,10 +92,11 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 	}
 
 	type composerEntry struct {
-		id        string
-		createdAt any
-		model     string
-		costUSD   float64
+		id            string
+		createdAt     any
+		lastUpdatedAt any
+		model         string
+		costUSD       float64
 	}
 	var composers []composerEntry
 	for rows.Next() {
@@ -104,8 +105,10 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			continue
 		}
 		var meta struct {
-			CreatedAt   any `json:"createdAt"`
-			ModelConfig *struct {
+			CreatedAt     any `json:"createdAt"`
+			LastUpdatedAt any `json:"lastUpdatedAt"`
+			UpdatedAt     any `json:"updatedAt"`
+			ModelConfig   *struct {
 				ModelName string `json:"modelName"`
 			} `json:"modelConfig"`
 			UsageData *struct {
@@ -132,11 +135,16 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 				costUSD = c
 			}
 		}
+		lastUpdated := meta.LastUpdatedAt
+		if lastUpdated == nil {
+			lastUpdated = meta.UpdatedAt
+		}
 		composers = append(composers, composerEntry{
-			id:        composerID,
-			createdAt: meta.CreatedAt,
-			model:     model,
-			costUSD:   costUSD,
+			id:            composerID,
+			createdAt:     meta.CreatedAt,
+			lastUpdatedAt: lastUpdated,
+			model:         model,
+			costUSD:       costUSD,
 		})
 	}
 	rowsErr := rows.Err()
@@ -157,6 +165,7 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 
 	// Single sequential scan for all bubbleId:<composerID>:<bubbleID> rows instead of N+1 queries.
 	bubbleTotals := make(map[string]sessionTokenWatermark, len(composers))
+	bubbleLatestTS := make(map[string]time.Time, len(composers))
 	if bRows, bErr := db.QueryContext(ctx, `SELECT key, CAST(value AS TEXT) FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;'`); bErr == nil {
 		for bRows.Next() {
 			var bKey, bVal string
@@ -170,6 +179,12 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			}
 			cid := rest[:sep]
 			var bubble struct {
+				CreatedAt  any `json:"createdAt"`
+				Timestamp  any `json:"timestamp"`
+				TimingInfo *struct {
+					ClientEndTime     any `json:"clientEndTime"`
+					ClientRpcSendTime any `json:"clientRpcSendTime"`
+				} `json:"timingInfo"`
 				TokenCount *struct {
 					InputTokens  int64 `json:"inputTokens"`
 					OutputTokens int64 `json:"outputTokens"`
@@ -184,6 +199,18 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 					cur.output += bubble.TokenCount.OutputTokens
 				}
 				bubbleTotals[cid] = cur
+				if bubble.TokenCount.InputTokens > 0 || bubble.TokenCount.OutputTokens > 0 {
+					var bTS time.Time
+					if bubble.TimingInfo != nil {
+						bTS = firstValidTime(bubble.TimingInfo.ClientEndTime, bubble.TimingInfo.ClientRpcSendTime)
+					}
+					if bTS.IsZero() {
+						bTS = firstValidTime(bubble.CreatedAt, bubble.Timestamp)
+					}
+					if !bTS.IsZero() && bTS.After(bubbleLatestTS[cid]) {
+						bubbleLatestTS[cid] = bTS
+					}
+				}
 			}
 		}
 		_ = bRows.Close()
@@ -206,7 +233,17 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			continue
 		}
 		saveSessionWatermark(state, "cursor:"+dbPath+":"+c.id, curWM)
-		ts := parseTimestamp(c.createdAt)
+		ts := parseTimestamp(c.lastUpdatedAt)
+		if bTS := bubbleLatestTS[c.id]; !bTS.IsZero() && bTS.After(ts) {
+			ts = bTS
+		}
+		if ts.IsZero() {
+			if hasPrev {
+				ts = time.Now().UTC()
+			} else {
+				ts = parseTimestamp(c.createdAt)
+			}
+		}
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}

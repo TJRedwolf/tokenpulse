@@ -251,9 +251,13 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		if thread.Model != nil && strings.TrimSpace(thread.Model.Model) != "" {
 			model = strings.TrimSpace(thread.Model.Model)
 		}
-		ts := parseTimestamp(createdAt)
+		ts := parseTimestamp(updatedAt)
 		if ts.IsZero() {
-			ts = parseTimestamp(updatedAt)
+			if hasPrev {
+				ts = time.Now().UTC()
+			} else {
+				ts = parseTimestamp(createdAt)
+			}
 		}
 		if ts.IsZero() {
 			ts = time.Now().UTC()
