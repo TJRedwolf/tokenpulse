@@ -208,6 +208,28 @@ func (a *DeepSeekHarnessAdapter) Collect(ctx context.Context, roots []string, st
 	return records, nil
 }
 
+type dshUsage struct {
+	InputTokens      int64 `json:"inputTokens"`
+	OutputTokens     int64 `json:"outputTokens"`
+	CacheReadTokens  int64 `json:"cacheReadTokens"`
+	CacheWriteTokens int64 `json:"cacheWriteTokens"`
+	ReasoningTokens  int64 `json:"reasoningTokens"`
+}
+
+func extractDSHUsageTokens(u *dshUsage) (inTok, outTok, crTok, cwTok int64, ok bool) {
+	if u == nil {
+		return 0, 0, 0, 0, false
+	}
+	inTok = maxInt64Zero(u.InputTokens)
+	outTok = outputOrReasoning(u.OutputTokens, u.ReasoningTokens)
+	crTok = maxInt64Zero(u.CacheReadTokens)
+	cwTok = maxInt64Zero(u.CacheWriteTokens)
+	if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return inTok, outTok, crTok, cwTok, true
+}
+
 func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	ctx context.Context,
 	path string,
@@ -243,15 +265,15 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			SeedLength int    `json:"seedLength"`
 			// Event payload
 			Data *struct {
-				Inherited bool   `json:"inherited"`
-				Model     string `json:"model"`
-				Usage     *struct {
-					InputTokens      int64 `json:"inputTokens"`
-					OutputTokens     int64 `json:"outputTokens"`
-					CacheReadTokens  int64 `json:"cacheReadTokens"`
-					CacheWriteTokens int64 `json:"cacheWriteTokens"`
-					ReasoningTokens  int64 `json:"reasoningTokens"`
-				} `json:"usage"`
+				Inherited bool      `json:"inherited"`
+				Model     string    `json:"model"`
+				Usage     *dshUsage `json:"usage"`
+				Stream    []struct {
+					Chunk *struct {
+						Type  string    `json:"type"`
+						Usage *dshUsage `json:"usage"`
+					} `json:"chunk"`
+				} `json:"stream"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(line, &ev) != nil {
@@ -270,7 +292,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			isSeeded = ev.IsSeeded
 			seedLength = ev.SeedLength
 			return nil
-		case "request/context":
+		case "request/context", "model/selection":
 			if ev.Data != nil && strings.TrimSpace(ev.Data.Model) != "" {
 				model = strings.TrimSpace(ev.Data.Model)
 			}
@@ -281,8 +303,8 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 				fileRecs = fileRecs[:0]
 			}
 			return nil
-		case "assistant/message":
-			if ev.Data == nil || ev.Data.Usage == nil {
+		case "assistant/message", "assistant/attempt":
+			if ev.Data == nil {
 				return nil
 			}
 			if m := strings.TrimSpace(ev.Data.Model); m != "" {
@@ -291,12 +313,18 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			if headVer < 2 && seedLength > 0 && curIdx < seedLength {
 				return nil
 			}
-			u := ev.Data.Usage
-			inTok := maxInt64Zero(u.InputTokens)
-			outTok := outputOrReasoning(u.OutputTokens, u.ReasoningTokens)
-			crTok := maxInt64Zero(u.CacheReadTokens)
-			cwTok := maxInt64Zero(u.CacheWriteTokens)
-			if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+			inTok, outTok, crTok, cwTok, ok := extractDSHUsageTokens(ev.Data.Usage)
+			if !ok && ev.Type == "assistant/attempt" {
+				for _, item := range ev.Data.Stream {
+					if item.Chunk == nil {
+						continue
+					}
+					if i2, o2, cr2, cw2, ok2 := extractDSHUsageTokens(item.Chunk.Usage); ok2 {
+						inTok, outTok, crTok, cwTok, ok = i2, o2, cr2, cw2, true
+					}
+				}
+			}
+			if !ok {
 				return nil
 			}
 			hasAssistantUsage = true
@@ -330,8 +358,12 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	}
 
 	matches := func(line []byte) bool {
-		return bytes.Contains(line, []byte(`"assistant/message"`)) || bytes.Contains(line, []byte(`"request/context"`)) ||
-			bytes.Contains(line, []byte(`"session"`)) || bytes.Contains(line, []byte(`"session/end-seed"`))
+		return bytes.Contains(line, []byte(`"assistant/message"`)) ||
+			bytes.Contains(line, []byte(`"assistant/attempt"`)) ||
+			bytes.Contains(line, []byte(`"request/context"`)) ||
+			bytes.Contains(line, []byte(`"model/selection"`)) ||
+			bytes.Contains(line, []byte(`"session"`)) ||
+			bytes.Contains(line, []byte(`"session/end-seed"`))
 	}
 	scanReader := func(src io.Reader) error {
 		r := bufio.NewReaderSize(src, 64*1024)

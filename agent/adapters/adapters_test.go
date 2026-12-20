@@ -3569,3 +3569,120 @@ func TestCodexCacheWriteTokensAndCodeBuddyXDGRoot(t *testing.T) {
 		t.Fatalf("expected CodeBuddy roots to include %s, got %v", wantRoot, cbRoots)
 	}
 }
+
+func TestDeepSeekHarnessAssistantAttemptAndSeededDiscard(t *testing.T) {
+	dir := t.TempDir()
+	sessionsRoot := filepath.Join(dir, "sessions")
+
+	// 1. model/selection + assistant/attempt (including zero-usage skip and multi-chunk picking last non-zero).
+	zstPath := filepath.Join(sessionsRoot, "proj-1", "session-dsh-attempt", "session.jsonl.zstd")
+	writeZstdFixture(t, zstPath, strings.Join([]string{
+		`{"type":"session","id":"dsh-attempt-1","cwd":"/tmp/dsh-retry","version":2}`,
+		`{"type":"model/selection","seq":3,"time":1764580000000,"data":{"model":"deepseek-v4.1-flash"}}`,
+		`{"type":"assistant/attempt","seq":10,"time":1764580001000,"data":{"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":0,"outputTokens":0,"totalTokens":0}}}]}}`,
+		`{"type":"assistant/attempt","seq":18,"time":1764580002000,"data":{"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":17343,"outputTokens":0,"totalTokens":17343}}}]}}`,
+		`{"type":"assistant/attempt","seq":21,"time":1764580003000,"data":{"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":1000,"outputTokens":0}}},{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":25378,"outputTokens":12,"cacheReadTokens":128}}}]}}`,
+		`{"type":"assistant/message","seq":24,"time":1764580004000,"data":{"usage":{"inputTokens":20,"outputTokens":30,"cacheReadTokens":15744}}}`,
+	}, "\n")+"\n")
+
+	// 2. Seeded inherited session: assistant/attempt before session/end-seed must be discarded along with seeded assistant/message.
+	seededPath := filepath.Join(sessionsRoot, "proj-1", "session-dsh-seeded-attempt", "session.jsonl.zstd")
+	writeZstdFixture(t, seededPath, strings.Join([]string{
+		`{"type":"session","id":"dsh-seeded-1","cwd":"/tmp/dsh-seeded","version":2,"isSeeded":true}`,
+		`{"type":"request/context","seq":2,"time":1764580010000,"data":{"model":"deepseek-flash"}}`,
+		`{"type":"assistant/attempt","seq":3,"time":1764580011000,"data":{"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":9999,"outputTokens":0}}}]}}`,
+		`{"type":"assistant/message","seq":4,"time":1764580012000,"data":{"usage":{"inputTokens":8888,"outputTokens":50}}}`,
+		`{"type":"session/end-seed","seq":5,"time":1764580013000,"data":{"inherited":true}}`,
+		`{"type":"assistant/attempt","seq":6,"time":1764580014000,"data":{"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":500,"outputTokens":0}}}]}}`,
+		`{"type":"assistant/message","seq":7,"time":1764580015000,"data":{"usage":{"inputTokens":120,"outputTokens":40}}}`,
+	}, "\n")+"\n")
+
+	recs, err := (&DeepSeekHarnessAdapter{}).Collect(context.Background(), []string{sessionsRoot}, newMemStore())
+	if err != nil {
+		t.Fatalf("DeepSeekHarness Collect failed: %v", err)
+	}
+	if len(recs) != 5 {
+		t.Fatalf("expected 5 records (3 from attempt session + 2 post-seed), got %d: %+v", len(recs), recs)
+	}
+	assertNoSecretLeak(t, recs)
+
+	byIn := make(map[int64]protocol.UsageRecordDTO, len(recs))
+	dedups := make(map[string]struct{}, len(recs))
+	for _, r := range recs {
+		byIn[r.InputTokens] = r
+		if _, dup := dedups[r.DedupKey]; dup {
+			t.Fatalf("duplicate DedupKey %s", r.DedupKey)
+		}
+		dedups[r.DedupKey] = struct{}{}
+	}
+	if r, ok := byIn[17343]; !ok || r.Model != "deepseek-v4.1-flash" || r.OutputTokens != 0 {
+		t.Fatalf("expected first retry attempt (in=17343) with model/selection model, got %+v (ok=%v)", r, ok)
+	}
+	if r, ok := byIn[25378]; !ok || r.OutputTokens != 12 || r.CacheReadTokens != 128 {
+		t.Fatalf("expected multi-chunk attempt to pick last non-zero usage (in=25378), got %+v (ok=%v)", r, ok)
+	}
+	if _, leaked := byIn[9999]; leaked {
+		t.Fatalf("seeded assistant/attempt before session/end-seed should be discarded")
+	}
+	if _, leaked := byIn[8888]; leaked {
+		t.Fatalf("seeded assistant/message before session/end-seed should be discarded")
+	}
+	if r, ok := byIn[500]; !ok || r.Model != "deepseek-flash" {
+		t.Fatalf("expected post-seed attempt (in=500), got %+v (ok=%v)", r, ok)
+	}
+}
+
+func TestCodexMidSessionDeltaRecoveryAndResetFallback(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rollout-mid-delta.jsonl")
+
+	// 1. First event carries inherited parent total_token_usage -> only last_token_usage counted.
+	// 2. Mid-session event where delta(total_token_usage) = 828632 > last_token_usage = 408188 -> recovers 828632.
+	part1 := strings.Join([]string{
+		`{"timestamp":"2026-10-10T10:00:00Z","type":"session_meta","payload":{"id":"codex-delta-sess","cwd":"/tmp/demo","model":"gpt-5.2"}}`,
+		`{"timestamp":"2026-10-10T10:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":50},"total_token_usage":{"input_tokens":1544757,"cached_input_tokens":1403136,"output_tokens":17935}}}}`,
+		`{"timestamp":"2026-10-10T10:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":408188,"cached_input_tokens":0,"output_tokens":0},"total_token_usage":{"input_tokens":2373389,"cached_input_tokens":1403136,"output_tokens":17935}}}}`,
+	}, "\n") + "\n"
+	writeFixture(t, logPath, part1)
+
+	st := newMemStore()
+	recs1, err := (&CodexAdapter{}).Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Codex first Collect failed: %v", err)
+	}
+	if len(recs1) != 2 {
+		t.Fatalf("expected 2 records in part1, got %d: %+v", len(recs1), recs1)
+	}
+	if recs1[0].InputTokens != 800 || recs1[0].CacheReadTokens != 200 || recs1[0].OutputTokens != 50 {
+		t.Fatalf("expected first event to use last_token_usage only, got %+v", recs1[0])
+	}
+	if recs1[1].InputTokens != 828632 || recs1[1].OutputTokens != 0 || recs1[1].CacheReadTokens != 0 {
+		t.Fatalf("expected mid-session delta recovery to emit 828632 input tokens, got %+v", recs1[1])
+	}
+
+	// Cold restart: fresh CodexAdapter restores prevTCTot via peekCodexSessionMeta,
+	// recovers another mid-session delta jump, and falls back to last_token_usage on counter reset.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(strings.Join([]string{
+		`{"timestamp":"2026-10-10T10:00:20Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":404099,"cached_input_tokens":0,"output_tokens":0},"total_token_usage":{"input_tokens":3000000,"cached_input_tokens":1403136,"output_tokens":17935}}}}`,
+		`{"timestamp":"2026-10-10T10:00:30Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":100,"output_tokens":25},"total_token_usage":{"input_tokens":300,"cached_input_tokens":100,"output_tokens":25}}}}`,
+	}, "\n") + "\n")
+	_ = f.Close()
+
+	recs2, err := (&CodexAdapter{}).Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Codex cold-restart Collect failed: %v", err)
+	}
+	if len(recs2) != 2 {
+		t.Fatalf("expected 2 records after cold restart, got %d: %+v", len(recs2), recs2)
+	}
+	if recs2[0].InputTokens != 626611 || recs2[0].OutputTokens != 0 {
+		t.Fatalf("expected cold-restart delta recovery (626611), got %+v", recs2[0])
+	}
+	if recs2[1].InputTokens != 200 || recs2[1].CacheReadTokens != 100 || recs2[1].OutputTokens != 25 {
+		t.Fatalf("expected counter reset to fall back to last_token_usage, got %+v", recs2[1])
+	}
+}

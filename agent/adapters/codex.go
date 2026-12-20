@@ -242,10 +242,21 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				msgID = firstNonEmpty(entry.ID, entry.Payload.ResponseID, entry.Payload.ID)
 			case entry.Payload != nil && entry.Payload.Info != nil:
 				info := entry.Payload.Info
+				var deltaUsage codexUsageKey
+				var hasDelta bool
 				if info.TotalTokenUsage != nil {
 					totKey := codexUsageTuple(info.TotalTokenUsage)
 					if meta.hasPrevTCTot && totKey == meta.prevTCTot {
 						return nil
+					}
+					if meta.hasPrevTCTot {
+						deltaUsage = codexUsageKey{
+							input:      totKey.input - meta.prevTCTot.input,
+							output:     totKey.output - meta.prevTCTot.output,
+							cacheRead:  totKey.cacheRead - meta.prevTCTot.cacheRead,
+							cacheWrite: totKey.cacheWrite - meta.prevTCTot.cacheWrite,
+						}
+						hasDelta = deltaUsage.input >= 0 && deltaUsage.output >= 0 && deltaUsage.cacheRead >= 0 && deltaUsage.cacheWrite >= 0
 					}
 					meta.prevTCTot = totKey
 					meta.hasPrevTCTot = true
@@ -260,6 +271,18 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 					meta.hasPendingTUR = false
 					if matched {
 						return nil
+					}
+				} else if hasDelta &&
+					deltaUsage.input >= lastKey.input &&
+					deltaUsage.output >= lastKey.output &&
+					deltaUsage.cacheRead >= lastKey.cacheRead &&
+					deltaUsage.cacheWrite >= lastKey.cacheWrite &&
+					deltaUsage != lastKey {
+					usage = &codexTokenUsage{
+						InputTokens:           deltaUsage.input,
+						OutputTokens:          deltaUsage.output,
+						CachedInputTokens:     deltaUsage.cacheRead,
+						CacheWriteInputTokens: deltaUsage.cacheWrite,
 					}
 				}
 				msgID = firstNonEmpty(entry.ID, entry.Payload.ID)
