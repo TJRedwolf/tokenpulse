@@ -32,6 +32,18 @@ import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPerc
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
 import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
+import {
+  compareVersions,
+  formatVersionLabel,
+  isOutdatedVersion,
+  isUpdateInProgress,
+  isUpToDateVersion,
+  parseSemver,
+  resolveAgentsSummaryBadge,
+  resolveDeviceUpdateBadge,
+  resolveHubTaskBadge,
+  resolveHubVersionBadge,
+} from '../.tmp-test/lib/updateStatus.js';
 import { zh } from '../.tmp-test/i18n/zh.js';
 import { en } from '../.tmp-test/i18n/en.js';
 import {
@@ -1468,5 +1480,124 @@ describe('toolModelMatrix heat styles helpers', () => {
     assert.equal(formatThresholdOption('tokens', 100_000, 'All', (c) => `>=${c}`), '≥100K');
     assert.equal(formatThresholdOption('tokens', 500, 'All', (c) => `>=${c}`), '≥500');
     assert.equal(formatThresholdOption('records', 20, 'All', (c) => `${c} recs`), '20 recs');
+  });
+});
+
+describe('update status and version badge resolution', () => {
+  it('parses and compares semver including prereleases and git-describe suffixes', () => {
+    assert.deepEqual(parseSemver('v1.2.3-7-gbea47d7-dirty'), {
+      major: 1,
+      minor: 2,
+      patch: 3,
+      prerelease: [],
+      gitCommits: 7,
+    });
+    assert.equal(parseSemver('dev'), null);
+    assert.equal(parseSemver(''), null);
+    assert.equal(compareVersions('0.3.0', '0.2.9'), 1);
+    assert.equal(compareVersions('0.3.0', '0.3.0-rc.1'), 1);
+    assert.equal(compareVersions('0.3.0', 'v0.3.0-2-gabcdef'), -1);
+    assert.equal(isOutdatedVersion('0.2.0', '0.3.0'), true);
+    assert.equal(isOutdatedVersion('v0.3.0-2-gabcdef', '0.3.0'), false);
+    assert.equal(isOutdatedVersion('', '0.3.0'), false);
+    assert.equal(isOutdatedVersion('dev', '0.3.0'), false);
+    assert.equal(isOutdatedVersion('0.2.0', ''), false);
+    assert.equal(isUpToDateVersion('0.3.0', '0.3.0'), true);
+    assert.equal(isUpToDateVersion('0.4.0', '0.3.0'), true);
+    assert.equal(isUpToDateVersion('v0.3.0-2-gabcdef', '0.3.0'), true);
+    assert.equal(isUpToDateVersion('0.2.0', '0.3.0'), false);
+    assert.equal(isUpToDateVersion('', '0.3.0'), false);
+    assert.equal(isUpToDateVersion('dev', '0.3.0'), false);
+    assert.equal(isUpToDateVersion('0.3.0', ''), false);
+    assert.equal(formatVersionLabel('0.3.0'), 'v0.3.0');
+    assert.equal(formatVersionLabel('dev'), 'dev');
+    assert.equal(formatVersionLabel(''), '—');
+    assert.equal(isUpdateInProgress('downloading'), true);
+    assert.equal(isUpdateInProgress('succeeded'), false);
+  });
+
+  it('resolves per-device badges without showing stale succeeded on outdated devices', () => {
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: 'succeeded' }, '0.3.0'),
+      { kind: 'outdated' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: '' }, '0.3.0'),
+      { kind: 'outdated' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.3.0', update_status: '' }, '0.3.0'),
+      { kind: 'up_to_date' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.3.0', update_status: 'succeeded' }, '0.3.0'),
+      { kind: 'up_to_date' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: 'downloading' }, '0.3.0'),
+      { kind: 'downloading' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: 'failed' }, '0.3.0'),
+      { kind: 'failed' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: 'failed' }, ''),
+      { kind: 'failed' },
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.3.0', update_status: 'failed' }, '0.3.0'),
+      { kind: 'up_to_date' },
+    );
+    assert.equal(
+      resolveDeviceUpdateBadge({ agent_version: '0.2.0', update_status: 'succeeded' }, ''),
+      null,
+    );
+    assert.equal(
+      resolveDeviceUpdateBadge({ agent_version: '', update_status: 'succeeded' }, '0.3.0'),
+      null,
+    );
+    assert.equal(
+      resolveDeviceUpdateBadge({ agent_version: 'dev', update_status: 'succeeded' }, '0.3.0'),
+      null,
+    );
+    assert.deepEqual(
+      resolveDeviceUpdateBadge({ agent_version: '0.3.0', update_status: 'custom_state' }, '0.3.0'),
+      { kind: 'unknown', rawStatus: 'custom_state' },
+    );
+  });
+
+  it('avoids false up-to-date badges on Hub and agent summary when latest version is unknown', () => {
+    assert.equal(resolveHubVersionBadge({ current_version: '0.2.0', update_available: true }, '0.3.0'), 'update_available');
+    assert.equal(resolveHubVersionBadge({ current_version: '0.3.0', update_available: false }, '0.3.0'), 'up_to_date');
+    assert.equal(resolveHubVersionBadge({ current_version: '0.2.0', update_available: false }, ''), null);
+    assert.equal(resolveHubVersionBadge({ current_version: 'dev', update_available: false }, '0.3.0'), null);
+    assert.equal(resolveHubTaskBadge('succeeded'), null);
+    assert.deepEqual(resolveHubTaskBadge('restarting'), { kind: 'restarting' });
+
+    assert.deepEqual(
+      resolveAgentsSummaryBadge([{ agent_version: '0.2.0' }], '0.3.0', 1),
+      { kind: 'outdated', count: 1 },
+    );
+    assert.deepEqual(
+      resolveAgentsSummaryBadge([{ agent_version: '0.3.0' }], '0.3.0', 0),
+      { kind: 'all_up_to_date' },
+    );
+    assert.equal(
+      resolveAgentsSummaryBadge([{ agent_version: '0.2.0' }], '', 0),
+      null,
+    );
+    assert.equal(
+      resolveAgentsSummaryBadge([{ agent_version: '' }, { agent_version: 'dev' }], '0.3.0', 0),
+      null,
+    );
+    assert.equal(
+      resolveAgentsSummaryBadge([{ agent_version: '0.3.0', disabled: true }], '0.3.0', 0),
+      null,
+    );
+    assert.equal(
+      resolveAgentsSummaryBadge([{ agent_version: '0.2.0' }], '0.3.0', 0),
+      null,
+    );
   });
 });

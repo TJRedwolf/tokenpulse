@@ -13,6 +13,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -58,21 +59,24 @@ func handleDeviceHealth(event *core.RequestEvent) error {
 	return event.JSON(http.StatusOK, response)
 }
 
-func handleListDevices(e *core.RequestEvent) error {
-	devices, err := findVisibleDevices(e)
-	if err != nil {
-		return e.InternalServerError("Failed to list devices.", err)
-	}
+func handleListDevices(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		devices, err := findVisibleDevices(e)
+		if err != nil {
+			return e.InternalServerError("Failed to list devices.", err)
+		}
 
-	now := time.Now().UTC()
-	out := make([]protocol.DeviceDTO, 0, len(devices))
-	for _, d := range devices {
-		out = append(out, deviceRecordToDTO(d, now))
+		now := time.Now().UTC()
+		latestVer := latestReleaseVersion(updatesSvc)
+		out := make([]protocol.DeviceDTO, 0, len(devices))
+		for _, d := range devices {
+			out = append(out, deviceRecordToDTO(d, now, latestVer))
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].Name < out[j].Name
+		})
+		return e.JSON(http.StatusOK, out)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name
-	})
-	return e.JSON(http.StatusOK, out)
 }
 
 const (
@@ -187,77 +191,79 @@ func handleCreateDevice(e *core.RequestEvent) error {
 	})
 }
 
-func handleUpdateDevice(e *core.RequestEvent) error {
-	id := e.Request.PathValue("id")
-	device, err := e.App.FindRecordById("devices", id)
-	if err != nil || device == nil {
-		return e.NotFoundError("Device not found.", err)
-	}
-	if !auth.CanModifyDevice(e, device) {
-		return e.ForbiddenError("You do not have permission to update this device.", nil)
-	}
+func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) error {
+	return func(e *core.RequestEvent) error {
+		id := e.Request.PathValue("id")
+		device, err := e.App.FindRecordById("devices", id)
+		if err != nil || device == nil {
+			return e.NotFoundError("Device not found.", err)
+		}
+		if !auth.CanModifyDevice(e, device) {
+			return e.ForbiddenError("You do not have permission to update this device.", nil)
+		}
 
-	var req protocol.UpdateDeviceRequest
-	if err := e.BindBody(&req); err != nil {
-		return e.BadRequestError("Invalid device update payload.", err)
-	}
+		var req protocol.UpdateDeviceRequest
+		if err := e.BindBody(&req); err != nil {
+			return e.BadRequestError("Invalid device update payload.", err)
+		}
 
-	setClauses := make([]string, 0, 4)
-	params := dbx.Params{"id": device.Id}
+		setClauses := make([]string, 0, 4)
+		params := dbx.Params{"id": device.Id}
 
-	if req.Name != nil {
-		trimmed := strings.TrimSpace(*req.Name)
-		if trimmed == "" {
-			return e.BadRequestError("Device name must not be empty.", nil)
+		if req.Name != nil {
+			trimmed := strings.TrimSpace(*req.Name)
+			if trimmed == "" {
+				return e.BadRequestError("Device name must not be empty.", nil)
+			}
+			if len(trimmed) > maxDeviceNameLen {
+				return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+			}
+			setClauses = append(setClauses, "name = {:name}")
+			params["name"] = trimmed
 		}
-		if len(trimmed) > maxDeviceNameLen {
-			return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+		if req.GroupName != nil {
+			groupName := strings.TrimSpace(*req.GroupName)
+			if len(groupName) > maxDeviceGroupLen {
+				return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+			}
+			setClauses = append(setClauses, "group_name = {:group_name}")
+			params["group_name"] = groupName
 		}
-		setClauses = append(setClauses, "name = {:name}")
-		params["name"] = trimmed
-	}
-	if req.GroupName != nil {
-		groupName := strings.TrimSpace(*req.GroupName)
-		if len(groupName) > maxDeviceGroupLen {
-			return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+		if req.Tags != nil {
+			tags, err := sanitizeDeviceTags(req.Tags)
+			if err != nil {
+				return e.BadRequestError(err.Error(), nil)
+			}
+			tagsJSON, err := json.Marshal(tags)
+			if err != nil {
+				return e.BadRequestError("Invalid tags payload.", err)
+			}
+			setClauses = append(setClauses, "tags = {:tags}")
+			params["tags"] = string(tagsJSON)
 		}
-		setClauses = append(setClauses, "group_name = {:group_name}")
-		params["group_name"] = groupName
-	}
-	if req.Tags != nil {
-		tags, err := sanitizeDeviceTags(req.Tags)
-		if err != nil {
-			return e.BadRequestError(err.Error(), nil)
+		if req.Disabled != nil {
+			setClauses = append(setClauses, "disabled = {:disabled}")
+			params["disabled"] = *req.Disabled
+			if *req.Disabled {
+				setClauses = append(setClauses, "offline = {:offline}")
+				params["offline"] = true
+			}
 		}
-		tagsJSON, err := json.Marshal(tags)
-		if err != nil {
-			return e.BadRequestError("Invalid tags payload.", err)
-		}
-		setClauses = append(setClauses, "tags = {:tags}")
-		params["tags"] = string(tagsJSON)
-	}
-	if req.Disabled != nil {
-		setClauses = append(setClauses, "disabled = {:disabled}")
-		params["disabled"] = *req.Disabled
-		if *req.Disabled {
-			setClauses = append(setClauses, "offline = {:offline}")
-			params["offline"] = true
-		}
-	}
 
-	// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
-	if len(setClauses) > 0 {
-		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
-		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
-			return e.InternalServerError("Failed to update device.", err)
+		// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
+		if len(setClauses) > 0 {
+			query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+			if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
+				return e.InternalServerError("Failed to update device.", err)
+			}
+			refreshed, err := e.App.FindRecordById("devices", device.Id)
+			if err == nil && refreshed != nil {
+				device = refreshed
+			}
 		}
-		refreshed, err := e.App.FindRecordById("devices", device.Id)
-		if err == nil && refreshed != nil {
-			device = refreshed
-		}
-	}
 
-	return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC()))
+		return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC(), latestReleaseVersion(updatesSvc)))
+	}
 }
 
 func handleDeleteDevice(e *core.RequestEvent) error {
@@ -470,13 +476,14 @@ func isDeviceOnline(rec *core.Record, now time.Time) bool {
 	return !lastSeen.IsZero() && now.Sub(lastSeen) <= onlineThreshold
 }
 
-func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
+func deviceRecordToDTO(rec *core.Record, now time.Time, latestVersion string) protocol.DeviceDTO {
 	lastSeen := rec.GetDateTime("last_seen").Time()
 	var lastSeenPtr *time.Time
 	if !lastSeen.IsZero() {
 		t := lastSeen.UTC()
 		lastSeenPtr = &t
 	}
+	agentVer := rec.GetString("agent_version")
 	return protocol.DeviceDTO{
 		ID:             rec.Id,
 		Name:           rec.GetString("name"),
@@ -485,7 +492,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		Tags:           decodeStringSlice(rec.Get("tags")),
 		OS:             rec.GetString("os"),
 		Arch:           rec.GetString("arch"),
-		AgentVersion:   rec.GetString("agent_version"),
+		AgentVersion:   agentVer,
 		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),
 		LastSeen:       lastSeenPtr,
 		Online:         isDeviceOnline(rec, now),
@@ -493,7 +500,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time) protocol.DeviceDTO {
 		DeployMode:     rec.GetString("deploy_mode"),
 		CanSelfUpdate:  rec.GetBool("can_self_update"),
 		DesiredVersion: rec.GetString("desired_version"),
-		UpdateStatus:   rec.GetString("update_status"),
+		UpdateStatus:   effectiveDeviceUpdateStatus(rec.GetString("update_status"), agentVer, latestVersion),
 		UpdateError:    rec.GetString("update_error"),
 	}
 }

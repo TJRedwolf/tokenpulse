@@ -136,6 +136,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 		}
 		// Never overwrite user-customized device name.
 
+		latestVer := latestReleaseVersion(updatesSvc)
 		desired := strings.TrimSpace(device.GetString("desired_version"))
 		curStatus := strings.TrimSpace(device.GetString("update_status"))
 		if desired != "" {
@@ -148,7 +149,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			updateStartedAtSet := false
 
 			if reqAgentVer != "" && ((updates.IsValidSemVer(reqAgentVer) && protocol.CompareVersions(reqAgentVer, normDesired) >= 0) || protocol.NormalizeVersion(reqAgentVer) == normDesired) {
-				nextStatus = protocol.UpdateStatusSucceeded
+				nextStatus = effectiveDeviceUpdateStatus(protocol.UpdateStatusSucceeded, reqAgentVer, latestVer)
 				nextError = ""
 				nextDesired = ""
 				nextStartedAt = ""
@@ -208,15 +209,32 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 				!strings.EqualFold(reqAgentVer, "dev") &&
 				!strings.EqualFold(prevAgentVer, "dev") &&
 				protocol.IsNewerVersion(reqAgentVer, prevAgentVer) {
+				nextStatus := effectiveDeviceUpdateStatus(protocol.UpdateStatusSucceeded, reqAgentVer, latestVer)
 				setClauses = append(setClauses,
 					"update_status = {:update_status}",
 					"update_error = {:update_error}",
 					"update_started_at = {:update_started_at}",
 				)
-				params["update_status"] = protocol.UpdateStatusSucceeded
+				params["update_status"] = nextStatus
 				params["update_error"] = ""
 				params["update_started_at"] = ""
-				curStatus = protocol.UpdateStatusSucceeded
+				curStatus = nextStatus
+			}
+		} else if curStatus == protocol.UpdateStatusSucceeded {
+			effectiveVer := reqAgentVer
+			if effectiveVer == "" {
+				effectiveVer = prevAgentVer
+			}
+			if effectiveDeviceUpdateStatus(curStatus, effectiveVer, latestVer) == "" {
+				setClauses = append(setClauses,
+					"update_status = {:update_status}",
+					"update_error = {:update_error}",
+					"update_started_at = {:update_started_at}",
+				)
+				params["update_status"] = ""
+				params["update_error"] = ""
+				params["update_started_at"] = ""
+				curStatus = ""
 			}
 		}
 

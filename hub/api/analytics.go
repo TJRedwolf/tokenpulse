@@ -12,6 +12,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -29,9 +30,9 @@ func parseTZOffsetMinutes(raw string) int {
 	return mins
 }
 
-func handleAnalytics(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+func handleAnalytics(pricingSvc *pricing.Service, updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
-		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, false)
+		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, updatesSvc, false)
 		if err != nil {
 			switch statusCode {
 			case http.StatusBadRequest:
@@ -106,8 +107,9 @@ func parseDimensionQueryParam(q url.Values, key string) ([]string, error) {
 	return parseMultiDimensionFilter(q.Get(key))
 }
 
-func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export bool) (protocol.AnalyticsResponse, int, string, error) {
+func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updatesSvc *updates.Service, export bool) (protocol.AnalyticsResponse, int, string, error) {
 	e.Response.Header().Set("Cache-Control", "no-store")
+	latestVer := latestReleaseVersion(updatesSvc)
 	q := e.Request.URL.Query()
 	isGuest := auth.IsGuest(e)
 	if isGuest && (calendarRange(strings.TrimSpace(q.Get("range"))) || q.Get("compare") != "" || q.Has("project") || q.Has("session")) {
@@ -247,7 +249,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	emptyWithFilters := func() protocol.AnalyticsResponse {
 		allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
 		for _, d := range devices {
-			allFilterDevices = append(allFilterDevices, buildDeviceSummary(d, userByID[d.GetString("owner")], now, isGuest, deviceAggRow{}, deviceAggRow{}))
+			allFilterDevices = append(allFilterDevices, buildDeviceSummary(d, userByID[d.GetString("owner")], now, isGuest, latestVer, deviceAggRow{}, deviceAggRow{}))
 		}
 		sort.Slice(allFilterDevices, func(i, j int) bool {
 			return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
@@ -354,7 +356,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, export 
 	for _, d := range devices {
 		ownerID := d.GetString("owner")
 		ownerRec := userByID[ownerID]
-		summary := buildDeviceSummary(d, ownerRec, now, isGuest, selected.byDevice[d.Id], todayByDev[d.Id])
+		summary := buildDeviceSummary(d, ownerRec, now, isGuest, latestVer, selected.byDevice[d.Id], todayByDev[d.Id])
 		allFilterDevices = append(allFilterDevices, summary)
 
 		if len(ownerFilters) > 0 && !containsString(ownerFilters, ownerID) {
@@ -466,7 +468,7 @@ func containsString(list []string, target string) bool {
 	return false
 }
 
-func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, rangeAgg, todayAgg deviceAggRow) protocol.DeviceSummary {
+func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, latestVersion string, rangeAgg, todayAgg deviceAggRow) protocol.DeviceSummary {
 	ownerName := ""
 	if ownerRec != nil {
 		ownerName = ownerRec.GetString("name")
@@ -479,13 +481,14 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 	if !lastSeen.IsZero() {
 		lastSeenPtr = &lastSeen
 	}
+	agentVer := d.GetString("agent_version")
 	updateError := d.GetString("update_error")
 	summary := protocol.DeviceSummary{
 		DeviceID:             d.Id,
 		DeviceName:           d.GetString("name"),
 		OS:                   d.GetString("os"),
 		Arch:                 d.GetString("arch"),
-		AgentVersion:         d.GetString("agent_version"),
+		AgentVersion:         agentVer,
 		LastSeenAt:           lastSeenPtr,
 		Online:               isDeviceOnline(d, now),
 		Disabled:             d.GetBool("disabled"),
@@ -503,7 +506,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, r
 		DeployMode:           d.GetString("deploy_mode"),
 		CanSelfUpdate:        d.GetBool("can_self_update"),
 		DesiredVersion:       d.GetString("desired_version"),
-		UpdateStatus:         d.GetString("update_status"),
+		UpdateStatus:         effectiveDeviceUpdateStatus(d.GetString("update_status"), agentVer, latestVersion),
 		UpdateError:          updateError,
 	}
 	if isGuest {

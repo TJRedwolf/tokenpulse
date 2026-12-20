@@ -401,7 +401,6 @@ export const zh = {
   'device.updateStatus.downloading': '下载中',
   'device.updateStatus.applying': '应用中',
   'device.updateStatus.restarting': '重启中',
-  'device.updateStatus.succeeded': '已更新',
   'device.updateStatus.failed': '更新失败',
 
   'health.title': '采集诊断',
@@ -535,6 +534,7 @@ export const zh = {
   'updates.agentTriggerFailed': '下发探针更新失败',
   'updates.agentsBatchResult': '已下发 {triggered} 台设备，跳过 {skipped} 台',
   'updates.outdatedCount': '{count} 台待更新',
+  'updates.deviceOutdated': '待更新',
   'updates.allUpToDate': '全部最新',
   'updates.checkResultUpToDate': '当前已是最新版本 ({version})',
   'updates.checkResultAvailable': '发现新版本 {version}，可点击更新',

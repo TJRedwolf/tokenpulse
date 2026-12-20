@@ -82,8 +82,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	readGroup := r.Group("/api/tokenpulse")
 	readGroup.Bind(auth.RequireAuthOrPublicReadOnly())
 	readGroup.Bind(rateLimitGuestByIP("tp_rl_guest_read", 2, 20))
-	readGroup.GET("/analytics", handleAnalytics(pricingSvc))
-	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc))
+	readGroup.GET("/analytics", handleAnalytics(pricingSvc, updatesSvc))
+	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc, updatesSvc))
 	readGroup.GET("/pricing", handleListPricing(pricingSvc))
 	readGroup.GET("/updates", handleGetUpdates(updatesSvc))
 
@@ -108,10 +108,10 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		Bind(rateLimitMiddleware("tp_rl_profile_card", 15, 50, func(event *core.RequestEvent) (string, bool) {
 			return event.Auth.Id, true
 		}))
-	webGroup.GET("/devices", handleListDevices)
+	webGroup.GET("/devices", handleListDevices(updatesSvc))
 	webGroup.GET("/devices/{id}/health", handleDeviceHealth)
 	webGroup.POST("/devices", handleCreateDevice)
-	webGroup.PATCH("/devices/{id}", handleUpdateDevice)
+	webGroup.PATCH("/devices/{id}", handleUpdateDevice(updatesSvc))
 	webGroup.DELETE("/devices/{id}", handleDeleteDevice).
 		BindFunc(invalidateProfileCacheAfterDeviceDelete).
 		BindFunc(invalidateAnalyticsFilterCacheAfterDeviceDelete)

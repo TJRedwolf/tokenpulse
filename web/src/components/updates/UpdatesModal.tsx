@@ -34,6 +34,16 @@ import {
   triggerHubUpdate,
 } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import {
+  formatVersionLabel,
+  isOutdatedVersion,
+  isUpdateInProgress,
+  resolveAgentsSummaryBadge,
+  resolveDeviceUpdateBadge,
+  resolveHubTaskBadge,
+  resolveHubVersionBadge,
+  type DeviceUpdateBadge,
+} from '@/lib/updateStatus';
 import { formatRelativeTime } from '@/lib/utils';
 import type { DeviceSummary, UpdatesResponse } from '@/types/api';
 
@@ -55,96 +65,8 @@ const AGENT_DOCKER_CMD_UNIX =
 const AGENT_DOCKER_CMD_WIN =
   '$c = \'tokenpulse-agent\'; $dir = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.working_dir"}}\'; $files = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.project.config_files"}}\'; $svc = docker inspect $c --format \'{{index .Config.Labels "com.docker.compose.service"}}\'; if ($dir -and $svc) { Push-Location $dir; $env:COMPOSE_PATH_SEPARATOR = \',\'; if ($files) { $env:COMPOSE_FILE = $files }; docker compose pull $svc; docker compose up -d $svc; Pop-Location }';
 
-const ACTIVE_UPDATE_STATUSES = new Set(['pending', 'downloading', 'applying', 'restarting']);
-
-function isUpdateInProgress(status?: string): boolean {
-  return Boolean(status && ACTIVE_UPDATE_STATUSES.has(status));
-}
-
 function isSafeHttpUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://');
-}
-
-interface ParsedSemver {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: string[];
-}
-
-function normalizeVersion(v?: string): string {
-  if (!v) return '';
-  return v.trim().replace(/^[vV]/, '');
-}
-
-function parseSemver(raw?: string): ParsedSemver | null {
-  const v = normalizeVersion(raw);
-  if (!v || v.toLowerCase() === 'dev') return null;
-  const plusIdx = v.indexOf('+');
-  const withoutBuild = plusIdx >= 0 ? v.slice(0, plusIdx) : v;
-  const dashIdx = withoutBuild.indexOf('-');
-  const core = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
-  const pre = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : '';
-  const parts = core.split('.');
-  if (parts.length !== 3) return null;
-  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-  return {
-    major: nums[0],
-    minor: nums[1],
-    patch: nums[2],
-    prerelease: pre ? pre.split('.') : [],
-  };
-}
-
-function compareVersions(a?: string, b?: string): number {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa && !pb) return 0;
-  if (!pa) return -1;
-  if (!pb) return 1;
-
-  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
-  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
-  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
-
-  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
-  if (pa.prerelease.length === 0) return 1;
-  if (pb.prerelease.length === 0) return -1;
-
-  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
-  for (let i = 0; i < len; i++) {
-    const ia = pa.prerelease[i];
-    const ib = pb.prerelease[i];
-    if (ia === undefined) return -1;
-    if (ib === undefined) return 1;
-    const na = /^\d+$/.test(ia) ? Number(ia) : null;
-    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
-    if (na !== null && nb !== null) {
-      if (na !== nb) return na > nb ? 1 : -1;
-    } else if (na !== null) {
-      return -1;
-    } else if (nb !== null) {
-      return 1;
-    } else if (ia !== ib) {
-      return ia > ib ? 1 : -1;
-    }
-  }
-  return 0;
-}
-
-function isOutdatedVersion(current?: string, latest?: string): boolean {
-  if (!latest) return false;
-  if (current && current.trim().toLowerCase() === 'dev') return false;
-  return compareVersions(latest, current) > 0;
-}
-
-function formatVersionLabel(v?: string): string {
-  if (!v) return '—';
-  const trimmed = v.trim();
-  if (!trimmed) return '—';
-  if (trimmed.toLowerCase() === 'dev') return 'dev';
-  return trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed : `v${trimmed}`;
 }
 
 /**
@@ -401,33 +323,42 @@ function DeployModeBadge({ mode }: { mode?: string }) {
   );
 }
 
-function UpdateStatusBadge({ status, error }: { status?: string; error?: string }) {
+function UpdateStatusBadge({
+  badge,
+  error,
+}: {
+  badge: DeviceUpdateBadge | null;
+  error?: string;
+}) {
   const { t } = useI18n();
-  if (!status) return null;
+  if (!badge) return null;
 
-  if (status === 'downloading') {
+  if (badge.kind === 'downloading') {
     return <Badge variant="warning">{t('device.updateStatus.downloading')}</Badge>;
   }
-  if (status === 'applying') {
+  if (badge.kind === 'applying') {
     return <Badge variant="warning">{t('device.updateStatus.applying')}</Badge>;
   }
-  if (status === 'restarting') {
+  if (badge.kind === 'restarting') {
     return <Badge variant="warning">{t('device.updateStatus.restarting')}</Badge>;
   }
-  if (status === 'pending') {
+  if (badge.kind === 'pending') {
     return <Badge variant="warning">{t('device.updateStatus.pending')}</Badge>;
   }
-  if (status === 'succeeded') {
-    return <Badge variant="success">{t('device.updateStatus.succeeded')}</Badge>;
+  if (badge.kind === 'outdated') {
+    return <Badge variant="warning">{t('updates.deviceOutdated')}</Badge>;
   }
-  if (status === 'failed') {
+  if (badge.kind === 'up_to_date') {
+    return <Badge variant="success">{t('updates.upToDate')}</Badge>;
+  }
+  if (badge.kind === 'failed') {
     return (
       <Badge variant="destructive" title={error || undefined}>
         {t('device.updateStatus.failed')}
       </Badge>
     );
   }
-  return <Badge variant="outline">{status}</Badge>;
+  return <Badge variant="outline">{badge.rawStatus}</Badge>;
 }
 
 export function UpdatesModal({
@@ -687,6 +618,13 @@ export function UpdatesModal({
 
   const hub = updatesInfo?.hub;
   const latestVersion = hub?.latest_version || updatesInfo?.latest_release?.version || '';
+  const hubTaskBadge = resolveHubTaskBadge(hub?.update_status);
+  const hubVersionBadge = resolveHubVersionBadge(hub, latestVersion);
+  const agentsSummaryBadge = resolveAgentsSummaryBadge(
+    devices,
+    latestVersion,
+    updatesInfo?.outdated_devices
+  );
   const releases =
     updatesInfo?.changelog && updatesInfo.changelog.length > 0
       ? updatesInfo.changelog
@@ -783,15 +721,16 @@ export function UpdatesModal({
                     {hub?.deploy_mode === 'docker' && hub?.webhook_enabled && (
                       <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
                     )}
-                    {hub?.update_status && (
-                      <UpdateStatusBadge status={hub.update_status} error={hub.update_error} />
+                    {hubTaskBadge && (
+                      <UpdateStatusBadge badge={hubTaskBadge} error={hub?.update_error} />
                     )}
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {hub?.update_available ? (
+                    {hubVersionBadge === 'update_available' && (
                       <Badge variant="warning">{t('updates.updateAvailable')}</Badge>
-                    ) : (
+                    )}
+                    {hubVersionBadge === 'up_to_date' && (
                       <Badge variant="success">{t('updates.upToDate')}</Badge>
                     )}
 
@@ -905,14 +844,13 @@ export function UpdatesModal({
                   <div className="flex items-center gap-2">
                     <Laptop className="h-4 w-4 text-muted-foreground" />
                     <h3 className="text-sm font-semibold">{t('updates.agentsSection')}</h3>
-                    {(updatesInfo?.outdated_devices ?? 0) > 0 ? (
+                    {agentsSummaryBadge?.kind === 'outdated' && (
                       <Badge variant="warning">
-                        {t('updates.outdatedCount', { count: updatesInfo?.outdated_devices ?? 0 })}
+                        {t('updates.outdatedCount', { count: agentsSummaryBadge.count })}
                       </Badge>
-                    ) : (
-                      devices.length > 0 && (
-                        <Badge variant="success">{t('updates.allUpToDate')}</Badge>
-                      )
+                    )}
+                    {agentsSummaryBadge?.kind === 'all_up_to_date' && (
+                      <Badge variant="success">{t('updates.allUpToDate')}</Badge>
                     )}
                   </div>
 
@@ -939,6 +877,7 @@ export function UpdatesModal({
                       const canManage =
                         isAdmin || (Boolean(currentUserId) && d.owner === currentUserId);
                       const outdated = isOutdatedVersion(d.agent_version, latestVersion);
+                      const deviceBadge = resolveDeviceUpdateBadge(d, latestVersion);
                       const isBinary = d.deploy_mode === 'binary';
                       const isDocker = d.deploy_mode === 'docker';
                       const canSelf = Boolean(d.can_self_update);
@@ -993,7 +932,7 @@ export function UpdatesModal({
                                 <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
                               )}
                               <UpdateStatusBadge
-                                status={d.update_status}
+                                badge={deviceBadge}
                                 error={d.update_error}
                               />
                             </div>
@@ -1023,7 +962,7 @@ export function UpdatesModal({
                             </div>
                           </div>
 
-                          {d.update_status === 'failed' && d.update_error && (
+                          {deviceBadge?.kind === 'failed' && d.update_error && (
                             <p className="mt-2 break-all text-[11px] text-destructive">
                               {d.update_error}
                             </p>

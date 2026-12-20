@@ -12,12 +12,13 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/pocketbase/pocketbase/core"
 )
 
-func handleAnalyticsExport(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
-		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, true)
+		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, updatesSvc, true)
 		if err != nil {
 			switch statusCode {
 			case http.StatusBadRequest:

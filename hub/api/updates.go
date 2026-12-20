@@ -291,6 +291,32 @@ func isDeviceUpdateInProgress(device *core.Record, now time.Time) bool {
 	return true
 }
 
+func latestReleaseVersion(updatesSvc *updates.Service) string {
+	if updatesSvc == nil {
+		return ""
+	}
+	return strings.TrimSpace(updatesSvc.LatestVersion())
+}
+
+func effectiveDeviceUpdateStatus(rawStatus, agentVersion, latestVersion string) string {
+	status := strings.TrimSpace(rawStatus)
+	if status != protocol.UpdateStatusSucceeded {
+		return status
+	}
+	latest := strings.TrimSpace(latestVersion)
+	if latest == "" {
+		return status
+	}
+	ver := strings.TrimSpace(agentVersion)
+	if ver == "" {
+		return ""
+	}
+	if !strings.EqualFold(ver, "dev") && protocol.IsNewerVersion(latest, ver) {
+		return ""
+	}
+	return status
+}
+
 func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (int, error) {
 	if latestVersion == "" {
 		return 0, nil

@@ -388,7 +388,6 @@ export const en: Record<TranslationKey, string> = {
   'device.updateStatus.downloading': 'Downloading',
   'device.updateStatus.applying': 'Applying',
   'device.updateStatus.restarting': 'Restarting',
-  'device.updateStatus.succeeded': 'Updated',
   'device.updateStatus.failed': 'Update failed',
 
   'health.title': 'Collection diagnostics',
@@ -518,6 +517,7 @@ export const en: Record<TranslationKey, string> = {
   'updates.agentTriggerFailed': 'Failed to trigger agent update',
   'updates.agentsBatchResult': 'Triggered {triggered} device(s), skipped {skipped}',
   'updates.outdatedCount': '{count} outdated',
+  'updates.deviceOutdated': 'Outdated',
   'updates.allUpToDate': 'All up to date',
   'updates.checkResultUpToDate': 'Already up to date ({version})',
   'updates.checkResultAvailable': 'New version {version} is available',

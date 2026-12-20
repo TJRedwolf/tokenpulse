@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -552,5 +553,160 @@ func TestAgentUpdateHardeningAndGuards(t *testing.T) {
 		t.Fatalf("expected timed out update to fail and clear fields, got status=%q err=%q desired=%q started=%v",
 			staleAfter.GetString("update_status"), staleAfter.GetString("update_error"),
 			staleAfter.GetString("desired_version"), staleAfter.GetDateTime("update_started_at"))
+	}
+}
+
+func TestStaleSucceededStatusClearedWhenOutdated(t *testing.T) {
+	currentRelease := "v0.3.0"
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"tag_name":     currentRelease,
+				"name":         currentRelease,
+				"body":         "Release " + currentRelease,
+				"html_url":     "https://github.com/TJRedwolf/tokenpulse/releases/tag/" + currentRelease,
+				"published_at": time.Now().UTC().Format(time.RFC3339),
+			},
+		})
+	}))
+	defer gh.Close()
+
+	env := newTestEnv(t)
+	env.updatesSvc.SetCheckEnabled(true)
+	env.updatesSvc.SetAPIBaseURL(gh.URL)
+	if err := env.updatesSvc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("initial CheckNow: %v", err)
+	}
+	if got := env.updatesSvc.LatestVersion(); got != "0.3.0" {
+		t.Fatalf("expected latest version 0.3.0, got %q", got)
+	}
+
+	_, adminTok := env.createUser(t, "stale-admin@example.com", "admin", "", false)
+
+	devRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "MacBook"})
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(devRec.Body.Bytes(), &dev)
+
+	canSelf := true
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      dev.DeviceID,
+		OS:            "darwin",
+		Arch:          "arm64",
+		AgentVersion:  "0.2.0",
+		DeployMode:    protocol.DeployModeBinary,
+		CanSelfUpdate: &canSelf,
+		Timestamp:     time.Now().UTC(),
+	})
+
+	// Update to 0.3.0 (current latest) -> status becomes succeeded.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+dev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("trigger 0.3.0 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.3.0",
+		Timestamp:    time.Now().UTC(),
+	})
+
+	var devList []protocol.DeviceDTO
+	_ = json.Unmarshal(env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", adminTok, nil).Body.Bytes(), &devList)
+	if len(devList) != 1 || devList[0].UpdateStatus != protocol.UpdateStatusSucceeded {
+		t.Fatalf("expected succeeded at latest 0.3.0, got %+v", devList)
+	}
+
+	// New release v0.4.0 is published; device is still on 0.3.0 and has NOT sent a new heartbeat yet.
+	currentRelease = "v0.4.0"
+	if err := env.updatesSvc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("second CheckNow: %v", err)
+	}
+	if got := env.updatesSvc.LatestVersion(); got != "0.4.0" {
+		t.Fatalf("expected latest version 0.4.0, got %q", got)
+	}
+
+	// GET /devices, PATCH /devices/{id}, and GET /analytics must immediately suppress stale succeeded.
+	devList = nil
+	_ = json.Unmarshal(env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", adminTok, nil).Body.Bytes(), &devList)
+	if len(devList) != 1 || devList[0].UpdateStatus != "" {
+		t.Fatalf("expected GET /devices to clear stale succeeded when outdated, got %+v", devList)
+	}
+
+	newName := "MacBook Pro"
+	patchResp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev.DeviceID, adminTok, protocol.UpdateDeviceRequest{Name: &newName})
+	var patched protocol.DeviceDTO
+	_ = json.Unmarshal(patchResp.Body.Bytes(), &patched)
+	if patched.UpdateStatus != "" {
+		t.Fatalf("expected PATCH /devices to clear stale succeeded when outdated, got %+v", patched)
+	}
+
+	anResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", adminTok, nil)
+	var an protocol.AnalyticsResponse
+	_ = json.Unmarshal(anResp.Body.Bytes(), &an)
+	if len(an.ByDevice) != 1 || an.ByDevice[0].UpdateStatus != "" {
+		t.Fatalf("expected GET /analytics to clear stale succeeded when outdated, got %+v", an.ByDevice)
+	}
+
+	// Next heartbeat still reporting 0.3.0 clears persisted update_status in SQLite.
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.3.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	recAfterHB, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device: %v", err)
+	}
+	if recAfterHB.GetString("update_status") != "" {
+		t.Fatalf("expected heartbeat to clear stale succeeded in DB, got %q", recAfterHB.GetString("update_status"))
+	}
+
+	// Self-healing from failed to an intermediate version (0.2.0 -> 0.3.0 while latest is 0.4.0) clears failed without setting succeeded.
+	recAfterHB.Set("agent_version", "0.2.0")
+	recAfterHB.Set("update_status", protocol.UpdateStatusFailed)
+	recAfterHB.Set("update_error", "old failure")
+	if err := env.app.Save(recAfterHB); err != nil {
+		t.Fatalf("save failed state: %v", err)
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.3.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	recAfterHeal, _ := env.app.FindRecordById("devices", dev.DeviceID)
+	if recAfterHeal.GetString("update_status") != "" || recAfterHeal.GetString("update_error") != "" {
+		t.Fatalf("expected intermediate self-heal to clear status/error without succeeded, got status=%q err=%q",
+			recAfterHeal.GetString("update_status"), recAfterHeal.GetString("update_error"))
+	}
+
+	// Completing an older desired_version (0.3.5 while latest is 0.4.0) clears desired_version without setting succeeded.
+	recAfterHeal.Set("desired_version", "0.3.5")
+	recAfterHeal.Set("update_status", protocol.UpdateStatusApplying)
+	if err := env.app.Save(recAfterHeal); err != nil {
+		t.Fatalf("save applying state: %v", err)
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.3.5",
+		Timestamp:    time.Now().UTC(),
+	})
+	recAfterOldTarget, _ := env.app.FindRecordById("devices", dev.DeviceID)
+	if recAfterOldTarget.GetString("update_status") != "" || recAfterOldTarget.GetString("desired_version") != "" {
+		t.Fatalf("expected outdated target completion to clear status/desired without succeeded, got status=%q desired=%q",
+			recAfterOldTarget.GetString("update_status"), recAfterOldTarget.GetString("desired_version"))
+	}
+
+	// Reaching latest 0.4.0 sets succeeded and returns it in API responses.
+	if rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+dev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.4.0"}); rec.Code != http.StatusOK {
+		t.Fatalf("trigger 0.4.0 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.4.0",
+		Timestamp:    time.Now().UTC(),
+	})
+	devList = nil
+	_ = json.Unmarshal(env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", adminTok, nil).Body.Bytes(), &devList)
+	if len(devList) != 1 || devList[0].UpdateStatus != protocol.UpdateStatusSucceeded {
+		t.Fatalf("expected succeeded once device reaches latest 0.4.0, got %+v", devList)
 	}
 }
