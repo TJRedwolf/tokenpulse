@@ -96,7 +96,12 @@ tokenpulse/
 - **Custom Rules & Passive Receiver**: Declarative YAML/JSON log rules and an optional passive local HTTP receiver (`--listen 127.0.0.1:4318`) supporting OTLP `/v1/metrics` (JSON & Protobuf), `/v1/traces`, `/v1/logs`, batch `/hook`, gzip, `/healthz`, and optional `TOKENPULSE_RECEIVER_TOKEN` auth.
 
 > [!NOTE]
-> **Accuracy Disclaimer**: Because TokenPulse is 100% read-only and never proxies API traffic, local log schemas and token accounting vary widely across tools, OSes, and versions. **Reported usage may be approximate or incomplete, and some tool versions may not log usable counts locally** (e.g., newer Cursor / Grok Build writes zero counts locally, Qoder built-in models require `QODER_EXPOSE_TOKEN_USAGE`, and some tools only persist cumulative session totals). Treat provider billing as the source of truth; for tools without local token logs, use the OTLP / Hook receiver instead. Selected log path conventions and field semantics reference [`yetone/magpie`](https://github.com/yetone/magpie).
+> **Accuracy Disclaimer**: Because TokenPulse uses **100% read-only local log collection** (never proxying or intercepting API traffic), **collected totals may have minor discrepancies compared with actual API usage or tool-internal aggregates — an inherent trade-off of this collection method**:
+> - **Calls omitted from message-level logs**: Background or auxiliary requests in some tools (such as auto-titling, compaction/summarization, or failed retries) may only be reflected in internal counters rather than per-message log entries;
+> - **Anti-double-counting & log pruning**: When forked sessions or subagents inherit parent cumulative totals, the agent favors incremental deduplication to avoid double-counting; similarly, if a tool deletes or trims older local logs, missing history cannot be reconstructed from read-only files alone;
+> - **Tool schema & version differences**: Local log formats and completeness vary across tools, OSes, and versions, and some versions may not persist usable counts locally (e.g., newer Cursor / Grok Build writes zero counts locally, Qoder built-in models require `QODER_EXPOSE_TOKEN_USAGE`, and some tools only persist cumulative session totals).
+>
+> Treat provider billing as the source of truth; for tools without local token logs, use the OTLP / Hook receiver instead. Selected log path conventions and field semantics reference [`yetone/magpie`](https://github.com/yetone/magpie).
 
 ---
 
