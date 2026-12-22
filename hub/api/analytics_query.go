@@ -497,6 +497,63 @@ func queryDeviceAgg(ctx context.Context, app core.App, source, where string, par
 	return out, nil
 }
 
+// queryDeviceSparkline24h aggregates hourly token totals per device over the last 24 aligned UTC hours
+// (index 0 = 23h ago, index 23 = current UTC hour). Devices with zero activity in the window are omitted.
+func (scope analyticsScope) queryDeviceSparkline24h(ctx context.Context, now time.Time) (map[string][]int64, error) {
+	endHour := now.UTC().Truncate(time.Hour)
+	startHour := endHour.Add(-23 * time.Hour)
+	win := analyticsWindow{
+		location: time.UTC,
+		from:     startHour,
+		to:       now.UTC(),
+	}
+	where, params := buildRangeWhere(scope.where, scope.params, win.from, win.to)
+	source := rawUsage
+	if scope.archived {
+		source = scope.usageSource(win, params)
+	}
+	type row struct {
+		DeviceID    string `db:"device_id"`
+		BucketHour  string `db:"bucket_hour"`
+		TotalTokens int64  `db:"total_tokens"`
+	}
+	var rows []row
+	q := fmt.Sprintf(`SELECT
+		device AS device_id,
+		substr(recorded_at, 1, 13) AS bucket_hour,
+		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens
+	FROM %s
+	WHERE %s
+	GROUP BY device_id, bucket_hour`, source, where)
+	if err := scope.app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	bucketIndex := make(map[string]int, 24)
+	for i := 0; i < 24; i++ {
+		bucketIndex[startHour.Add(time.Duration(i)*time.Hour).Format("2006-01-02 15")] = i
+	}
+	out := make(map[string][]int64)
+	for _, r := range rows {
+		if r.DeviceID == "" || r.TotalTokens <= 0 {
+			continue
+		}
+		idx, ok := bucketIndex[r.BucketHour]
+		if !ok {
+			continue
+		}
+		series, exists := out[r.DeviceID]
+		if !exists {
+			series = make([]int64, 24)
+			out[r.DeviceID] = series
+		}
+		series[idx] += r.TotalTokens
+	}
+	return out, nil
+}
+
 func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
 	var keyExpr string
 	order := "total_tokens DESC, key ASC"

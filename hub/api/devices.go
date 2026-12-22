@@ -59,6 +59,77 @@ func handleDeviceHealth(event *core.RequestEvent) error {
 	return event.JSON(http.StatusOK, response)
 }
 
+// summarizeDeviceHealth derives a strictly redacted health summary from a device's stored
+// collection_health snapshot. Callers MUST enforce owner/admin visibility before exposing it.
+func summarizeDeviceHealth(d *core.Record, now time.Time) *protocol.DeviceHealthSummary {
+	if d == nil {
+		return nil
+	}
+	var snapshot storedCollectionHealth
+	if d.UnmarshalJSONField("collection_health", &snapshot) != nil || snapshot.ReceivedAt.IsZero() ||
+		snapshot.Health == nil || protocol.ValidateCollectionHealth(snapshot.Health) != nil {
+		return &protocol.DeviceHealthSummary{Status: "unknown"}
+	}
+	online := isDeviceOnline(d, now)
+	freshFor := 3 * 30 * time.Second
+	if snapshot.Health.HeartbeatIntervalMS > 0 {
+		freshFor = 3 * time.Duration(snapshot.Health.HeartbeatIntervalMS) * time.Millisecond
+	}
+	if !online || now.Sub(snapshot.ReceivedAt) > freshFor {
+		return &protocol.DeviceHealthSummary{Status: "historical"}
+	}
+
+	summary := &protocol.DeviceHealthSummary{Status: "ok"}
+	if snapshot.Health.SharedRootError {
+		summary.SharedRootError = true
+		summary.IssueCodes = append(summary.IssueCodes, "shared_root_error")
+	}
+	if snapshot.Health.UploadFailures >= 3 {
+		summary.UploadFailures = snapshot.Health.UploadFailures
+		summary.IssueCodes = append(summary.IssueCodes, "upload_failures")
+	}
+
+	type toolIssue struct {
+		tool   string
+		status string
+	}
+	var toolIssues []toolIssue
+	for _, t := range snapshot.Health.Tools {
+		if !t.Detected {
+			continue
+		}
+		if t.Status == protocol.HealthReadError || t.Status == protocol.HealthParseError {
+			toolIssues = append(toolIssues, toolIssue{tool: t.Tool, status: t.Status})
+		}
+	}
+	sort.Slice(toolIssues, func(i, j int) bool {
+		if toolIssues[i].tool != toolIssues[j].tool {
+			return toolIssues[i].tool < toolIssues[j].tool
+		}
+		return toolIssues[i].status < toolIssues[j].status
+	})
+	for _, ti := range toolIssues {
+		summary.ErrorTools = append(summary.ErrorTools, ti.tool)
+		summary.IssueCodes = append(summary.IssueCodes, ti.tool+":"+ti.status)
+	}
+
+	summary.IssueCount = len(summary.IssueCodes)
+	if summary.IssueCount > 0 {
+		summary.Status = "error"
+		return summary
+	}
+	if snapshot.Health.UploadFailures > 0 {
+		summary.Status = "warning"
+		summary.UploadFailures = snapshot.Health.UploadFailures
+		return summary
+	}
+	if snapshot.Health.PendingRecords > 0 {
+		summary.Status = "warning"
+		return summary
+	}
+	return summary
+}
+
 func handleListDevices(updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		devices, err := findVisibleDevices(e)

@@ -118,6 +118,15 @@ export interface OwnerSummary {
   record_count: number;
 }
 
+export interface DeviceHealthSummary {
+  status: 'ok' | 'warning' | 'error' | 'historical' | 'unknown';
+  issue_count?: number;
+  issue_codes?: string[];
+  shared_root_error?: boolean;
+  upload_failures?: number;
+  error_tools?: string[];
+}
+
 export interface DeviceSummary {
   device_id: string;
   device_name: string;
@@ -143,6 +152,8 @@ export interface DeviceSummary {
   desired_version?: string;
   update_status?: string;
   update_error?: string;
+  sparkline_24h?: number[];
+  health_summary?: DeviceHealthSummary;
 }
 
 export interface HeatmapDay {

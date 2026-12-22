@@ -2515,3 +2515,128 @@ func TestFXSyncEndpointAndPublicConfig(t *testing.T) {
 		t.Fatalf("unexpected public-config fx fields: %+v", pubSnap)
 	}
 }
+
+func TestAnalyticsDeviceSparkline24hAndETag(t *testing.T) {
+	env := newTestEnv(t)
+	_, ownerTok := env.createUser(t, "spark@example.com", "member", "", false)
+
+	createDev := func(name string) protocol.CreateDeviceResponse {
+		t.Helper()
+		res := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", ownerTok, protocol.CreateDeviceRequest{Name: name})
+		if res.Code != http.StatusCreated {
+			t.Fatalf("create device %s: status=%d body=%s", name, res.Code, res.Body.String())
+		}
+		var out protocol.CreateDeviceResponse
+		if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	devA := createDev("dev-active")
+	devB := createDev("dev-idle")
+
+	nowHour := time.Now().UTC().Truncate(time.Hour)
+	records := []protocol.UsageRecordDTO{
+		{
+			DedupKey:     "spark-cur-hour",
+			Tool:         protocol.ToolClaudeCode,
+			Model:        "claude-sonnet-4-5",
+			InputTokens:  400,
+			OutputTokens: 100,
+			RecordedAt:   nowHour.Add(2 * time.Minute),
+		},
+		{
+			DedupKey:     "spark-3h-ago",
+			Tool:         protocol.ToolCodex,
+			Model:        "gpt-5.3-codex",
+			InputTokens:  1000,
+			OutputTokens: 200,
+			RecordedAt:   nowHour.Add(-3 * time.Hour).Add(5 * time.Minute),
+		},
+		{
+			DedupKey:     "spark-outside-24h",
+			Tool:         protocol.ToolClaudeCode,
+			Model:        "claude-sonnet-4-5",
+			InputTokens:  9999,
+			OutputTokens: 1,
+			RecordedAt:   nowHour.Add(-25 * time.Hour),
+		},
+	}
+	if res := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", devA.DeviceToken, protocol.IngestBatchRequest{Records: records}); res.Code != http.StatusOK {
+		t.Fatalf("ingest failed: status=%d body=%s", res.Code, res.Body.String())
+	}
+
+	res := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d", ownerTok, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("analytics failed: status=%d body=%s", res.Code, res.Body.String())
+	}
+	etag := res.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header")
+	}
+
+	var analytics protocol.AnalyticsResponse
+	if err := json.Unmarshal(res.Body.Bytes(), &analytics); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]protocol.DeviceSummary, len(analytics.ByDevice))
+	for _, d := range analytics.ByDevice {
+		byID[d.DeviceID] = d
+	}
+	active := byID[devA.DeviceID]
+	if len(active.Sparkline24h) != 24 {
+		t.Fatalf("expected 24 sparkline buckets for active device, got %d (%v)", len(active.Sparkline24h), active.Sparkline24h)
+	}
+	if active.Sparkline24h[23] != 500 || active.Sparkline24h[20] != 1200 {
+		t.Fatalf("unexpected sparkline bucket values: [23]=%d [20]=%d all=%v", active.Sparkline24h[23], active.Sparkline24h[20], active.Sparkline24h)
+	}
+	var sum int64
+	for _, v := range active.Sparkline24h {
+		sum += v
+	}
+	if sum != 1700 {
+		t.Fatalf("expected 24h sparkline sum 1700 (excluding -25h record), got %d", sum)
+	}
+	idle := byID[devB.DeviceID]
+	if len(idle.Sparkline24h) != 0 {
+		t.Fatalf("expected omitted sparkline for idle device, got %v", idle.Sparkline24h)
+	}
+	for _, fd := range analytics.Filters.Devices {
+		if len(fd.Sparkline24h) != 0 {
+			t.Fatalf("filters.devices must omit sparkline_24h: %+v", fd)
+		}
+	}
+
+	// Tool filter must scope sparkline_24h as well.
+	filtered := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tool="+protocol.ToolClaudeCode, ownerTok, nil)
+	if filtered.Code != http.StatusOK {
+		t.Fatalf("filtered analytics failed: %d", filtered.Code)
+	}
+	var filteredResp protocol.AnalyticsResponse
+	if err := json.Unmarshal(filtered.Body.Bytes(), &filteredResp); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range filteredResp.ByDevice {
+		if d.DeviceID == devA.DeviceID {
+			if len(d.Sparkline24h) != 24 || d.Sparkline24h[23] != 500 || d.Sparkline24h[20] != 0 {
+				t.Fatalf("tool filter should scope sparkline_24h, got %v", d.Sparkline24h)
+			}
+		}
+	}
+
+	// Export must not contain sparkline_24h.
+	if expRes := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=json&range=30d", ownerTok, nil); expRes.Code != http.StatusOK || strings.Contains(expRes.Body.String(), "sparkline_24h") {
+		t.Fatalf("export must omit sparkline_24h (status %d)", expRes.Code)
+	}
+
+	// Weak ETag remains stable for immediate silent poll.
+	req := httptest.NewRequest(http.MethodGet, "/api/tokenpulse/analytics?range=30d", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerTok)
+	req.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on unchanged sparkline poll, got %d", rec.Code)
+	}
+}

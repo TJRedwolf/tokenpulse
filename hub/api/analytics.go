@@ -349,6 +349,20 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		previous = &protocol.AnalyticsPrevious{Period: baseline.period, KPI: baseline.kpi, Timeseries: baseline.timeseries, Available: baseline.kpi.RecordCount > 0}
 	}
 
+	var deviceSparklines map[string][]int64
+	if !export {
+		deviceSparklines, err = scope.queryDeviceSparkline24h(ctx, now)
+		if err != nil {
+			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query device activity.", err
+		}
+	}
+
+	callerIsAdmin := !isGuest && auth.IsAdmin(e)
+	callerID := ""
+	if !isGuest && e.Auth != nil {
+		callerID = e.Auth.Id
+	}
+
 	// Build device summaries (both filtered ByDevice and FilterOptions.Devices).
 	byDevice := make([]protocol.DeviceSummary, 0, len(devices))
 	allFilterDevices := make([]protocol.DeviceSummary, 0, len(devices))
@@ -381,6 +395,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 				c.online++
 			}
 			devsByOwner[ownerID] = c
+		}
+		if !export {
+			if spark, ok := deviceSparklines[d.Id]; ok {
+				summary.Sparkline24h = spark
+			}
+			if !isGuest && (callerIsAdmin || (callerID != "" && callerID == ownerID)) {
+				summary.HealthSummary = summarizeDeviceHealth(d, now)
+			}
 		}
 		byDevice = append(byDevice, summary)
 	}

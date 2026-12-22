@@ -291,32 +291,44 @@ type OwnerSummary struct {
 	RecordCount      int64   `json:"record_count"`
 }
 
+// DeviceHealthSummary is a redacted, owner/admin-only summary of a device's collection health.
+type DeviceHealthSummary struct {
+	Status          string   `json:"status"` // "ok" | "warning" | "error" | "historical" | "unknown"
+	IssueCount      int      `json:"issue_count,omitempty"`
+	IssueCodes      []string `json:"issue_codes,omitempty"`
+	SharedRootError bool     `json:"shared_root_error,omitempty"`
+	UploadFailures  int      `json:"upload_failures,omitempty"`
+	ErrorTools      []string `json:"error_tools,omitempty"`
+}
+
 // DeviceSummary describes a reporting device and its aggregated usage.
 type DeviceSummary struct {
-	DeviceID             string     `json:"device_id"`
-	DeviceName           string     `json:"device_name"`
-	OS                   string     `json:"os,omitempty"`
-	Arch                 string     `json:"arch,omitempty"`
-	AgentVersion         string     `json:"agent_version,omitempty"`
-	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
-	Online               bool       `json:"online"`
-	Disabled             bool       `json:"disabled,omitempty"`
-	TotalTokens          int64      `json:"total_tokens"`
-	CostUSD              float64    `json:"cost_usd"`
-	CostUnavailable      bool       `json:"cost_unavailable,omitempty"`
-	TodayTokens          int64      `json:"today_tokens"`
-	TodayCostUSD         float64    `json:"today_cost_usd"`
-	TodayCostUnavailable bool       `json:"today_cost_unavailable,omitempty"`
-	GroupName            string     `json:"group_name,omitempty"`
-	Tags                 []string   `json:"tags,omitempty"`
-	Owner                string     `json:"owner,omitempty"`
-	OwnerName            string     `json:"owner_name,omitempty"`
-	ActiveTools          []string   `json:"active_tools,omitempty"`
-	DeployMode           string     `json:"deploy_mode,omitempty"`
-	CanSelfUpdate        bool       `json:"can_self_update,omitempty"`
-	DesiredVersion       string     `json:"desired_version,omitempty"`
-	UpdateStatus         string     `json:"update_status,omitempty"`
-	UpdateError          string     `json:"update_error,omitempty"`
+	DeviceID             string               `json:"device_id"`
+	DeviceName           string               `json:"device_name"`
+	OS                   string               `json:"os,omitempty"`
+	Arch                 string               `json:"arch,omitempty"`
+	AgentVersion         string               `json:"agent_version,omitempty"`
+	LastSeenAt           *time.Time           `json:"last_seen_at,omitempty"`
+	Online               bool                 `json:"online"`
+	Disabled             bool                 `json:"disabled,omitempty"`
+	TotalTokens          int64                `json:"total_tokens"`
+	CostUSD              float64              `json:"cost_usd"`
+	CostUnavailable      bool                 `json:"cost_unavailable,omitempty"`
+	TodayTokens          int64                `json:"today_tokens"`
+	TodayCostUSD         float64              `json:"today_cost_usd"`
+	TodayCostUnavailable bool                 `json:"today_cost_unavailable,omitempty"`
+	GroupName            string               `json:"group_name,omitempty"`
+	Tags                 []string             `json:"tags,omitempty"`
+	Owner                string               `json:"owner,omitempty"`
+	OwnerName            string               `json:"owner_name,omitempty"`
+	ActiveTools          []string             `json:"active_tools,omitempty"`
+	DeployMode           string               `json:"deploy_mode,omitempty"`
+	CanSelfUpdate        bool                 `json:"can_self_update,omitempty"`
+	DesiredVersion       string               `json:"desired_version,omitempty"`
+	UpdateStatus         string               `json:"update_status,omitempty"`
+	UpdateError          string               `json:"update_error,omitempty"`
+	Sparkline24h         []int64              `json:"sparkline_24h,omitempty"`
+	HealthSummary        *DeviceHealthSummary `json:"health_summary,omitempty"`
 }
 
 // HeatmapDay represents daily activity totals for a calendar heatmap.

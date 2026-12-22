@@ -559,10 +559,35 @@ func TestDeviceHealthSnapshotsAndAccess(test *testing.T) {
 			}
 			response := env.doJSON(test, http.MethodGet, path, token, nil)
 			body := response.Body.String()
-			if response.Code != http.StatusOK || !strings.Contains(body, device.DeviceID) || strings.Contains(body, "collection_health") || strings.Contains(body, "pending_records") {
+			if response.Code != http.StatusOK || !strings.Contains(body, device.DeviceID) || strings.Contains(body, "collection_health") || strings.Contains(body, "pending_records") || strings.Contains(body, "health_summary") {
 				test.Fatalf("expected visible device without diagnostics in %s (status %d)", path, response.Code)
 			}
 		}
+	}
+	// Owner and admin receive redacted health_summary in analytics, never raw collection_health or pending_records.
+	for _, token := range []string{owner, admin} {
+		resp := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics", token, nil)
+		body := resp.Body.String()
+		if resp.Code != http.StatusOK || strings.Contains(body, "collection_health") || strings.Contains(body, "pending_records") {
+			test.Fatalf("owner/admin analytics must not expose raw diagnostics (status %d)", resp.Code)
+		}
+		var analytics protocol.AnalyticsResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &analytics); err != nil {
+			test.Fatalf("decode analytics: %v", err)
+		}
+		if len(analytics.ByDevice) != 1 || analytics.ByDevice[0].HealthSummary == nil {
+			test.Fatalf("expected health_summary for owner/admin: %+v", analytics.ByDevice)
+		}
+		hs := analytics.ByDevice[0].HealthSummary
+		if hs.Status != "error" || hs.IssueCount != 1 || len(hs.ErrorTools) != 1 || hs.ErrorTools[0] != protocol.ToolCodex {
+			test.Fatalf("unexpected health_summary: %+v", hs)
+		}
+		if len(analytics.Filters.Devices) != 1 || analytics.Filters.Devices[0].HealthSummary != nil {
+			test.Fatalf("filters.devices must not carry health_summary: %+v", analytics.Filters.Devices)
+		}
+	}
+	if expResp := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=json", owner, nil); expResp.Code != http.StatusOK || strings.Contains(expResp.Body.String(), "health_summary") {
+		test.Fatalf("export must not include health_summary (status %d)", expResp.Code)
 	}
 
 	health["pending_records"] = 0
