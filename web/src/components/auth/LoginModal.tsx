@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -23,6 +24,7 @@ export function LoginModal({ open, onOpenChange, onSuccess }: LoginModalProps) {
   const { t } = useI18n();
   const [identity, setIdentity] = React.useState('');
   const [password, setPassword] = React.useState('');
+  const [showPassword, setShowPassword] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const idPrefix = React.useId();
@@ -32,6 +34,7 @@ export function LoginModal({ open, onOpenChange, onSuccess }: LoginModalProps) {
   React.useEffect(() => {
     if (!open) {
       setPassword('');
+      setShowPassword(false);
       setError(null);
     }
   }, [open]);
@@ -81,15 +84,27 @@ export function LoginModal({ open, onOpenChange, onSuccess }: LoginModalProps) {
             <label htmlFor={passwordId} className="mb-1 block text-xs font-medium">
               {t('login.password')}
             </label>
-            <Input
-              id={passwordId}
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              autoComplete="current-password"
-              required
-            />
+            <div className="relative">
+              <Input
+                id={passwordId}
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                autoComplete="current-password"
+                className="pr-9"
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? t('login.hidePassword') : t('login.showPassword')}
+                title={showPassword ? t('login.hidePassword') : t('login.showPassword')}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
           </div>
 
           {error && (

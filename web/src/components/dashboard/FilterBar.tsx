@@ -278,7 +278,7 @@ function MobileDimensionSection({
           {filtered.length === 0 ? (
             <p className="py-1 text-xs text-muted-foreground">{emptyLabel}</p>
           ) : (
-            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+            <div className="flex flex-wrap gap-1.5">
               {filtered.map((opt) => {
                 const isSelected = selectedSet.has(opt.value);
                 const atLimit = !isSelected && values.length >= maxSelected;
@@ -782,7 +782,7 @@ export function FilterBar({
         values={selectedDevices}
         onValuesChange={(vals) => onChange(setDimensionValues(selection, 'device', vals))}
         options={deviceOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[156px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[116px] xl:max-w-[136px] 2xl:max-w-[156px]'}
       />
 
       <MultiSelect
@@ -792,7 +792,7 @@ export function FilterBar({
         values={selectedTools}
         onValuesChange={(vals) => onChange(setDimensionValues(selection, 'tool', vals))}
         options={toolOptions}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[136px] 2xl:max-w-[156px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[116px] xl:max-w-[136px] 2xl:max-w-[156px]'}
       />
 
       <MultiSelect
@@ -803,7 +803,7 @@ export function FilterBar({
         onValuesChange={(vals) => onChange(setDimensionValues(selection, 'model', vals))}
         options={modelOptions}
         dropdownAlign={fullWidth ? 'left' : 'right'}
-        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[144px] 2xl:max-w-[164px]'}
+        wrapperClassName={fullWidth ? 'w-full' : 'min-w-0 max-w-[124px] xl:max-w-[144px] 2xl:max-w-[164px]'}
       />
     </>
   );
@@ -812,7 +812,7 @@ export function FilterBar({
   const showRow2 = hasActiveSubFilters || hasMeta;
 
   return (
-    <div className="rounded-lg border border-border bg-card px-3 py-2.5 shadow-xs dark:shadow-none sm:px-3.5">
+    <div className="rounded-lg border border-border bg-card px-3 py-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.04)] sm:px-3.5">
       {/* Row 1: Unified Time Controls + Compare + Dimension Filters + Export */}
       <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-x-3 md:gap-y-2">
         {/* Left: Rolling Presets + Calendar DatePicker */}
@@ -842,17 +842,17 @@ export function FilterBar({
           )}
 
           <div className={`flex items-center gap-1.5 ${allowCalendar && showCompare ? 'ml-auto md:ml-0' : 'ml-auto md:ml-0'}`}>
-            {/* Wide Desktop (>=1280px): Inline core selects */}
-            <div className="hidden xl:flex items-center gap-1.5">
+            {/* Desktop (>=1024px): Inline core selects */}
+            <div className="hidden lg:flex items-center gap-1.5">
               {renderCoreSelects(false)}
             </div>
 
-            {/* Medium & Wide Desktop Popover (all dimensions on md..xl; extra dimensions on xl+) */}
+            {/* Medium & Wide Desktop Popover (all dimensions on md..lg; extra dimensions on lg+) */}
             <div
               ref={popoverRef}
-              className={`relative hidden md:block ${hasExtraDimensions ? '' : 'xl:hidden'}`}
+              className={`relative hidden md:block ${hasExtraDimensions ? '' : 'lg:hidden'}`}
             >
-              {/* md..xl Filter trigger */}
+              {/* md..lg Filter trigger */}
               <Button
                 variant="outline"
                 size="sm"
@@ -862,7 +862,7 @@ export function FilterBar({
                 }}
                 aria-haspopup="dialog"
                 aria-expanded={popoverOpen}
-                className={`h-8 shrink-0 gap-1.5 px-2.5 text-xs xl:hidden ${
+                className={`h-8 shrink-0 gap-1.5 px-2.5 text-xs lg:hidden ${
                   activeSubFilterCount > 0 ? 'border-border-strong bg-muted/60 text-foreground' : ''
                 }`}
               >
@@ -875,7 +875,7 @@ export function FilterBar({
                 )}
               </Button>
 
-              {/* xl+ Extra Filters trigger (only when optional dimensions exist) */}
+              {/* lg+ Extra Filters trigger (only when optional dimensions exist) */}
               {hasExtraDimensions && (
                 <Button
                   variant="outline"
@@ -886,7 +886,7 @@ export function FilterBar({
                   }}
                   aria-haspopup="dialog"
                   aria-expanded={popoverOpen}
-                  className={`hidden h-8 shrink-0 gap-1.5 px-2.5 text-xs xl:inline-flex ${
+                  className={`hidden h-8 shrink-0 gap-1.5 px-2.5 text-xs lg:inline-flex ${
                     activeExtraFilterCount > 0 ? 'border-border-strong bg-muted/60 text-foreground' : ''
                   }`}
                 >
@@ -912,7 +912,7 @@ export function FilterBar({
                       <button
                         type="button"
                         onClick={resetFilters}
-                        className="cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong xl:hidden"
+                        className="cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden"
                       >
                         {t('filter.reset')}
                       </button>
@@ -921,7 +921,7 @@ export function FilterBar({
                       <button
                         type="button"
                         onClick={resetExtraFilters}
-                        className="hidden cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong xl:inline-flex"
+                        className="hidden cursor-pointer rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:inline-flex"
                       >
                         {t('filter.reset')}
                       </button>
@@ -929,7 +929,7 @@ export function FilterBar({
                   </div>
                   <div className="space-y-2">
                     {hasExtraDimensions && renderExtraSelects(true)}
-                    <div className="space-y-2 xl:hidden">
+                    <div className="space-y-2 lg:hidden">
                       {renderCoreSelects(true)}
                     </div>
                   </div>

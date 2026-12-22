@@ -74,8 +74,8 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
 
   return (
     <Dialog open onOpenChange={close}>
-      <DialogContent className="max-w-3xl p-4 sm:p-6" onClose={close}>
-        <DialogHeader>
+      <DialogContent className="max-h-[92vh] max-w-3xl p-4 sm:p-5" onClose={close}>
+        <DialogHeader className="mb-3 space-y-1">
           <DialogTitle>{translate('cards.title')}</DialogTitle>
           <DialogDescription className="leading-relaxed">{translate('cards.scope')}</DialogDescription>
         </DialogHeader>

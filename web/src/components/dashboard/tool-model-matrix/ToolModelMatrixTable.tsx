@@ -95,7 +95,7 @@ export function ToolModelMatrixTable({
             <tr className="border-b border-border/80 bg-muted/25 text-[11px] font-medium text-muted-foreground">
               <th
                 className={cn(
-                  'sticky left-0 z-10 w-[132px] bg-card p-0 align-bottom font-medium',
+                  'sticky left-0 z-10 w-[132px] bg-card p-0 align-top font-medium',
                   scrollEdge.left &&
                     'shadow-[4px_0_8px_-4px_rgba(0,0,0,0.18)] dark:shadow-[4px_0_10px_-4px_rgba(0,0,0,0.55)]'
                 )}
@@ -116,7 +116,7 @@ export function ToolModelMatrixTable({
                   <th
                     key={col.key}
                     className={cn(
-                      'px-1 py-1.5 align-bottom text-right font-medium transition-colors',
+                      'px-1 py-1.5 align-top text-right font-medium transition-colors',
                       isColHovered && 'bg-muted/45 text-foreground'
                     )}
                   >
@@ -132,18 +132,18 @@ export function ToolModelMatrixTable({
                       }
                       onClick={(e) => onColumnClick(col, e)}
                       className={cn(
-                        'inline-flex max-w-full cursor-pointer items-center justify-end rounded px-1 py-0.5 text-right transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                        'inline-flex max-w-full cursor-pointer items-start justify-end gap-1.5 rounded px-1 py-0.5 text-right transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         allSelected &&
                           'bg-foreground/10 text-foreground ring-1 ring-foreground/60',
                         isColHovered && 'text-foreground'
                       )}
                     >
+                      <span
+                        className="mt-[3.5px] inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: col.color }}
+                        aria-hidden="true"
+                      />
                       <span className="line-clamp-2 break-words font-mono text-[11px] leading-[1.3]">
-                        <span
-                          className="mr-1.5 inline-block h-2 w-2 -translate-y-[0.5px] rounded-full align-middle"
-                          style={{ backgroundColor: col.color }}
-                          aria-hidden="true"
-                        />
                         {colLabel}
                       </span>
                     </button>
@@ -151,7 +151,7 @@ export function ToolModelMatrixTable({
                 );
               })}
 
-              <th className="w-[88px] py-2 pl-2 pr-2.5 align-bottom text-right font-medium">
+              <th className="w-[88px] py-2 pl-2 pr-2.5 align-top text-right font-medium">
                 {t('matrix.total')}
               </th>
             </tr>
@@ -214,11 +214,11 @@ export function ToolModelMatrixTable({
                         <td
                           key={col.key}
                           className={cn(
-                            'p-1 text-center text-muted-foreground/35 transition-colors',
-                            isColHovered && 'bg-muted/20 text-muted-foreground/60'
+                            'p-1 text-center text-[11px] text-muted-foreground/45 transition-colors dark:text-muted-foreground/40',
+                            isColHovered && 'bg-muted/20 text-muted-foreground/70'
                           )}
                         >
-                          ·
+                          —
                         </td>
                       );
                     }

@@ -348,7 +348,7 @@ export function PricingModal({
         {notice && <p className="mb-2 text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
-        <div className="max-h-[55vh] overflow-auto rounded-lg border border-border">
+        <div className="max-h-[48vh] overflow-auto rounded-lg border border-border">
           {/* Mobile Card List (<md): show all 4 prices and edit controls without horizontal table scrolling */}
           <div className="divide-y divide-border md:hidden">
             {loading && prices.length === 0 ? (
@@ -508,7 +508,7 @@ export function PricingModal({
           </div>
 
           <table className="hidden w-full min-w-[680px] text-left text-xs md:table">
-            <thead className="sticky top-0 z-10 bg-muted text-muted-foreground">
+            <thead className="sticky top-0 z-10 border-b border-border bg-muted/95 text-muted-foreground backdrop-blur-xs">
               <tr>
                 <th className="whitespace-nowrap px-3 py-2 font-medium">{t('pricing.colModel')}</th>
                 <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('pricing.colInput')}</th>

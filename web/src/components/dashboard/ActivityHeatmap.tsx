@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
@@ -23,6 +24,8 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
   const { formatCost } = useCurrency();
   const isDark = theme === 'dark';
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const userScrolledLeftRef = React.useRef(false);
+  const autoScrollingRef = React.useRef(false);
   const [containerWidth, setContainerWidth] = React.useState(740);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
 
@@ -31,14 +34,35 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
     if (!el) return;
     const maxScroll = el.scrollWidth - el.clientWidth;
     if (maxScroll <= 2) {
+      userScrolledLeftRef.current = false;
       setScrollEdge({ left: false, right: false });
       return;
+    }
+    const nearRight = el.scrollLeft >= maxScroll - 8;
+    if (!autoScrollingRef.current) {
+      userScrolledLeftRef.current = !nearRight;
     }
     setScrollEdge({
       left: el.scrollLeft > 4,
       right: el.scrollLeft < maxScroll - 4,
     });
   }, []);
+
+  const snapToLatest = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || userScrolledLeftRef.current) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll > 2) {
+      autoScrollingRef.current = true;
+      el.scrollLeft = el.scrollWidth;
+      window.requestAnimationFrame(() => {
+        autoScrollingRef.current = false;
+        updateScrollEdge();
+      });
+    } else {
+      updateScrollEdge();
+    }
+  }, [updateScrollEdge]);
 
   React.useEffect(() => {
     const el = scrollRef.current;
@@ -48,14 +72,14 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
       if (el.clientWidth > 0) {
         setContainerWidth(el.clientWidth);
       }
-      updateScrollEdge();
+      snapToLatest();
     };
     updateWidth();
 
     const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [updateScrollEdge]);
+  }, [snapToLatest]);
 
   const cellSize = Math.min(24, Math.max(13, Math.floor((containerWidth - 44) / 53)));
   const cellGap = cellSize >= 17 ? 3 : 2;
@@ -63,16 +87,10 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
   const innerWidth = 32 + 53 * cellSize + 12;
   const chartHeight = 24 + 7 * cellSize + 8;
 
-  const hasScrolledRef = React.useRef(false);
   React.useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    if (!hasScrolledRef.current) {
-      el.scrollLeft = el.scrollWidth;
-      hasScrolledRef.current = true;
-    }
-    updateScrollEdge();
-  }, [data, innerWidth, updateScrollEdge]);
+    const rafId = window.requestAnimationFrame(snapToLatest);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [data, innerWidth, containerWidth, snapToLatest]);
 
   const todayMs = Date.parse(zonedDate(Date.now(), tz));
   const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
@@ -334,14 +352,18 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
           {scrollEdge.left && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-card to-transparent"
-            />
+              className="pointer-events-none absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-card via-card/85 to-transparent pl-0.5 text-muted-foreground/75"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </div>
           )}
           {scrollEdge.right && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card to-transparent"
-            />
+              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-card via-card/85 to-transparent pr-0.5 text-muted-foreground/75"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </div>
           )}
           <div
             ref={scrollRef}

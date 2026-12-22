@@ -268,6 +268,7 @@ function StackedTrend({
   const [dimMetric, setDimMetric] = React.useState<DimensionMetric>('tokens');
   const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(getInitialHiddenSeries);
   const [hiddenDimKeys, setHiddenDimKeys] = React.useState<Set<string>>(() => new Set());
+  const modeSwitchedRef = React.useRef(false);
 
   React.useEffect(() => {
     setHiddenDimKeys(new Set());
@@ -317,8 +318,8 @@ function StackedTrend({
 
   const palette = React.useMemo(
     () => ({
-      input: isDark ? '#64748b' : '#475569',
-      output: isDark ? '#cbd5e1' : '#94a3b8',
+      input: isDark ? '#94a3b8' : '#475569',
+      output: isDark ? '#e2e8f0' : '#94a3b8',
       cacheRead: isDark ? '#14b8a6' : '#0d9488',
       cacheWrite: isDark ? '#38bdf8' : '#0284c7',
       cost: isDark ? '#f97316' : '#ea580c',
@@ -447,6 +448,7 @@ function StackedTrend({
     }
 
     return {
+      animation: !modeSwitchedRef.current,
       tooltip: {
         ...getTooltipBase(chartTheme),
         trigger: 'axis',
@@ -534,6 +536,7 @@ function StackedTrend({
     const visibleItems = dimLegendItems.filter((item) => !hiddenDimKeys.has(item.key));
 
     return {
+      animation: false,
       tooltip: {
         ...getTooltipBase(chartTheme),
         trigger: 'axis',
@@ -653,7 +656,10 @@ function StackedTrend({
                   key={m}
                   type="button"
                   aria-pressed={mode === m}
-                  onClick={() => setMode(m)}
+                  onClick={() => {
+                    modeSwitchedRef.current = true;
+                    setMode(m);
+                  }}
                   className={cn(
                     'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                     mode === m

@@ -194,7 +194,7 @@ export function ProfileCardPreview(props: PreviewProps) {
           'relative grid items-center overflow-hidden rounded-xl',
           download
             ? cn(
-                isBadge ? 'min-h-24 p-4' : 'min-h-40 sm:min-h-64 sm:p-3',
+                isBadge ? 'min-h-24 p-4' : 'min-h-36 sm:min-h-52 sm:p-2.5',
                 !transparent_bg && 'bg-muted/60',
                 transparent_bg && 'border border-dashed border-border'
               )
@@ -231,7 +231,11 @@ export function ProfileCardPreview(props: PreviewProps) {
                   onError={() => setError('cards.failed')}
                   className={cn(
                     'block transition-opacity duration-150',
-                    isBadge ? 'h-auto w-auto max-w-full' : 'mx-auto w-full max-w-[760px]',
+                    isBadge
+                      ? 'h-auto w-auto max-w-full'
+                      : download
+                        ? 'mx-auto h-auto max-h-[46vh] w-auto max-w-full object-contain'
+                        : 'mx-auto w-full max-w-[760px]',
                     loading && 'opacity-65'
                   )}
                 />

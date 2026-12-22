@@ -17,9 +17,12 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-fg);
   --color-brand: var(--brand);
+  --color-brand-muted: var(--brand-muted);
+  --color-brand-border: var(--brand-border);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-fg);
   --color-track: var(--track);
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -32,16 +35,20 @@
   --muted: #e9ebef;
   --muted-fg: #52525b;
   --border: rgba(0, 0, 0, 0.09);
-  --border-strong: rgba(0, 0, 0, 0.16);
-  --ring: rgba(9, 9, 11, 0.35);
+  --border-strong: rgba(0, 0, 0, 0.17);
+  --ring: rgba(9, 9, 11, 0.28);
   --primary: #09090b;
   --primary-fg: #fafafa;
   --accent: #e9ebef;
   --accent-fg: #09090b;
   --brand: #059669;
+  --brand-muted: rgba(5, 150, 105, 0.10);
+  --brand-border: rgba(5, 150, 105, 0.30);
   --destructive: #dc2626;
   --destructive-fg: #ffffff;
   --track: #e5e7eb;
+  --grid-dot: rgba(9, 9, 11, 0.075);
+  --telemetry-glow: rgba(5, 150, 105, 0.065);
   --scrollbar-thumb: rgba(0, 0, 0, 0.16);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.30);
   --scrollbar-thumb-active: rgba(0, 0, 0, 0.42);
@@ -56,16 +63,20 @@
   --muted: #18181b;
   --muted-fg: #a1a1aa;
   --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --ring: rgba(250, 250, 250, 0.35);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --ring: rgba(250, 250, 250, 0.30);
   --primary: #fafafa;
   --primary-fg: #09090b;
   --accent: #18181b;
   --accent-fg: #fafafa;
   --brand: #10b981;
+  --brand-muted: rgba(16, 185, 129, 0.12);
+  --brand-border: rgba(16, 185, 129, 0.32);
   --destructive: #ef4444;
   --destructive-fg: #ffffff;
   --track: rgba(255, 255, 255, 0.08);
+  --grid-dot: rgba(255, 255, 255, 0.065);
+  --telemetry-glow: rgba(16, 185, 129, 0.075);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
   --scrollbar-thumb-active: rgba(255, 255, 255, 0.38);
@@ -78,6 +89,7 @@
   body {
     background-color: var(--bg);
     color: var(--fg);
+    font-family: var(--font-sans);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
@@ -126,6 +138,13 @@
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+.bg-telemetry-backdrop {
+  background-image:
+    radial-gradient(ellipse 68% 48% at 50% 0%, var(--telemetry-glow), transparent 72%),
+    radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
 }
 
 @media (prefers-reduced-motion: reduce) {

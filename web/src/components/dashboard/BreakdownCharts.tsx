@@ -321,8 +321,8 @@ export function BreakdownCharts({
             </div>
           ) : (
             <div className="space-y-3.5">
-              <div className="flex flex-col items-center gap-4 @[440px]:flex-row @[440px]:items-center @[440px]:gap-5">
-                <div className="relative h-[156px] w-[156px] shrink-0 @[440px]:h-[172px] @[440px]:w-[172px] @[500px]:h-[180px] @[500px]:w-[180px]">
+              <div className="flex flex-col items-center gap-4 @[370px]:flex-row @[370px]:items-center @[370px]:gap-4 @[450px]:gap-5">
+                <div className="relative h-[148px] w-[148px] shrink-0 @[450px]:h-[168px] @[450px]:w-[168px] @[510px]:h-[180px] @[510px]:w-[180px]">
                   <EChartBox
                     option={toolOption}
                     height="100%"
@@ -383,7 +383,7 @@ export function BreakdownCharts({
                           </span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-                          <span className="hidden text-[11px] text-muted-foreground @[520px]:inline">
+                          <span className="hidden text-[11px] text-muted-foreground @[450px]:inline">
                             {secondaryVal}
                           </span>
                           <span className="font-medium text-foreground">{formattedVal}</span>

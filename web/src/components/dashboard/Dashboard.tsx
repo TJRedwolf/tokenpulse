@@ -286,9 +286,11 @@ export function Dashboard() {
   );
   const displayVersion = updatesInfo?.hub.current_version || hubVersion;
   const formattedVersion = displayVersion
-    ? /^[vV]/.test(displayVersion)
-      ? displayVersion
-      : `v${displayVersion}`
+    ? displayVersion.toLowerCase() === 'dev'
+      ? 'dev'
+      : /^[vV]/.test(displayVersion)
+        ? displayVersion
+        : `v${displayVersion}`
     : '';
   const lastSyncText = lastSyncedAt
     ? lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })

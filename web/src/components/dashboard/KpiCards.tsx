@@ -74,6 +74,9 @@ export function KpiCards({
 
   const regularTokens = inputTokens + outputTokens;
   const cacheTokens = cacheRead + cacheWrite;
+  const cacheSharePct = totalTokens > 0 ? Math.min(100, Math.max(0, (cacheTokens / totalTokens) * 100)) : 0;
+  const regularSharePct = totalTokens > 0 ? Math.max(0, 100 - cacheSharePct) : 0;
+  const cacheHitPct = Math.min(100, Math.max(0, computedCacheRate * 100));
   const prior = previous?.available && kpi?.record_count ? previous.kpi : undefined;
   const priorCacheRate = prior && prior.input_tokens + prior.cache_read_tokens + prior.cache_write_tokens > 0
     ? prior.cache_hit_rate
@@ -134,12 +137,12 @@ export function KpiCards({
   );
 
   return (
-    <div className="grid grid-cols-2 rounded-lg border border-border bg-card shadow-xs dark:shadow-none lg:grid-cols-4">
+    <div className="grid grid-cols-2 rounded-lg border border-border bg-card shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.04)] lg:grid-cols-4">
       {/* Card 1: Total Tokens with 4-item breakdown tooltip (hover + keyboard/touch focus) */}
       <div
         tabIndex={0}
         aria-describedby={tokenBreakdownId}
-        className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong sm:px-5 sm:py-4 lg:rounded-bl-lg lg:border-b-0"
+        className="group relative rounded-tl-lg border-b border-r border-border p-4 outline-none transition-colors hover:bg-muted/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5 sm:py-4 lg:rounded-bl-lg lg:border-b-0"
       >
         <div className="truncate text-xs font-medium text-muted-foreground">
           {t('kpi.totalTokens')}
@@ -149,16 +152,35 @@ export function KpiCards({
         </div>
         <div
           title={tokenSubtitle}
-          className="mt-1 flex flex-wrap items-center gap-x-1.5 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:flex-nowrap sm:truncate"
+          className="mt-1 flex flex-col gap-0.5 font-mono text-[11px] leading-snug text-muted-foreground tabular-nums sm:flex-row sm:items-center sm:gap-x-1.5 sm:truncate"
         >
           <span className="whitespace-nowrap">
             {t('kpi.regularSegment', { value: formatTokens(regularTokens) })}
           </span>
-          <span aria-hidden="true" className="opacity-60">·</span>
+          <span aria-hidden="true" className="hidden opacity-60 sm:inline">·</span>
           <span className="whitespace-nowrap">
             {t('kpi.cacheSegment', { value: formatTokens(cacheTokens) })}
           </span>
         </div>
+        {totalTokens > 0 && (
+          <div
+            aria-hidden="true"
+            className="mt-2 flex h-1 w-full overflow-hidden rounded-full bg-track"
+          >
+            {regularSharePct > 0 && (
+              <span
+                className="h-full bg-slate-500/75 dark:bg-slate-400/80"
+                style={{ width: `${Math.max(regularSharePct, 2)}%` }}
+              />
+            )}
+            {cacheSharePct > 0 && (
+              <span
+                className="h-full bg-teal-600/85 dark:bg-teal-400/85"
+                style={{ width: `${Math.max(cacheSharePct, 2)}%` }}
+              />
+            )}
+          </div>
+        )}
         {change(formatChange(totalTokens, prior?.total_tokens, formatTokens))}
 
         <div
@@ -232,6 +254,17 @@ export function KpiCards({
         >
           {savingsSubtitle}
         </div>
+        {cacheDenom > 0 && (
+          <div
+            aria-hidden="true"
+            className="mt-2 h-1 w-full overflow-hidden rounded-full bg-track"
+          >
+            <div
+              className="h-full rounded-full bg-emerald-500/80 transition-all dark:bg-emerald-400/85"
+              style={{ width: `${Math.max(cacheHitPct, computedCacheRate > 0 ? 2 : 0)}%` }}
+            />
+          </div>
+        )}
         {change(formatChange(
           computedCacheRate,
           cacheDenom > 0 ? priorCacheRate : undefined,
