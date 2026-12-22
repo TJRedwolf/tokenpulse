@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/internal/fileperm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -323,7 +324,7 @@ func Save(path string, cfg *Config) error {
 		_ = os.Remove(tmpName)
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := fileperm.RestrictOwnerOnly(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}

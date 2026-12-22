@@ -3,9 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
+
+	"github.com/TJRedwolf/tokenpulse/agent/internal/fileperm"
 )
 
 func TestSavePermissionsAndLoadPrecedence(t *testing.T) {
@@ -23,14 +24,8 @@ func TestSavePermissionsAndLoadPrecedence(t *testing.T) {
 		t.Fatalf("Save failed: %v", err)
 	}
 
-	info, err := os.Stat(cfgPath)
-	if err != nil {
-		t.Fatalf("Stat failed: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("expected 0600 permissions, got %o", perm)
-		}
+	if err := fileperm.VerifyOwnerOnly(cfgPath); err != nil {
+		t.Fatalf("VerifyOwnerOnly failed: %v", err)
 	}
 
 	// Env overrides YAML.

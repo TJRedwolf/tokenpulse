@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/internal/fileperm"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -75,14 +75,8 @@ func TestStoreOffsetsQueueAndCounters(t *testing.T) {
 		t.Fatalf("Save failed: %v", err)
 	}
 
-	info, err := os.Stat(statePath)
-	if err != nil {
-		t.Fatalf("Stat failed: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0600 permissions, got %o", info.Mode().Perm())
-		}
+	if err := fileperm.VerifyOwnerOnly(statePath); err != nil {
+		t.Fatalf("VerifyOwnerOnly failed: %v", err)
 	}
 
 	reloaded, err := OpenWithMaxQueue(statePath, 3)
@@ -541,15 +535,9 @@ func TestStoreSaveGroupCommitConcurrent(t *testing.T) {
 		t.Fatalf("concurrent Save error: %v", err)
 	}
 
-	// Reopen from disk and confirm all 16 records were durably persisted with 0600 permissions (POSIX).
-	info, err := os.Stat(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" {
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("expected 0600 state permissions, got %#o", perm)
-		}
+	// Reopen from disk and confirm all 16 records were durably persisted with owner-only permissions.
+	if err := fileperm.VerifyOwnerOnly(statePath); err != nil {
+		t.Fatalf("VerifyOwnerOnly failed: %v", err)
 	}
 	reopened, err := Open(statePath)
 	if err != nil {

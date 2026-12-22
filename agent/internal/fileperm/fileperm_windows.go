@@ -1,0 +1,261 @@
+//go:build windows
+
+package fileperm
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	advapi32DLL                   = syscall.NewLazyDLL("advapi32.dll")
+	procConvertStringSDToSDW      = advapi32DLL.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	procConvertSDToStringSDW      = advapi32DLL.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
+	procGetSecurityDescriptorDacl = advapi32DLL.NewProc("GetSecurityDescriptorDacl")
+	procSetNamedSecurityInfoW     = advapi32DLL.NewProc("SetNamedSecurityInfoW")
+	procGetNamedSecurityInfoW     = advapi32DLL.NewProc("GetNamedSecurityInfoW")
+)
+
+const (
+	sddlRevision1                    = 1
+	seFileObject                     = 1
+	daclSecurityInformation          = 0x00000004
+	protectedDaclSecurityInformation = 0x80000000
+
+	winErrInvalidFunction syscall.Errno = 1
+	winErrNotSupported    syscall.Errno = 50
+)
+
+func currentUserSIDString() (string, error) {
+	tok, err := syscall.OpenCurrentProcessToken()
+	if err != nil {
+		return "", fmt.Errorf("open process token: %w", err)
+	}
+	defer tok.Close()
+
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("get token user: %w", err)
+	}
+	if tu == nil || tu.User.Sid == nil {
+		return "", fmt.Errorf("empty process token user SID")
+	}
+	return tu.User.Sid.String()
+}
+
+func buildOwnerOnlySDDL(userSID string) string {
+	var b strings.Builder
+	b.WriteString("D:P")
+	if userSID != "S-1-5-18" && userSID != "S-1-5-32-544" {
+		b.WriteString("(A;;FA;;;")
+		b.WriteString(userSID)
+		b.WriteByte(')')
+	}
+	b.WriteString("(A;;FA;;;SY)(A;;FA;;;BA)")
+	return b.String()
+}
+
+// RestrictOwnerOnly sets a protected NTFS DACL on f's file path disabling inheritance and
+// granting full access exclusively to the current process user, SYSTEM, and Administrators.
+// On non-NTFS filesystems (e.g. FAT32/exFAT) where DACLs are unsupported, it degrades gracefully.
+func RestrictOwnerOnly(f *os.File) error {
+	if f == nil {
+		return fmt.Errorf("nil file")
+	}
+	return restrictOwnerOnlyPath(f.Name())
+}
+
+func restrictOwnerOnlyPath(path string) error {
+	userSID, err := currentUserSIDString()
+	if err != nil {
+		return err
+	}
+	sddl := buildOwnerOnlySDDL(userSID)
+	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
+	if err != nil {
+		return err
+	}
+
+	var sd uintptr
+	r1, _, callErr := procConvertStringSDToSDW.Call(
+		uintptr(unsafe.Pointer(sddlPtr)),
+		sddlRevision1,
+		uintptr(unsafe.Pointer(&sd)),
+		0,
+	)
+	if r1 == 0 {
+		return fmt.Errorf("convert SDDL to security descriptor: %w", callErr)
+	}
+	defer func() {
+		_, _ = syscall.LocalFree(syscall.Handle(sd))
+	}()
+
+	var daclPresent int32
+	var dacl uintptr
+	var daclDefaulted int32
+	r1, _, callErr = procGetSecurityDescriptorDacl.Call(
+		sd,
+		uintptr(unsafe.Pointer(&daclPresent)),
+		uintptr(unsafe.Pointer(&dacl)),
+		uintptr(unsafe.Pointer(&daclDefaulted)),
+	)
+	if r1 == 0 {
+		return fmt.Errorf("extract DACL from security descriptor: %w", callErr)
+	}
+	if daclPresent == 0 || dacl == 0 {
+		return fmt.Errorf("constructed security descriptor has no DACL")
+	}
+
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	ret, _, _ := procSetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		seFileObject,
+		daclSecurityInformation|protectedDaclSecurityInformation,
+		0,
+		0,
+		dacl,
+		0,
+	)
+	if ret != 0 {
+		errno := syscall.Errno(ret)
+		// Non-NTFS volumes (FAT32/exFAT) do not support DACLs.
+		if errno == winErrNotSupported || errno == winErrInvalidFunction {
+			return nil
+		}
+		return fmt.Errorf("set protected DACL on %s: %w", path, errno)
+	}
+	return nil
+}
+
+// readDACLSDDL reads the on-disk NTFS DACL of path and converts it to an SDDL string.
+func readDACLSDDL(path string) (string, error) {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	var sd uintptr
+	ret, _, _ := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		seFileObject,
+		daclSecurityInformation,
+		0,
+		0,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&sd)),
+	)
+	if ret != 0 {
+		return "", fmt.Errorf("get security info for %s: %w", path, syscall.Errno(ret))
+	}
+	defer func() {
+		_, _ = syscall.LocalFree(syscall.Handle(sd))
+	}()
+
+	var strPtr *uint16
+	var strLen uint32
+	r1, _, callErr := procConvertSDToStringSDW.Call(
+		sd,
+		sddlRevision1,
+		daclSecurityInformation,
+		uintptr(unsafe.Pointer(&strPtr)),
+		uintptr(unsafe.Pointer(&strLen)),
+	)
+	if r1 == 0 {
+		return "", fmt.Errorf("convert security descriptor to SDDL: %w", callErr)
+	}
+	defer func() {
+		_, _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(strPtr))))
+	}()
+	if strPtr == nil || strLen == 0 {
+		return "", fmt.Errorf("empty SDDL returned for %s", path)
+	}
+	return syscall.UTF16ToString(unsafe.Slice(strPtr, strLen)), nil
+}
+
+// VerifyOwnerOnly verifies that path has a protected NTFS DACL (D:P) with no inherited ACEs
+// and grants access exclusively to the current process user, SYSTEM (SY), and Administrators (BA).
+func VerifyOwnerOnly(path string) error {
+	userSID, err := currentUserSIDString()
+	if err != nil {
+		return err
+	}
+	sddl, err := readDACLSDDL(path)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(sddl, "D:P") {
+		return fmt.Errorf("expected protected DACL (D:P) on %s, got %q", path, sddl)
+	}
+	start := strings.IndexByte(sddl, '(')
+	if start < 0 {
+		return fmt.Errorf("no ACEs found in DACL %q for %s", sddl, path)
+	}
+
+	userMatchesTrustee := func(trustee string) bool {
+		if trustee == userSID {
+			return true
+		}
+		if userSID == "S-1-5-18" && trustee == "SY" {
+			return true
+		}
+		if userSID == "S-1-5-32-544" && trustee == "BA" {
+			return true
+		}
+		// SDDL normalizes built-in Administrator RID -500 to "LA".
+		if strings.HasSuffix(userSID, "-500") && trustee == "LA" {
+			return true
+		}
+		return false
+	}
+
+	allowedTrustee := func(trustee string) bool {
+		if userMatchesTrustee(trustee) {
+			return true
+		}
+		switch trustee {
+		case "SY", "S-1-5-18", "BA", "S-1-5-32-544":
+			return true
+		default:
+			return false
+		}
+	}
+
+	hasCurrentUser := false
+	rest := sddl[start:]
+	for len(rest) > 0 {
+		if rest[0] != '(' {
+			return fmt.Errorf("unexpected SDDL syntax %q for %s", sddl, path)
+		}
+		end := strings.IndexByte(rest, ')')
+		if end < 0 {
+			return fmt.Errorf("unterminated ACE in SDDL %q for %s", sddl, path)
+		}
+		ace := rest[1:end]
+		rest = rest[end+1:]
+		fields := strings.Split(ace, ";")
+		if len(fields) < 6 {
+			return fmt.Errorf("malformed ACE %q in SDDL %q", ace, sddl)
+		}
+		aceFlags := fields[1]
+		trustee := fields[5]
+		if strings.Contains(aceFlags, "ID") {
+			return fmt.Errorf("unexpected inherited ACE %q in SDDL %q for %s", ace, sddl, path)
+		}
+		if !allowedTrustee(trustee) {
+			return fmt.Errorf("unexpected trustee %q in SDDL %q for %s", trustee, sddl, path)
+		}
+		if userMatchesTrustee(trustee) {
+			hasCurrentUser = true
+		}
+	}
+	if !hasCurrentUser {
+		return fmt.Errorf("current user SID %s missing from DACL %q for %s", userSID, sddl, path)
+	}
+	return nil
+}

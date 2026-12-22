@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/agent/internal/fileperm"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -716,7 +717,7 @@ func (s *Store) Save() error {
 		_ = os.Remove(tmpName)
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := fileperm.RestrictOwnerOnly(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}
