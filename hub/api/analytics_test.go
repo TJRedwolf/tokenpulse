@@ -1496,7 +1496,7 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		source := scope.periodSource(win, params, archived && wholeHours)
 
 		// Compare queryMultiBreakdown vs individual legacy SQL queries.
-		multi, err := queryMultiBreakdown(ctx, env.app, source, where, params, true)
+		multi, err := queryMultiBreakdown(ctx, env.app, env.pricingSvc, source, where, params, true)
 		if err != nil {
 			t.Fatalf("%s queryMultiBreakdown: %v", name, err)
 		}
@@ -1584,14 +1584,14 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		topModels, hasOtherModel := selectTopSeriesKeys(modelKeys)
 
 		gotTS, gotToolTS, gotModelTS, err := queryCombinedTimeseries(
-			ctx, env.app, source, where, params, bucketExpr,
+			ctx, env.app, env.pricingSvc, source, where, params, bucketExpr,
 			toolKeys, topTools, hasOtherTool,
 			modelKeys, topModels, hasOtherModel,
 		)
 		if err != nil {
 			t.Fatalf("%s queryCombinedTimeseries: %v", name, err)
 		}
-		wantTS, err := queryTimeseries(ctx, env.app, source, where, params, bucketExpr)
+		wantTS, err := queryTimeseries(ctx, env.app, env.pricingSvc, source, where, params, bucketExpr)
 		if err != nil {
 			t.Fatalf("%s queryTimeseries: %v", name, err)
 		}
@@ -1613,7 +1613,11 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 				gotTS[i].CacheReadTokens != wantTS[i].CacheReadTokens ||
 				gotTS[i].CacheWriteTokens != wantTS[i].CacheWriteTokens ||
 				gotTS[i].TotalTokens != wantTS[i].TotalTokens ||
-				math.Abs(gotTS[i].CostUSD-wantTS[i].CostUSD) > 1e-9 {
+				math.Abs(gotTS[i].CostUSD-wantTS[i].CostUSD) > 1e-9 ||
+				math.Abs(gotTS[i].InputCostUSD-wantTS[i].InputCostUSD) > 1e-9 ||
+				math.Abs(gotTS[i].OutputCostUSD-wantTS[i].OutputCostUSD) > 1e-9 ||
+				math.Abs(gotTS[i].CacheReadCostUSD-wantTS[i].CacheReadCostUSD) > 1e-9 ||
+				math.Abs(gotTS[i].CacheWriteCostUSD-wantTS[i].CacheWriteCostUSD) > 1e-9 {
 				t.Fatalf("%s timeseries[%d] mismatch:\n got=%+v\nwant=%+v", name, i, gotTS[i], wantTS[i])
 			}
 		}
@@ -1630,6 +1634,39 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		}
 		if stats.kpi.CacheSavingsUSD <= 0 {
 			t.Fatalf("%s expected positive KPI CacheSavingsUSD, got %v", name, stats.kpi.CacheSavingsUSD)
+		}
+		var tsInCost, tsOutCost, tsCRCost, tsCWCost float64
+		for _, pt := range stats.timeseries {
+			tsInCost += pt.InputCostUSD
+			tsOutCost += pt.OutputCostUSD
+			tsCRCost += pt.CacheReadCostUSD
+			tsCWCost += pt.CacheWriteCostUSD
+		}
+		var tmInCost, tmOutCost, tmCRCost, tmCWCost float64
+		for _, tm := range stats.byToolModel {
+			tmInCost += tm.InputCostUSD
+			tmOutCost += tm.OutputCostUSD
+			tmCRCost += tm.CacheReadCostUSD
+			tmCWCost += tm.CacheWriteCostUSD
+		}
+		if stats.kpi.InputCostUSD+stats.kpi.OutputCostUSD+stats.kpi.CacheReadCostUSD+stats.kpi.CacheWriteCostUSD <= 0 {
+			t.Fatalf("%s expected positive KPI per-category cost breakdown, got %+v", name, stats.kpi)
+		}
+		if math.Abs(stats.kpi.InputCostUSD-tsInCost) > 1e-9 ||
+			math.Abs(stats.kpi.OutputCostUSD-tsOutCost) > 1e-9 ||
+			math.Abs(stats.kpi.CacheReadCostUSD-tsCRCost) > 1e-9 ||
+			math.Abs(stats.kpi.CacheWriteCostUSD-tsCWCost) > 1e-9 {
+			t.Fatalf("%s KPI cost breakdown != timeseries sum: kpi=(%v,%v,%v,%v) ts=(%v,%v,%v,%v)",
+				name, stats.kpi.InputCostUSD, stats.kpi.OutputCostUSD, stats.kpi.CacheReadCostUSD, stats.kpi.CacheWriteCostUSD,
+				tsInCost, tsOutCost, tsCRCost, tsCWCost)
+		}
+		if math.Abs(stats.kpi.InputCostUSD-tmInCost) > 1e-9 ||
+			math.Abs(stats.kpi.OutputCostUSD-tmOutCost) > 1e-9 ||
+			math.Abs(stats.kpi.CacheReadCostUSD-tmCRCost) > 1e-9 ||
+			math.Abs(stats.kpi.CacheWriteCostUSD-tmCWCost) > 1e-9 {
+			t.Fatalf("%s KPI cost breakdown != byToolModel sum: kpi=(%v,%v,%v,%v) tm=(%v,%v,%v,%v)",
+				name, stats.kpi.InputCostUSD, stats.kpi.OutputCostUSD, stats.kpi.CacheReadCostUSD, stats.kpi.CacheWriteCostUSD,
+				tmInCost, tmOutCost, tmCRCost, tmCWCost)
 		}
 		// Verify zero-cost fallback estimated claude-opus-4 (which had cost_usd=0 forced) and marked unpriced-custom-alpha CostUnavailable.
 		foundOpus := false

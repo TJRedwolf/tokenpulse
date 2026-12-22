@@ -748,6 +748,29 @@ func TestPricingETagPrefixAndOverrideReset(t *testing.T) {
 	}
 }
 
+func TestCalculateCostBreakdown(t *testing.T) {
+	svc := pricing.NewService(nil)
+	// claude-sonnet-4-20250514: $3/1M in, $15/1M out, $0.30/1M cache_read, $3.75/1M cache_write
+	cb, ok := svc.CalculateCostBreakdown("claude-sonnet-4-20250514", 1_000_000, 200_000, 10_000_000, 500_000)
+	if !ok {
+		t.Fatalf("expected known model claude-sonnet-4-20250514 to be quoted")
+	}
+	if math.Abs(cb.InputUSD-3.0) > 1e-9 ||
+		math.Abs(cb.OutputUSD-3.0) > 1e-9 ||
+		math.Abs(cb.CacheReadUSD-3.0) > 1e-9 ||
+		math.Abs(cb.CacheWriteUSD-1.875) > 1e-9 {
+		t.Fatalf("unexpected cost breakdown: %+v", cb)
+	}
+	total, quoted := svc.CalculateCostQuoted("claude-sonnet-4-20250514", 1_000_000, 200_000, 10_000_000, 500_000)
+	if !quoted || math.Abs((cb.InputUSD+cb.OutputUSD+cb.CacheReadUSD+cb.CacheWriteUSD)-total) > 1e-9 {
+		t.Fatalf("breakdown sum mismatch vs CalculateCostQuoted: breakdown=%+v total=%v", cb, total)
+	}
+
+	if empty, found := svc.CalculateCostBreakdown("nonexistent-model-xyz", 1000, 500, 2000, 100); found || empty != (pricing.CostBreakdown{}) {
+		t.Fatalf("expected unpriced model to return zero breakdown and ok=false, got ok=%v cb=%+v", found, empty)
+	}
+}
+
 func BenchmarkLookupRate(b *testing.B) {
 	svc := pricing.NewService(nil)
 	models := []string{

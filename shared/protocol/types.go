@@ -208,6 +208,10 @@ type KPISummary struct {
 	CacheReadTokens       int64   `json:"cache_read_tokens"`
 	CacheWriteTokens      int64   `json:"cache_write_tokens"`
 	TotalCostUSD          float64 `json:"total_cost_usd"`
+	InputCostUSD          float64 `json:"input_cost_usd,omitempty"`
+	OutputCostUSD         float64 `json:"output_cost_usd,omitempty"`
+	CacheReadCostUSD      float64 `json:"cache_read_cost_usd,omitempty"`
+	CacheWriteCostUSD     float64 `json:"cache_write_cost_usd,omitempty"`
 	RecordCount           int64   `json:"record_count"`
 	ActiveDevices         int     `json:"active_devices"`
 	CacheHitRate          float64 `json:"cache_hit_rate"`
@@ -217,14 +221,18 @@ type KPISummary struct {
 
 // TimeseriesPoint represents aggregated token usage and cost for a single time bucket.
 type TimeseriesPoint struct {
-	Timestamp        string  `json:"timestamp"`
-	InputTokens      int64   `json:"input_tokens"`
-	OutputTokens     int64   `json:"output_tokens"`
-	CacheReadTokens  int64   `json:"cache_read_tokens"`
-	CacheWriteTokens int64   `json:"cache_write_tokens"`
-	TotalTokens      int64   `json:"total_tokens"`
-	CostUSD          float64 `json:"cost_usd"`
-	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
+	Timestamp         string  `json:"timestamp"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CacheReadTokens   int64   `json:"cache_read_tokens"`
+	CacheWriteTokens  int64   `json:"cache_write_tokens"`
+	TotalTokens       int64   `json:"total_tokens"`
+	CostUSD           float64 `json:"cost_usd"`
+	InputCostUSD      float64 `json:"input_cost_usd,omitempty"`
+	OutputCostUSD     float64 `json:"output_cost_usd,omitempty"`
+	CacheReadCostUSD  float64 `json:"cache_read_cost_usd,omitempty"`
+	CacheWriteCostUSD float64 `json:"cache_write_cost_usd,omitempty"`
+	CostUnavailable   bool    `json:"cost_unavailable,omitempty"`
 }
 
 // BreakdownItem represents aggregated usage grouped by a single dimension (e.g., tool or model).
@@ -244,17 +252,21 @@ type BreakdownItem struct {
 
 // ToolModelBreakdown represents aggregated usage for a single (tool, canonical model) pair.
 type ToolModelBreakdown struct {
-	Tool             string  `json:"tool"`
-	Model            string  `json:"model"`
-	InputTokens      int64   `json:"input_tokens"`
-	OutputTokens     int64   `json:"output_tokens"`
-	CacheReadTokens  int64   `json:"cache_read_tokens"`
-	CacheWriteTokens int64   `json:"cache_write_tokens"`
-	TotalTokens      int64   `json:"total_tokens"`
-	CostUSD          float64 `json:"cost_usd"`
-	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
-	CacheSavingsUSD  float64 `json:"cache_savings_usd,omitempty"`
-	RecordCount      int64   `json:"record_count"`
+	Tool              string  `json:"tool"`
+	Model             string  `json:"model"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CacheReadTokens   int64   `json:"cache_read_tokens"`
+	CacheWriteTokens  int64   `json:"cache_write_tokens"`
+	TotalTokens       int64   `json:"total_tokens"`
+	CostUSD           float64 `json:"cost_usd"`
+	InputCostUSD      float64 `json:"input_cost_usd,omitempty"`
+	OutputCostUSD     float64 `json:"output_cost_usd,omitempty"`
+	CacheReadCostUSD  float64 `json:"cache_read_cost_usd,omitempty"`
+	CacheWriteCostUSD float64 `json:"cache_write_cost_usd,omitempty"`
+	CostUnavailable   bool    `json:"cost_unavailable,omitempty"`
+	CacheSavingsUSD   float64 `json:"cache_savings_usd,omitempty"`
+	RecordCount       int64   `json:"record_count"`
 }
 
 // SeriesPoint holds aggregated tokens and cost for one time bucket within a dimension series.

@@ -773,6 +773,36 @@ func effectiveCacheReadRate(rate ModelRate) float64 {
 	return 0
 }
 
+// CostBreakdown holds estimated USD costs split by token category for a model.
+type CostBreakdown struct {
+	InputUSD      float64
+	OutputUSD     float64
+	CacheReadUSD  float64
+	CacheWriteUSD float64
+}
+
+func clampNonNegativeCost(v float64) float64 {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+// CalculateCostBreakdown computes per-category estimated USD costs using the model's rate.
+func (s *Service) CalculateCostBreakdown(model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) (CostBreakdown, bool) {
+	rate, ok := s.LookupRate(model)
+	if !ok {
+		return CostBreakdown{}, false
+	}
+	cacheReadRate := effectiveCacheReadRate(rate)
+	return CostBreakdown{
+		InputUSD:      clampNonNegativeCost(float64(inputTokens) * rate.InputCostPerToken),
+		OutputUSD:     clampNonNegativeCost(float64(outputTokens) * rate.OutputCostPerToken),
+		CacheReadUSD:  clampNonNegativeCost(float64(cacheReadTokens) * cacheReadRate),
+		CacheWriteUSD: clampNonNegativeCost(float64(cacheWriteTokens) * rate.CacheWriteCostPerToken),
+	}, true
+}
+
 // CalculateCost computes the USD cost for the given token counts using the model's rate.
 func (s *Service) CalculateCost(model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) float64 {
 	cost, _ := s.CalculateCostQuoted(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
@@ -781,19 +811,11 @@ func (s *Service) CalculateCost(model string, inputTokens, outputTokens, cacheRe
 
 // CalculateCostQuoted computes the USD cost and reports whether a matching rate existed.
 func (s *Service) CalculateCostQuoted(model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) (float64, bool) {
-	rate, ok := s.LookupRate(model)
+	cb, ok := s.CalculateCostBreakdown(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
 	if !ok {
 		return 0, false
 	}
-	cacheReadRate := effectiveCacheReadRate(rate)
-	cost := float64(inputTokens)*rate.InputCostPerToken +
-		float64(outputTokens)*rate.OutputCostPerToken +
-		float64(cacheReadTokens)*cacheReadRate +
-		float64(cacheWriteTokens)*rate.CacheWriteCostPerToken
-	if cost < 0 {
-		return 0, true
-	}
-	return cost, true
+	return cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD, true
 }
 
 // CalculateCacheSavings estimates the USD saved by reading cacheReadTokens at cache-read rate vs full input rate.

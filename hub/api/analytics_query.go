@@ -108,7 +108,7 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		wg.Add(1)
 		go func(p dbx.Params) {
 			defer wg.Done()
-			res, e := queryMultiBreakdown(qCtx, scope.app, source, where, p, scope.rhythm)
+			res, e := queryMultiBreakdown(qCtx, scope.app, scope.pricing, source, where, p, scope.rhythm)
 			if e != nil {
 				setErr(e)
 				return
@@ -157,7 +157,7 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		wg.Add(1)
 		go func(p dbx.Params) {
 			defer wg.Done()
-			res, e := queryTimeseries(qCtx, scope.app, source, where, p, bucketExpr)
+			res, e := queryTimeseries(qCtx, scope.app, scope.pricing, source, where, p, bucketExpr)
 			if e != nil {
 				setErr(e)
 				return
@@ -205,7 +205,7 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		stats.topModels, stats.hasOtherModel = selectTopSeriesKeys(modelKeys)
 		if !scope.skipTimeseries {
 			stats.timeseries, stats.toolTimeseries, stats.modelTimeseries, err = queryCombinedTimeseries(
-				ctx, scope.app, source, where, params, bucketExpr,
+				ctx, scope.app, scope.pricing, source, where, params, bucketExpr,
 				toolKeys, stats.topTools, stats.hasOtherTool,
 				modelKeys, stats.topModels, stats.hasOtherModel,
 			)
@@ -258,10 +258,18 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	kpi := &stats.kpi
 	for index := range stats.byModel {
 		model := &stats.byModel[index]
-		if scope.pricing != nil && model.CacheReadTokens > 0 {
-			savings := scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
-			model.CacheSavingsUSD = savings
-			kpi.CacheSavingsUSD += savings
+		if scope.pricing != nil {
+			if model.CacheReadTokens > 0 {
+				savings := scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
+				model.CacheSavingsUSD = savings
+				kpi.CacheSavingsUSD += savings
+			}
+			if cb, ok := scope.pricing.CalculateCostBreakdown(model.Key, model.InputTokens, model.OutputTokens, model.CacheReadTokens, model.CacheWriteTokens); ok {
+				kpi.InputCostUSD += cb.InputUSD
+				kpi.OutputCostUSD += cb.OutputUSD
+				kpi.CacheReadCostUSD += cb.CacheReadUSD
+				kpi.CacheWriteCostUSD += cb.CacheWriteUSD
+			}
 		}
 		kpi.InputTokens += model.InputTokens
 		kpi.OutputTokens += model.OutputTokens
@@ -792,9 +800,10 @@ func queryActivityRhythm(ctx context.Context, app core.App, source, rangeWhere s
 	return out, nil
 }
 
-func queryTimeseries(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params, bucketExpr string) ([]protocol.TimeseriesPoint, error) {
+func queryTimeseries(ctx context.Context, app core.App, pricingSvc *pricing.Service, source, rangeWhere string, rangeParams dbx.Params, bucketExpr string) ([]protocol.TimeseriesPoint, error) {
 	type row struct {
 		Timestamp        string  `db:"timestamp"`
+		ModelKey         string  `db:"model_key"`
 		InputTokens      int64   `db:"input_tokens"`
 		OutputTokens     int64   `db:"output_tokens"`
 		CacheReadTokens  int64   `db:"cache_read_tokens"`
@@ -805,6 +814,7 @@ func queryTimeseries(ctx context.Context, app core.App, source, rangeWhere strin
 	var rows []row
 	q := fmt.Sprintf(`SELECT
 		%s AS timestamp,
+		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model_key,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -813,22 +823,39 @@ func queryTimeseries(ctx context.Context, app core.App, source, rangeWhere strin
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
 	FROM %s
 	WHERE %s
-	GROUP BY timestamp
-	ORDER BY timestamp ASC`, bucketExpr, source, rangeWhere)
+	GROUP BY timestamp, model_key
+	ORDER BY timestamp ASC, model_key ASC`, bucketExpr, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
-	out := make([]protocol.TimeseriesPoint, 0, len(rows))
+	tsByBucket := make(map[string]*protocol.TimeseriesPoint)
+	order := make([]string, 0)
 	for _, r := range rows {
-		out = append(out, protocol.TimeseriesPoint{
-			Timestamp:        r.Timestamp,
-			InputTokens:      r.InputTokens,
-			OutputTokens:     r.OutputTokens,
-			CacheReadTokens:  r.CacheReadTokens,
-			CacheWriteTokens: r.CacheWriteTokens,
-			TotalTokens:      r.TotalTokens,
-			CostUSD:          r.CostUSD,
-		})
+		pt := tsByBucket[r.Timestamp]
+		if pt == nil {
+			pt = &protocol.TimeseriesPoint{Timestamp: r.Timestamp}
+			tsByBucket[r.Timestamp] = pt
+			order = append(order, r.Timestamp)
+		}
+		pt.InputTokens += r.InputTokens
+		pt.OutputTokens += r.OutputTokens
+		pt.CacheReadTokens += r.CacheReadTokens
+		pt.CacheWriteTokens += r.CacheWriteTokens
+		pt.TotalTokens += r.TotalTokens
+		pt.CostUSD += r.CostUSD
+		if pricingSvc != nil {
+			if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
+				pt.InputCostUSD += cb.InputUSD
+				pt.OutputCostUSD += cb.OutputUSD
+				pt.CacheReadCostUSD += cb.CacheReadUSD
+				pt.CacheWriteCostUSD += cb.CacheWriteUSD
+			}
+		}
+	}
+	sort.Strings(order)
+	out := make([]protocol.TimeseriesPoint, 0, len(order))
+	for _, ts := range order {
+		out = append(out, *tsByBucket[ts])
 	}
 	return out, nil
 }
@@ -1009,6 +1036,7 @@ func buildDimensionSeriesFromMap(
 func queryCombinedTimeseries(
 	ctx context.Context,
 	app core.App,
+	pricingSvc *pricing.Service,
 	source, rangeWhere string,
 	rangeParams dbx.Params,
 	bucketExpr string,
@@ -1076,6 +1104,14 @@ func queryCombinedTimeseries(
 		pt.CacheWriteTokens += r.CacheWriteTokens
 		pt.TotalTokens += r.TotalTokens
 		pt.CostUSD += r.CostUSD
+		if pricingSvc != nil {
+			if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
+				pt.InputCostUSD += cb.InputUSD
+				pt.OutputCostUSD += cb.OutputUSD
+				pt.CacheReadCostUSD += cb.CacheReadUSD
+				pt.CacheWriteCostUSD += cb.CacheWriteUSD
+			}
+		}
 
 		if toolByKey != nil {
 			tKey := resolveSeriesKey(r.ToolKey, false, topTools, hasOtherTool)
@@ -1158,6 +1194,7 @@ func breakdownMapToSortedSlice(m map[string]protocol.BreakdownItem) []protocol.B
 func queryMultiBreakdown(
 	ctx context.Context,
 	app core.App,
+	pricingSvc *pricing.Service,
 	source, rangeWhere string,
 	rangeParams dbx.Params,
 	includeOwner bool,
@@ -1229,6 +1266,14 @@ func queryMultiBreakdown(
 			acc.CacheWriteTokens += r.CacheWriteTokens
 			acc.TotalTokens += r.TotalTokens
 			acc.CostUSD += r.CostUSD
+			if pricingSvc != nil {
+				if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
+					acc.InputCostUSD += cb.InputUSD
+					acc.OutputCostUSD += cb.OutputUSD
+					acc.CacheReadCostUSD += cb.CacheReadUSD
+					acc.CacheWriteCostUSD += cb.CacheWriteUSD
+				}
+			}
 			acc.RecordCount += r.RecordCount
 			toolModelMap[tmKey] = acc
 		}
