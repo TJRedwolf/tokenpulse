@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
 import {
   groupProjects,
@@ -1804,5 +1807,48 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
         );
       }
     }
+  });
+});
+
+describe('PWA manifest and static assets', () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const publicDir = path.join(webRoot, 'public');
+
+  const readPngSize = (filePath) => {
+    const buf = fs.readFileSync(filePath);
+    assert.ok(buf.length >= 24, `PNG too small: ${filePath}`);
+    assert.equal(buf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `invalid PNG header: ${filePath}`);
+    return `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`;
+  };
+
+  it('keeps manifest.json, index.html links, and PNG icon dimensions consistent', () => {
+    const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+    assert.ok(html.includes('viewport-fit=cover'), 'index.html should include viewport-fit=cover');
+    assert.ok(html.includes('<link rel="manifest" href="/manifest.json" />'), 'index.html should link manifest.json');
+    assert.ok(
+      html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />'),
+      'index.html should link apple-touch-icon.png'
+    );
+    assert.equal(readPngSize(path.join(publicDir, 'apple-touch-icon.png')), '180x180');
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(publicDir, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.name, 'TokenPulse');
+    assert.equal(manifest.short_name, 'TokenPulse');
+    assert.equal(manifest.start_url, '/');
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+
+    const purposes = new Set();
+    for (const icon of manifest.icons) {
+      assert.ok(icon.src.startsWith('/'), `icon src should be root-relative: ${icon.src}`);
+      const iconPath = path.join(publicDir, icon.src.slice(1));
+      assert.ok(fs.existsSync(iconPath), `missing icon asset: ${icon.src}`);
+      if (icon.type === 'image/png') {
+        assert.equal(readPngSize(iconPath), icon.sizes, `PNG dimension mismatch for ${icon.src}`);
+      }
+      if (icon.purpose) purposes.add(icon.purpose);
+    }
+    assert.ok(purposes.has('any'), 'manifest should declare at least one "any" icon');
+    assert.ok(purposes.has('maskable'), 'manifest should declare at least one "maskable" icon');
   });
 });
