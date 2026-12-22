@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -771,6 +772,148 @@ func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
 	} {
 		if r := env.doJSON(test, http.MethodGet, invalid, token, nil); r.Code != http.StatusBadRequest {
 			test.Fatalf("expected 400 for auth %s, got %d", invalid, r.Code)
+		}
+	}
+}
+
+func TestProfileBrandIconsRenderingAndSafety(test *testing.T) {
+	urlRefRe := regexp.MustCompile(`url\(#([^)]+)\)`)
+	whiteFillRe := regexp.MustCompile(`(?i)fill="(?:#fff|#ffffff|white)"`)
+	paintAttrRe := regexp.MustCompile(`(?:fill|stroke)="`)
+
+	checkIcon := func(label string, def profileBrandIconDef) {
+		test.Helper()
+		if def.viewBox == "" || def.body == "" {
+			test.Fatalf("empty icon definition for %s", label)
+		}
+		if strings.Contains(def.fill, "url(#") {
+			test.Fatalf("outer fill must not reference url(#...) before ID scoping in %s", label)
+		}
+		if def.fill == "" && !paintAttrRe.MatchString(def.body) {
+			test.Fatalf("icon has neither outer fill nor inner paint in %s", label)
+		}
+		lower := strings.ToLower(def.body)
+		for _, forbidden := range []string{"href=", "<script", "<image", "<foreignobject", "data:image"} {
+			if strings.Contains(lower, forbidden) {
+				test.Fatalf("forbidden token %q in icon %s", forbidden, label)
+			}
+		}
+		if !strings.Contains(lower, "<mask") && whiteFillRe.MatchString(def.body) {
+			test.Fatalf("non-mask white fill found in icon %s", label)
+		}
+		scoped := scopeProfileSVGIconBody(def.body, "test0")
+		defined := make(map[string]struct{})
+		for _, m := range profileSVGIDAttrRe.FindAllStringSubmatch(scoped, -1) {
+			defined[m[1]] = struct{}{}
+		}
+		for _, m := range urlRefRe.FindAllStringSubmatch(scoped, -1) {
+			if _, ok := defined[m[1]]; !ok {
+				test.Fatalf("dangling url(#%s) after scoping in %s", m[1], label)
+			}
+		}
+		var doc struct {
+			XMLName xml.Name `xml:"svg"`
+		}
+		wrapped := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="` + def.viewBox + `">` + scoped + `</svg>`
+		if err := xml.Unmarshal([]byte(wrapped), &doc); err != nil {
+			test.Fatalf("icon %s is not valid XML: %v", label, err)
+		}
+	}
+
+	for key, def := range profileModelIcons {
+		checkIcon("model:"+key, def)
+	}
+	for key, def := range profileToolIcons {
+		checkIcon("tool:"+key, def)
+	}
+
+	// Key resolution parity checks
+	for model, want := range map[string]string{
+		"claude-sonnet-4-5-20250929":     "claude",
+		"gpt-4.1":                        "openai",
+		"gemini-2.5-pro":                 "gemini",
+		"google/gemma-3-27b":             "gemma",
+		"glm-4.5":                        "glm",
+		"hy4flash":                       "hunyuan",
+		"mai-code-2-Flash":               "microsoft",
+		"vertex_ai/meta/muse-spark-1.3":  "llama",
+		"ollama/custom-local":            "ollama",
+		"my-private-internal-model-name": "",
+	} {
+		if got := resolveProfileModelIconKey(model); got != want {
+			test.Fatalf("resolveProfileModelIconKey(%q) = %q, want %q", model, got, want)
+		}
+	}
+	for tool, want := range map[string]string{
+		"claude-code": "claude-code",
+		"codex":       "codex",
+		"gemini-cli":  "gemini-cli",
+		"workbuddy":   "workbuddy",
+		"roocode":     "roo-code",
+		"unknown-cli": "",
+	} {
+		if got := resolveProfileToolIconKey(tool); got != want {
+			test.Fatalf("resolveProfileToolIconKey(%q) = %q, want %q", tool, got, want)
+		}
+	}
+
+	// Render overview.svg, tools.svg, and models.svg with duplicate gradient brands and verify valid XML + unique IDs + auto theme CSS.
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "icons@example.invalid", "member", "", false)
+	now := time.Now().UTC()
+	env.addDeviceUsage(test, token,
+		protocol.UsageRecordDTO{RecordedAt: now, Tool: "claude-code", Model: "gemini-2.5-pro", InputTokens: 5000, OutputTokens: 1000},
+		protocol.UsageRecordDTO{RecordedAt: now, Tool: "gemini-cli", Model: "gemini-2.5-flash", InputTokens: 4000, OutputTokens: 800},
+		protocol.UsageRecordDTO{RecordedAt: now, Tool: "codex", Model: "hy4flash", InputTokens: 3000, OutputTokens: 600},
+		protocol.UsageRecordDTO{RecordedAt: now, Tool: "workbuddy", Model: "mai-code-2-Flash", InputTokens: 2000, OutputTokens: 400},
+		protocol.UsageRecordDTO{RecordedAt: now, Tool: "custom-unknown-cli", Model: "private-internal-v1", InputTokens: 1000, OutputTokens: 200},
+	)
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"tools-auto", "/api/tokenpulse/me/card.svg?kind=tools&locale=zh&theme=auto&tz=UTC"},
+		{"tools-compact-dark", "/api/tokenpulse/me/card.svg?kind=tools&locale=en&theme=dark&compact=1&tz=UTC"},
+		{"models-auto", "/api/tokenpulse/me/card.svg?kind=models&locale=zh&theme=auto&tz=UTC"},
+		{"models-light", "/api/tokenpulse/me/card.svg?kind=models&locale=en&theme=light&tz=UTC"},
+		{"overview-auto", "/api/tokenpulse/me/card.svg?kind=overview&locale=zh&theme=auto&tz=UTC"},
+		{"overview-compact-dark", "/api/tokenpulse/me/card.svg?kind=overview&locale=en&theme=dark&compact=1&tz=UTC"},
+	} {
+		resp := env.doJSON(test, http.MethodGet, tc.path, token, nil)
+		if resp.Code != http.StatusOK {
+			test.Fatalf("%s: HTTP %d %s", tc.name, resp.Code, resp.Body.String())
+		}
+		svg := resp.Body.String()
+		var parsed struct {
+			XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+		}
+		if err := xml.Unmarshal(resp.Body.Bytes(), &parsed); err != nil {
+			test.Fatalf("%s: invalid XML: %v", tc.name, err)
+		}
+		if strings.Count(svg, "<svg ") < 4 {
+			test.Fatalf("%s: expected embedded nested brand icon <svg> elements", tc.name)
+		}
+		for _, forbidden := range []string{"href=", "<script", "<image", "<foreignObject"} {
+			if strings.Contains(svg, forbidden) {
+				test.Fatalf("%s: unexpected forbidden token %q", tc.name, forbidden)
+			}
+		}
+		// Ensure every id="..." inside the rendered card is globally unique and all url(#...) resolve.
+		seenIDs := make(map[string]int)
+		for _, m := range profileSVGIDAttrRe.FindAllStringSubmatch(svg, -1) {
+			seenIDs[m[1]]++
+			if seenIDs[m[1]] > 1 {
+				test.Fatalf("%s: duplicate SVG id %q across embedded icons", tc.name, m[1])
+			}
+		}
+		for _, m := range urlRefRe.FindAllStringSubmatch(svg, -1) {
+			if seenIDs[m[1]] == 0 {
+				test.Fatalf("%s: dangling url(#%s) in rendered card", tc.name, m[1])
+			}
+		}
+		if strings.Contains(tc.path, "theme=auto") && !strings.Contains(svg, ".icon-ink{color:var(--ink)}") {
+			test.Fatalf("%s: auto theme SVG missing .icon-ink adaptive CSS rule", tc.name)
 		}
 	}
 }

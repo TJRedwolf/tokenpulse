@@ -91,7 +91,7 @@ func (card *profileSVG) writeStyles() {
 	}
 	l := card.lightPalette
 	d := card.darkPalette
-	fmt.Fprintf(card, `<style>:root{color-scheme:light dark;--bg:%s;--surface:%s;--border:%s;--sborder:%s;--track:%s;--ink:%s;--muted:%s;--accent:%s;--aink:%s;--blbg:%s;--blink:%s;--s0:%s;--s1:%s;--s2:%s;--s3:%s;--s4:%s;--c0:%s;--c1:%s;--c2:%s;--c3:%s;--c4:%s;--c5:%s;--m0:%s;--m1:%s;--m2:%s;--m3:%s}@media (prefers-color-scheme:dark){:root{--bg:%s;--surface:%s;--border:%s;--sborder:%s;--track:%s;--ink:%s;--muted:%s;--accent:%s;--aink:%s;--blbg:%s;--blink:%s;--s0:%s;--s1:%s;--s2:%s;--s3:%s;--s4:%s;--c0:%s;--c1:%s;--c2:%s;--c3:%s;--c4:%s;--c5:%s;--m0:%s;--m1:%s;--m2:%s;--m3:%s}}.num{font-variant-numeric:tabular-nums}.bg-fill{fill:var(--bg)}.bg-stroke{stroke:var(--border)}.surface-fill{fill:var(--surface)}.surface-stroke{stroke:var(--sborder)}.track-fill{fill:var(--track)}.divider{stroke:var(--border)}.accent-stroke{stroke:var(--accent)}.ink{fill:var(--ink)}.muted{fill:var(--muted)}.accent{fill:var(--accent)}.accent-ink{fill:var(--aink)}.blbg{fill:var(--blbg)}.blink{fill:var(--blink)}.s0{fill:var(--s0)}.s1{fill:var(--s1)}.s2{fill:var(--s2)}.s3{fill:var(--s3)}.s4{fill:var(--s4)}.c0{fill:var(--c0)}.c1{fill:var(--c1)}.c2{fill:var(--c2)}.c3{fill:var(--c3)}.c4{fill:var(--c4)}.c5{fill:var(--c5)}.m0{fill:var(--m0)}.m1{fill:var(--m1)}.m2{fill:var(--m2)}.m3{fill:var(--m3)}</style>`,
+	fmt.Fprintf(card, `<style>:root{color-scheme:light dark;--bg:%s;--surface:%s;--border:%s;--sborder:%s;--track:%s;--ink:%s;--muted:%s;--accent:%s;--aink:%s;--blbg:%s;--blink:%s;--s0:%s;--s1:%s;--s2:%s;--s3:%s;--s4:%s;--c0:%s;--c1:%s;--c2:%s;--c3:%s;--c4:%s;--c5:%s;--m0:%s;--m1:%s;--m2:%s;--m3:%s}@media (prefers-color-scheme:dark){:root{--bg:%s;--surface:%s;--border:%s;--sborder:%s;--track:%s;--ink:%s;--muted:%s;--accent:%s;--aink:%s;--blbg:%s;--blink:%s;--s0:%s;--s1:%s;--s2:%s;--s3:%s;--s4:%s;--c0:%s;--c1:%s;--c2:%s;--c3:%s;--c4:%s;--c5:%s;--m0:%s;--m1:%s;--m2:%s;--m3:%s}}.num{font-variant-numeric:tabular-nums}.bg-fill{fill:var(--bg)}.bg-stroke{stroke:var(--border)}.surface-fill{fill:var(--surface)}.surface-stroke{stroke:var(--sborder)}.track-fill{fill:var(--track)}.divider{stroke:var(--border)}.accent-stroke{stroke:var(--accent)}.ink{fill:var(--ink)}.muted{fill:var(--muted)}.icon-ink{color:var(--ink)}.icon-muted{color:var(--muted)}.accent{fill:var(--accent)}.accent-ink{fill:var(--aink)}.blbg{fill:var(--blbg)}.blink{fill:var(--blink)}.s0{fill:var(--s0)}.s1{fill:var(--s1)}.s2{fill:var(--s2)}.s3{fill:var(--s3)}.s4{fill:var(--s4)}.c0{fill:var(--c0)}.c1{fill:var(--c1)}.c2{fill:var(--c2)}.c3{fill:var(--c3)}.c4{fill:var(--c4)}.c5{fill:var(--c5)}.m0{fill:var(--m0)}.m1{fill:var(--m1)}.m2{fill:var(--m2)}.m3{fill:var(--m3)}</style>`,
 		l.background, l.surface, l.border, l.surfaceBorder, l.track, l.ink, l.muted, l.accent, l.accentInk, l.badgeLeftBg, l.badgeLeftInk,
 		l.scale[0], l.scale[1], l.scale[2], l.scale[3], l.scale[4],
 		l.series[0], l.series[1], l.series[2], l.series[3], l.series[4], l.series[5],
@@ -842,9 +842,28 @@ func (card *profileSVG) breakdown(kind string, breakdown *profileBreakdown) {
 		fillW := max(4, int(math.Round(float64(item.Tokens)/float64(breakdown.totalTokens)*float64(trackW))))
 		tip := fmt.Sprintf("%s: %.1f%% (%s)", name, pct, formatCompactTokens(item.Tokens))
 
-		fmt.Fprintf(card, `<circle cx="29" cy="%d" r="4.5" fill="%s"%s/>`,
+		fmt.Fprintf(card, `<circle cx="28" cy="%d" r="3.5" fill="%s"%s/>`,
 			rowY-4, card.series[colorIdx], card.classAttr(fmt.Sprintf("c%d", colorIdx), false))
-		card.text(42, rowY, nameSize, 600, card.ink, "ink", false, "start", truncateSVGLabel(name, 34))
+		labelX := 40
+		maxChars := 34
+		if !item.Other {
+			iconSize := 14
+			iconY := rowY - 12
+			labelX = 57
+			maxChars = 31
+			if card.compact {
+				iconSize = 12
+				iconY = rowY - 10
+				labelX = 54
+			}
+			scope := fmt.Sprintf("%s-%d", kind, i)
+			if kind == "tools" {
+				card.renderToolIcon(38, iconY, iconSize, item.Name, scope)
+			} else {
+				card.renderModelIcon(38, iconY, iconSize, item.Name, scope)
+			}
+		}
+		card.text(labelX, rowY, nameSize, 600, card.ink, "ink", false, "start", truncateSVGLabel(name, maxChars))
 
 		fmt.Fprintf(card, `<g><rect x="%d" y="%d" width="%d" height="8" rx="4" fill="%s"%s/><rect x="%d" y="%d" width="%d" height="8" rx="4" fill="%s"%s><title>%s</title></rect></g>`,
 			trackX, rowY-9, trackW, card.track, card.classAttr("track-fill", false),
@@ -1016,9 +1035,13 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 			pct := float64(item.Tokens) * 100 / float64(breakdown.totalTokens)
 			fillW := max(4, int(math.Round(float64(item.Tokens)/float64(breakdown.totalTokens)*110.0)))
 
-			fmt.Fprintf(card, `<circle cx="411" cy="%d" r="3.5" fill="%s"%s/>`,
-				ry-4, card.series[colorIdx], card.classAttr(fmt.Sprintf("c%d", colorIdx), false))
-			card.text(421, ry, 12, 600, card.ink, "ink", false, "start", truncateSVGLabel(name, 16))
+			if item.Other {
+				fmt.Fprintf(card, `<circle cx="413" cy="%d" r="3.5" fill="%s"%s/>`,
+					ry-4, card.series[colorIdx], card.classAttr(fmt.Sprintf("c%d", colorIdx), false))
+			} else {
+				card.renderToolIcon(406, ry-11, 14, item.Name, fmt.Sprintf("ov-%d", i))
+			}
+			card.text(425, ry, 12, 600, card.ink, "ink", false, "start", truncateSVGLabel(name, 15))
 			fmt.Fprintf(card, `<g><rect x="556" y="%d" width="110" height="7" rx="3.5" fill="%s"%s/><rect x="556" y="%d" width="%d" height="7" rx="3.5" fill="%s"%s/></g>`,
 				ry-8, card.track, card.classAttr("track-fill", false),
 				ry-8, fillW, card.series[colorIdx], card.classAttr(fmt.Sprintf("c%d", colorIdx), false))
