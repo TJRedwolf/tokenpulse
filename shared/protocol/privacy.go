@@ -33,18 +33,34 @@ func HashOneWay(s string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])[:16]
+	var hexBuf [16]byte
+	hex.Encode(hexBuf[:], sum[:8])
+	return string(hexBuf[:])
 }
 
 // MakeDedupKey computes a deterministic 64-character lowercase SHA-256 hex key
 // from the given record identity components.
 func MakeDedupKey(deviceID, tool, sessionID, msgID string) string {
-	h := sha256.New()
-	for _, part := range []string{deviceID, tool, sessionID, msgID} {
-		h.Write([]byte(part))
-		h.Write([]byte{0})
+	totalLen := len(deviceID) + len(tool) + len(sessionID) + len(msgID) + 4
+	var stackBuf [256]byte
+	var buf []byte
+	if totalLen <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, totalLen)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	buf = append(buf, deviceID...)
+	buf = append(buf, 0)
+	buf = append(buf, tool...)
+	buf = append(buf, 0)
+	buf = append(buf, sessionID...)
+	buf = append(buf, 0)
+	buf = append(buf, msgID...)
+	buf = append(buf, 0)
+	sum := sha256.Sum256(buf)
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:], sum[:])
+	return string(hexBuf[:])
 }
 
 // ValidateUsageRecord verifies that a UsageRecordDTO contains required metadata,

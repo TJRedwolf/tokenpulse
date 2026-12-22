@@ -506,3 +506,17 @@ func TestValidateProjectAliases(t *testing.T) {
 		t.Fatalf("expected %d total aliases to fail", MaxProjectAliases+1)
 	}
 }
+
+func BenchmarkHashOneWay(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = HashOneWay("/home/user/workspace/tokenpulse-project")
+	}
+}
+
+func BenchmarkMakeDedupKey(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = MakeDedupKey("dev-0123456789ab", ToolClaudeCode, "session-abcdef-123456", "msg-000012345")
+	}
+}
