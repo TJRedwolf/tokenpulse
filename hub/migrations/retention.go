@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	retentionBatchSize     = 5000
+	retentionBatchSize     = 1000
+	retentionBatchYield    = 10 * time.Millisecond
 	retentionCheckInterval = 6 * time.Hour
 	retentionTimeLayout    = "2006-01-02 15:04:05.000Z"
 )
@@ -124,6 +125,11 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 		totalDeleted += affected
 		if len(ids) < retentionBatchSize {
 			break
+		}
+		select {
+		case <-ctx.Done():
+			return totalDeleted, ctx.Err()
+		case <-time.After(retentionBatchYield):
 		}
 	}
 

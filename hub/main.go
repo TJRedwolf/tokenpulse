@@ -94,7 +94,15 @@ func setupApp(app core.App) error {
 		)
 
 		if fsys := webFS(); fsys != nil {
-			se.Router.GET("/{path...}", apis.Static(fsys, true))
+			staticHandler := apis.Static(fsys, true)
+			se.Router.GET("/{path...}", func(e *core.RequestEvent) error {
+				if strings.HasPrefix(e.Request.URL.Path, "/assets/") {
+					e.Response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					e.Response.Header().Set("Cache-Control", "no-cache")
+				}
+				return staticHandler(e)
+			}).Bind(apis.GzipWithConfig(apis.GzipConfig{MinLength: 1024}))
 		}
 
 		return se.Next()

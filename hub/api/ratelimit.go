@@ -14,6 +14,8 @@ import (
 	"github.com/pocketbase/pocketbase/tools/hook"
 )
 
+const maxRateLimitBuckets = 16384
+
 type tokenBucket struct {
 	tokens   float64
 	lastTime time.Time
@@ -58,6 +60,35 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 
 	b, ok := rl.buckets[key]
 	if !ok {
+		if len(rl.buckets) >= maxRateLimitBuckets {
+			cutoff := now.Add(-10 * time.Minute)
+			for k, existing := range rl.buckets {
+				if existing.lastTime.Before(cutoff) {
+					delete(rl.buckets, k)
+				}
+			}
+			rl.lastCleanup = now
+			// Still at cap: evict oldest ~10% to bound memory under distributed IP floods.
+			if len(rl.buckets) >= maxRateLimitBuckets {
+				targetEvict := maxRateLimitBuckets / 10
+				for i := 0; i < targetEvict && len(rl.buckets) > 0; i++ {
+					var oldestKey string
+					var oldestAt time.Time
+					first := true
+					for k, existing := range rl.buckets {
+						if first || existing.lastTime.Before(oldestAt) {
+							oldestKey = k
+							oldestAt = existing.lastTime
+							first = false
+						}
+					}
+					if oldestKey == "" {
+						break
+					}
+					delete(rl.buckets, oldestKey)
+				}
+			}
+		}
 		b = &tokenBucket{
 			tokens:   rl.burst,
 			lastTime: now,

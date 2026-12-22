@@ -17,6 +17,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 const onlineThreshold = 90 * time.Second
@@ -348,7 +349,7 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 	}
 
 	// Delete usage_records in bounded batches outside the final transaction to avoid long SQLite write locks.
-	const deleteBatchSize = 5000
+	const deleteBatchSize = 1000
 	ctx := e.Request.Context()
 	for {
 		var ids []string
@@ -378,6 +379,11 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 		}
 		if len(ids) < deleteBatchSize {
 			break
+		}
+		select {
+		case <-ctx.Done():
+			return e.InternalServerError("Failed to delete device usage records.", ctx.Err())
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 
@@ -597,6 +603,14 @@ func decodeStringSlice(raw any) []string {
 		}
 		var out []string
 		if err := json.Unmarshal([]byte(v), &out); err == nil {
+			return out
+		}
+	case types.JSONRaw:
+		if len(v) == 0 || string(v) == "null" {
+			return nil
+		}
+		var out []string
+		if err := json.Unmarshal(v, &out); err == nil {
 			return out
 		}
 	case []byte:

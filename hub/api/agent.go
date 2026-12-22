@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -305,6 +306,19 @@ func resolveRequestBaseURL(e *core.RequestEvent) string {
 	return scheme + "://" + host
 }
 
+var (
+	ingestZstdDecoderPool = sync.Pool{
+		New: func() any {
+			dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(16<<20))
+			if err != nil {
+				return nil
+			}
+			return dec
+		},
+	}
+	ingestGzipReaderPool = sync.Pool{}
+)
+
 func decodeIngestBatch(e *core.RequestEvent, dst *protocol.IngestBatchRequest) error {
 	enc := strings.ToLower(strings.TrimSpace(e.Request.Header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" {
@@ -313,18 +327,45 @@ func decodeIngestBatch(e *core.RequestEvent, dst *protocol.IngestBatchRequest) e
 	var reader io.Reader
 	switch enc {
 	case "gzip":
-		gr, err := gzip.NewReader(e.Request.Body)
-		if err != nil {
-			return fmt.Errorf("invalid gzip payload: %w", err)
+		var gr *gzip.Reader
+		if pooled := ingestGzipReaderPool.Get(); pooled != nil {
+			gr = pooled.(*gzip.Reader)
+			if err := gr.Reset(e.Request.Body); err != nil {
+				ingestGzipReaderPool.Put(gr)
+				return fmt.Errorf("invalid gzip payload: %w", err)
+			}
+		} else {
+			var err error
+			gr, err = gzip.NewReader(e.Request.Body)
+			if err != nil {
+				return fmt.Errorf("invalid gzip payload: %w", err)
+			}
 		}
-		defer gr.Close()
+		defer func() {
+			_ = gr.Close()
+			ingestGzipReaderPool.Put(gr)
+		}()
 		reader = gr
 	case "zstd":
-		zr, err := zstd.NewReader(e.Request.Body, zstd.WithDecoderMaxMemory(16<<20))
-		if err != nil {
-			return fmt.Errorf("invalid zstd payload: %w", err)
+		var zr *zstd.Decoder
+		if pooled := ingestZstdDecoderPool.Get(); pooled != nil {
+			zr = pooled.(*zstd.Decoder)
+			if err := zr.Reset(e.Request.Body); err != nil {
+				_ = zr.Reset(nil)
+				ingestZstdDecoderPool.Put(zr)
+				return fmt.Errorf("invalid zstd payload: %w", err)
+			}
+		} else {
+			var err error
+			zr, err = zstd.NewReader(e.Request.Body, zstd.WithDecoderMaxMemory(16<<20))
+			if err != nil {
+				return fmt.Errorf("invalid zstd payload: %w", err)
+			}
 		}
-		defer zr.Close()
+		defer func() {
+			_ = zr.Reset(nil)
+			ingestZstdDecoderPool.Put(zr)
+		}()
 		reader = zr
 	default:
 		return fmt.Errorf("unsupported Content-Encoding %q", enc)
@@ -363,6 +404,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		ownerID := device.GetString("owner")
 
 		type preparedRecord struct {
+			id          string
 			item        protocol.UsageRecordDTO
 			tool        string
 			model       string
@@ -371,7 +413,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			bucketHour  string
 		}
 		prepared := make([]preparedRecord, 0, len(req.Records))
-		// Validate and price outside the SQLite write transaction to minimize write lock duration.
+		// Validate, price, and generate IDs outside the SQLite write transaction to minimize write lock duration.
 		for i, item := range req.Records {
 			if err := protocol.ValidateUsageRecord(item); err != nil {
 				resp.Rejected++
@@ -397,6 +439,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			utcTime := item.RecordedAt.UTC()
 			recordedStr := utcTime.Format(sqliteTimeLayout)
 			prepared = append(prepared, preparedRecord{
+				id:          security.RandomString(15),
 				item:        item,
 				tool:        strings.TrimSpace(item.Tool),
 				model:       strings.TrimSpace(item.Model),
@@ -438,10 +481,13 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
+			insertQ := txApp.DB().NewQuery(insertSQL).Prepare()
+			defer insertQ.Close()
+
 			rollups := make(map[rollupKey]*rollupDelta)
 			for i, p := range prepared {
-				res, err := txApp.DB().NewQuery(insertSQL).Bind(dbx.Params{
-					"id":                 security.RandomString(15),
+				res, err := insertQ.Bind(dbx.Params{
+					"id":                 p.id,
 					"dedup_key":          p.item.DedupKey,
 					"device":             device.Id,
 					"owner":              ownerID,
@@ -484,21 +530,25 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 				rd.count++
 			}
 
-			for rk, rd := range rollups {
-				if _, err := txApp.DB().NewQuery(upsertRollupSQL).Bind(dbx.Params{
-					"bucket_hour":        rk.bucketHour,
-					"device":             device.Id,
-					"owner":              ownerID,
-					"tool":               rk.tool,
-					"model":              rk.model,
-					"input_tokens":       rd.in,
-					"output_tokens":      rd.out,
-					"cache_read_tokens":  rd.cr,
-					"cache_write_tokens": rd.cw,
-					"cost_usd":           rd.cost,
-					"record_count":       rd.count,
-				}).Execute(); err != nil {
-					return fmt.Errorf("upsert hourly rollup: %w", err)
+			if len(rollups) > 0 {
+				rollupQ := txApp.DB().NewQuery(upsertRollupSQL).Prepare()
+				defer rollupQ.Close()
+				for rk, rd := range rollups {
+					if _, err := rollupQ.Bind(dbx.Params{
+						"bucket_hour":        rk.bucketHour,
+						"device":             device.Id,
+						"owner":              ownerID,
+						"tool":               rk.tool,
+						"model":              rk.model,
+						"input_tokens":       rd.in,
+						"output_tokens":      rd.out,
+						"cache_read_tokens":  rd.cr,
+						"cache_write_tokens": rd.cw,
+						"cost_usd":           rd.cost,
+						"record_count":       rd.count,
+					}).Execute(); err != nil {
+						return fmt.Errorf("upsert hourly rollup: %w", err)
+					}
 				}
 			}
 
@@ -520,8 +570,26 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			return e.InternalServerError("Failed to ingest usage records.", err)
 		}
 
+		var acceptedTools, acceptedModels []string
 		if resp.Accepted > 0 {
-			invalidateAnalyticsFilterCache(e.App)
+			seenTools := make(map[string]struct{}, 4)
+			seenModels := make(map[string]struct{}, 8)
+			for _, p := range prepared {
+				if p.tool != "" {
+					if _, ok := seenTools[p.tool]; !ok {
+						seenTools[p.tool] = struct{}{}
+						acceptedTools = append(acceptedTools, p.tool)
+					}
+				}
+				if p.model != "" {
+					if _, ok := seenModels[p.model]; !ok {
+						seenModels[p.model] = struct{}{}
+						acceptedModels = append(acceptedModels, p.model)
+					}
+				}
+			}
+			invalidateAnalyticsFilterCacheForIngest(e.App, ownerID, acceptedTools, acceptedModels)
+			invalidateProfileCachesOwner(e.App, ownerID)
 		}
 
 		return e.JSON(http.StatusOK, resp)

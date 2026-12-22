@@ -61,11 +61,13 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		return e.JSON(http.StatusOK, payload)
 	}).Bind(RateLimitByIP("tp_rl_public_cfg", 10, 60))
 
+	gzipResp := apis.GzipWithConfig(apis.GzipConfig{MinLength: 1024})
+
 	pageLimit := RateLimitByIP("tp_rl_public_page", 2, 20)
-	r.GET("/u", handlePublicProfile).Bind(pageLimit)
-	r.GET("/u/{$}", handlePublicProfile).Bind(pageLimit)
-	r.GET("/u/{username}", handlePublicProfile).Bind(pageLimit)
-	r.GET("/u/{username}/{card...}", handlePublicProfile).Bind(pageLimit)
+	r.GET("/u", handlePublicProfile).Bind(pageLimit, gzipResp)
+	r.GET("/u/{$}", handlePublicProfile).Bind(pageLimit, gzipResp)
+	r.GET("/u/{username}", handlePublicProfile).Bind(pageLimit, gzipResp)
+	r.GET("/u/{username}/{card...}", handlePublicProfile).Bind(pageLimit, gzipResp)
 
 	// Agent endpoints authenticated via per-device Bearer token.
 	agentGroup := r.Group("/api/tokenpulse")
@@ -75,13 +77,13 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		Bind(rateLimitByDevice("tp_rl_heartbeat", 2, 30))
 	agentGroup.POST("/ingest", handleIngest(pricingSvc)).
 		Bind(apis.BodyLimit(bodyLimitIngest)).
-		Bind(rateLimitByDevice("tp_rl_ingest", 10, 60)).
-		BindFunc(invalidateProfileCacheAfterIngest)
+		Bind(rateLimitByDevice("tp_rl_ingest", 10, 60))
 
 	// Read-only dashboard endpoints (authenticated users, or guests when TOKENPULSE_PUBLIC_READONLY=true).
 	readGroup := r.Group("/api/tokenpulse")
 	readGroup.Bind(auth.RequireAuthOrPublicReadOnly())
 	readGroup.Bind(rateLimitGuestByIP("tp_rl_guest_read", 2, 20))
+	readGroup.Bind(gzipResp)
 	readGroup.GET("/analytics", handleAnalytics(pricingSvc, updatesSvc))
 	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc, updatesSvc))
 	readGroup.GET("/pricing", handleListPricing(pricingSvc))
