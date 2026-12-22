@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
@@ -378,6 +379,7 @@ export function BreakdownCharts({
                             className="h-2 w-2 shrink-0 rounded-full"
                             style={{ backgroundColor: color }}
                           />
+                          {!isOther && <ToolIcon tool={item.key} className="h-3.5 w-3.5" />}
                           <span className="truncate font-medium text-foreground">
                             {item.label || item.key}
                           </span>
@@ -417,8 +419,11 @@ export function BreakdownCharts({
                             isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
                           )}
                         >
-                          <span className="truncate font-medium text-foreground">
-                            {tl.label || tl.key}
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <ToolIcon tool={tl.key} className="h-3.5 w-3.5" />
+                            <span className="truncate font-medium text-foreground">
+                              {tl.label || tl.key}
+                            </span>
                           </span>
                           <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
                             {formattedVal}
@@ -516,6 +521,7 @@ export function BreakdownCharts({
                     <div className="min-w-0 flex-1">
                       <div className="mb-1.5 flex items-baseline justify-between gap-3">
                         <span className="flex min-w-0 items-center gap-2">
+                          <ModelIcon family={fam.family} className="h-3.5 w-3.5" />
                           <span className="truncate text-xs font-medium text-foreground">
                             {fam.family}
                           </span>
@@ -600,8 +606,11 @@ export function BreakdownCharts({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="mb-1.5 flex items-baseline justify-between gap-3">
-                        <span className="truncate font-mono text-xs text-foreground">
-                          {item.label || item.key}
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <ModelIcon model={item.key} family={family} className="h-3.5 w-3.5" />
+                          <span className="truncate font-mono text-xs text-foreground">
+                            {item.label || item.key}
+                          </span>
                         </span>
                         <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
                           <span className="hidden text-[11px] text-muted-foreground sm:inline">

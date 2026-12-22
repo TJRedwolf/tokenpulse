@@ -27,6 +27,10 @@ import {
 import {
   aggregateModelsByFamily, aggregateModelSeriesByFamily, getFamilyColor, getModelFamily,
 } from '../.tmp-test/lib/modelFamily.js';
+import {
+  MODEL_ICON_KEYS, resolveModelIconKey, resolveToolIconKey, scopeSvgIds, TOOL_ICON_KEYS,
+} from '../.tmp-test/lib/brandIcons.js';
+import { MODEL_ICON_SVGS, TOOL_ICON_SVGS } from '../.tmp-test/lib/brandIconSvgs.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
@@ -1647,5 +1651,103 @@ describe('dashboardNav & dashboardMetrics', () => {
 
     const early = computeBudgetProjection(5, start, end, Date.parse('2026-12-01T01:00:00Z'));
     assert.equal(early.projectedUsed, null);
+  });
+});
+
+describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
+  it('prefers model-specific icons over generic parent marks and handles long-tail models', () => {
+    assert.equal(resolveModelIconKey('claude-sonnet-4-5-20250929'), 'claude');
+    assert.equal(resolveModelIconKey('Claude'), 'claude');
+    assert.equal(resolveModelIconKey('gpt-5-codex'), 'openai');
+    assert.equal(resolveModelIconKey('o3-mini'), 'openai');
+    assert.equal(resolveModelIconKey('gemini-2.5-pro'), 'gemini');
+    assert.equal(resolveModelIconKey('google/gemma-3-27b'), 'gemma');
+    assert.equal(resolveModelIconKey('deepseek-reasoner'), 'deepseek');
+    assert.equal(resolveModelIconKey('qwen3-coder'), 'qwen');
+    assert.equal(resolveModelIconKey('glm-4.5'), 'glm');
+    assert.equal(resolveModelIconKey('kimi-k2'), 'kimi');
+    assert.equal(resolveModelIconKey('MiniMax-M1'), 'minimax');
+    assert.equal(resolveModelIconKey('grok-code-fast'), 'grok');
+    assert.equal(resolveModelIconKey('doubao-1.5-pro'), 'doubao');
+    assert.equal(resolveModelIconKey('codestral-latest'), 'mistral');
+    assert.equal(resolveModelIconKey('meta-llama/llama-3.3-70b'), 'llama');
+    // Long-tail models
+    assert.equal(resolveModelIconKey('step-2-16k'), 'stepfun');
+    assert.equal(resolveModelIconKey('longcat-flash'), 'longcat');
+    assert.equal(resolveModelIconKey('command-r-plus'), 'cohere');
+    assert.equal(resolveModelIconKey('amazon.nova-pro-v1:0'), 'bedrock');
+    assert.equal(resolveModelIconKey('sonar-pro'), 'perplexity');
+    assert.equal(resolveModelIconKey('nvidia/llama-3.1-nemotron-70b'), 'nvidia');
+    assert.equal(resolveModelIconKey('hunyuan-turbo'), 'hunyuan');
+    assert.equal(resolveModelIconKey('ernie-4.5'), 'wenxin');
+    assert.equal(resolveModelIconKey('spark-max'), 'spark');
+    assert.equal(resolveModelIconKey('yi-lightning'), 'yi');
+    assert.equal(resolveModelIconKey('baichuan4'), 'baichuan');
+    assert.equal(resolveModelIconKey('internlm3-8b'), 'internlm');
+    assert.equal(resolveModelIconKey('phi-4'), 'microsoft');
+    assert.equal(resolveModelIconKey('ollama/custom-local'), 'ollama');
+    assert.equal(resolveModelIconKey('ollama/llama3.2'), 'llama');
+    assert.equal(resolveModelIconKey('ollama/qwen2.5:14b'), 'qwen');
+    // Unknown / Other fallback
+    assert.equal(resolveModelIconKey('Other'), null);
+    assert.equal(resolveModelIconKey('__other__'), null);
+    assert.equal(resolveModelIconKey('my-private-internal-model'), null);
+    assert.equal(resolveModelIconKey(''), null);
+  });
+
+  it('resolves all built-in tools and common aliases', () => {
+    for (const tool of TOOL_ICON_KEYS) {
+      assert.equal(resolveToolIconKey(tool), tool);
+    }
+    assert.equal(resolveToolIconKey('ClaudeCode'), 'claude-code');
+    assert.equal(resolveToolIconKey('github-copilot'), 'copilot');
+    assert.equal(resolveToolIconKey('roocode'), 'roo-code');
+    assert.equal(resolveToolIconKey('kiro-agent'), 'kiro');
+    assert.equal(resolveToolIconKey('factory-droid'), 'droid');
+    assert.equal(resolveToolIconKey('dimcode'), 'dim');
+    assert.equal(resolveToolIconKey('oh-my-pi'), 'omp');
+    assert.equal(resolveToolIconKey('slock'), 'raft');
+    assert.equal(resolveToolIconKey('__other__'), null);
+    assert.equal(resolveToolIconKey('unregistered-cli'), null);
+  });
+
+  it('scopes SVG gradient and clipPath IDs safely per React useId instance', () => {
+    const body = '<defs><linearGradient id="tp-g"><stop stop-color="#01c886"/></linearGradient></defs><path fill="url(#tp-g)" href="#tp-g" d="M0 0h1"/>';
+    const scoped = scopeSvgIds(body, ':r12:');
+    assert.ok(scoped.includes('id="tp-g-r12"'));
+    assert.ok(scoped.includes('url(#tp-g-r12)'));
+    assert.ok(scoped.includes('href="#tp-g-r12"'));
+    assert.equal(scoped.includes('id="tp-g"'), false);
+  });
+
+  it('guarantees every bundled SVG is valid, self-contained, and free of non-mask white boxes', () => {
+    const entries = [
+      ...MODEL_ICON_KEYS.map((k) => [`model:${k}`, MODEL_ICON_SVGS[k]]),
+      ...TOOL_ICON_KEYS.map((k) => [`tool:${k}`, TOOL_ICON_SVGS[k]]),
+    ];
+    for (const [label, def] of entries) {
+      assert.ok(def && def.viewBox && def.body.length > 0, `missing SVG definition for ${label}`);
+      const lower = def.body.toLowerCase();
+      assert.equal(lower.includes('<script'), false, `unexpected script tag in ${label}`);
+      assert.equal(lower.includes('data:image'), false, `embedded raster image in ${label}`);
+      assert.equal(/\bon[a-z]+\s*=/.test(lower), false, `inline event handler in ${label}`);
+      assert.equal(
+        Boolean(def.fill && def.fill.includes('url(#')),
+        false,
+        `outer fill must not reference url(#...) before ID scoping in ${label}`
+      );
+      const scoped = scopeSvgIds(def.body, ':r99:');
+      const definedIds = new Set([...scoped.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+      for (const refMatch of scoped.matchAll(/url\(#([^)]+)\)/g)) {
+        assert.ok(definedIds.has(refMatch[1]), `dangling url(#${refMatch[1]}) in ${label}`);
+      }
+      if (!lower.includes('<mask')) {
+        assert.equal(
+          /fill="(?:#fff|#ffffff|white)"/i.test(def.body),
+          false,
+          `non-mask white fill found in ${label}`
+        );
+      }
+    }
   });
 });

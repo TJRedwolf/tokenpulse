@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
+import { ToolIcon } from '@/components/icons/BrandIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -81,7 +82,10 @@ function HealthSnapshot({ data }: { data: DeviceHealthResponse }) {
     return (
       <li key={tool.tool} className="grid gap-2 border-t border-border py-3 sm:grid-cols-4 sm:items-center">
         <div className="flex flex-wrap items-center justify-between gap-1 sm:flex-col sm:items-start">
-          <strong className="break-all font-semibold">{tool.tool}</strong>
+          <strong className="inline-flex items-center gap-1.5 break-all font-semibold">
+            <ToolIcon tool={tool.tool} className="h-3.5 w-3.5" />
+            <span>{tool.tool}</span>
+          </strong>
           <Badge variant={failed ? 'destructive' : !historical && tool.status === 'ok' ? 'success' : 'secondary'}>
             {t(`health.status.${tool.status}`)}
           </Badge>

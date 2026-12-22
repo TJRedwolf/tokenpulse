@@ -1,7 +1,9 @@
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useI18n } from '@/contexts/I18nContext';
 import {
   DEFAULT_MATRIX_RANKING_ROWS,
+  MATRIX_OTHER_KEY,
   type MatrixCell,
   type MatrixMetric,
   type MatrixRankedPair,
@@ -95,15 +97,20 @@ export function ToolModelRankingView({
                     `#${idx + 1}`
                   )}
                 </span>
-                <span className="shrink-0 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
-                  {pair.tool}
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                  <ToolIcon tool={pair.tool} className="h-3.5 w-3.5" />
+                  <span>{pair.tool}</span>
                 </span>
                 <span className="shrink-0 text-[11px] text-muted-foreground">×</span>
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: pair.color }}
-                  aria-hidden="true"
-                />
+                {pair.colKey === MATRIX_OTHER_KEY ? (
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: pair.color }}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ModelIcon model={pair.colKey} className="h-3.5 w-3.5" />
+                )}
                 <span
                   className="min-w-0 truncate font-mono text-xs font-medium text-foreground"
                   title={pair.colLabel}

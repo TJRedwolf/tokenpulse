@@ -24,6 +24,7 @@ import {
   User,
 } from 'lucide-react';
 import { MiniSparkline } from '@/components/charts/MiniSparkline';
+import { ToolIcon } from '@/components/icons/BrandIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
@@ -31,7 +32,6 @@ import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { splitDimensionValues } from '@/lib/analyticsQuery';
-import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
 import { isOutdatedVersion, formatVersionLabel } from '@/lib/updateStatus';
 import { canViewDeviceHealth, cn, formatRelativeTime, formatTokens } from '@/lib/utils';
 import type { BreakdownItem, DeviceSummary } from '@/types/api';
@@ -77,14 +77,6 @@ function DeviceFormIcon({ os, deployMode }: { os?: string; deployMode?: string }
   return <Server className={cls} />;
 }
 
-function fallbackToolColor(tool: string, palette: string[]): string {
-  let hash = 0;
-  for (let i = 0; i < tool.length; i++) {
-    hash = (hash * 31 + tool.charCodeAt(i)) >>> 0;
-  }
-  return palette[hash % palette.length];
-}
-
 function hasHealthIssue(d: DeviceSummary): boolean {
   const s = d.health_summary?.status;
   return s === 'error' || s === 'warning';
@@ -128,7 +120,6 @@ export function DeviceGrid({
   const [sortBy, setSortBy] = React.useState<SortKey>('range');
   const [viewMode, setViewMode] = React.useState<ViewMode>('grid');
 
-  const toolPalette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
   const selectedDevices = React.useMemo(
     () => new Set(splitDimensionValues(selectedDeviceId)),
     [selectedDeviceId]
@@ -163,15 +154,6 @@ export function DeviceGrid({
     }
     return map;
   }, [byTool]);
-
-  const toolColorMap = React.useMemo(() => {
-    const sorted = [...byTool].sort((a, b) => b.total_tokens - a.total_tokens);
-    const map = new Map<string, string>();
-    sorted.forEach((item, idx) => {
-      map.set(item.key, toolPalette[idx % toolPalette.length]);
-    });
-    return map;
-  }, [byTool, toolPalette]);
 
   const totalRangeTokens = React.useMemo(
     () => devices.reduce((sum, d) => sum + (d.total_tokens || 0), 0),
@@ -892,22 +874,15 @@ export function DeviceGrid({
                   {sortedTools.length > 0 && (
                     <div data-device-popover className="relative">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {visibleTools.map((tool) => {
-                          const dotColor =
-                            toolColorMap.get(tool) ?? fallbackToolColor(tool, toolPalette);
-                          return (
-                            <span
-                              key={tool}
-                              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-foreground/85"
-                            >
-                              <span
-                                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: dotColor }}
-                              />
-                              <span>{tool}</span>
-                            </span>
-                          );
-                        })}
+                        {visibleTools.map((tool) => (
+                          <span
+                            key={tool}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-foreground/85"
+                          >
+                            <ToolIcon tool={tool} className="h-3 w-3" />
+                            <span>{tool}</span>
+                          </span>
+                        ))}
                         {hiddenTools.length > 0 && (
                           <button
                             type="button"
@@ -936,22 +911,15 @@ export function DeviceGrid({
                             {t('device.allToolsTitle')} ({sortedTools.length})
                           </div>
                           <div className="flex flex-wrap gap-1">
-                            {sortedTools.map((tool) => {
-                              const dotColor =
-                                toolColorMap.get(tool) ?? fallbackToolColor(tool, toolPalette);
-                              return (
-                                <span
-                                  key={tool}
-                                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-foreground/85"
-                                >
-                                  <span
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                    style={{ backgroundColor: dotColor }}
-                                  />
-                                  <span>{tool}</span>
-                                </span>
-                              );
-                            })}
+                            {sortedTools.map((tool) => (
+                              <span
+                                key={tool}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-foreground/85"
+                              >
+                                <ToolIcon tool={tool} className="h-3 w-3" />
+                                <span>{tool}</span>
+                              </span>
+                            ))}
                           </div>
                         </div>
                       )}

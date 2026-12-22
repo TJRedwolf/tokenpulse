@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select } from '@/components/ui/select';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -216,7 +217,14 @@ export function EfficiencyPanel({
                 >
                   {overview.topSaver ? (
                     <>
-                      <span className="min-w-0 truncate">{overview.topSaver.label}</span>
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        {tab === 'model' ? (
+                          <ModelIcon model={overview.topSaver.key} className="h-3.5 w-3.5" />
+                        ) : (
+                          <ToolIcon tool={overview.topSaver.key} className="h-3.5 w-3.5" />
+                        )}
+                        <span className="min-w-0 truncate">{overview.topSaver.label}</span>
+                      </span>
                       <span className="shrink-0 text-[11px] opacity-90 sm:text-xs sm:opacity-100">
                         ({formatCost(overview.topSaver.cacheSavingsUSD)})
                       </span>
@@ -272,6 +280,11 @@ export function EfficiencyPanel({
                                 style={{ backgroundColor: familyColor }}
                                 aria-hidden="true"
                               />
+                            )}
+                            {tab === 'model' ? (
+                              <ModelIcon model={row.key} className="h-3.5 w-3.5" />
+                            ) : (
+                              <ToolIcon tool={row.key} className="h-3.5 w-3.5" />
                             )}
                             <span
                               className="truncate font-mono text-xs font-medium text-foreground"
@@ -440,6 +453,11 @@ export function EfficiencyPanel({
                                       style={{ backgroundColor: familyColor }}
                                       aria-hidden="true"
                                     />
+                                  )}
+                                  {tab === 'model' ? (
+                                    <ModelIcon model={row.key} className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ToolIcon tool={row.key} className="h-3.5 w-3.5" />
                                   )}
                                   <span className="truncate font-mono text-xs font-medium text-foreground" title={row.label}>
                                     {row.label}

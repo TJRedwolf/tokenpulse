@@ -1,0 +1,226 @@
+export const MODEL_ICON_KEYS = [
+  'claude',
+  'openai',
+  'gemini',
+  'gemma',
+  'deepseek',
+  'qwen',
+  'glm',
+  'kimi',
+  'minimax',
+  'grok',
+  'doubao',
+  'mistral',
+  'llama',
+  'stepfun',
+  'longcat',
+  'cohere',
+  'bedrock',
+  'perplexity',
+  'nvidia',
+  'hunyuan',
+  'wenxin',
+  'spark',
+  'yi',
+  'baichuan',
+  'internlm',
+  'microsoft',
+  'ollama',
+] as const;
+
+export type ModelIconKey = (typeof MODEL_ICON_KEYS)[number];
+
+export const TOOL_ICON_KEYS = [
+  'claude-code',
+  'codex',
+  'gemini-cli',
+  'opencode',
+  'openclaw',
+  'copilot',
+  'kimi',
+  'codebuddy',
+  'workbuddy',
+  'deepseek-harness',
+  'codefuse',
+  'qoder',
+  'grok',
+  'goose',
+  'zcode',
+  'pi',
+  'omp',
+  'craft',
+  'droid',
+  'devin',
+  'minimax-code',
+  'stepcode',
+  'dim',
+  'liveagent',
+  'openmausbot',
+  'hermes',
+  'cursor',
+  'cline',
+  'roo-code',
+  'kilocode',
+  'zed',
+  'kiro',
+  'antigravity',
+  'raft',
+  'cindy',
+  'alma',
+  'catpaw',
+  'otlp',
+  'hook',
+  'custom',
+] as const;
+
+export type ToolIconKey = (typeof TOOL_ICON_KEYS)[number];
+
+export interface SvgIconDef {
+  viewBox: string;
+  fill?: string;
+  fillRule?: 'evenodd';
+  body: string;
+}
+
+const TOOL_ICON_SET = new Set<string>(TOOL_ICON_KEYS);
+
+const TOOL_ALIASES: Record<string, ToolIconKey> = {
+  claudecode: 'claude-code',
+  'claude_code': 'claude-code',
+  geminicli: 'gemini-cli',
+  'gemini_cli': 'gemini-cli',
+  'github-copilot': 'copilot',
+  githubcopilot: 'copilot',
+  'github_copilot': 'copilot',
+  roocode: 'roo-code',
+  'roo_code': 'roo-code',
+  'kilo-code': 'kilocode',
+  'kilo_code': 'kilocode',
+  kilo: 'kilocode',
+  'kiro-agent': 'kiro',
+  'factory-droid': 'droid',
+  factory: 'droid',
+  dimcode: 'dim',
+  'oh-my-pi': 'omp',
+  'kimi-code': 'kimi',
+  'grok-build': 'grok',
+  slock: 'raft',
+  'hermes-agent': 'hermes',
+  hermesagent: 'hermes',
+  'minimax_code': 'minimax-code',
+  'deepseek_harness': 'deepseek-harness',
+  opentelemetry: 'otlp',
+  webhook: 'hook',
+};
+
+/**
+ * Resolves a model ID or model family name to the most specific brand icon key.
+ * Prefers model-specific marks (e.g. Claude, Gemini, Gemma, Qwen, GLM, Kimi, Grok, Doubao)
+ * over generic parent-company marks, returning null for unknown/Other entries.
+ */
+export function resolveModelIconKey(modelOrFamily?: string | null): ModelIconKey | null {
+  if (!modelOrFamily) return null;
+  const lower = modelOrFamily.trim().toLowerCase();
+  if (!lower || lower === 'other' || lower === '__other__' || lower === 'unknown') {
+    return null;
+  }
+
+  // Model-specific marks first (before broader vendor/router prefixes like openrouter/, bedrock/, vertex/)
+  if (lower.includes('claude') || lower.includes('anthropic')) return 'claude';
+  if (
+    lower.includes('gpt') ||
+    lower.includes('openai') ||
+    lower.includes('chatgpt') ||
+    lower.includes('codex') ||
+    /(^|[/:_-])o[134]($|[-_.:/])/.test(lower)
+  ) {
+    return 'openai';
+  }
+  if (lower.includes('gemma')) return 'gemma';
+  if (lower.includes('gemini')) return 'gemini';
+  if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('qwen') || lower.includes('qwq')) return 'qwen';
+  if (lower.includes('glm') || lower.includes('zhipu') || lower.includes('chatglm')) return 'glm';
+  if (lower.includes('kimi') || lower.includes('moonshot')) return 'kimi';
+  if (lower.includes('minimax') || lower.includes('abab')) return 'minimax';
+  if (lower.includes('grok') || lower.includes('xai') || lower.includes('x-ai')) return 'grok';
+  if (lower.includes('doubao') || lower.includes('bytedance') || lower.includes('skylark') || lower.includes('volcengine')) {
+    return 'doubao';
+  }
+  if (
+    lower.includes('mistral') ||
+    lower.includes('mixtral') ||
+    lower.includes('codestral') ||
+    lower.includes('pixtral') ||
+    lower.includes('devstral') ||
+    lower.includes('ministral') ||
+    lower.includes('magistral')
+  ) {
+    return 'mistral';
+  }
+
+  // Specific long-tail models before generic llama/meta (e.g. nvidia/llama-3.1-nemotron)
+  if (lower.includes('nemotron') || lower.includes('nvidia')) return 'nvidia';
+  if (/(^|[^o])llama/.test(lower) || lower === 'meta' || lower.startsWith('meta/')) return 'llama';
+  if (lower.includes('stepfun') || /(^|[/:_-])step[-_0-9]/.test(lower)) return 'stepfun';
+  if (lower.includes('longcat')) return 'longcat';
+  if (lower.includes('cohere') || /(^|[/:_-])command[-_a-z0-9]*/.test(lower) || lower.includes('aya-')) {
+    return 'cohere';
+  }
+  if (lower.includes('perplexity') || /(^|[/:_-])sonar($|[-_.:/])/.test(lower)) return 'perplexity';
+  if (lower.includes('hunyuan')) return 'hunyuan';
+  if (lower.includes('ernie') || lower.includes('wenxin')) return 'wenxin';
+  if (lower.includes('spark') || lower.includes('xfyun')) return 'spark';
+  if (/(^|[/:_-])yi[-_.]/.test(lower) || lower === 'yi' || lower.includes('01-ai')) return 'yi';
+  if (lower.includes('baichuan')) return 'baichuan';
+  if (lower.includes('internlm')) return 'internlm';
+  if (/(^|[/:_-])phi[-_0-9]/.test(lower) || lower.includes('microsoft')) return 'microsoft';
+  if (lower.includes('nova') || lower.includes('titan') || lower.includes('bedrock') || lower.startsWith('amazon.')) {
+    return 'bedrock';
+  }
+  if (lower.startsWith('ollama') || lower.includes('/ollama')) return 'ollama';
+
+  return null;
+}
+
+export function resolveToolIconKey(tool?: string | null): ToolIconKey | null {
+  if (!tool) return null;
+  const lower = tool.trim().toLowerCase();
+  if (!lower || lower === '__other__' || lower === 'other' || lower === 'unknown') {
+    return null;
+  }
+  if (TOOL_ICON_SET.has(lower)) {
+    return lower as ToolIconKey;
+  }
+  return TOOL_ALIASES[lower] ?? null;
+}
+
+/**
+ * Rewrites internal SVG id / url(#...) / href="#..." references with a unique per-instance
+ * prefix so multiple inline SVGs on the same page never collide in the DOM.
+ */
+export function scopeSvgIds(body: string, scopeId: string): string {
+  if (!body.includes('id="')) return body;
+  const safeScope = scopeId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeScope) return body;
+
+  const ids = new Set<string>();
+  body.replace(/\bid="([^"]+)"/g, (_, id: string) => {
+    ids.add(id);
+    return '';
+  });
+  if (ids.size === 0) return body;
+
+  let scoped = body;
+  for (const id of ids) {
+    const nextId = `${id}-${safeScope}`;
+    scoped = scoped
+      .split(`id="${id}"`)
+      .join(`id="${nextId}"`)
+      .split(`url(#${id})`)
+      .join(`url(#${nextId})`)
+      .split(`href="#${id}"`)
+      .join(`href="#${nextId}"`);
+  }
+  return scoped;
+}

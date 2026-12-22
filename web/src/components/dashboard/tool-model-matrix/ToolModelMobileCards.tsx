@@ -1,5 +1,6 @@
 import type * as React from 'react';
 import { Check } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { MAX_MULTI_FILTER_ITEMS } from '@/lib/analyticsQuery';
 import type { MatrixCell, MatrixColumn, MatrixMetric, MatrixRow } from '@/lib/toolModelMatrix';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
@@ -78,9 +79,10 @@ export function ToolModelMobileCards({
                 onClick={(e) =>
                   onSelectTool?.(row.tool, e.ctrlKey || e.metaKey || e.shiftKey)
                 }
-                className="truncate font-mono text-xs font-semibold text-foreground hover:underline"
+                className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-xs font-semibold text-foreground hover:underline"
               >
-                {row.tool}
+                <ToolIcon tool={row.tool} className="h-3.5 w-3.5" />
+                <span className="truncate">{row.tool}</span>
               </button>
               <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                 {metric === 'cost'
@@ -146,11 +148,18 @@ export function ToolModelMobileCards({
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: dotColor }}
-                          aria-hidden="true"
-                        />
+                        {col.isOther && cell.subModels.length !== 1 ? (
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ModelIcon
+                            model={col.isOther && cell.subModels.length === 1 ? cell.subModels[0].model : col.key}
+                            className="h-3.5 w-3.5"
+                          />
+                        )}
                         <span className="truncate font-mono text-[11px] font-medium text-foreground">
                           {mobileLabel}
                         </span>

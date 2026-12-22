@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { CalendarDays, Check, ChevronDown, ChevronRight, Coins, Download, Filter, GitCompareArrows, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -40,6 +41,7 @@ interface FilterChip {
   id: string;
   key: FilterChipKey;
   prefix?: string;
+  icon?: React.ReactNode;
   valueLabel: string;
   ariaLabel: string;
   onRemove: () => void;
@@ -307,6 +309,7 @@ function MobileDimensionSection({
                         aria-hidden="true"
                       />
                     )}
+                    {opt.icon}
                     <span className="truncate">{opt.label}</span>
                   </button>
                 );
@@ -481,6 +484,7 @@ export function FilterBar({
       id: `tool:${val}`,
       key: 'tool',
       prefix,
+      icon: <ToolIcon tool={val} className="h-3 w-3" />,
       valueLabel: val,
       ariaLabel: `${prefix}: ${val}`,
       onRemove: () => removeSingleValue('tool', val),
@@ -492,6 +496,7 @@ export function FilterBar({
       id: `model:${val}`,
       key: 'model',
       prefix,
+      icon: <ModelIcon model={val} className="h-3 w-3" />,
       valueLabel: val,
       ariaLabel: `${prefix}: ${val}`,
       onRemove: () => removeSingleValue('model', val),
@@ -655,14 +660,19 @@ export function FilterBar({
   }, [drawerOpen]);
 
   const withSelected = (
-    opts: Array<{ value: string; label: string }>,
+    opts: MultiSelectOption[],
     selected: string[],
-    formatFallback: (val: string) => string = (val) => val
-  ) => {
+    formatFallback: (val: string) => string = (val) => val,
+    makeIcon?: (val: string) => React.ReactNode
+  ): MultiSelectOption[] => {
     const existing = new Set(opts.map((o) => o.value));
     const missing = selected
       .filter((val) => !existing.has(val))
-      .map((val) => ({ value: val, label: formatFallback(val) }));
+      .map((val) => ({
+        value: val,
+        label: formatFallback(val),
+        ...(makeIcon ? { icon: makeIcon(val) } : {}),
+      }));
     return missing.length > 0 ? [...opts, ...missing] : opts;
   };
 
@@ -692,12 +702,24 @@ export function FilterBar({
     (id) => deviceNameMap.get(id) ?? id
   );
   const toolOptions = withSelected(
-    tools.map((tool) => ({ value: tool, label: tool })),
-    selectedTools
+    tools.map((tool) => ({
+      value: tool,
+      label: tool,
+      icon: <ToolIcon tool={tool} className="h-3.5 w-3.5" />,
+    })),
+    selectedTools,
+    (val) => val,
+    (val) => <ToolIcon tool={val} className="h-3.5 w-3.5" />
   );
   const modelOptions = withSelected(
-    models.map((m) => ({ value: m, label: m })),
-    selectedModels
+    models.map((m) => ({
+      value: m,
+      label: m,
+      icon: <ModelIcon model={m} className="h-3.5 w-3.5" />,
+    })),
+    selectedModels,
+    (val) => val,
+    (val) => <ModelIcon model={val} className="h-3.5 w-3.5" />
   );
 
   const renderRangePills = () => (
@@ -1075,6 +1097,7 @@ export function FilterBar({
               className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-brand-border bg-brand-muted px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-brand-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
             >
               {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}</span>}
+              {chip.icon}
               <span className="max-w-[180px] truncate">{chip.valueLabel}</span>
               <X className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
             </button>

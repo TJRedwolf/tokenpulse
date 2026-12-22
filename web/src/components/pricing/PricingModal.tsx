@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Pencil, Search, Check, X, RefreshCw, Plus, RotateCcw } from 'lucide-react';
+import { ModelIcon } from '@/components/icons/BrandIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ManagementPageShell } from '@/components/ui/management-page-shell';
@@ -362,8 +363,9 @@ export function PricingPage({
                   <div key={p.model} className="space-y-2 p-3 text-xs">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="break-all font-mono font-medium text-foreground">
-                          {p.model}
+                        <div className="flex items-start gap-1.5 break-all font-mono font-medium text-foreground">
+                          <ModelIcon model={p.model} className="mt-0.5 h-3.5 w-3.5" />
+                          <span>{p.model}</span>
                         </div>
                         <div>
                           {p.is_override ? (
@@ -535,7 +537,12 @@ export function PricingPage({
                   const isEditing = canEdit && editingModel === p.model;
                   return (
                     <tr key={p.model} className="hover:bg-accent/40">
-                      <td className="px-3 py-2 font-mono font-medium">{p.model}</td>
+                      <td className="px-3 py-2 font-mono font-medium">
+                        <span className="inline-flex items-center gap-2">
+                          <ModelIcon model={p.model} className="h-3.5 w-3.5" />
+                          <span>{p.model}</span>
+                        </span>
+                      </td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {isEditing ? (
                           <Input

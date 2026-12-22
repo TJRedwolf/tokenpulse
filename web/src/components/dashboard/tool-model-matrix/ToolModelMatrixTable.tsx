@@ -1,5 +1,6 @@
 import type * as React from 'react';
 import { Check } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useI18n } from '@/contexts/I18nContext';
 import { MAX_MULTI_FILTER_ITEMS } from '@/lib/analyticsQuery';
 import type {
@@ -138,11 +139,15 @@ export function ToolModelMatrixTable({
                         isColHovered && 'text-foreground'
                       )}
                     >
-                      <span
-                        className="mt-[3.5px] inline-block h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: col.color }}
-                        aria-hidden="true"
-                      />
+                      {col.isOther ? (
+                        <span
+                          className="mt-[3.5px] inline-block h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: col.color }}
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ModelIcon model={col.key} className="mt-[1px] h-3.5 w-3.5" />
+                      )}
                       <span className="line-clamp-2 break-words font-mono text-[11px] leading-[1.3]">
                         {colLabel}
                       </span>
@@ -191,9 +196,10 @@ export function ToolModelMatrixTable({
                       onClick={(e) =>
                         onSelectTool?.(row.tool, e.ctrlKey || e.metaKey || e.shiftKey)
                       }
-                      className="relative z-10 flex w-full cursor-pointer items-center py-2.5 pl-2.5 pr-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong"
+                      className="relative z-10 flex w-full cursor-pointer items-center gap-2 py-2.5 pl-2.5 pr-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-strong"
                       title={row.tool}
                     >
+                      <ToolIcon tool={row.tool} className="h-3.5 w-3.5" />
                       <span
                         className={cn(
                           'truncate font-mono text-xs text-foreground',

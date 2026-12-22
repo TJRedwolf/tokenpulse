@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import type { MatrixCellSubModel, MatrixMetric, MatrixView } from '@/lib/toolModelMatrix';
@@ -70,14 +71,16 @@ export function ToolModelPopover({
       {/* Header */}
       <div className="flex items-start justify-between gap-2 border-b border-border/60 pb-2">
         <div className="flex min-w-0 items-start gap-1.5">
-          <span
-            className="mt-1 h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: popover.color }}
-            aria-hidden="true"
-          />
+          <ToolIcon tool={popover.tool} className="mt-0.5 h-3.5 w-3.5" />
           <div className="min-w-0 font-mono text-[11px] font-semibold leading-snug text-foreground break-all">
             <span>{popover.tool}</span>
             <span className="mx-1 font-normal text-muted-foreground">×</span>
+            {!popover.isOther && (
+              <ModelIcon
+                model={popover.colKey}
+                className="mr-1 inline-block h-3.5 w-3.5 align-[-2px]"
+              />
+            )}
             <span>{popover.colLabel}</span>
           </div>
         </div>

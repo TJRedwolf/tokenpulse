@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 export interface MultiSelectOption {
   value: string;
   label: string;
+  icon?: React.ReactNode;
 }
 
 export interface MultiSelectProps
@@ -217,6 +218,8 @@ export const MultiSelect = React.forwardRef<HTMLButtonElement, MultiSelectProps>
     const hasDraftChanges = open && !sameSelection(draftValues, values);
     const activeValues = open ? draftValues : values;
     const selectedLabels = activeValues.map((v) => labelMap.get(v) ?? v);
+    const firstSelectedOption =
+      activeValues.length > 0 ? options.find((opt) => opt.value === activeValues[0]) : undefined;
     const summaryText = activeValues.length === 0 ? placeholder : selectedLabels[0];
     const extraCount = activeValues.length > 1 ? activeValues.length - 1 : 0;
     const canSelectMoreFiltered = orderedOptions.some(
@@ -281,7 +284,8 @@ export const MultiSelect = React.forwardRef<HTMLButtonElement, MultiSelectProps>
             )}
             {...props}
           >
-            <span className="flex min-w-0 flex-1 items-center gap-1">
+            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              {firstSelectedOption?.icon}
               <span className="min-w-0 truncate">{summaryText}</span>
               {extraCount > 0 && (
                 <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-0.25 font-mono text-[10px] leading-tight text-emerald-700 tabular-nums dark:text-emerald-400">
@@ -442,6 +446,7 @@ export const MultiSelect = React.forwardRef<HTMLButtonElement, MultiSelectProps>
                         >
                           {isSelected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
                         </span>
+                        {opt.icon}
                         <span
                           className={cn('min-w-0 flex-1 truncate', isSelected && 'font-medium')}
                           title={opt.label}
