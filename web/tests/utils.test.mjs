@@ -1679,20 +1679,71 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
     assert.equal(resolveModelIconKey('sonar-pro'), 'perplexity');
     assert.equal(resolveModelIconKey('nvidia/llama-3.1-nemotron-70b'), 'nvidia');
     assert.equal(resolveModelIconKey('hunyuan-turbo'), 'hunyuan');
+    assert.equal(resolveModelIconKey('hy4flash'), 'hunyuan');
+    assert.equal(resolveModelIconKey('hy-4-flash'), 'hunyuan');
+    assert.equal(resolveModelIconKey('tencent/hy-t1'), 'hunyuan');
     assert.equal(resolveModelIconKey('ernie-4.5'), 'wenxin');
     assert.equal(resolveModelIconKey('spark-max'), 'spark');
     assert.equal(resolveModelIconKey('yi-lightning'), 'yi');
     assert.equal(resolveModelIconKey('baichuan4'), 'baichuan');
     assert.equal(resolveModelIconKey('internlm3-8b'), 'internlm');
     assert.equal(resolveModelIconKey('phi-4'), 'microsoft');
+    assert.equal(resolveModelIconKey('phi4'), 'microsoft');
+    assert.equal(resolveModelIconKey('mai-code-2-Flash'), 'microsoft');
+    assert.equal(resolveModelIconKey('MAI-Code-2'), 'microsoft');
+    assert.equal(resolveModelIconKey('raptor-mini'), 'microsoft');
+    assert.equal(resolveModelIconKey('seed-1.6-thinking'), 'doubao');
+    assert.equal(resolveModelIconKey('qvq-max'), 'qwen');
+    assert.equal(resolveModelIconKey('sonnet-4.5'), 'claude');
+    assert.equal(resolveModelIconKey('mimo-v2-flash'), 'mimo');
+    assert.equal(resolveModelIconKey('kwaipilot/kat-coder-pro'), 'kwaipilot');
+    assert.equal(resolveModelIconKey('inclusionai/ling-1t'), 'ling');
+    assert.equal(resolveModelIconKey('mercury-coder'), 'inception');
+    assert.equal(resolveModelIconKey('vertex_ai/meta/muse-spark-1.3'), 'llama');
+    assert.equal(resolveModelIconKey('together_ai/meta-models/Muse-Spark-Open-816B-A42B'), 'llama');
+    assert.equal(resolveModelIconKey('watsonx/ibm/granite-3-8b-instruct'), 'ibm');
+    assert.equal(resolveModelIconKey('ai21.jamba-1-5-large-v1:0'), 'ai21');
+    assert.equal(resolveModelIconKey('vercel_ai_gateway/vercel/v0-1.5-md'), 'v0');
+    assert.equal(resolveModelIconKey('nebius/NousResearch/Hermes-4-405B'), 'nousresearch');
+    assert.equal(resolveModelIconKey('morph/morph-v3-fast'), 'morph');
+    assert.equal(resolveModelIconKey('snowflake/reka-core'), 'reka');
+    assert.equal(resolveModelIconKey('lambda_ai/lfm-40b'), 'liquid');
+    assert.equal(resolveModelIconKey('computer-use-preview'), 'openai');
+    assert.equal(resolveModelIconKey('davinci-002'), 'openai');
+    assert.equal(resolveModelIconKey('fal_ai/google/nano-banana-latest'), 'google');
+    assert.equal(resolveModelIconKey('text-unicorn@001'), 'google');
+    assert.equal(resolveModelIconKey('cognition/swe-1.7-lightning'), 'cognition');
+    assert.equal(resolveModelIconKey('empiriolabs/stepaudio-3-chat'), 'stepfun');
+    assert.equal(resolveModelIconKey('empiriolabs/fugu-max'), 'empiriolabs');
+    assert.equal(resolveModelIconKey('global.amazon.ergo-1.0'), 'bedrock');
+    assert.equal(resolveModelIconKey('wandb/JetBrains/Mellum2-12B-A2.5B-Instruct'), 'jetbrains');
+    assert.equal(resolveModelIconKey('baseten/reflection/Beam-1.0'), 'reflection');
+    assert.equal(resolveModelIconKey('databricks/databricks-inkling'), 'databricks');
+    assert.equal(resolveModelIconKey('replicate/snowflake/snowflake-arctic-instruct'), 'snowflake');
+    assert.equal(resolveModelIconKey('anyscale/HuggingFaceH4/zephyr-7b-beta'), 'huggingface');
+    assert.equal(resolveModelIconKey('novita/skywork/r1v4-lite'), 'skywork');
+    assert.equal(resolveModelIconKey('internvl3-78b'), 'internlm');
+    assert.equal(resolveModelIconKey('fireworks-ai-4.1b-to-16b'), 'fireworks');
+    assert.equal(resolveModelIconKey('together-ai-4.1b-8b'), 'together');
     assert.equal(resolveModelIconKey('ollama/custom-local'), 'ollama');
     assert.equal(resolveModelIconKey('ollama/llama3.2'), 'llama');
     assert.equal(resolveModelIconKey('ollama/qwen2.5:14b'), 'qwen');
-    // Unknown / Other fallback
+    // Unknown / Other / false-positive guards
     assert.equal(resolveModelIconKey('Other'), null);
     assert.equal(resolveModelIconKey('__other__'), null);
     assert.equal(resolveModelIconKey('my-private-internal-model'), null);
+    assert.equal(resolveModelIconKey('supernova-v1'), null);
+    assert.equal(resolveModelIconKey('hybrid-reasoner'), null);
+    assert.equal(resolveModelIconKey('python-eval'), null);
+    assert.equal(resolveModelIconKey('main-model'), null);
+    assert.equal(resolveModelIconKey('dolphin-2.9'), null);
+    assert.equal(resolveModelIconKey('mayacode-7b'), null);
     assert.equal(resolveModelIconKey(''), null);
+    // Align modelFamily classification with ollama/codex/seed guards
+    assert.equal(getModelFamily('ollama/custom-local', true).family, 'Other');
+    assert.equal(getModelFamily('codex-mini-latest', true).family, 'OpenAI');
+    assert.equal(getModelFamily('seed-1.6-thinking', true).family, 'Doubao');
+    assert.equal(getModelFamily('qvq-max', true).family, 'Qwen');
   });
 
   it('resolves all built-in tools and common aliases', () => {
@@ -1735,6 +1786,10 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
         Boolean(def.fill && def.fill.includes('url(#')),
         false,
         `outer fill must not reference url(#...) before ID scoping in ${label}`
+      );
+      assert.ok(
+        Boolean(def.fill) || /(?:fill|stroke)="/.test(def.body),
+        `SVG has neither outer fill nor inner fill/stroke in ${label}`
       );
       const scoped = scopeSvgIds(def.body, ':r99:');
       const definedIds = new Set([...scoped.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));

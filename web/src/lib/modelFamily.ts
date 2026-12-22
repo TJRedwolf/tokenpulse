@@ -59,40 +59,64 @@ export function getFamilyColor(family: string, isDark: boolean): string {
 export function getModelFamily(model: string, isDark: boolean): { family: ModelFamilyName; color: string } {
   const lower = model.toLowerCase();
   let family: ModelFamilyName = 'Other';
-  if (lower.includes('claude') || lower.includes('anthropic')) {
+  if (
+    lower.includes('claude') ||
+    lower.includes('anthropic') ||
+    /(^|[/:_.-])(sonnet|opus|haiku)($|[-_.:/0-9])/.test(lower)
+  ) {
     family = 'Claude';
   } else if (
     lower.includes('gpt') ||
     lower.includes('openai') ||
     lower.includes('chatgpt') ||
-    /(^|[/:_-])o[134]($|[-_.:/])/.test(lower)
+    lower.includes('codex') ||
+    /(^|[/:_.-])o[134]($|[-_.:/])/.test(lower)
   ) {
     family = 'OpenAI';
   } else if (lower.includes('gemini') || lower.includes('gemma')) {
     family = 'Gemini';
   } else if (lower.includes('deepseek')) {
     family = 'DeepSeek';
-  } else if (lower.includes('qwen') || lower.includes('qwq')) {
+  } else if (
+    lower.includes('qwen') ||
+    lower.includes('qwq') ||
+    lower.includes('tongyi') ||
+    /(^|[/:_.-])qvq($|[-_.:/0-9])/.test(lower)
+  ) {
     family = 'Qwen';
-  } else if (lower.includes('glm') || lower.includes('zhipu') || lower.includes('chatglm')) {
+  } else if (
+    lower.includes('glm') ||
+    lower.includes('zhipu') ||
+    lower.includes('chatglm') ||
+    lower.includes('codegeex') ||
+    /(^|[/:_.-])z-?ai\//.test(lower)
+  ) {
     family = 'GLM';
   } else if (lower.includes('kimi') || lower.includes('moonshot')) {
     family = 'Kimi';
   } else if (lower.includes('minimax') || lower.includes('abab')) {
     family = 'MiniMax';
-  } else if (lower.includes('grok') || lower.includes('xai')) {
+  } else if (lower.includes('grok') || lower.includes('xai') || lower.includes('x-ai')) {
     family = 'Grok';
-  } else if (lower.includes('doubao') || lower.includes('bytedance') || lower.includes('skylark')) {
+  } else if (
+    lower.includes('doubao') ||
+    lower.includes('bytedance') ||
+    lower.includes('skylark') ||
+    lower.includes('volcengine') ||
+    /(^|[/:_.-])seed[-_.:0-9]/.test(lower)
+  ) {
     family = 'Doubao';
   } else if (
     lower.includes('mistral') ||
     lower.includes('mixtral') ||
     lower.includes('codestral') ||
     lower.includes('pixtral') ||
-    lower.includes('devstral')
+    lower.includes('devstral') ||
+    lower.includes('ministral') ||
+    lower.includes('magistral')
   ) {
     family = 'Mistral';
-  } else if (lower.includes('llama')) {
+  } else if (/(^|[^o])llama/.test(lower)) {
     family = 'Llama';
   }
   return { family, color: getFamilyColor(family, isDark) };

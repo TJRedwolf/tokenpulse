@@ -25,6 +25,35 @@ export const MODEL_ICON_KEYS = [
   'baichuan',
   'internlm',
   'microsoft',
+  'mimo',
+  'kwaipilot',
+  'ling',
+  'inception',
+  'ibm',
+  'ai21',
+  'v0',
+  'nousresearch',
+  'morph',
+  'reka',
+  'liquid',
+  'google',
+  'huggingface',
+  'cognition',
+  'reflection',
+  'empiriolabs',
+  'skywork',
+  'jetbrains',
+  'databricks',
+  'deepinfra',
+  'novita',
+  'cloudflare',
+  'baseten',
+  'nebius',
+  'fal',
+  'replicate',
+  'fireworks',
+  'together',
+  'snowflake',
   'ollama',
 ] as const;
 
@@ -126,25 +155,53 @@ export function resolveModelIconKey(modelOrFamily?: string | null): ModelIconKey
   }
 
   // Model-specific marks first (before broader vendor/router prefixes like openrouter/, bedrock/, vertex/)
-  if (lower.includes('claude') || lower.includes('anthropic')) return 'claude';
+  if (
+    lower.includes('claude') ||
+    lower.includes('anthropic') ||
+    /(^|[/:_.-])(sonnet|opus|haiku)($|[-_.:/0-9])/.test(lower)
+  ) {
+    return 'claude';
+  }
   if (
     lower.includes('gpt') ||
     lower.includes('openai') ||
     lower.includes('chatgpt') ||
     lower.includes('codex') ||
-    /(^|[/:_-])o[134]($|[-_.:/])/.test(lower)
+    lower.includes('computer-use-preview') ||
+    /(^|[/:_.-])(?:o[134]($|[-_.:/])|(?:babbage|davinci)-002)/.test(lower)
   ) {
     return 'openai';
   }
   if (lower.includes('gemma')) return 'gemma';
   if (lower.includes('gemini')) return 'gemini';
   if (lower.includes('deepseek')) return 'deepseek';
-  if (lower.includes('qwen') || lower.includes('qwq')) return 'qwen';
-  if (lower.includes('glm') || lower.includes('zhipu') || lower.includes('chatglm')) return 'glm';
+  if (
+    lower.includes('qwen') ||
+    lower.includes('qwq') ||
+    lower.includes('tongyi') ||
+    /(^|[/:_.-])qvq($|[-_.:/0-9])/.test(lower)
+  ) {
+    return 'qwen';
+  }
+  if (
+    lower.includes('glm') ||
+    lower.includes('zhipu') ||
+    lower.includes('chatglm') ||
+    lower.includes('codegeex') ||
+    /(^|[/:_.-])z-?ai\//.test(lower)
+  ) {
+    return 'glm';
+  }
   if (lower.includes('kimi') || lower.includes('moonshot')) return 'kimi';
   if (lower.includes('minimax') || lower.includes('abab')) return 'minimax';
   if (lower.includes('grok') || lower.includes('xai') || lower.includes('x-ai')) return 'grok';
-  if (lower.includes('doubao') || lower.includes('bytedance') || lower.includes('skylark') || lower.includes('volcengine')) {
+  if (
+    lower.includes('doubao') ||
+    lower.includes('bytedance') ||
+    lower.includes('skylark') ||
+    lower.includes('volcengine') ||
+    /(^|[/:_.-])seed[-_.:0-9]/.test(lower)
+  ) {
     return 'doubao';
   }
   if (
@@ -161,23 +218,123 @@ export function resolveModelIconKey(modelOrFamily?: string | null): ModelIconKey
 
   // Specific long-tail models before generic llama/meta (e.g. nvidia/llama-3.1-nemotron)
   if (lower.includes('nemotron') || lower.includes('nvidia')) return 'nvidia';
-  if (/(^|[^o])llama/.test(lower) || lower === 'meta' || lower.startsWith('meta/')) return 'llama';
-  if (lower.includes('stepfun') || /(^|[/:_-])step[-_0-9]/.test(lower)) return 'stepfun';
+  if (
+    /(^|[^o])llama/.test(lower) ||
+    lower === 'meta' ||
+    lower.startsWith('meta/') ||
+    lower.includes('/meta/') ||
+    lower.includes('meta-models/') ||
+    /(^|[/:_.-])muse[-_.:0-9]/.test(lower)
+  ) {
+    return 'llama';
+  }
+  if (lower.includes('stepfun') || lower.includes('stepaudio') || /(^|[/:_.-])step[-_.:0-9]/.test(lower)) {
+    return 'stepfun';
+  }
   if (lower.includes('longcat')) return 'longcat';
-  if (lower.includes('cohere') || /(^|[/:_-])command[-_a-z0-9]*/.test(lower) || lower.includes('aya-')) {
+  if (
+    lower.includes('cohere') ||
+    /(^|[/:_.-])(?:c4ai[-_])?command[-_]/.test(lower) ||
+    /(^|[/:_.-])aya[-_.:0-9]/.test(lower)
+  ) {
     return 'cohere';
   }
-  if (lower.includes('perplexity') || /(^|[/:_-])sonar($|[-_.:/])/.test(lower)) return 'perplexity';
-  if (lower.includes('hunyuan')) return 'hunyuan';
-  if (lower.includes('ernie') || lower.includes('wenxin')) return 'wenxin';
-  if (lower.includes('spark') || lower.includes('xfyun')) return 'spark';
-  if (/(^|[/:_-])yi[-_.]/.test(lower) || lower === 'yi' || lower.includes('01-ai')) return 'yi';
+  if (lower.includes('perplexity') || /(^|[/:_.-])sonar($|[-_.:/])/.test(lower)) return 'perplexity';
+  if (
+    lower.includes('hunyuan') ||
+    lower.includes('tencent') ||
+    /(^|[/:_.-])hy[-_.]?(?:[0-9]|t[0-9]|turbo|flash|lite|pro|vision)/.test(lower)
+  ) {
+    return 'hunyuan';
+  }
+  if (
+    lower.includes('ernie') ||
+    lower.includes('wenxin') ||
+    lower.includes('qianfan') ||
+    lower.includes('/baidu/') ||
+    lower.includes('paddleocr')
+  ) {
+    return 'wenxin';
+  }
+  if (/(^|[/:_.-])spark($|[-_.:/0-9]|desk)/.test(lower) || lower.includes('xfyun')) return 'spark';
+  if (/(^|[/:_.-])yi[-_.:0-9]/.test(lower) || lower === 'yi' || lower.includes('01-ai')) return 'yi';
   if (lower.includes('baichuan')) return 'baichuan';
-  if (lower.includes('internlm')) return 'internlm';
-  if (/(^|[/:_-])phi[-_0-9]/.test(lower) || lower.includes('microsoft')) return 'microsoft';
-  if (lower.includes('nova') || lower.includes('titan') || lower.includes('bedrock') || lower.startsWith('amazon.')) {
+  if (lower.includes('internlm') || lower.includes('internvl')) return 'internlm';
+  if (
+    /(^|[/:_.-])(?:phi[-_.:0-9]|mai[-_.:0-9]|raptor[-_.]mini)/.test(lower) ||
+    lower.includes('microsoft') ||
+    lower === 'azure/model-router' ||
+    lower === 'azure_ai/model-router' ||
+    lower === 'azure_ai/model_router' ||
+    lower === 'azure/chat-latest'
+  ) {
+    return 'microsoft';
+  }
+  if (lower.includes('xiaomimimo') || /(^|[/:_.-])mimo($|[-_.:/0-9])/.test(lower)) return 'mimo';
+  if (
+    lower.includes('kwaipilot') ||
+    lower.includes('kwaikat') ||
+    /(^|[/:_.-])kat[-_.]coder/.test(lower)
+  ) {
+    return 'kwaipilot';
+  }
+  if (lower.includes('inclusionai') || /(^|[/:_.-])(?:ling|ring)[-_.:0-9]/.test(lower)) return 'ling';
+  if (lower.includes('inception') || /(^|[/:_.-])mercury[-_.:0-9a-z]*/.test(lower)) return 'inception';
+  if (
+    /(^|[/:_.-])granite[-_.:0-9]/.test(lower) ||
+    lower.includes('ibm-granite') ||
+    /(^|[/:_.-])ibm[/:.-]/.test(lower) ||
+    lower.startsWith('watsonx/')
+  ) {
+    return 'ibm';
+  }
+  if (lower.includes('ai21') || /(^|[/:_.-])(?:jamba|j2)[-_.:0-9]/.test(lower)) return 'ai21';
+  if (/(^|[/:_.-])v0[-_.:0-9]/.test(lower) || lower.includes('vercel/v0')) return 'v0';
+  if (
+    lower.includes('nousresearch') ||
+    /(^|[/:_.-])(?:nous[-_])?hermes[-_.:0-9]/.test(lower)
+  ) {
+    return 'nousresearch';
+  }
+  if (/(^|[/:_.-])morph[-_./]/.test(lower)) return 'morph';
+  if (/(^|[/:_.-])reka[-_.:0-9a-z]/.test(lower)) return 'reka';
+  if (/(^|[/:_.-])lfm[-_.:0-9]/.test(lower) || lower.includes('liquid/')) return 'liquid';
+  if (lower.includes('starcoder') || lower.includes('huggingface')) return 'huggingface';
+  if (lower.startsWith('cognition/') || lower.includes('/cognition/')) return 'cognition';
+  if (lower.includes('/reflection/') || lower.startsWith('reflection/')) return 'reflection';
+  if (lower.includes('/skywork/') || lower.startsWith('skywork/')) return 'skywork';
+  if (lower.includes('/jetbrains/') || lower.includes('mellum')) return 'jetbrains';
+  if (lower.startsWith('databricks/') || lower.includes('databricks-')) return 'databricks';
+  if (
+    lower.startsWith('google/') ||
+    lower.includes('/google/') ||
+    /(^|[/:_.-])(?:medlm|nano-banana|deep-research-p|text-unicorn)/.test(lower)
+  ) {
+    return 'google';
+  }
+  if (
+    /(^|[/:_.-])(?:nova|titan)($|[-_.:/0-9])/.test(lower) ||
+    lower.includes('bedrock') ||
+    lower.startsWith('amazon.') ||
+    lower.includes('.amazon.')
+  ) {
     return 'bedrock';
   }
+  // Generic platform/router pricing-tier fallbacks (after all specific model families)
+  if (lower.startsWith('empiriolabs/')) return 'empiriolabs';
+  if (lower.startsWith('deepinfra/')) return 'deepinfra';
+  if (lower.startsWith('novita/')) return 'novita';
+  if (lower.startsWith('cloudflare/')) return 'cloudflare';
+  if (lower.startsWith('baseten/')) return 'baseten';
+  if (lower.startsWith('nebius/')) return 'nebius';
+  if (lower.startsWith('fal_ai/') || lower.startsWith('fal-ai/')) return 'fal';
+  if (lower.startsWith('snowflake/') || lower.includes('/snowflake/') || lower.includes('snowflake-arctic')) {
+    return 'snowflake';
+  }
+  if (lower.startsWith('replicate/')) return 'replicate';
+  if (lower.startsWith('fireworks-ai-') || lower.startsWith('fireworks_ai/')) return 'fireworks';
+  if (lower.startsWith('together-ai-') || lower.startsWith('together_ai/')) return 'together';
+  if (lower.startsWith('azure_ai/') || lower.startsWith('azure/')) return 'microsoft';
   if (lower.startsWith('ollama') || lower.includes('/ollama')) return 'ollama';
 
   return null;
