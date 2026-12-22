@@ -2082,6 +2082,11 @@ func TestDeepSeekHarnessAdapterAndPrivacy(t *testing.T) {
 }
 
 func TestDroidSettingsAdapterAndDelta(t *testing.T) {
+	emptyHome := t.TempDir()
+	t.Setenv("AGENT_HOST_HOME", "")
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
+
 	home := t.TempDir()
 	t.Setenv("FACTORY_HOME_OVERRIDE", home)
 	settingsPath := filepath.Join(home, ".factory", "sessions", "proj-a", "sess-droid-1.settings.json")
@@ -2213,6 +2218,11 @@ func TestDeepSeekHarnessZstdSessionAndSeed(t *testing.T) {
 }
 
 func TestGeminiCLISessionJSONLAndEnv(t *testing.T) {
+	emptyHome := t.TempDir()
+	t.Setenv("AGENT_HOST_HOME", "")
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
+
 	home := t.TempDir()
 	t.Setenv("GEMINI_CLI_HOME", home)
 	chatFile := filepath.Join(home, ".gemini", "tmp", "proj-g", "chats", "session-1.jsonl")
@@ -2236,6 +2246,11 @@ func TestGeminiCLISessionJSONLAndEnv(t *testing.T) {
 }
 
 func TestClineCLI3MessagesAndEnv(t *testing.T) {
+	emptyHome := t.TempDir()
+	t.Setenv("AGENT_HOST_HOME", "")
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
+
 	sessDir := t.TempDir()
 	t.Setenv("CLINE_SESSION_DATA_DIR", sessDir)
 	msgFile := filepath.Join(sessDir, "cli3-sess-1", "cli3-sess-1.messages.json")
