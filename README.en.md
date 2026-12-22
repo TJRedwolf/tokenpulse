@@ -11,31 +11,37 @@
   <tr>
     <td width="50%" align="center">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.png">
-        <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-light.png">
-        <img src="./docs/screenshots/overview-dark.png" alt="TokenPulse Overview Dashboard" width="100%">
+        <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/en/overview-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/en/overview-light.png">
+        <img src="./docs/screenshots/en/overview-dark.png" alt="TokenPulse Overview Dashboard" width="100%">
       </picture>
-      <sub>Overview Dashboard (auto dark / light theme)</sub>
+      <sub>Overview Dashboard (auto dark / light theme, budget progress &amp; 24h burn sparkline)</sub>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/analytics-dark.png" alt="TokenPulse Cache & Cost Analytics" width="100%">
-      <sub>Cache &amp; Cost Efficiency Analytics</sub>
+      <img src="./docs/screenshots/en/analytics-dark.png" alt="TokenPulse Cache & Cost Analytics" width="100%">
+      <sub>Cache &amp; Cost Efficiency + 7×24 Usage Rhythm</sub>
     </td>
   </tr>
 </table>
 
 <details>
-<summary>More previews (Light theme / Connected devices)</summary>
+<summary>More previews (Light theme / Connected devices / ⌘K &amp; Management pages)</summary>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/overview-light.png" alt="TokenPulse Light Theme Overview" width="100%">
+      <img src="./docs/screenshots/en/overview-light.png" alt="TokenPulse Light Theme Overview" width="100%">
       <sub>Light Theme Overview</sub>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/devices-dark.png" alt="TokenPulse Connected Devices" width="100%">
-      <sub>Connected Devices &amp; Active Tools</sub>
+      <img src="./docs/screenshots/en/devices-dark.png" alt="TokenPulse Connected Devices" width="100%">
+      <sub>Connected Devices, 24h Sparklines &amp; Redacted Health Status</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/screenshots/en/manage-dark.png" alt="TokenPulse Command Palette and Management Pages" width="100%">
+      <sub>⌘K / Ctrl+K Quick Jump · Budgets &amp; Alerts · Model Pricing · Profile &amp; Dynamic Cards</sub>
     </td>
   </tr>
 </table>
@@ -54,8 +60,8 @@
 
 ## Key Features
 
-- **Multi-Dimensional SQL Dashboard**: KPI cards, token/cost trend charts (switchable between token split, by-tool, and by-model stacked views), interactive tool/model/device/member breakdown charts (click-to-drill-down + multi-select dimension filtering), cache & cost efficiency insights, 7×24 weekday & hour-of-day usage rhythm analysis, Tool × Model cross-attribution (switchable Matrix / Ranking views, Model / Family granularity, 5-tier heat scales across Cost / Tokens / Cache Hit Rate, price-agnostic Token or Record count noise thresholds, and hover breakdown popovers), 365-day activity heatmap (accelerated by hourly rollups), local timezone aggregation, multi-currency display conversion (USD/CNY/EUR/JPY/GBP/HKD/TWD with live FX sync), CSV/JSON report export, URL-synced filters, English/Chinese localization, and dark/light themes.
-- **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable directly from the user menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
+- **Multi-Dimensional SQL Dashboard**: Collapsible sidebar navigation, sticky command bar with active filter chips, `⌘K` / `Ctrl+K` quick-jump command palette, 12-column Bento layout, and mobile bottom navigation; includes KPI cards with period deltas and sparklines, token/cost trend charts (switchable between token split, by-tool, by-model, and by-family views), token split donut, interactive tool/model/device/member breakdown charts (click-to-drill-down + Shift multi-select filtering), cache & cost efficiency insights, 7×24 weekday & hour-of-day usage rhythm analysis, Tool × Model cross-attribution (Matrix / Ranking views, Model / Family granularity, 5-tier heat scales across Cost / Tokens / Cache Hit Rate, noise thresholds, and hover breakdown popovers), an upgraded Devices view (summary strip, status filters, grid/list toggle, 24h per-device sparklines, and owner/admin-only redacted collection health summaries), 365-day activity heatmap with streak stats (accelerated by hourly rollups), local timezone aggregation, multi-currency display conversion (USD/CNY/EUR/JPY/GBP/HKD/TWD with live FX sync), CSV/JSON report export, URL-synced filters and pages, English/Chinese localization, and dark/light themes.
+- **Personal/Team Views & RBAC**: Supports team aggregation via `team_group` and `share_team_view` (toggleable from the sidebar account menu); supports device token rotation and disable/enable without losing historical usage; public self-registration is locked by default (`TOKENPULSE_ALLOW_SIGNUP=false`).
 - **[Budget Alerts & Scheduled Reports](#budget-alerts--scheduled-reports)**: Configure daily, weekly, or monthly token or USD cost budgets for personal, team, or global (admin-only) scopes with live dashboard progress bars and deduplicated threshold alerts, plus automated daily/weekly usage digests via Generic JSON Webhook (optional HMAC-SHA256), Telegram Bot, or Feishu / Lark bots with SSRF protection enabled by default.
 - **[Public profiles and dynamic cards](#public-profiles-and-dynamic-cards)**: Embed personal usage stats or a yearly activity map in a GitHub profile or blog, or download static SVGs. Sharing is off by default.
 - **Automatic Pricing & Overrides**: Periodically syncs LiteLLM's model pricing manifest via ETag (with built-in fallback rates and manual sync trigger), and supports admin-configured custom models, overrides, and reset-to-default.
@@ -208,7 +214,7 @@ tokenpulse-agent version                                       # Print agent ver
 
 ## Public profiles and dynamic cards
 
-Sign in and open the user menu → **Profile & cards**. If your Hub is private, use **Static cards** to preview and **Export SVG**, **Export 2x PNG**, or **Copy SVG** source, then upload the image to your profile repository. Static images do not update automatically or require a public profile.
+Sign in and open **Profile & cards** under the **Manage** section of the left sidebar (or via the bottom **More** menu on mobile). If your Hub is private, use **Static cards** to preview and **Export SVG**, **Export 2x PNG**, or **Copy SVG** source, then upload the image to your profile repository. Static images do not update automatically or require a public profile.
 
 **For cards that update with your usage:**
 
@@ -245,7 +251,7 @@ Pages and images accept `locale=zh|en`, `theme=auto|light|dark`, and 6 dual-mode
 
 ## Budget Alerts, Device Health Alerts & Scheduled Reports
 
-Sign in and open the user menu → **Budgets & Alerts** to manage notification channels, budget threshold alerts, scheduled usage digests, and device health alerts (inaccessible to unauthenticated guests).
+Sign in and open **Budgets & Alerts** under the **Manage** section of the left sidebar (or via the bottom **More** menu on mobile) to manage notification channels, budget threshold alerts, scheduled usage digests, and device health alerts on a dedicated management page (inaccessible to unauthenticated guests).
 
 ### 1. Notification Channels
 
