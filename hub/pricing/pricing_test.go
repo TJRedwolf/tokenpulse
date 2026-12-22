@@ -747,3 +747,34 @@ func TestPricingETagPrefixAndOverrideReset(t *testing.T) {
 		t.Fatalf("expected LiteLLM rate restored after sync, got ok=%v rate=%+v", ok, restoredSync)
 	}
 }
+
+func BenchmarkLookupRate(b *testing.B) {
+	svc := pricing.NewService(nil)
+	models := []string{
+		"anthropic/claude-sonnet-4-5-20250929",
+		"claude-sonnet-4-5-20250929-thinking",
+		"gpt-4o-2024-08-06",
+		"gemini-2.5-pro-preview",
+		"unknown-custom-model-v1",
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = svc.LookupRate(models[i%len(models)])
+	}
+}
+
+func BenchmarkListPrices(b *testing.B) {
+	t := &testing.T{}
+	_, svc := newPricingTestEnv(t, true)
+	if _, err := svc.ListPrices(); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := svc.ListPrices(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

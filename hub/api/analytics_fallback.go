@@ -115,18 +115,23 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		if row.Reported {
 			continue
 		}
-		row.CostUSD = scope.pricing.CalculateCost(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
-		if row.CostUSD == 0 {
-			_, row.Quoted = scope.pricing.LookupRate(row.Model)
-		}
+		row.CostUSD, row.Quoted = scope.pricing.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
 	}
 	return rows, nil
 }
 
 func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, stats *periodStats) error {
 	rows, err := scope.fallbackCosts(ctx, window, bucketExpr, slotExpr, len(stats.byProject) > 0)
-	if err != nil || (len(rows) == 0 && !scope.archived) {
+	if err != nil {
 		return err
+	}
+	scope.applyFallbackCostRows(rows, slotExpr, stats)
+	return nil
+}
+
+func (scope analyticsScope) applyFallbackCostRows(rows []fallbackCost, slotExpr string, stats *periodStats) {
+	if len(rows) == 0 && !scope.archived {
+		return
 	}
 	models, tools, owners, projects := costAdjustments{}, costAdjustments{}, costAdjustments{}, costAdjustments{}
 	devices, points, rhythmSlots := costAdjustments{}, costAdjustments{}, costAdjustments{}
@@ -184,7 +189,6 @@ func (scope analyticsScope) applyZeroCostFallback(ctx context.Context, window an
 		point := &stats.timeseries[index]
 		point.CostUSD, point.CostUnavailable = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)
 	}
-	return nil
 }
 
 func computeCacheReadSavings(pricingSvc *pricing.Service, rows []cacheReadAggRow) (map[string]float64, map[string]float64, map[string]float64) {

@@ -374,10 +374,12 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	if addIndexIfMissing(col, "idx_usage_records_model", false, "model", "") {
 		changed = true
 	}
-	if addIndexIfMissing(col, "idx_usage_records_owner_tool", false, "owner, tool", "") {
+	if col.GetIndex("idx_usage_records_owner_tool") != "" {
+		col.RemoveIndex("idx_usage_records_owner_tool")
 		changed = true
 	}
-	if addIndexIfMissing(col, "idx_usage_records_owner_model", false, "owner, model", "") {
+	if col.GetIndex("idx_usage_records_owner_model") != "" {
+		col.RemoveIndex("idx_usage_records_owner_model")
 		changed = true
 	}
 	if addIndexIfMissing(col, "idx_usage_records_owner_tool_recorded", false, "owner, tool, recorded_at", "") {
@@ -397,6 +399,9 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 			col.RemoveIndex("idx_usage_records_zero_cost")
 		}
 		col.AddIndex("idx_usage_records_zero_cost", false, "model, recorded_at", "cost_usd <= 0 AND cost_reported = 0")
+		changed = true
+	}
+	if addIndexIfMissing(col, "idx_usage_records_zero_cost_recorded", false, "recorded_at, owner", "cost_usd <= 0 AND cost_reported = 0") {
 		changed = true
 	}
 

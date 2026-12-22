@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/hook"
 )
@@ -51,8 +52,13 @@ func RequireDeviceToken() *hook.Handler[*core.RequestEvent] {
 			}
 
 			hash := HashToken(token)
-			device, err := e.App.FindFirstRecordByData("devices", "token_hash", hash)
-			if err != nil || device == nil {
+			device := &core.Record{}
+			err := e.App.RecordQuery("devices").
+				AndWhere(dbx.NewExp("token_hash != ''")).
+				AndWhere(dbx.HashExp{"token_hash": hash}).
+				Limit(1).
+				One(device)
+			if err != nil {
 				return e.UnauthorizedError("Invalid device token.", nil)
 			}
 			if device.GetBool("disabled") {
