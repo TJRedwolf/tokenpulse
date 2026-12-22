@@ -190,6 +190,7 @@ export const en: Record<TranslationKey, string> = {
   'chart.hideCache': 'Hide Cache',
   'chart.showCache': 'Show Cache',
   'chart.cacheHitRate': 'Cache Hit Rate',
+  'chart.estimatedCostTotal': 'Est. Cost Total',
 
   'chart.toolTitle': 'AI Tool Distribution',
   'chart.toolEmpty': 'No tool usage recorded yet.',
@@ -314,6 +315,8 @@ export const en: Record<TranslationKey, string> = {
   'efficiency.colAvgRecord': 'Avg / Rec',
   'efficiency.colCostPerM': 'Cost / 1M',
   'efficiency.regularIoTooltip': 'Non-cached input : output = {ratio}',
+  'efficiency.totalIoTooltip': 'Total input (incl. cache) : output = {ratio}',
+  'efficiency.inclCacheShort': 'incl. cache {ratio}',
 
   // ToolModelMatrix
   'matrix.title': 'Tool × Model Attribution',
@@ -358,6 +361,7 @@ export const en: Record<TranslationKey, string> = {
   'matrix.popover.shareOfColOther': 'Of group',
   'matrix.popover.shareOfTotal': 'Of period',
   'matrix.popover.tokenBreakdown': 'Token Breakdown',
+  'matrix.popover.costBreakdown': 'Cost Breakdown (Est.)',
   'matrix.popover.subModels': 'Included models ({count})',
   'matrix.popover.moreModels': '+{count} more models',
   'matrix.popover.clickToExpand': 'Exceeds multi-select limit; click to expand all model columns',
@@ -807,6 +811,11 @@ export const en: Record<TranslationKey, string> = {
 
   // Overview Bento additions
   'overview.tokenComposition': 'Token Split',
+  'overview.tokenSplit.costCenter': 'Est. Cost',
+  'overview.tokenSplit.exclCacheReadCenter': 'Excl. Cache Read',
+  'overview.tokenSplit.estimatedByRates': 'Est. by rates',
+  'overview.tokenSplit.hideCacheRead': 'Hide Cache Read',
+  'overview.tokenSplit.showCacheRead': 'Show Cache Read',
   'overview.budgetRemainingDays': '{days}d left',
   'overview.budgetProjected': 'Est. end {value}',
   'heatmap.activeDays': 'Active Days',

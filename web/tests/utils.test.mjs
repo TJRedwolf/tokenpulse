@@ -41,6 +41,7 @@ import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCa
 import { canAccessTab, isManagementTab, isMonitoringTab, parseTabFromSearch } from '../.tmp-test/lib/dashboardNav.js';
 import { computeBudgetProjection, computeHeatmapStreaks } from '../.tmp-test/lib/dashboardMetrics.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
+import { getTokenPalette } from '../.tmp-test/lib/tokenPalette.js';
 import {
   compareVersions,
   formatVersionLabel,
@@ -798,6 +799,91 @@ describe('cache and cost efficiency metrics', () => {
 
     const overview = summarizeEfficiency(rows);
     assert.equal(overview.topSaver?.key, 'claude-sonnet-4-5');
+    assert.equal(overview.overallRegularIoRatio, 6);
+    assert.equal(overview.overallIoRatio, 24);
+  });
+
+  it('sorts io_ratio by non-cached regular ratio first', () => {
+    const rows = computeEfficiencyRows([
+      {
+        key: 'high-cache-low-fresh',
+        input_tokens: 100,
+        output_tokens: 100,
+        cache_read_tokens: 99_900,
+        cache_write_tokens: 0,
+        total_tokens: 100_100,
+        cost_usd: 0.1,
+        record_count: 1,
+      },
+      {
+        key: 'low-cache-high-fresh',
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 1100,
+        cost_usd: 0.1,
+        record_count: 1,
+      },
+    ]);
+    const sorted = sortEfficiencyRows(rows, 'io_ratio');
+    assert.equal(sorted[0].key, 'low-cache-high-fresh');
+    assert.equal(sorted[1].key, 'high-cache-low-fresh');
+  });
+});
+
+describe('unified token category palette & matrix cost breakdown propagation', () => {
+  it('returns distinct semantic colors for dark and light themes', () => {
+    for (const isDark of [true, false]) {
+      const p = getTokenPalette(isDark);
+      const unique = new Set([p.output, p.input, p.cacheWrite, p.cacheRead, p.costLine]);
+      assert.equal(unique.size, 5);
+    }
+  });
+
+  it('aggregates per-category estimated costs onto matrix cells and ranked pairs', () => {
+    const matrix = buildToolModelMatrix(
+      [
+        {
+          tool: 'claude-code',
+          model: 'claude-sonnet-4-5',
+          input_tokens: 1_000_000,
+          output_tokens: 200_000,
+          cache_read_tokens: 10_000_000,
+          cache_write_tokens: 500_000,
+          total_tokens: 11_700_000,
+          cost_usd: 10.875,
+          input_cost_usd: 3.0,
+          output_cost_usd: 3.0,
+          cache_read_cost_usd: 3.0,
+          cache_write_cost_usd: 1.875,
+          record_count: 10,
+        },
+        {
+          tool: 'claude-code',
+          model: 'claude-opus-4-6',
+          input_tokens: 100_000,
+          output_tokens: 50_000,
+          cache_read_tokens: 1_000_000,
+          cache_write_tokens: 100_000,
+          total_tokens: 1_250_000,
+          cost_usd: 5.5,
+          input_cost_usd: 1.5,
+          output_cost_usd: 2.5,
+          cache_read_cost_usd: 1.0,
+          cache_write_cost_usd: 0.5,
+          record_count: 5,
+        },
+      ],
+      { view: 'family', metric: 'cost', isDark: true }
+    );
+    const cell = matrix.rows[0]?.cells['Claude'];
+    assert.ok(cell);
+    assert.ok(Math.abs(cell.inputCostUSD - 4.5) < 1e-9);
+    assert.ok(Math.abs(cell.outputCostUSD - 5.5) < 1e-9);
+    assert.ok(Math.abs(cell.cacheReadCostUSD - 4.0) < 1e-9);
+    assert.ok(Math.abs(cell.cacheWriteCostUSD - 2.375) < 1e-9);
+    assert.ok(Math.abs(matrix.rankedPairs[0].outputCostUSD - 5.5) < 1e-9);
   });
 });
 

@@ -2,6 +2,8 @@ import * as React from 'react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
+import { useTheme } from '@/contexts/ThemeContext';
+import { getTokenPalette } from '@/lib/tokenPalette';
 import type { MatrixCellSubModel, MatrixMetric, MatrixView } from '@/lib/toolModelMatrix';
 import { formatPercent, formatTokens } from '@/lib/utils';
 import { formatSharePercent } from './heatStyles';
@@ -19,6 +21,10 @@ export interface PopoverTarget {
   cacheWriteTokens: number;
   totalTokens: number;
   costUSD: number;
+  inputCostUSD: number;
+  outputCostUSD: number;
+  cacheReadCostUSD: number;
+  cacheWriteCostUSD: number;
   costUnavailable: boolean;
   partialCost: boolean;
   costPerMillion: number | null;
@@ -47,6 +53,8 @@ export function ToolModelPopover({
 }: ToolModelPopoverProps) {
   const { t } = useI18n();
   const { formatCost } = useCurrency();
+  const { theme } = useTheme();
+  const palette = React.useMemo(() => getTokenPalette(theme === 'dark'), [theme]);
 
   const popoverStyle = React.useMemo<React.CSSProperties | undefined>(() => {
     if (!popover || typeof window === 'undefined') return undefined;
@@ -134,78 +142,66 @@ export function ToolModelPopover({
         </div>
       </div>
 
-      {/* Token Breakdown Mini Stacked Bar */}
-      {popover.totalTokens > 0 && (
-        <div className="mt-2.5 border-t border-border/60 pt-2">
-          <div className="mb-1 text-[10px] font-medium text-muted-foreground">
-            {t('matrix.popover.tokenBreakdown')}
-          </div>
-          <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-track">
-            {popover.inputTokens > 0 && (
-              <div
-                className="h-full bg-blue-500"
-                style={{ width: `${(popover.inputTokens / popover.totalTokens) * 100}%` }}
-              />
-            )}
-            {popover.outputTokens > 0 && (
-              <div
-                className="h-full bg-violet-500"
-                style={{ width: `${(popover.outputTokens / popover.totalTokens) * 100}%` }}
-              />
-            )}
-            {popover.cacheReadTokens > 0 && (
-              <div
-                className="h-full bg-emerald-500"
-                style={{ width: `${(popover.cacheReadTokens / popover.totalTokens) * 100}%` }}
-              />
-            )}
-            {popover.cacheWriteTokens > 0 && (
-              <div
-                className="h-full bg-amber-500"
-                style={{ width: `${(popover.cacheWriteTokens / popover.totalTokens) * 100}%` }}
-              />
-            )}
-          </div>
-          <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
-            <div className="flex items-center justify-between gap-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
-                {t('chart.series.input')}
-              </span>
-              <span className="font-mono text-foreground tabular-nums">
-                {formatTokens(popover.inputTokens)}
-              </span>
+      {/* Token / Cost Breakdown Mini Stacked Bar */}
+      {popover.totalTokens > 0 && (() => {
+        const costBreakdownSum =
+          popover.inputCostUSD +
+          popover.outputCostUSD +
+          popover.cacheReadCostUSD +
+          popover.cacheWriteCostUSD;
+        const showCostBreakdown = metric === 'cost' && costBreakdownSum > 0;
+        const segments = showCostBreakdown
+          ? [
+              { key: 'output', label: t('chart.series.output'), val: popover.outputCostUSD, tokens: popover.outputTokens, color: palette.output },
+              { key: 'input', label: t('chart.series.input'), val: popover.inputCostUSD, tokens: popover.inputTokens, color: palette.input },
+              { key: 'cacheWrite', label: t('chart.series.cacheWrite'), val: popover.cacheWriteCostUSD, tokens: popover.cacheWriteTokens, color: palette.cacheWrite },
+              { key: 'cacheRead', label: t('chart.series.cacheRead'), val: popover.cacheReadCostUSD, tokens: popover.cacheReadTokens, color: palette.cacheRead },
+            ]
+          : [
+              { key: 'input', label: t('chart.series.input'), val: popover.inputTokens, tokens: popover.inputTokens, color: palette.input },
+              { key: 'output', label: t('chart.series.output'), val: popover.outputTokens, tokens: popover.outputTokens, color: palette.output },
+              { key: 'cacheRead', label: t('chart.series.cacheRead'), val: popover.cacheReadTokens, tokens: popover.cacheReadTokens, color: palette.cacheRead },
+              { key: 'cacheWrite', label: t('chart.series.cacheWrite'), val: popover.cacheWriteTokens, tokens: popover.cacheWriteTokens, color: palette.cacheWrite },
+            ];
+        const denom = showCostBreakdown ? costBreakdownSum : popover.totalTokens;
+        return (
+          <div className="mt-2.5 border-t border-border/60 pt-2">
+            <div className="mb-1 text-[10px] font-medium text-muted-foreground">
+              {t(showCostBreakdown ? 'matrix.popover.costBreakdown' : 'matrix.popover.tokenBreakdown')}
             </div>
-            <div className="flex items-center justify-between gap-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
-                {t('chart.series.output')}
-              </span>
-              <span className="font-mono text-foreground tabular-nums">
-                {formatTokens(popover.outputTokens)}
-              </span>
+            <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-track">
+              {segments.map((seg) =>
+                seg.val > 0 ? (
+                  <div
+                    key={seg.key}
+                    className="h-full min-w-[3px]"
+                    style={{
+                      width: `${(seg.val / denom) * 100}%`,
+                      backgroundColor: seg.color,
+                    }}
+                  />
+                ) : null
+              )}
             </div>
-            <div className="flex items-center justify-between gap-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                {t('chart.series.cacheRead')}
-              </span>
-              <span className="font-mono text-foreground tabular-nums">
-                {formatTokens(popover.cacheReadTokens)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                {t('chart.series.cacheWrite')}
-              </span>
-              <span className="font-mono text-foreground tabular-nums">
-                {formatTokens(popover.cacheWriteTokens)}
-              </span>
+            <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
+              {segments.map((seg) => (
+                <div key={seg.key} className="flex items-center justify-between gap-1">
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: seg.color }}
+                    />
+                    <span className="truncate">{seg.label}</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-foreground tabular-nums">
+                    {showCostBreakdown ? formatCost(seg.val) : formatTokens(seg.tokens)}
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Three-Way Attribution Shares */}
       <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-border/60 pt-2 text-[10px] text-muted-foreground">

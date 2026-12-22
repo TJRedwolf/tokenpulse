@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { SmoothHeight } from '@/components/ui/smooth-height';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -13,6 +14,7 @@ import {
   TOOL_PALETTE_LIGHT,
 } from '@/lib/modelFamily';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '@/lib/trend';
+import { getTokenPalette } from '@/lib/tokenPalette';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type {
   AnalyticsPeriod,
@@ -39,7 +41,20 @@ type StackMode = 'breakdown' | 'tool' | 'model' | 'family';
 type DimensionMetric = 'tokens' | 'cost';
 
 const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
+const BREAKDOWN_METRIC_STORAGE_KEY = 'tokenpulse_trend_breakdown_metric';
 const OTHER_SERIES_KEY = '__other__';
+
+function getInitialBreakdownMetric(): DimensionMetric {
+  try {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem(BREAKDOWN_METRIC_STORAGE_KEY);
+      if (saved === 'cost' || saved === 'tokens') return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'tokens';
+}
 
 function formatAxisTokens(v: number): string {
   return formatTokens(v)
@@ -265,10 +280,35 @@ function StackedTrend({
   const isDark = theme === 'dark';
 
   const [mode, setMode] = React.useState<StackMode>('breakdown');
+  const [breakdownMetric, setBreakdownMetric] = React.useState<DimensionMetric>(getInitialBreakdownMetric);
   const [dimMetric, setDimMetric] = React.useState<DimensionMetric>('tokens');
   const [hiddenSeries, setHiddenSeries] = React.useState<Set<SeriesKey>>(getInitialHiddenSeries);
   const [hiddenDimKeys, setHiddenDimKeys] = React.useState<Set<string>>(() => new Set());
-  const modeSwitchedRef = React.useRef(false);
+
+  const hasBreakdownCost = React.useMemo(
+    () =>
+      buckets.some(
+        (b) =>
+          (b.point.input_cost_usd ?? 0) +
+            (b.point.output_cost_usd ?? 0) +
+            (b.point.cache_read_cost_usd ?? 0) +
+            (b.point.cache_write_cost_usd ?? 0) >
+          0
+      ),
+    [buckets]
+  );
+
+  const effectiveBreakdownMetric: DimensionMetric =
+    breakdownMetric === 'cost' && !hasBreakdownCost ? 'tokens' : breakdownMetric;
+
+  const handleBreakdownMetricChange = React.useCallback((next: DimensionMetric) => {
+    setBreakdownMetric(next);
+    try {
+      localStorage.setItem(BREAKDOWN_METRIC_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   React.useEffect(() => {
     setHiddenDimKeys(new Set());
@@ -316,27 +356,34 @@ function StackedTrend({
     });
   }, []);
 
-  const palette = React.useMemo(
-    () => ({
-      input: isDark ? '#94a3b8' : '#475569',
-      output: isDark ? '#e2e8f0' : '#94a3b8',
-      cacheRead: isDark ? '#14b8a6' : '#0d9488',
-      cacheWrite: isDark ? '#38bdf8' : '#0284c7',
-      cost: isDark ? '#f97316' : '#ea580c',
-    }),
-    [isDark]
-  );
+  const palette = React.useMemo(() => {
+    const p = getTokenPalette(isDark);
+    return {
+      input: p.input,
+      output: p.output,
+      cacheRead: p.cacheRead,
+      cacheWrite: p.cacheWrite,
+      cost: p.costLine,
+    };
+  }, [isDark]);
 
-  const legendItems = React.useMemo(
-    () => [
+  const legendItems = React.useMemo(() => {
+    if (effectiveBreakdownMetric === 'cost') {
+      return [
+        { key: 'output' as const, label: t('chart.series.output'), color: palette.output, isLine: false },
+        { key: 'input' as const, label: t('chart.series.input'), color: palette.input, isLine: false },
+        { key: 'cacheWrite' as const, label: t('chart.series.cacheWrite'), color: palette.cacheWrite, isLine: false },
+        { key: 'cacheRead' as const, label: t('chart.series.cacheRead'), color: palette.cacheRead, isLine: false },
+      ];
+    }
+    return [
       { key: 'input' as const, label: t('chart.series.input'), color: palette.input, isLine: false },
       { key: 'output' as const, label: t('chart.series.output'), color: palette.output, isLine: false },
       { key: 'cacheRead' as const, label: t('chart.series.cacheRead'), color: palette.cacheRead, isLine: false },
       { key: 'cacheWrite' as const, label: t('chart.series.cacheWrite'), color: palette.cacheWrite, isLine: false },
       { key: 'cost' as const, label: t('chart.axisCost', { currency }), color: palette.cost, isLine: true },
-    ],
-    [palette, t, currency]
-  );
+    ];
+  }, [effectiveBreakdownMetric, palette, t, currency]);
 
   const familyTimeseries = React.useMemo(
     () => aggregateModelSeriesByFamily(modelTimeseries, isDark),
@@ -386,69 +433,115 @@ function StackedTrend({
       'display:flex;justify-content:space-between;gap:16px;font-family:var(--font-mono),monospace;font-variant-numeric:tabular-nums';
 
     const allSeries: NonNullable<EChartsOption['series']> = [];
-    if (!hiddenSeries.has('input')) {
-      allSeries.push({
-        name: t('chart.series.input'),
-        type: 'bar',
-        stack: 'tokens',
-        barMaxWidth: 32,
-        emphasis: { focus: 'series' },
-        data: seriesData.map((d) => d.input_tokens),
-        itemStyle: { color: palette.input },
-      });
-    }
-    if (!hiddenSeries.has('output')) {
-      allSeries.push({
-        name: t('chart.series.output'),
-        type: 'bar',
-        stack: 'tokens',
-        barMaxWidth: 32,
-        emphasis: { focus: 'series' },
-        data: seriesData.map((d) => d.output_tokens),
-        itemStyle: { color: palette.output },
-      });
-    }
-    if (!hiddenSeries.has('cacheRead')) {
-      allSeries.push({
-        name: t('chart.series.cacheRead'),
-        type: 'bar',
-        stack: 'tokens',
-        barMaxWidth: 32,
-        emphasis: { focus: 'series' },
-        data: seriesData.map((d) => d.cache_read_tokens),
-        itemStyle: { color: palette.cacheRead },
-      });
-    }
-    if (!hiddenSeries.has('cacheWrite')) {
-      allSeries.push({
-        name: t('chart.series.cacheWrite'),
-        type: 'bar',
-        stack: 'tokens',
-        barMaxWidth: 32,
-        emphasis: { focus: 'series' },
-        data: seriesData.map((d) => d.cache_write_tokens),
-        itemStyle: { color: palette.cacheWrite },
-      });
-    }
-    if (!hiddenSeries.has('cost')) {
-      allSeries.push({
-        name: t('chart.axisCost', { currency }),
-        type: 'line',
-        yAxisIndex: 1,
-        smooth: false,
-        symbol: 'circle',
-        symbolSize: 4,
-        emphasis: { focus: 'series' },
-        data: seriesData.map((point) =>
-          point.cost_unavailable ? '-' : Number(convertCost(point.cost_usd).toFixed(4))
-        ),
-        lineStyle: { color: palette.cost, width: 1.75 },
-        itemStyle: { color: palette.cost },
-      });
+    if (effectiveBreakdownMetric === 'cost') {
+      if (!hiddenSeries.has('output')) {
+        allSeries.push({
+          name: t('chart.series.output'),
+          type: 'bar',
+          stack: 'cost_breakdown',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => Number(convertCost(d.output_cost_usd ?? 0).toFixed(4))),
+          itemStyle: { color: palette.output },
+        });
+      }
+      if (!hiddenSeries.has('input')) {
+        allSeries.push({
+          name: t('chart.series.input'),
+          type: 'bar',
+          stack: 'cost_breakdown',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => Number(convertCost(d.input_cost_usd ?? 0).toFixed(4))),
+          itemStyle: { color: palette.input },
+        });
+      }
+      if (!hiddenSeries.has('cacheWrite')) {
+        allSeries.push({
+          name: t('chart.series.cacheWrite'),
+          type: 'bar',
+          stack: 'cost_breakdown',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => Number(convertCost(d.cache_write_cost_usd ?? 0).toFixed(4))),
+          itemStyle: { color: palette.cacheWrite },
+        });
+      }
+      if (!hiddenSeries.has('cacheRead')) {
+        allSeries.push({
+          name: t('chart.series.cacheRead'),
+          type: 'bar',
+          stack: 'cost_breakdown',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => Number(convertCost(d.cache_read_cost_usd ?? 0).toFixed(4))),
+          itemStyle: { color: palette.cacheRead },
+        });
+      }
+    } else {
+      if (!hiddenSeries.has('input')) {
+        allSeries.push({
+          name: t('chart.series.input'),
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => d.input_tokens),
+          itemStyle: { color: palette.input },
+        });
+      }
+      if (!hiddenSeries.has('output')) {
+        allSeries.push({
+          name: t('chart.series.output'),
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => d.output_tokens),
+          itemStyle: { color: palette.output },
+        });
+      }
+      if (!hiddenSeries.has('cacheRead')) {
+        allSeries.push({
+          name: t('chart.series.cacheRead'),
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => d.cache_read_tokens),
+          itemStyle: { color: palette.cacheRead },
+        });
+      }
+      if (!hiddenSeries.has('cacheWrite')) {
+        allSeries.push({
+          name: t('chart.series.cacheWrite'),
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 32,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((d) => d.cache_write_tokens),
+          itemStyle: { color: palette.cacheWrite },
+        });
+      }
+      if (!hiddenSeries.has('cost')) {
+        allSeries.push({
+          name: t('chart.axisCost', { currency }),
+          type: 'line',
+          yAxisIndex: 1,
+          smooth: false,
+          symbol: 'circle',
+          symbolSize: 4,
+          emphasis: { focus: 'series' },
+          data: seriesData.map((point) =>
+            point.cost_unavailable ? '-' : Number(convertCost(point.cost_usd).toFixed(4))
+          ),
+          lineStyle: { color: palette.cost, width: 1.75 },
+          itemStyle: { color: palette.cost },
+        });
+      }
     }
 
     return {
-      animation: !modeSwitchedRef.current,
       tooltip: {
         ...getTooltipBase(chartTheme),
         trigger: 'axis',
@@ -466,6 +559,33 @@ function StackedTrend({
             `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${color};margin-right:6px;flex-shrink:0"></span>`;
           const makeSeriesRow = (color: string, label: string, value: string, extraStyle = '') =>
             `<div style="${rowStyle}${extraStyle}"><span style="display:inline-flex;align-items:center">${makeDot(color)}${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`;
+
+          if (effectiveBreakdownMetric === 'cost') {
+            const makeCostRow = (color: string, label: string, usd: number, tok: number) =>
+              `<div style="${rowStyle}"><span style="display:inline-flex;align-items:center">${makeDot(color)}${escapeHtml(label)}</span><span><b>${escapeHtml(formatCost(usd))}</b> <span style="opacity:0.65;font-size:11px">(${escapeHtml(formatTokens(tok))})</span></span></div>`;
+            const estTotal =
+              (pt.input_cost_usd ?? 0) +
+              (pt.output_cost_usd ?? 0) +
+              (pt.cache_read_cost_usd ?? 0) +
+              (pt.cache_write_cost_usd ?? 0);
+            const lines = [
+              `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
+              makeCostRow(palette.output, t('chart.series.output'), pt.output_cost_usd ?? 0, pt.output_tokens),
+              makeCostRow(palette.input, t('chart.series.input'), pt.input_cost_usd ?? 0, pt.input_tokens),
+              makeCostRow(palette.cacheWrite, t('chart.series.cacheWrite'), pt.cache_write_cost_usd ?? 0, pt.cache_write_tokens),
+              makeCostRow(palette.cacheRead, t('chart.series.cacheRead'), pt.cache_read_cost_usd ?? 0, pt.cache_read_tokens),
+            ];
+            if (cacheDenom > 0 && hasCache) {
+              lines.push(
+                `<div style="${rowStyle}"><span>${escapeHtml(t('chart.cacheHitRate'))}</span><b>${escapeHtml(formatPercent(pt.cache_read_tokens / cacheDenom))}</b></div>`
+              );
+            }
+            lines.push(
+              `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('chart.estimatedCostTotal'))}</span><b>${escapeHtml(formatCost(estTotal))}</b></div>`
+            );
+            return lines.join('');
+          }
+
           const lines = [
             `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
             makeSeriesRow(palette.input, t('chart.series.input'), formatTokens(pt.input_tokens)),
@@ -497,34 +617,47 @@ function StackedTrend({
         axisLine: { lineStyle: { color: axisLineColor } },
         axisLabel: { color: textColor, fontSize: 11 },
       },
-      yAxis: [
-        {
-          type: 'value',
-          name: t('chart.axisTokens'),
-          nameTextStyle: { color: textColor, fontSize: 11 },
-          splitLine: { lineStyle: { color: splitLineColor, type: 'dashed' } },
-          axisLabel: {
-            color: textColor,
-            fontSize: 11,
-            formatter: formatAxisTokens,
-          },
-        },
-        {
-          type: 'value',
-          show: !hiddenSeries.has('cost'),
-          name: t('chart.axisCost', { currency }),
-          nameTextStyle: { color: palette.cost, fontSize: 11 },
-          splitLine: { show: false },
-          axisLabel: {
-            color: palette.cost,
-            fontSize: 11,
-            formatter: (v: number) => stripTrailingZeroDecimals(formatConvertedCost(v)),
-          },
-        },
-      ],
+      yAxis:
+        effectiveBreakdownMetric === 'cost'
+          ? {
+              type: 'value',
+              name: t('chart.axisCost', { currency }),
+              nameTextStyle: { color: textColor, fontSize: 11 },
+              splitLine: { lineStyle: { color: splitLineColor, type: 'dashed' } },
+              axisLabel: {
+                color: textColor,
+                fontSize: 11,
+                formatter: (v: number) => stripTrailingZeroDecimals(formatConvertedCost(v)),
+              },
+            }
+          : [
+              {
+                type: 'value',
+                name: t('chart.axisTokens'),
+                nameTextStyle: { color: textColor, fontSize: 11 },
+                splitLine: { lineStyle: { color: splitLineColor, type: 'dashed' } },
+                axisLabel: {
+                  color: textColor,
+                  fontSize: 11,
+                  formatter: formatAxisTokens,
+                },
+              },
+              {
+                type: 'value',
+                show: !hiddenSeries.has('cost'),
+                name: t('chart.axisCost', { currency }),
+                nameTextStyle: { color: palette.cost, fontSize: 11 },
+                splitLine: { show: false },
+                axisLabel: {
+                  color: palette.cost,
+                  fontSize: 11,
+                  formatter: (v: number) => stripTrailingZeroDecimals(formatConvertedCost(v)),
+                },
+              },
+            ],
       series: allSeries,
     };
-  }, [buckets, isDark, palette, hiddenSeries, t, currency, convertCost, formatCost, formatConvertedCost]);
+  }, [buckets, isDark, palette, hiddenSeries, effectiveBreakdownMetric, t, currency, convertCost, formatCost, formatConvertedCost]);
 
   const dimensionOption = React.useMemo<EChartsOption>(() => {
     const chartTheme = getChartTheme(isDark);
@@ -536,7 +669,6 @@ function StackedTrend({
     const visibleItems = dimLegendItems.filter((item) => !hiddenDimKeys.has(item.key));
 
     return {
-      animation: false,
       tooltip: {
         ...getTooltipBase(chartTheme),
         trigger: 'axis',
@@ -656,10 +788,7 @@ function StackedTrend({
                   key={m}
                   type="button"
                   aria-pressed={mode === m}
-                  onClick={() => {
-                    modeSwitchedRef.current = true;
-                    setMode(m);
-                  }}
+                  onClick={() => setMode(m)}
                   className={cn(
                     'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                     mode === m
@@ -673,20 +802,26 @@ function StackedTrend({
             </div>
 
             {mode === 'breakdown' ? (
-              <button
-                type="button"
-                aria-pressed={cacheHidden}
-                onClick={toggleCacheSeries}
-                className={cn(
-                  'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                  cacheHidden
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                    : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
-                )}
-              >
-                {cacheHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-                <span>{cacheHidden ? t('chart.showCache') : t('chart.hideCache')}</span>
-              </button>
+              hasBreakdownCost && (
+                <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-[11px]">
+                  {(['tokens', 'cost'] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      aria-pressed={effectiveBreakdownMetric === k}
+                      onClick={() => handleBreakdownMetricChange(k)}
+                      className={cn(
+                        'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                        effectiveBreakdownMetric === k
+                          ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      {t(k === 'tokens' ? 'common.tokens' : 'common.cost')}
+                    </button>
+                  ))}
+                </div>
+              )
             ) : (
               <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-[11px]">
                 {(['tokens', 'cost'] as const).map((k) => (
@@ -710,60 +845,80 @@ function StackedTrend({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
-          {mode === 'breakdown' ? (
-            legendItems.map((item) => {
-              const isHidden = hiddenSeries.has(item.key);
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={!isHidden}
-                  onClick={() => toggleSeries(item.key)}
-                  className={cn(
-                    'inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-[11px] text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                    isHidden && 'opacity-40 line-through'
-                  )}
-                >
-                  {item.isLine ? (
-                    <span
-                      className="inline-block h-0.5 w-3 shrink-0 rounded-full"
-                      style={{ backgroundColor: item.color }}
-                    />
-                  ) : (
+        <SmoothHeight>
+          <div className="flex min-h-[26px] flex-wrap items-center gap-x-3.5 gap-y-1.5">
+            {mode === 'breakdown' ? (
+              <>
+                {legendItems.map((item) => {
+                  const isHidden = hiddenSeries.has(item.key);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-pressed={!isHidden}
+                      onClick={() => toggleSeries(item.key)}
+                      className={cn(
+                        'inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-[11px] text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                        isHidden && 'opacity-40 line-through'
+                      )}
+                    >
+                      {item.isLine ? (
+                        <span
+                          className="inline-block h-0.5 w-3 shrink-0 rounded-full"
+                          style={{ backgroundColor: item.color }}
+                        />
+                      ) : (
+                        <span
+                          className="inline-block h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: item.color }}
+                        />
+                      )}
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+                {effectiveBreakdownMetric === 'tokens' && (
+                  <button
+                    type="button"
+                    aria-pressed={cacheHidden}
+                    onClick={toggleCacheSeries}
+                    className={cn(
+                      'ml-auto inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                      cacheHidden
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                        : 'border-border bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                    )}
+                  >
+                    {cacheHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                    <span>{cacheHidden ? t('chart.showCache') : t('chart.hideCache')}</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              dimLegendItems.map((item) => {
+                const isHidden = hiddenDimKeys.has(item.key);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={!isHidden}
+                    onClick={() => toggleDimKey(item.key)}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-[11px] text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                      isHidden && 'opacity-40 line-through'
+                    )}
+                  >
                     <span
                       className="inline-block h-2 w-2 shrink-0 rounded-full"
                       style={{ backgroundColor: item.color }}
                     />
-                  )}
-                  <span>{item.label}</span>
-                </button>
-              );
-            })
-          ) : (
-            dimLegendItems.map((item) => {
-              const isHidden = hiddenDimKeys.has(item.key);
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={!isHidden}
-                  onClick={() => toggleDimKey(item.key)}
-                  className={cn(
-                    'inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-[11px] text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                    isHidden && 'opacity-40 line-through'
-                  )}
-                >
-                  <span
-                    className="inline-block h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: item.color }}
-                  />
-                  <span className="max-w-[160px] truncate">{item.label}</span>
-                </button>
-              );
-            })
-          )}
-        </div>
+                    <span className="max-w-[160px] truncate">{item.label}</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </SmoothHeight>
       </CardHeader>
       <CardContent className="flex flex-1 flex-col">
         {buckets.length === 0 || !hasDimData ? (

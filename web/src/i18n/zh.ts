@@ -196,6 +196,7 @@ export const zh = {
   'chart.hideCache': '隐藏缓存',
   'chart.showCache': '显示缓存',
   'chart.cacheHitRate': '缓存命中率',
+  'chart.estimatedCostTotal': '估算费用合计',
 
   // BreakdownCharts
   'chart.toolTitle': 'AI 工具占比',
@@ -325,6 +326,8 @@ export const zh = {
   'efficiency.colAvgRecord': '均耗 / 条',
   'efficiency.colCostPerM': '均价 / 1M',
   'efficiency.regularIoTooltip': '不含缓存的常规输入 : 输出 = {ratio}',
+  'efficiency.totalIoTooltip': '含缓存整体输入 : 输出 = {ratio}',
+  'efficiency.inclCacheShort': '含缓存 {ratio}',
 
   // ToolModelMatrix
   'matrix.title': '工具 × 模型 交叉归因',
@@ -369,6 +372,7 @@ export const zh = {
   'matrix.popover.shareOfColOther': '占该组',
   'matrix.popover.shareOfTotal': '占本期',
   'matrix.popover.tokenBreakdown': 'Token 构成',
+  'matrix.popover.costBreakdown': '费用构成（估算）',
   'matrix.popover.subModels': '包含模型 ({count})',
   'matrix.popover.moreModels': '另有 {count} 个模型',
   'matrix.popover.clickToExpand': '模型数超过多选上限，点击将展开全部模型列后单独下钻',
@@ -827,6 +831,11 @@ export const zh = {
 
   // Overview Bento additions
   'overview.tokenComposition': 'Token 构成',
+  'overview.tokenSplit.costCenter': '估算费用',
+  'overview.tokenSplit.exclCacheReadCenter': '不含缓读',
+  'overview.tokenSplit.estimatedByRates': '按单价估算',
+  'overview.tokenSplit.hideCacheRead': '隐藏缓存读取',
+  'overview.tokenSplit.showCacheRead': '显示缓存读取',
   'overview.budgetRemainingDays': '剩余 {days} 天',
   'overview.budgetProjected': '预计期末 {value}',
   'heatmap.activeDays': '活跃天数',

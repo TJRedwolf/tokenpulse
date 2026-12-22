@@ -9,6 +9,11 @@ import {
   ListOrdered,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  SmoothHeight,
+  scrollCardIntoViewOnCollapse,
+  useSmoothTableCollapse,
+} from '@/components/ui/smooth-height';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -19,7 +24,6 @@ import {
   DEFAULT_MATRIX_MAX_ROWS,
   DEFAULT_MATRIX_MIN_RECORDS,
   DEFAULT_MATRIX_MIN_TOKENS,
-  DEFAULT_MATRIX_RANKING_ROWS,
   DEFAULT_MATRIX_THRESHOLD_MODE,
   MATRIX_MIN_RECORDS_OPTIONS,
   MATRIX_MIN_TOKENS_OPTIONS,
@@ -76,6 +80,7 @@ export function ToolModelMatrix({
   const [expandAllCols, setExpandAllCols] = React.useState(false);
   const [showAllRows, setShowAllRows] = React.useState(false);
   const [showAllPairs, setShowAllPairs] = React.useState(false);
+  const cardRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
   const [hoveredMatrix, setHoveredMatrix] = React.useState<{ tool: string; colKey: string } | null>(
@@ -105,16 +110,31 @@ export function ToolModelMatrix({
     [items, view, metric, isDark, expandAllCols, thresholdMode, minThreshold]
   );
 
+  const { containerRef: matrixTableCollapseRef, renderedCount: renderedRowCount } =
+    useSmoothTableCollapse(showAllRows, DEFAULT_MATRIX_MAX_ROWS, matrix.rows.length);
+
   const visibleRows = React.useMemo(
-    () => (showAllRows ? matrix.rows : matrix.rows.slice(0, DEFAULT_MATRIX_MAX_ROWS)),
-    [matrix.rows, showAllRows]
+    () => matrix.rows.slice(0, renderedRowCount),
+    [matrix.rows, renderedRowCount]
   );
 
-  const visiblePairs = React.useMemo(
-    () =>
-      showAllPairs ? matrix.rankedPairs : matrix.rankedPairs.slice(0, DEFAULT_MATRIX_RANKING_ROWS),
-    [matrix.rankedPairs, showAllPairs]
-  );
+  const handleToggleShowAllRows = React.useCallback(() => {
+    setShowAllRows((prev) => {
+      if (prev) {
+        scrollCardIntoViewOnCollapse(cardRef.current);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleToggleShowAllPairs = React.useCallback(() => {
+    setShowAllPairs((prev) => {
+      if (prev) {
+        scrollCardIntoViewOnCollapse(cardRef.current);
+      }
+      return !prev;
+    });
+  }, []);
 
   const updateScrollEdge = React.useCallback(() => {
     if (!scrollEl) return;
@@ -239,6 +259,10 @@ export function ToolModelMatrix({
         cacheWriteTokens: cell.cacheWriteTokens,
         totalTokens: cell.totalTokens,
         costUSD: cell.costUSD,
+        inputCostUSD: cell.inputCostUSD,
+        outputCostUSD: cell.outputCostUSD,
+        cacheReadCostUSD: cell.cacheReadCostUSD,
+        cacheWriteCostUSD: cell.cacheWriteCostUSD,
         costUnavailable: cell.costUnavailable,
         partialCost: cell.partialCost,
         costPerMillion: cell.costPerMillion,
@@ -270,6 +294,10 @@ export function ToolModelMatrix({
       cacheWriteTokens: pair.cacheWriteTokens,
       totalTokens: pair.totalTokens,
       costUSD: pair.costUSD,
+      inputCostUSD: pair.inputCostUSD,
+      outputCostUSD: pair.outputCostUSD,
+      cacheReadCostUSD: pair.cacheReadCostUSD,
+      cacheWriteCostUSD: pair.cacheWriteCostUSD,
       costUnavailable: pair.costUnavailable,
       partialCost: pair.partialCost,
       costPerMillion: pair.costPerMillion,
@@ -328,7 +356,7 @@ export function ToolModelMatrix({
   }, [matrix.columns.length, expandAllCols]);
 
   return (
-    <Card>
+    <Card ref={cardRef}>
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2">
@@ -439,7 +467,7 @@ export function ToolModelMatrix({
             />
 
             {/* Secondary Toolbar: Threshold Filter, Expand All Models & Heat Scale Legend */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex min-h-[26px] flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-2">
                 {/* Statistical Absolute Volume Threshold (Tokens or Records) */}
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -602,13 +630,16 @@ export function ToolModelMatrix({
               )}
             </div>
 
-            {displayMode === 'ranking' ? (
+            <SmoothHeight
+              transitionKey={`${displayMode}:${view}:${thresholdMode}:${minThreshold}`}
+              contentClassName="space-y-3.5"
+            >
+              {displayMode === 'ranking' ? (
               /* Ranking View (Desktop & Mobile) */
               <ToolModelRankingView
-                visiblePairs={visiblePairs}
-                totalPairsCount={matrix.rankedPairs.length}
+                pairs={matrix.rankedPairs}
                 showAllPairs={showAllPairs}
-                onToggleShowAllPairs={() => setShowAllPairs((prev) => !prev)}
+                onToggleShowAllPairs={handleToggleShowAllPairs}
                 metric={metric}
                 selectedTools={selectedTools}
                 selectedModels={selectedModels}
@@ -637,33 +668,35 @@ export function ToolModelMatrix({
                 />
 
                 {/* Desktop Cross-Attribution Heatmap Matrix (sm+) */}
-                <ToolModelMatrixTable
-                  matrix={matrix}
-                  visibleRows={visibleRows}
-                  metric={metric}
-                  isDark={isDark}
-                  selectedTools={selectedTools}
-                  selectedModels={selectedModels}
-                  hoveredMatrix={hoveredMatrix}
-                  scrollEdge={scrollEdge}
-                  tableWidthStyle={tableWidthStyle}
-                  setScrollEl={setScrollEl}
-                  onScroll={updateScrollEdge}
-                  resolveColumnLabel={resolveColumnLabel}
-                  formatAmount={formatAmount}
-                  formatCellPrimary={formatCellPrimary}
-                  formatCellSecondary={formatCellSecondary}
-                  onOpenCellPopover={openCellPopover}
-                  onClosePopover={closePopover}
-                  onSelectTool={onSelectTool}
-                  onCellClick={handleCellClick}
-                  onColumnClick={handleColumnClick}
-                />
+                <div ref={matrixTableCollapseRef}>
+                  <ToolModelMatrixTable
+                    matrix={matrix}
+                    visibleRows={visibleRows}
+                    metric={metric}
+                    isDark={isDark}
+                    selectedTools={selectedTools}
+                    selectedModels={selectedModels}
+                    hoveredMatrix={hoveredMatrix}
+                    scrollEdge={scrollEdge}
+                    tableWidthStyle={tableWidthStyle}
+                    setScrollEl={setScrollEl}
+                    onScroll={updateScrollEdge}
+                    resolveColumnLabel={resolveColumnLabel}
+                    formatAmount={formatAmount}
+                    formatCellPrimary={formatCellPrimary}
+                    formatCellSecondary={formatCellSecondary}
+                    onOpenCellPopover={openCellPopover}
+                    onClosePopover={closePopover}
+                    onSelectTool={onSelectTool}
+                    onCellClick={handleCellClick}
+                    onColumnClick={handleColumnClick}
+                  />
+                </div>
 
                 {matrix.rows.length > DEFAULT_MATRIX_MAX_ROWS && (
                   <button
                     type="button"
-                    onClick={() => setShowAllRows((prev) => !prev)}
+                    onClick={handleToggleShowAllRows}
                     className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
                     {showAllRows ? (
@@ -681,6 +714,7 @@ export function ToolModelMatrix({
                 )}
               </>
             )}
+            </SmoothHeight>
 
             {/* Responsive Footer Hints */}
             <p className="hidden text-[11px] text-muted-foreground sm:block">

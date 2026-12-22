@@ -51,6 +51,10 @@ export interface MatrixCell {
   cacheWriteTokens: number;
   totalTokens: number;
   costUSD: number;
+  inputCostUSD: number;
+  outputCostUSD: number;
+  cacheReadCostUSD: number;
+  cacheWriteCostUSD: number;
   costUnavailable: boolean;
   partialCost: boolean;
   costPerMillion: number | null;
@@ -114,6 +118,10 @@ export interface MatrixRankedPair {
   cacheWriteTokens: number;
   totalTokens: number;
   costUSD: number;
+  inputCostUSD: number;
+  outputCostUSD: number;
+  cacheReadCostUSD: number;
+  cacheWriteCostUSD: number;
   costUnavailable: boolean;
   partialCost: boolean;
   costPerMillion: number | null;
@@ -235,6 +243,10 @@ interface Accumulator {
   cacheWriteTokens: number;
   totalTokens: number;
   costUSD: number;
+  inputCostUSD: number;
+  outputCostUSD: number;
+  cacheReadCostUSD: number;
+  cacheWriteCostUSD: number;
   hasUnavailable: boolean;
   cacheSavingsUSD: number;
   recordCount: number;
@@ -250,6 +262,10 @@ function emptyAcc(): Accumulator {
     cacheWriteTokens: 0,
     totalTokens: 0,
     costUSD: 0,
+    inputCostUSD: 0,
+    outputCostUSD: 0,
+    cacheReadCostUSD: 0,
+    cacheWriteCostUSD: 0,
     hasUnavailable: false,
     cacheSavingsUSD: 0,
     recordCount: 0,
@@ -268,6 +284,10 @@ function addItemToAcc(acc: Accumulator, item: ToolModelBreakdown, modelColor: st
   } else {
     acc.costUSD += item.cost_usd;
   }
+  acc.inputCostUSD += item.input_cost_usd ?? 0;
+  acc.outputCostUSD += item.output_cost_usd ?? 0;
+  acc.cacheReadCostUSD += item.cache_read_cost_usd ?? 0;
+  acc.cacheWriteCostUSD += item.cache_write_cost_usd ?? 0;
   acc.cacheSavingsUSD += item.cache_savings_usd ?? 0;
   acc.recordCount += item.record_count;
 
@@ -740,6 +760,10 @@ export function buildToolModelMatrix(
           cacheWriteTokens: cellAcc.cacheWriteTokens,
           totalTokens: cellAcc.totalTokens,
           costUSD: cellAcc.costUSD,
+          inputCostUSD: cellAcc.inputCostUSD,
+          outputCostUSD: cellAcc.outputCostUSD,
+          cacheReadCostUSD: cellAcc.cacheReadCostUSD,
+          cacheWriteCostUSD: cellAcc.cacheWriteCostUSD,
           costUnavailable: cellCost.costUnavailable,
           partialCost: cellCost.partialCost,
           costPerMillion: computeCostPerMillion(
@@ -830,6 +854,10 @@ export function buildToolModelMatrix(
         cacheWriteTokens: entry.acc.cacheWriteTokens,
         totalTokens: entry.acc.totalTokens,
         costUSD: entry.acc.costUSD,
+        inputCostUSD: entry.acc.inputCostUSD,
+        outputCostUSD: entry.acc.outputCostUSD,
+        cacheReadCostUSD: entry.acc.cacheReadCostUSD,
+        cacheWriteCostUSD: entry.acc.cacheWriteCostUSD,
         costUnavailable: costFlags.costUnavailable,
         partialCost: costFlags.partialCost,
         costPerMillion: computeCostPerMillion(

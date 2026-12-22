@@ -25,6 +25,7 @@ export interface EfficiencyRow {
 export interface EfficiencyOverview {
   effectiveCostPerMillion: number | null;
   overallIoRatio: number | null;
+  overallRegularIoRatio: number | null;
   avgTokensPerRecord: number;
   topSaver: EfficiencyRow | null;
 }
@@ -84,7 +85,7 @@ function metricValue(row: EfficiencyRow, sortBy: EfficiencySortKey): number | nu
     case 'cost_per_m':
       return row.effectiveCostPerMillion;
     case 'io_ratio':
-      return row.ioRatio;
+      return row.regularIoRatio ?? row.ioRatio;
   }
 }
 
@@ -104,8 +105,9 @@ export function summarizeEfficiency(rows: EfficiencyRow[], kpi?: KPISummary, unk
   const totalTokens = kpi?.total_tokens ?? rows.reduce((s, r) => s + r.totalTokens, 0);
   const totalCost = kpi?.total_cost_usd ?? rows.reduce((s, r) => s + (r.costUnavailable ? 0 : r.costUSD), 0);
   const totalRecords = kpi?.record_count ?? rows.reduce((s, r) => s + r.recordCount, 0);
+  const regularInput = kpi?.input_tokens ?? rows.reduce((s, r) => s + r.inputTokens, 0);
   const totalInput =
-    (kpi?.input_tokens ?? rows.reduce((s, r) => s + r.inputTokens, 0)) +
+    regularInput +
     (kpi?.cache_read_tokens ?? rows.reduce((s, r) => s + r.cacheReadTokens, 0)) +
     (kpi?.cache_write_tokens ?? rows.reduce((s, r) => s + r.cacheWriteTokens, 0));
   const totalOutput = kpi?.output_tokens ?? rows.reduce((s, r) => s + r.outputTokens, 0);
@@ -120,6 +122,7 @@ export function summarizeEfficiency(rows: EfficiencyRow[], kpi?: KPISummary, unk
   return {
     effectiveCostPerMillion: !unknownCost && totalTokens > 0 ? (totalCost / totalTokens) * 1_000_000 : null,
     overallIoRatio: totalOutput > 0 ? totalInput / totalOutput : null,
+    overallRegularIoRatio: totalOutput > 0 ? regularInput / totalOutput : null,
     avgTokensPerRecord: totalRecords > 0 ? totalTokens / totalRecords : 0,
     topSaver,
   };

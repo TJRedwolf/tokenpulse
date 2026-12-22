@@ -3,6 +3,12 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select } from '@/components/ui/select';
+import {
+  CollapsibleSection,
+  SmoothHeight,
+  scrollCardIntoViewOnCollapse,
+  useSmoothTableCollapse,
+} from '@/components/ui/smooth-height';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -16,6 +22,7 @@ import {
 import { getModelFamily } from '@/lib/modelFamily';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type { BreakdownItem, KPISummary, PricingCoverage } from '@/types/api';
+import { getCacheRateBarClass, getCacheRateTextClass } from './tool-model-matrix/heatStyles';
 
 interface EfficiencyPanelProps {
   byModel: BreakdownItem[];
@@ -58,6 +65,16 @@ export function EfficiencyPanel({
   const [showAll, setShowAll] = React.useState(false);
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
+  const cardRef = React.useRef<HTMLDivElement | null>(null);
+
+  const handleToggleShowAll = React.useCallback(() => {
+    setShowAll((prev) => {
+      if (prev) {
+        scrollCardIntoViewOnCollapse(cardRef.current);
+      }
+      return !prev;
+    });
+  }, []);
 
   const selectedModels = React.useMemo(
     () => new Set(splitDimensionValues(selectedModel)),
@@ -92,14 +109,27 @@ export function EfficiencyPanel({
   const sourceItems = tab === 'model' ? byModel : byTool;
   const rows = React.useMemo(() => computeEfficiencyRows(sourceItems), [sourceItems]);
   const sortedRows = React.useMemo(() => sortEfficiencyRows(rows, sortBy), [rows, sortBy]);
-  const visibleRows = React.useMemo(
-    () => (showAll ? sortedRows : sortedRows.slice(0, DEFAULT_VISIBLE_ROWS)),
-    [sortedRows, showAll]
+  const { containerRef: tableCollapseRef, renderedCount } = useSmoothTableCollapse(
+    showAll,
+    DEFAULT_VISIBLE_ROWS,
+    sortedRows.length
+  );
+  const primaryMobileRows = React.useMemo(
+    () => sortedRows.slice(0, DEFAULT_VISIBLE_ROWS),
+    [sortedRows]
+  );
+  const overflowMobileRows = React.useMemo(
+    () => sortedRows.slice(DEFAULT_VISIBLE_ROWS),
+    [sortedRows]
+  );
+  const desktopRows = React.useMemo(
+    () => sortedRows.slice(0, renderedCount),
+    [sortedRows, renderedCount]
   );
 
   React.useEffect(() => {
     updateScrollEdge();
-  }, [visibleRows.length, tab, updateScrollEdge]);
+  }, [desktopRows.length, tab, updateScrollEdge]);
 
   const unknownTotalCost =
     (kpi?.total_cost_usd ?? 0) === 0 &&
@@ -124,7 +154,7 @@ export function EfficiencyPanel({
   const hasAnyItems = byModel.length > 0 || byTool.length > 0;
 
   return (
-    <Card>
+    <Card ref={cardRef}>
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2.5">
           <CardTitle>{t('efficiency.title')}</CardTitle>
@@ -187,8 +217,17 @@ export function EfficiencyPanel({
                 <div className="truncate text-[11px] font-medium text-muted-foreground/90">
                   {t('efficiency.ioRatio')}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums text-foreground sm:text-[13px]">
-                  {formatRatio(overview.overallIoRatio)}
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 font-mono tabular-nums">
+                  <span className="truncate text-xs font-semibold text-foreground sm:text-[13px]">
+                    {formatRatio(overview.overallRegularIoRatio ?? overview.overallIoRatio)}
+                  </span>
+                  {overview.overallIoRatio !== null &&
+                    overview.overallRegularIoRatio !== null &&
+                    Math.abs(overview.overallIoRatio - overview.overallRegularIoRatio) > 0.05 && (
+                      <span className="truncate text-[10px] text-muted-foreground">
+                        {t('efficiency.inclCacheShort', { ratio: formatRatio(overview.overallIoRatio) })}
+                      </span>
+                    )}
                 </div>
               </div>
 
@@ -237,126 +276,270 @@ export function EfficiencyPanel({
             </div>
 
             {/* Efficiency Table */}
-            {sortedRows.length === 0 ? (
+            <SmoothHeight transitionKey={tab}>
+              {sortedRows.length === 0 ? (
               <div className="py-8 text-center text-xs text-muted-foreground">
                 {t('efficiency.empty')}
               </div>
             ) : (
               <div>
                 {/* Mobile Card List (<sm): show all efficiency metrics cleanly with zero horizontal scrolling */}
-                <div className="space-y-2 sm:hidden">
-                  {visibleRows.map((row) => {
-                    const isSelected =
-                      tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
-                    const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
-                    const onClick =
-                      tab === 'model'
-                        ? (e: React.MouseEvent) =>
-                            onSelectModel?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey)
-                        : (e: React.MouseEvent) =>
-                            onSelectTool?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey);
-                    const familyColor =
-                      tab === 'model' ? getModelFamily(row.key, isDark).color : undefined;
-                    const hitPct = row.cacheHitRate !== null ? row.cacheHitRate * 100 : 0;
+                <div className="sm:hidden">
+                  <div className="space-y-2">
+                    {primaryMobileRows.map((row) => {
+                      const isSelected =
+                        tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
+                      const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
+                      const onClick =
+                        tab === 'model'
+                          ? (e: React.MouseEvent) =>
+                              onSelectModel?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey)
+                          : (e: React.MouseEvent) =>
+                              onSelectTool?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey);
+                      const familyColor =
+                        tab === 'model' ? getModelFamily(row.key, isDark).color : undefined;
+                      const hitPct = row.cacheHitRate !== null ? row.cacheHitRate * 100 : 0;
 
-                    return (
-                      <button
-                        key={row.key}
-                        type="button"
-                        disabled={!canSelect}
-                        aria-pressed={canSelect ? isSelected : undefined}
-                        onClick={canSelect ? onClick : undefined}
-                        className={cn(
-                          'w-full rounded-lg border border-border/70 bg-background/40 p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                          canSelect ? 'cursor-pointer hover:bg-muted/45' : 'cursor-default',
-                          isSelected && 'border-emerald-500/50 bg-emerald-500/10'
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            {familyColor && (
-                              <span
-                                className="h-3.5 w-0.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: familyColor }}
-                                aria-hidden="true"
-                              />
-                            )}
-                            {tab === 'model' ? (
-                              <ModelIcon model={row.key} className="h-3.5 w-3.5" />
-                            ) : (
-                              <ToolIcon tool={row.key} className="h-3.5 w-3.5" />
-                            )}
-                            <span
-                              className="truncate font-mono text-xs font-medium text-foreground"
-                              title={row.label}
-                            >
-                              {row.label}
-                            </span>
-                          </div>
-                          {row.cacheSavingsUSD > 0 ? (
-                            <span className="shrink-0 font-mono text-xs font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
-                              {formatCost(row.cacheSavingsUSD)}
-                            </span>
-                          ) : (
-                            <span className="shrink-0 font-mono text-xs text-muted-foreground">—</span>
+                      return (
+                        <button
+                          key={row.key}
+                          type="button"
+                          disabled={!canSelect}
+                          aria-pressed={canSelect ? isSelected : undefined}
+                          onClick={canSelect ? onClick : undefined}
+                          className={cn(
+                            'w-full rounded-lg border border-border/70 bg-background/40 p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                            canSelect ? 'cursor-pointer hover:bg-muted/45' : 'cursor-default',
+                            isSelected && 'border-emerald-500/50 bg-emerald-500/10'
                           )}
-                        </div>
-
-                        <div className="mt-2 flex items-center gap-2">
-                          <span className="shrink-0 text-[10px] text-muted-foreground">
-                            {t('efficiency.colCacheRate')}
-                          </span>
-                          {row.cacheHitRate !== null ? (
-                            <>
-                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-track">
-                                <div
-                                  className="h-full rounded-full bg-emerald-500/80"
-                                  style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              {familyColor && (
+                                <span
+                                  className="h-3.5 w-0.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: familyColor }}
+                                  aria-hidden="true"
                                 />
-                              </div>
-                              <span className="shrink-0 font-mono text-[11px] text-foreground tabular-nums">
-                                {formatPercent(row.cacheHitRate)}
+                              )}
+                              {tab === 'model' ? (
+                                <ModelIcon model={row.key} className="h-3.5 w-3.5" />
+                              ) : (
+                                <ToolIcon tool={row.key} className="h-3.5 w-3.5" />
+                              )}
+                              <span
+                                className="truncate font-mono text-xs font-medium text-foreground"
+                                title={row.label}
+                              >
+                                {row.label}
                               </span>
-                            </>
-                          ) : (
-                            <span className="font-mono text-[11px] text-muted-foreground">—</span>
-                          )}
-                        </div>
+                            </div>
+                            {row.cacheSavingsUSD > 0 ? (
+                              <span className="shrink-0 font-mono text-xs font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+                                {formatCost(row.cacheSavingsUSD)}
+                              </span>
+                            ) : (
+                              <span className="shrink-0 font-mono text-xs text-muted-foreground">—</span>
+                            )}
+                          </div>
 
-                        <div className="mt-2 grid grid-cols-3 gap-2 border-t border-border/50 pt-2 font-mono text-[11px] tabular-nums">
-                          <div>
-                            <div className="font-sans text-[10px] text-muted-foreground">
-                              {t('efficiency.colIoRatio')}
-                            </div>
-                            <div className="text-foreground">{formatRatio(row.ioRatio)}</div>
+                          <div className="mt-2 flex items-center gap-2">
+                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                              {t('efficiency.colCacheRate')}
+                            </span>
+                            {row.cacheHitRate !== null ? (
+                              <>
+                                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-track">
+                                  <div
+                                    className={cn('h-full rounded-full transition-all duration-300', getCacheRateBarClass(row.cacheHitRate))}
+                                    style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
+                                  />
+                                </div>
+                                <span
+                                  className={cn(
+                                    'shrink-0 font-mono text-[11px] font-medium tabular-nums',
+                                    getCacheRateTextClass(row.cacheHitRate)
+                                  )}
+                                >
+                                  {formatPercent(row.cacheHitRate)}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="font-mono text-[11px] text-muted-foreground">—</span>
+                            )}
                           </div>
-                          <div>
-                            <div className="font-sans text-[10px] text-muted-foreground">
-                              {t('efficiency.colAvgRecord')}
+
+                          <div className="mt-2 grid grid-cols-3 gap-2 border-t border-border/50 pt-2 font-mono text-[11px] tabular-nums">
+                            <div>
+                              <div className="font-sans text-[10px] text-muted-foreground">
+                                {t('efficiency.colIoRatio')}
+                              </div>
+                              <div className="text-foreground">
+                                {formatRatio(row.regularIoRatio ?? row.ioRatio)}
+                              </div>
+                              {row.ioRatio !== null &&
+                                row.regularIoRatio !== null &&
+                                Math.abs(row.ioRatio - row.regularIoRatio) > 0.05 && (
+                                  <div className="text-[10px] text-muted-foreground">
+                                    {t('efficiency.inclCacheShort', { ratio: formatRatio(row.ioRatio) })}
+                                  </div>
+                                )}
                             </div>
-                            <div className="text-foreground">
-                              {row.recordCount > 0
-                                ? formatTokens(Math.round(row.avgTokensPerRecord))
-                                : '—'}
+                            <div>
+                              <div className="font-sans text-[10px] text-muted-foreground">
+                                {t('efficiency.colAvgRecord')}
+                              </div>
+                              <div className="text-foreground">
+                                {row.recordCount > 0
+                                  ? formatTokens(Math.round(row.avgTokensPerRecord))
+                                  : '—'}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="font-sans text-[10px] text-muted-foreground">
+                                {t('efficiency.colCostPerM')}
+                              </div>
+                              <div className="text-foreground">
+                                {row.effectiveCostPerMillion !== null
+                                  ? formatCost(row.effectiveCostPerMillion)
+                                  : '—'}
+                              </div>
                             </div>
                           </div>
-                          <div className="text-right">
-                            <div className="font-sans text-[10px] text-muted-foreground">
-                              {t('efficiency.colCostPerM')}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {overflowMobileRows.length > 0 && (
+                    <CollapsibleSection open={showAll} contentClassName="space-y-2 pt-2">
+                      {overflowMobileRows.map((row) => {
+                        const isSelected =
+                          tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
+                        const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
+                        const onClick =
+                          tab === 'model'
+                            ? (e: React.MouseEvent) =>
+                                onSelectModel?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey)
+                            : (e: React.MouseEvent) =>
+                                onSelectTool?.(row.key, e.ctrlKey || e.metaKey || e.shiftKey);
+                        const familyColor =
+                          tab === 'model' ? getModelFamily(row.key, isDark).color : undefined;
+                        const hitPct = row.cacheHitRate !== null ? row.cacheHitRate * 100 : 0;
+
+                        return (
+                          <button
+                            key={row.key}
+                            type="button"
+                            disabled={!canSelect}
+                            aria-pressed={canSelect ? isSelected : undefined}
+                            onClick={canSelect ? onClick : undefined}
+                            className={cn(
+                              'w-full rounded-lg border border-border/70 bg-background/40 p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                              canSelect ? 'cursor-pointer hover:bg-muted/45' : 'cursor-default',
+                              isSelected && 'border-emerald-500/50 bg-emerald-500/10'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                {familyColor && (
+                                  <span
+                                    className="h-3.5 w-0.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: familyColor }}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                {tab === 'model' ? (
+                                  <ModelIcon model={row.key} className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ToolIcon tool={row.key} className="h-3.5 w-3.5" />
+                                )}
+                                <span
+                                  className="truncate font-mono text-xs font-medium text-foreground"
+                                  title={row.label}
+                                >
+                                  {row.label}
+                                </span>
+                              </div>
+                              {row.cacheSavingsUSD > 0 ? (
+                                <span className="shrink-0 font-mono text-xs font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+                                  {formatCost(row.cacheSavingsUSD)}
+                                </span>
+                              ) : (
+                                <span className="shrink-0 font-mono text-xs text-muted-foreground">—</span>
+                              )}
                             </div>
-                            <div className="text-foreground">
-                              {row.effectiveCostPerMillion !== null
-                                ? formatCost(row.effectiveCostPerMillion)
-                                : '—'}
+
+                            <div className="mt-2 flex items-center gap-2">
+                              <span className="shrink-0 text-[10px] text-muted-foreground">
+                                {t('efficiency.colCacheRate')}
+                              </span>
+                              {row.cacheHitRate !== null ? (
+                                <>
+                                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-track">
+                                    <div
+                                      className={cn('h-full rounded-full transition-all duration-300', getCacheRateBarClass(row.cacheHitRate))}
+                                      style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
+                                    />
+                                  </div>
+                                  <span
+                                    className={cn(
+                                      'shrink-0 font-mono text-[11px] font-medium tabular-nums',
+                                      getCacheRateTextClass(row.cacheHitRate)
+                                    )}
+                                  >
+                                    {formatPercent(row.cacheHitRate)}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="font-mono text-[11px] text-muted-foreground">—</span>
+                              )}
                             </div>
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
+
+                            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-border/50 pt-2 font-mono text-[11px] tabular-nums">
+                              <div>
+                                <div className="font-sans text-[10px] text-muted-foreground">
+                                  {t('efficiency.colIoRatio')}
+                                </div>
+                                <div className="text-foreground">
+                                  {formatRatio(row.regularIoRatio ?? row.ioRatio)}
+                                </div>
+                                {row.ioRatio !== null &&
+                                  row.regularIoRatio !== null &&
+                                  Math.abs(row.ioRatio - row.regularIoRatio) > 0.05 && (
+                                    <div className="text-[10px] text-muted-foreground">
+                                      {t('efficiency.inclCacheShort', { ratio: formatRatio(row.ioRatio) })}
+                                    </div>
+                                  )}
+                              </div>
+                              <div>
+                                <div className="font-sans text-[10px] text-muted-foreground">
+                                  {t('efficiency.colAvgRecord')}
+                                </div>
+                                <div className="text-foreground">
+                                  {row.recordCount > 0
+                                    ? formatTokens(Math.round(row.avgTokensPerRecord))
+                                    : '—'}
+                                </div>
+                              </div>
+                              <div className="text-right">
+                                <div className="font-sans text-[10px] text-muted-foreground">
+                                  {t('efficiency.colCostPerM')}
+                                </div>
+                                <div className="text-foreground">
+                                  {row.effectiveCostPerMillion !== null
+                                    ? formatCost(row.effectiveCostPerMillion)
+                                    : '—'}
+                                </div>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </CollapsibleSection>
+                  )}
                 </div>
 
-                <div className="relative hidden sm:block">
+                <div ref={tableCollapseRef} className="relative hidden sm:block">
                   {scrollEdge.right && (
                     <div
                       aria-hidden="true"
@@ -392,7 +575,7 @@ export function EfficiencyPanel({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border/50 font-mono tabular-nums">
-                        {visibleRows.map((row) => {
+                        {desktopRows.map((row) => {
                           const isSelected =
                             tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
                           const canSelect = Boolean(tab === 'model' ? onSelectModel : onSelectTool);
@@ -470,11 +653,16 @@ export function EfficiencyPanel({
                                   <div className="flex items-center gap-2.5">
                                     <div className="h-1.5 w-16 overflow-hidden rounded-full bg-track lg:w-20">
                                       <div
-                                        className="h-full rounded-full bg-emerald-500/80"
+                                        className={cn('h-full rounded-full transition-all duration-300', getCacheRateBarClass(row.cacheHitRate))}
                                         style={{ width: `${Math.min(100, Math.max(0, hitPct))}%` }}
                                       />
                                     </div>
-                                    <span className="text-[11px] text-foreground">
+                                    <span
+                                      className={cn(
+                                        'text-[11px] font-medium',
+                                        getCacheRateTextClass(row.cacheHitRate)
+                                      )}
+                                    >
                                       {formatPercent(row.cacheHitRate)}
                                     </span>
                                   </div>
@@ -496,12 +684,19 @@ export function EfficiencyPanel({
                               <td
                                 className="whitespace-nowrap px-3 py-2.5 text-right text-foreground"
                                 title={
-                                  row.regularIoRatio !== null
-                                    ? t('efficiency.regularIoTooltip', { ratio: formatRatio(row.regularIoRatio) })
+                                  row.ioRatio !== null
+                                    ? t('efficiency.totalIoTooltip', { ratio: formatRatio(row.ioRatio) })
                                     : undefined
                                 }
                               >
-                                {formatRatio(row.ioRatio)}
+                                <div>{formatRatio(row.regularIoRatio ?? row.ioRatio)}</div>
+                                {row.ioRatio !== null &&
+                                  row.regularIoRatio !== null &&
+                                  Math.abs(row.ioRatio - row.regularIoRatio) > 0.05 && (
+                                    <div className="text-[10px] text-muted-foreground">
+                                      {t('efficiency.inclCacheShort', { ratio: formatRatio(row.ioRatio) })}
+                                    </div>
+                                  )}
                               </td>
 
                               <td className="whitespace-nowrap px-3 py-2.5 text-right">
@@ -542,7 +737,7 @@ export function EfficiencyPanel({
                 {sortedRows.length > DEFAULT_VISIBLE_ROWS && (
                   <button
                     type="button"
-                    onClick={() => setShowAll((prev) => !prev)}
+                    onClick={handleToggleShowAll}
                     className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
                     {showAll ? (
@@ -560,6 +755,7 @@ export function EfficiencyPanel({
                 )}
               </div>
             )}
+            </SmoothHeight>
           </>
         )}
       </CardContent>

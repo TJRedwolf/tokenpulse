@@ -41,6 +41,10 @@ export interface KPISummary {
   cache_read_tokens: number;
   cache_write_tokens: number;
   total_cost_usd: number;
+  input_cost_usd?: number;
+  output_cost_usd?: number;
+  cache_read_cost_usd?: number;
+  cache_write_cost_usd?: number;
   record_count: number;
   active_devices: number;
   cache_hit_rate?: number;
@@ -56,6 +60,10 @@ export interface TimeseriesPoint {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  input_cost_usd?: number;
+  output_cost_usd?: number;
+  cache_read_cost_usd?: number;
+  cache_write_cost_usd?: number;
   cost_unavailable?: boolean;
 }
 
@@ -82,6 +90,10 @@ export interface ToolModelBreakdown {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  input_cost_usd?: number;
+  output_cost_usd?: number;
+  cache_read_cost_usd?: number;
+  cache_write_cost_usd?: number;
   cost_unavailable?: boolean;
   cache_savings_usd?: number;
   record_count: number;
