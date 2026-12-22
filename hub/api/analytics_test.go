@@ -2544,7 +2544,7 @@ func TestAnalyticsDeviceSparkline24hAndETag(t *testing.T) {
 			Model:        "claude-sonnet-4-5",
 			InputTokens:  400,
 			OutputTokens: 100,
-			RecordedAt:   nowHour.Add(2 * time.Minute),
+			RecordedAt:   nowHour,
 		},
 		{
 			DedupKey:     "spark-3h-ago",
@@ -2552,7 +2552,7 @@ func TestAnalyticsDeviceSparkline24hAndETag(t *testing.T) {
 			Model:        "gpt-5.3-codex",
 			InputTokens:  1000,
 			OutputTokens: 200,
-			RecordedAt:   nowHour.Add(-3 * time.Hour).Add(5 * time.Minute),
+			RecordedAt:   nowHour.Add(-3 * time.Hour),
 		},
 		{
 			DedupKey:     "spark-outside-24h",
