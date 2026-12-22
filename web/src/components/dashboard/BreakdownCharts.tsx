@@ -2,6 +2,11 @@ import * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  CollapsibleSection,
+  SmoothHeight,
+  scrollCardIntoViewOnCollapse,
+} from '@/components/ui/smooth-height';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -112,6 +117,16 @@ export function BreakdownCharts({
   const [modelView, setModelView] = React.useState<ModelViewMode>('model');
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
+  const modelCardRef = React.useRef<HTMLDivElement | null>(null);
+
+  const handleToggleAllModels = React.useCallback(() => {
+    setShowAllModels((prev) => {
+      if (prev) {
+        scrollCardIntoViewOnCollapse(modelCardRef.current);
+      }
+      return !prev;
+    });
+  }, []);
 
   const selectedTools = React.useMemo(
     () => new Set(splitDimensionValues(selectedTool)),
@@ -192,9 +207,13 @@ export function BreakdownCharts({
     [byModel, modelMetric]
   );
 
-  const visibleModels = React.useMemo(
-    () => (showAllModels ? sortedModels : sortedModels.slice(0, DEFAULT_VISIBLE_MODELS)),
-    [sortedModels, showAllModels]
+  const primaryModels = React.useMemo(
+    () => sortedModels.slice(0, DEFAULT_VISIBLE_MODELS),
+    [sortedModels]
+  );
+  const overflowModels = React.useMemo(
+    () => sortedModels.slice(DEFAULT_VISIBLE_MODELS),
+    [sortedModels]
   );
 
   const sortedFamilies = React.useMemo(() => {
@@ -208,9 +227,13 @@ export function BreakdownCharts({
     );
   }, [byModel, isDark, modelMetric]);
 
-  const visibleFamilies = React.useMemo(
-    () => (showAllModels ? sortedFamilies : sortedFamilies.slice(0, DEFAULT_VISIBLE_MODELS)),
-    [sortedFamilies, showAllModels]
+  const primaryFamilies = React.useMemo(
+    () => sortedFamilies.slice(0, DEFAULT_VISIBLE_MODELS),
+    [sortedFamilies]
+  );
+  const overflowFamilies = React.useMemo(
+    () => sortedFamilies.slice(DEFAULT_VISIBLE_MODELS),
+    [sortedFamilies]
   );
 
   const totalModelValue = React.useMemo(
@@ -321,7 +344,7 @@ export function BreakdownCharts({
               {t('chart.toolEmpty')}
             </div>
           ) : (
-            <div className="space-y-3.5">
+            <div className="space-y-0">
               <div className="flex flex-col items-center gap-4 @[370px]:flex-row @[370px]:items-center @[370px]:gap-4 @[450px]:gap-5">
                 <div className="relative h-[148px] w-[148px] shrink-0 @[450px]:h-[168px] @[450px]:w-[168px] @[510px]:h-[180px] @[510px]:w-[180px]">
                   <EChartBox
@@ -399,7 +422,10 @@ export function BreakdownCharts({
                 </div>
               </div>
 
-              {(showOtherDetails || hasSelectedInTail) && tailTools.length > 0 && (
+              <CollapsibleSection
+                open={(showOtherDetails || hasSelectedInTail) && tailTools.length > 0}
+                contentClassName="pt-3.5"
+              >
                 <div className="rounded-lg border border-border/60 bg-muted/35 p-2.5 dark:bg-muted/45">
                   <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium text-muted-foreground">
                     <span>{t('chart.otherToolsCount', { count: tailTools.length })}</span>
@@ -433,13 +459,13 @@ export function BreakdownCharts({
                     })}
                   </div>
                 </div>
-              )}
+              </CollapsibleSection>
             </div>
           )}
         </CardContent>
       </Card>
 
-      <Card className="flex flex-col xl:col-span-7">
+      <Card ref={modelCardRef} className="flex flex-col xl:col-span-7">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <div className="flex items-center gap-1.5">
@@ -477,186 +503,338 @@ export function BreakdownCharts({
             <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.modelEmpty')}
             </div>
-          ) : modelView === 'family' ? (
-            <div className="space-y-1.5">
-              {visibleFamilies.map((fam) => {
-                const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
-                const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
-                const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(fam);
-                const secondaryVal =
-                  modelMetric === 'tokens' ? formatItemCost(fam) : formatTokens(fam.total_tokens);
-                const allSelected =
-                  fam.models.length > 0 && fam.models.every((m) => selectedModels.has(m));
-                const someSelected =
-                  !allSelected && fam.models.some((m) => selectedModels.has(m));
-                const canDrill = Boolean(onSelectModels || onSelectModel);
-                return (
-                  <button
-                    key={fam.family}
-                    type="button"
-                    aria-pressed={allSelected}
-                    title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${formatTokens(fam.total_tokens)} · ${formatItemCost(fam)}`}
-                    onClick={(e) => {
-                      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-                      if (onSelectModels) {
-                        onSelectModels(fam.models, additive);
-                      } else if (fam.models.length === 1) {
-                        onSelectModel?.(fam.models[0], additive);
-                      }
-                    }}
-                    className={cn(
-                      'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                      canDrill ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
-                      allSelected &&
-                        'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15',
-                      someSelected &&
-                        'bg-emerald-500/5 ring-1 ring-emerald-500/25 hover:bg-emerald-500/10'
-                    )}
-                  >
-                    <span
-                      className="w-0.5 shrink-0 self-stretch rounded-full"
-                      style={{ backgroundColor: fam.color }}
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="mb-1.5 flex items-baseline justify-between gap-3">
-                        <span className="flex min-w-0 items-center gap-2">
-                          <ModelIcon family={fam.family} className="h-3.5 w-3.5" />
-                          <span className="truncate text-xs font-medium text-foreground">
-                            {fam.family}
-                          </span>
-                          <span className="shrink-0 rounded border border-border/80 bg-muted/60 px-1.5 py-0.25 font-mono text-[10px] text-muted-foreground tabular-nums">
-                            {t('chart.familyModelCount', { count: fam.models.length })}
-                          </span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
-                          <span className="hidden text-[11px] text-muted-foreground sm:inline">
-                            {secondaryVal}
-                          </span>
-                          <span className="font-medium text-foreground">{formattedVal}</span>
-                          <span className="w-12 text-right text-muted-foreground">
-                            {modelMetric === 'cost' && fam.cost_unavailable ? null : `${pct.toFixed(1)}%`}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
-                        <div
-                          className="h-full rounded-full transition-all group-hover:opacity-100"
-                          style={{
-                            width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
-                            backgroundColor: fam.color,
-                            opacity: isDark ? 0.8 : 0.85,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-
-              {sortedFamilies.length > DEFAULT_VISIBLE_MODELS && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllModels((prev) => !prev)}
-                  className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
-                >
-                  {showAllModels ? (
-                    <>
-                      <ChevronUp className="h-3.5 w-3.5" />
-                      <span>{t('chart.showLessModels')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown className="h-3.5 w-3.5" />
-                      <span>{t('chart.showAllModels', { count: sortedFamilies.length })}</span>
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
           ) : (
-            <div className="space-y-1.5">
-              {visibleModels.map((item) => {
-                const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
-                const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
-                const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
-                const secondaryVal =
-                  modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
-                const { family, color: familyColor } = getModelFamily(item.key, isDark);
-                const isSelected = selectedModels.has(item.key);
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    aria-pressed={isSelected}
-                    title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
-                    onClick={(e) => onSelectModel?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey)}
-                    className={cn(
-                      'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
-                      onSelectModel ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
-                      isSelected &&
-                        'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
-                    )}
-                  >
-                    <span
-                      className="w-0.5 shrink-0 self-stretch rounded-full"
-                      style={{ backgroundColor: familyColor }}
-                      title={t('chart.modelFamilyTooltip', { family })}
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="mb-1.5 flex items-baseline justify-between gap-3">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <ModelIcon model={item.key} family={family} className="h-3.5 w-3.5" />
-                          <span className="truncate font-mono text-xs text-foreground">
-                            {item.label || item.key}
-                          </span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
-                          <span className="hidden text-[11px] text-muted-foreground sm:inline">
-                            {secondaryVal}
-                          </span>
-                          <span className="font-medium text-foreground">{formattedVal}</span>
-                          <span className="w-12 text-right text-muted-foreground">
-                            {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
-                        <div
-                          className="h-full rounded-full transition-all group-hover:opacity-100"
-                          style={{
-                            width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
-                            backgroundColor: familyColor,
-                            opacity: isDark ? 0.8 : 0.85,
+            <SmoothHeight transitionKey={modelView}>
+              {modelView === 'family' ? (
+                <div>
+                  <div className="space-y-1.5">
+                    {primaryFamilies.map((fam) => {
+                      const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
+                      const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                      const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(fam);
+                      const secondaryVal =
+                        modelMetric === 'tokens' ? formatItemCost(fam) : formatTokens(fam.total_tokens);
+                      const allSelected =
+                        fam.models.length > 0 && fam.models.every((m) => selectedModels.has(m));
+                      const someSelected =
+                        !allSelected && fam.models.some((m) => selectedModels.has(m));
+                      const canDrill = Boolean(onSelectModels || onSelectModel);
+                      return (
+                        <button
+                          key={fam.family}
+                          type="button"
+                          aria-pressed={allSelected}
+                          title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${formatTokens(fam.total_tokens)} · ${formatItemCost(fam)}`}
+                          onClick={(e) => {
+                            const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+                            if (onSelectModels) {
+                              onSelectModels(fam.models, additive);
+                            } else if (fam.models.length === 1) {
+                              onSelectModel?.(fam.models[0], additive);
+                            }
                           }}
-                        />
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
+                          className={cn(
+                            'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                            canDrill ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
+                            allSelected &&
+                              'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15',
+                            someSelected &&
+                              'bg-emerald-500/5 ring-1 ring-emerald-500/25 hover:bg-emerald-500/10'
+                          )}
+                        >
+                          <span
+                            className="w-0.5 shrink-0 self-stretch rounded-full"
+                            style={{ backgroundColor: fam.color }}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                              <span className="flex min-w-0 items-center gap-2">
+                                <ModelIcon family={fam.family} className="h-3.5 w-3.5" />
+                                <span className="truncate text-xs font-medium text-foreground">
+                                  {fam.family}
+                                </span>
+                                <span className="shrink-0 rounded border border-border/80 bg-muted/60 px-1.5 py-0.25 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                  {t('chart.familyModelCount', { count: fam.models.length })}
+                                </span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                                <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                                  {secondaryVal}
+                                </span>
+                                <span className="font-medium text-foreground">{formattedVal}</span>
+                                <span className="w-12 text-right text-muted-foreground">
+                                  {modelMetric === 'cost' && fam.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+                              <div
+                                className="h-full rounded-full transition-all duration-300 group-hover:opacity-100"
+                                style={{
+                                  width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
+                                  backgroundColor: fam.color,
+                                  opacity: isDark ? 0.8 : 0.85,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-              {sortedModels.length > DEFAULT_VISIBLE_MODELS && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllModels((prev) => !prev)}
-                  className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
-                >
-                  {showAllModels ? (
+                  {overflowFamilies.length > 0 && (
                     <>
-                      <ChevronUp className="h-3.5 w-3.5" />
-                      <span>{t('chart.showLessModels')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown className="h-3.5 w-3.5" />
-                      <span>{t('chart.showAllModels', { count: sortedModels.length })}</span>
+                      <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
+                        {overflowFamilies.map((fam) => {
+                          const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
+                          const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                          const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(fam);
+                          const secondaryVal =
+                            modelMetric === 'tokens' ? formatItemCost(fam) : formatTokens(fam.total_tokens);
+                          const allSelected =
+                            fam.models.length > 0 && fam.models.every((m) => selectedModels.has(m));
+                          const someSelected =
+                            !allSelected && fam.models.some((m) => selectedModels.has(m));
+                          const canDrill = Boolean(onSelectModels || onSelectModel);
+                          return (
+                            <button
+                              key={fam.family}
+                              type="button"
+                              aria-pressed={allSelected}
+                              title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${formatTokens(fam.total_tokens)} · ${formatItemCost(fam)}`}
+                              onClick={(e) => {
+                                const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+                                if (onSelectModels) {
+                                  onSelectModels(fam.models, additive);
+                                } else if (fam.models.length === 1) {
+                                  onSelectModel?.(fam.models[0], additive);
+                                }
+                              }}
+                              className={cn(
+                                'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                                canDrill ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
+                                allSelected &&
+                                  'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15',
+                                someSelected &&
+                                  'bg-emerald-500/5 ring-1 ring-emerald-500/25 hover:bg-emerald-500/10'
+                              )}
+                            >
+                              <span
+                                className="w-0.5 shrink-0 self-stretch rounded-full"
+                                style={{ backgroundColor: fam.color }}
+                                aria-hidden="true"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <ModelIcon family={fam.family} className="h-3.5 w-3.5" />
+                                    <span className="truncate text-xs font-medium text-foreground">
+                                      {fam.family}
+                                    </span>
+                                    <span className="shrink-0 rounded border border-border/80 bg-muted/60 px-1.5 py-0.25 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                      {t('chart.familyModelCount', { count: fam.models.length })}
+                                    </span>
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                                    <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                                      {secondaryVal}
+                                    </span>
+                                    <span className="font-medium text-foreground">{formattedVal}</span>
+                                    <span className="w-12 text-right text-muted-foreground">
+                                      {modelMetric === 'cost' && fam.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                                    </span>
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+                                  <div
+                                    className="h-full rounded-full transition-all duration-300 group-hover:opacity-100"
+                                    style={{
+                                      width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
+                                      backgroundColor: fam.color,
+                                      opacity: isDark ? 0.8 : 0.85,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </CollapsibleSection>
+
+                      <button
+                        type="button"
+                        onClick={handleToggleAllModels}
+                        className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                      >
+                        {showAllModels ? (
+                          <>
+                            <ChevronUp className="h-3.5 w-3.5" />
+                            <span>{t('chart.showLessModels')}</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="h-3.5 w-3.5" />
+                            <span>{t('chart.showAllModels', { count: sortedFamilies.length })}</span>
+                          </>
+                        )}
+                      </button>
                     </>
                   )}
-                </button>
+                </div>
+              ) : (
+                <div>
+                  <div className="space-y-1.5">
+                    {primaryModels.map((item) => {
+                      const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
+                      const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                      const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
+                      const secondaryVal =
+                        modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
+                      const { family, color: familyColor } = getModelFamily(item.key, isDark);
+                      const isSelected = selectedModels.has(item.key);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          aria-pressed={isSelected}
+                          title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
+                          onClick={(e) => onSelectModel?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey)}
+                          className={cn(
+                            'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                            onSelectModel ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
+                            isSelected &&
+                              'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
+                          )}
+                        >
+                          <span
+                            className="w-0.5 shrink-0 self-stretch rounded-full"
+                            style={{ backgroundColor: familyColor }}
+                            title={t('chart.modelFamilyTooltip', { family })}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <ModelIcon model={item.key} family={family} className="h-3.5 w-3.5" />
+                                <span className="truncate font-mono text-xs text-foreground">
+                                  {item.label || item.key}
+                                </span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                                <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                                  {secondaryVal}
+                                </span>
+                                <span className="font-medium text-foreground">{formattedVal}</span>
+                                <span className="w-12 text-right text-muted-foreground">
+                                  {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+                              <div
+                                className="h-full rounded-full transition-all duration-300 group-hover:opacity-100"
+                                style={{
+                                  width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
+                                  backgroundColor: familyColor,
+                                  opacity: isDark ? 0.8 : 0.85,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {overflowModels.length > 0 && (
+                    <>
+                      <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
+                        {overflowModels.map((item) => {
+                          const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
+                          const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
+                          const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
+                          const secondaryVal =
+                            modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
+                          const { family, color: familyColor } = getModelFamily(item.key, isDark);
+                          const isSelected = selectedModels.has(item.key);
+                          return (
+                            <button
+                              key={item.key}
+                              type="button"
+                              aria-pressed={isSelected}
+                              title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
+                              onClick={(e) => onSelectModel?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey)}
+                              className={cn(
+                                'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                                onSelectModel ? 'cursor-pointer hover:bg-muted/60' : 'cursor-default',
+                                isSelected &&
+                                  'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
+                              )}
+                            >
+                              <span
+                                className="w-0.5 shrink-0 self-stretch rounded-full"
+                                style={{ backgroundColor: familyColor }}
+                                title={t('chart.modelFamilyTooltip', { family })}
+                                aria-hidden="true"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <ModelIcon model={item.key} family={family} className="h-3.5 w-3.5" />
+                                    <span className="truncate font-mono text-xs text-foreground">
+                                      {item.label || item.key}
+                                    </span>
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
+                                    <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                                      {secondaryVal}
+                                    </span>
+                                    <span className="font-medium text-foreground">{formattedVal}</span>
+                                    <span className="w-12 text-right text-muted-foreground">
+                                      {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                                    </span>
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+                                  <div
+                                    className="h-full rounded-full transition-all duration-300 group-hover:opacity-100"
+                                    style={{
+                                      width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
+                                      backgroundColor: familyColor,
+                                      opacity: isDark ? 0.8 : 0.85,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </CollapsibleSection>
+
+                      <button
+                        type="button"
+                        onClick={handleToggleAllModels}
+                        className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                      >
+                        {showAllModels ? (
+                          <>
+                            <ChevronUp className="h-3.5 w-3.5" />
+                            <span>{t('chart.showLessModels')}</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="h-3.5 w-3.5" />
+                            <span>{t('chart.showAllModels', { count: sortedModels.length })}</span>
+                          </>
+                        )}
+                      </button>
+                    </>
+                  )}
+                </div>
               )}
-            </div>
+            </SmoothHeight>
           )}
         </CardContent>
       </Card>

@@ -140,9 +140,10 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
 
     const normalizedOption: EChartsOption = {
       animation: !reducedMotion,
-      animationDuration: 220,
+      animationDuration: 320,
       animationEasing: 'cubicOut',
-      animationDurationUpdate: 0,
+      animationDurationUpdate: 280,
+      animationEasingUpdate: 'cubicOut',
       ...option,
       ...(option.tooltip && !Array.isArray(option.tooltip)
         ? {

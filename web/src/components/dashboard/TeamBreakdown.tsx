@@ -157,7 +157,7 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
 
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
                     <div
-                      className="h-full rounded-full transition-all"
+                      className="h-full rounded-full transition-all duration-300"
                       style={{
                         width: `${Math.min(100, Math.max(pct, val > 0 ? 1.5 : 0))}%`,
                         backgroundColor: barColor,

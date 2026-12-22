@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { SmoothHeight } from '@/components/ui/smooth-height';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -648,7 +649,8 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                   </span>
                 </div>
 
-                {sideTab === 'hourly' ? (
+                <SmoothHeight>
+                  {sideTab === 'hourly' ? (
                   <div className="space-y-3">
                     <EChartBox
                       option={hourlyOption}
@@ -718,7 +720,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                           </div>
                           <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
                             <div
-                              className="h-full rounded-full transition-all"
+                              className="h-full rounded-full transition-all duration-300"
                               style={{
                                 width: `${Math.min(100, Math.max(pct, bucket.value > 0 ? 1.5 : 0))}%`,
                                 backgroundColor: barColor,
@@ -731,6 +733,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                     })}
                   </div>
                 )}
+                </SmoothHeight>
               </div>
             </div>
           </div>
