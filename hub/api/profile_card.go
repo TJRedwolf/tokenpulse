@@ -57,17 +57,16 @@ type profileCacheEntry[V any] struct {
 }
 
 type profileCacheCall[V any] struct {
-	done     chan struct{}
-	startGen uint64
-	value    V
-	err      error
+	done        chan struct{}
+	invalidated bool
+	value       V
+	err         error
 }
 
 type profileCache[K profileCacheKey, V any] struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	maxEntries int
-	gen        uint64
 	entries    map[K]profileCacheEntry[V]
 	inflight   map[K]*profileCacheCall[V]
 }
@@ -122,8 +121,7 @@ func (c *profileCache[K, V]) getOrLoad(
 		}
 	}
 	call := &profileCacheCall[V]{
-		done:     make(chan struct{}),
-		startGen: c.gen,
+		done: make(chan struct{}),
 	}
 	c.inflight[key] = call
 	c.mu.Unlock()
@@ -148,7 +146,7 @@ func (c *profileCache[K, V]) getOrLoad(
 			if c.inflight[key] == call {
 				delete(c.inflight, key)
 			}
-			if completed && err == nil && c.gen == call.startGen {
+			if completed && err == nil && !call.invalidated {
 				c.storeLocked(key, value, time.Now())
 			}
 			c.mu.Unlock()
@@ -208,14 +206,14 @@ func (c *profileCache[K, V]) invalidateOwner(app core.App, ownerID string) {
 	scope := profileCacheAppScope(app)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
 	for k := range c.entries {
 		if k.scope() == scope && k.owner() == ownerID {
 			delete(c.entries, k)
 		}
 	}
-	for k := range c.inflight {
+	for k, call := range c.inflight {
 		if k.scope() == scope && k.owner() == ownerID {
+			call.invalidated = true
 			delete(c.inflight, k)
 		}
 	}
@@ -228,14 +226,14 @@ func (c *profileCache[K, V]) invalidateApp(app core.App) {
 	scope := profileCacheAppScope(app)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
 	for k := range c.entries {
 		if k.scope() == scope {
 			delete(c.entries, k)
 		}
 	}
-	for k := range c.inflight {
+	for k, call := range c.inflight {
 		if k.scope() == scope {
+			call.invalidated = true
 			delete(c.inflight, k)
 		}
 	}
@@ -496,13 +494,40 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 		if options.Range == "" {
 			options.Range = "all"
 		}
-		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
-		if err != nil {
-			return event.InternalServerError("Failed to load personal activity.", err)
+		ovCtx, ovCancel := context.WithCancel(ctx)
+		defer ovCancel()
+		var (
+			ovWG      sync.WaitGroup
+			activity  profileActivity
+			breakdown profileBreakdown
+			actErr    error
+			brkErr    error
+		)
+		ovWG.Add(2)
+		go func() {
+			defer ovWG.Done()
+			var e error
+			activity, e = loadProfileActivityCached(ovCtx, event.App, ownerID, options.TimeZone, now, useCache)
+			if e != nil {
+				actErr = e
+				ovCancel()
+			}
+		}()
+		go func() {
+			defer ovWG.Done()
+			var e error
+			breakdown, e = loadProfileBreakdownCached(ovCtx, event.App, ownerID, options.TimeZone, "tools", options.Range, now, useCache)
+			if e != nil {
+				brkErr = e
+				ovCancel()
+			}
+		}()
+		ovWG.Wait()
+		if actErr != nil {
+			return event.InternalServerError("Failed to load personal activity.", actErr)
 		}
-		breakdown, err := loadProfileBreakdownCached(ctx, event.App, ownerID, options.TimeZone, "tools", options.Range, now, useCache)
-		if err != nil {
-			return event.InternalServerError("Failed to load personal usage breakdown.", err)
+		if brkErr != nil {
+			return event.InternalServerError("Failed to load personal usage breakdown.", brkErr)
 		}
 		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileOverviewCard(options, activity, breakdown))
 	case "badge":
@@ -549,6 +574,24 @@ func profileDayExpr(now time.Time, params dbx.Params) (string, bool) {
 	return "substr(" + shifts.String() + ", 1, 10)", hourAligned
 }
 
+func profileRollupDelta(ctx context.Context, reader dbx.Builder, ownerWhere string, ownerParams dbx.Params) (int64, error) {
+	// Fast O(1) path via usage_table_stats: when global rollup_count == raw_count,
+	// no records have been archived and every raw record is represented in rollups.
+	var globalDelta int64
+	err := reader.NewQuery(`SELECT rollup_count - raw_count FROM usage_table_stats WHERE id = 1`).
+		WithContext(ctx).Row(&globalDelta)
+	if err == nil && globalDelta == 0 {
+		return 0, nil
+	}
+	var countDelta int64
+	coverage := `SELECT (SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
+		- (SELECT COUNT(*) FROM usage_records WHERE ` + ownerWhere + `)`
+	if err := reader.NewQuery(coverage).WithContext(ctx).Bind(ownerParams).Row(&countDelta); err != nil {
+		return 0, err
+	}
+	return countDelta, nil
+}
+
 func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now time.Time) (profileActivity, error) {
 	reader := app.ConcurrentDB()
 	if database, ok := reader.(*dbx.DB); ok {
@@ -561,10 +604,8 @@ func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now
 	}
 
 	ownerWhere, ownerParams := buildVisibilityWhere(false, []string{ownerID})
-	var countDelta int64
-	coverage := `SELECT (SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
-		- (SELECT COUNT(*) FROM usage_records WHERE ` + ownerWhere + `)`
-	if err := reader.NewQuery(coverage).WithContext(ctx).Bind(ownerParams).Row(&countDelta); err != nil {
+	countDelta, err := profileRollupDelta(ctx, reader, ownerWhere, ownerParams)
+	if err != nil {
 		return profileActivity{}, err
 	}
 	where, params := buildRangeWhere(ownerWhere, ownerParams, time.Time{}, now)
@@ -645,10 +686,8 @@ func queryProfileBreakdown(ctx context.Context, app core.App, ownerID, kind, per
 	}
 
 	ownerWhere, ownerParams := buildVisibilityWhere(false, []string{ownerID})
-	var countDelta int64
-	coverage := `SELECT (SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
-		- (SELECT COUNT(*) FROM usage_records WHERE ` + ownerWhere + `)`
-	if err := reader.NewQuery(coverage).WithContext(ctx).Bind(ownerParams).Row(&countDelta); err != nil {
+	countDelta, err := profileRollupDelta(ctx, reader, ownerWhere, ownerParams)
+	if err != nil {
 		return profileBreakdown{}, err
 	}
 

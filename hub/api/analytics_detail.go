@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
@@ -98,46 +99,115 @@ func (scope analyticsScope) addUsageDetails(ctx context.Context, base analyticsS
 			}
 		}
 	}
-	if prior != nil {
-		scope.archived = response.Previous.Period.Approximate
-		response.Previous.PricingCoverage, err = scope.queryPricingCoverage(ctx, *prior, response.Previous.KPI.TotalTokens)
-		if err != nil {
-			return err
+
+	needSessions := scope.rankings && response.KPI.RecordCount > 0 && scope.rhythm
+	if scope.rankings && response.KPI.RecordCount > 0 {
+		projects := response.ByProject
+		limit := projectLimit
+		if len(projects) != 0 && projects[0].Key == "unknown" {
+			limit++
 		}
+		detail.ProjectsTruncated = len(projects) > limit
+		projects = projects[:min(len(projects), limit)]
+		for index, project := range projects {
+			if project.Key != "unknown" {
+				projects[index].Label = "proj:" + project.Key[:8]
+			}
+		}
+		sort.Slice(projects, func(left, right int) bool {
+			if projects[left].TotalTokens == projects[right].TotalTokens {
+				return projects[left].Key < projects[right].Key
+			}
+			return projects[left].TotalTokens > projects[right].TotalTokens
+		})
+		response.ByProject = projects
+	}
+
+	// Execute independent pricing coverage and session queries concurrently.
+	qCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg            sync.WaitGroup
+		errMu         sync.Mutex
+		firstErr      error
+		curCoverage   *protocol.PricingCoverage
+		priorCoverage *protocol.PricingCoverage
+		sessions      []protocol.SessionUsage
+		sessDetail    protocol.UsageDetail
+	)
+	setErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	if prior != nil {
+		priorScope := scope
+		priorScope.archived = response.Previous.Period.Approximate
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cov, e := priorScope.queryPricingCoverage(qCtx, *prior, response.Previous.KPI.TotalTokens)
+			if e != nil {
+				setErr(e)
+				return
+			}
+			priorCoverage = cov
+		}()
+	}
+
+	curScope := scope
+	curScope.archived = response.Period.Approximate
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cov, e := curScope.queryPricingCoverage(qCtx, current, response.KPI.TotalTokens)
+		if e != nil {
+			setErr(e)
+			return
+		}
+		curCoverage = cov
+	}()
+
+	if needSessions {
+		where, params := buildRangeWhere(curScope.where, curScope.params, current.from, current.to)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rows, e := curScope.querySessions(qCtx, where, params, &sessDetail)
+			if e != nil {
+				setErr(e)
+				return
+			}
+			sessions = rows
+		}()
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if prior != nil {
+		response.Previous.PricingCoverage = priorCoverage
 		if retainedOnly && (detail.Archived || detail.PreviousArchived) {
 			response.Previous.Available = false
 		}
 	}
-	scope.archived = response.Period.Approximate
-	response.PricingCoverage, err = scope.queryPricingCoverage(ctx, current, response.KPI.TotalTokens)
-	if err != nil || !scope.rankings || response.KPI.RecordCount == 0 {
-		return err
+	response.PricingCoverage = curCoverage
+	if needSessions {
+		detail.FirstAt = sessDetail.FirstAt
+		detail.LastAt = sessDetail.LastAt
+		detail.UnidentifiedSessionTokens = sessDetail.UnidentifiedSessionTokens
+		detail.SessionsTruncated = sessDetail.SessionsTruncated
+		response.BySession = sessions
 	}
-	where, params := buildRangeWhere(scope.where, scope.params, current.from, current.to)
-	projects := response.ByProject
-	limit := projectLimit
-	if len(projects) != 0 && projects[0].Key == "unknown" {
-		limit++
-	}
-	detail.ProjectsTruncated = len(projects) > limit
-	projects = projects[:min(len(projects), limit)]
-	for index, project := range projects {
-		if project.Key != "unknown" {
-			projects[index].Label = "proj:" + project.Key[:8]
-		}
-	}
-	sort.Slice(projects, func(left, right int) bool {
-		if projects[left].TotalTokens == projects[right].TotalTokens {
-			return projects[left].Key < projects[right].Key
-		}
-		return projects[left].TotalTokens > projects[right].TotalTokens
-	})
-	response.ByProject = projects
-	if !scope.rhythm {
-		return nil
-	}
-	response.BySession, err = scope.querySessions(ctx, where, params, detail)
-	return err
+	return nil
 }
 
 func (scope analyticsScope) querySessions(ctx context.Context, where string, params dbx.Params, detail *protocol.UsageDetail) ([]protocol.SessionUsage, error) {

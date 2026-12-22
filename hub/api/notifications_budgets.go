@@ -443,7 +443,7 @@ func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now
 	if !isAll && len(owners) == 0 {
 		return 0, pKey, win.from, pEnd, false, nil
 	}
-	_, hasArchive, err := rollupCoverage(ctx, n.app)
+	rollupsReady, hasArchive, err := rollupCoverage(ctx, n.app)
 	if err != nil {
 		return 0, pKey, win.from, pEnd, false, err
 	}
@@ -454,6 +454,7 @@ func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now
 		where:          visWhere,
 		params:         visParams,
 		archived:       hasArchive,
+		rollupsReady:   rollupsReady,
 		skipTimeseries: true,
 		now:            now.UTC().Truncate(time.Millisecond).Add(time.Millisecond),
 	}
@@ -518,6 +519,13 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 				lastErr = firstErr
 			}
 		}
+	}
+
+	if alertPeriod == rec.GetString("alert_period") &&
+		alertLevel == rec.GetInt("alert_level") &&
+		lastErr == rec.GetString("last_error") &&
+		!rec.GetDateTime("last_evaluated_at").IsZero() {
+		return nil
 	}
 
 	return updateBudgetEvaluationState(n.app, rec.Id, alertPeriod, alertLevel, lastErr, now)

@@ -35,7 +35,9 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 		aliasCounts := make(map[string]int)
 		if isAuthenticatedUser && len(resp.ByProject) > 0 {
 			userRec := e.Auth
-			if e.Auth.Collection() != nil && e.Auth.Collection().Name == "users" {
+			if cachedUser, ok := e.Get("tp_export_user").(*core.Record); ok && cachedUser != nil {
+				userRec = cachedUser
+			} else if e.Auth.Collection() != nil && e.Auth.Collection().Name == "users" {
 				if refreshed, err := e.App.FindRecordById("users", e.Auth.Id); err == nil && refreshed != nil {
 					userRec = refreshed
 				}

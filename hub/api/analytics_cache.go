@@ -36,17 +36,16 @@ type analyticsFilterCacheEntry struct {
 }
 
 type analyticsFilterCacheCall struct {
-	done     chan struct{}
-	startGen uint64
-	value    analyticsFilterOptions
-	err      error
+	done        chan struct{}
+	invalidated bool
+	value       analyticsFilterOptions
+	err         error
 }
 
 type analyticsFilterCache struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	maxEntries int
-	gen        uint64
 	entries    map[analyticsFilterCacheKey]analyticsFilterCacheEntry
 	inflight   map[analyticsFilterCacheKey]*analyticsFilterCacheCall
 }
@@ -105,8 +104,7 @@ func (c *analyticsFilterCache) getOrLoad(
 		}
 	}
 	call := &analyticsFilterCacheCall{
-		done:     make(chan struct{}),
-		startGen: c.gen,
+		done: make(chan struct{}),
 	}
 	c.inflight[key] = call
 	c.mu.Unlock()
@@ -131,7 +129,7 @@ func (c *analyticsFilterCache) getOrLoad(
 			if c.inflight[key] == call {
 				delete(c.inflight, key)
 			}
-			if completed && err == nil && c.gen == call.startGen {
+			if completed && err == nil && !call.invalidated {
 				c.storeLocked(key, value, time.Now())
 			}
 			c.mu.Unlock()
@@ -190,14 +188,72 @@ func (c *analyticsFilterCache) invalidateApp(app core.App) {
 	scope := profileCacheAppScope(app)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
 	for k := range c.entries {
 		if k.appScope == scope {
 			delete(c.entries, k)
 		}
 	}
-	for k := range c.inflight {
+	for k, call := range c.inflight {
 		if k.appScope == scope {
+			call.invalidated = true
+			delete(c.inflight, k)
+		}
+	}
+}
+
+func visibilityKeyIncludesOwner(visKey, ownerID string) bool {
+	if visKey == "*" || ownerID == "" {
+		return true
+	}
+	if visKey == ownerID {
+		return true
+	}
+	for _, part := range strings.Split(visKey, ",") {
+		if part == ownerID {
+			return true
+		}
+	}
+	return false
+}
+
+func filterOptionsContainAll(opts analyticsFilterOptions, tools, rawModels []string) bool {
+	for _, t := range tools {
+		if t == "" {
+			continue
+		}
+		if _, found := slices.BinarySearch(opts.tools, t); !found {
+			return false
+		}
+	}
+	for _, m := range rawModels {
+		if m == "" {
+			continue
+		}
+		if _, found := slices.BinarySearch(opts.rawModels, m); !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *analyticsFilterCache) invalidateForIngest(app core.App, ownerID string, tools, rawModels []string) {
+	if c == nil {
+		return
+	}
+	scope := profileCacheAppScope(app)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, entry := range c.entries {
+		if k.appScope != scope || !visibilityKeyIncludesOwner(k.visibilityOwnersKey, ownerID) {
+			continue
+		}
+		if !filterOptionsContainAll(entry.value, tools, rawModels) {
+			delete(c.entries, k)
+		}
+	}
+	for k, call := range c.inflight {
+		if k.appScope == scope && visibilityKeyIncludesOwner(k.visibilityOwnersKey, ownerID) {
+			call.invalidated = true
 			delete(c.inflight, k)
 		}
 	}
@@ -210,6 +266,10 @@ func InvalidateAnalyticsFilterCache(app core.App) {
 
 func invalidateAnalyticsFilterCache(app core.App) {
 	defaultAnalyticsFilterCache.invalidateApp(app)
+}
+
+func invalidateAnalyticsFilterCacheForIngest(app core.App, ownerID string, tools, rawModels []string) {
+	defaultAnalyticsFilterCache.invalidateForIngest(app, ownerID, tools, rawModels)
 }
 
 func invalidateAnalyticsFilterCacheAfterDeviceDelete(e *core.RequestEvent) error {

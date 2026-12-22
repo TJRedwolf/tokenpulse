@@ -16,6 +16,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 const (
@@ -78,11 +79,12 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 }
 
 type notifier struct {
-	app     core.App
-	pricing *pricing.Service
-	sender  *notify.Sender
-	now     func() time.Time
-	mu      sync.Mutex
+	app         core.App
+	pricing     *pricing.Service
+	sender      *notify.Sender
+	now         func() time.Time
+	mu          sync.Mutex
+	runChannels map[string]*core.Record
 }
 
 func newNotifier(app core.App, pricingSvc *pricing.Service) *notifier {
@@ -130,6 +132,17 @@ func (n *notifier) runOnce(ctx context.Context) {
 
 	if ctx.Err() != nil {
 		return
+	}
+
+	// Preload enabled channels once per tick to avoid N+1 FindRecordById calls during dispatch.
+	if channels, err := n.app.FindRecordsByFilter("notification_channels", "enabled = true", "", 0, 0); err == nil {
+		n.runChannels = make(map[string]*core.Record, len(channels))
+		for _, ch := range channels {
+			n.runChannels[ch.Id] = ch
+		}
+		defer func() {
+			n.runChannels = nil
+		}()
 	}
 	budgets, err := n.app.FindRecordsByFilter("budgets", "enabled = true", "", 0, 0)
 	if err != nil {
@@ -234,7 +247,13 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 		}
 		seen[id] = struct{}{}
 
-		chRec, err := n.app.FindRecordById("notification_channels", id)
+		var chRec *core.Record
+		var err error
+		if n.runChannels != nil {
+			chRec = n.runChannels[id]
+		} else {
+			chRec, err = n.app.FindRecordById("notification_channels", id)
+		}
 		if err != nil || chRec == nil || chRec.GetString("owner") != ownerID || !chRec.GetBool("enabled") {
 			continue
 		}
@@ -287,6 +306,24 @@ func decodeIntSlice(raw any) []int {
 			case int:
 				out = append(out, num)
 			}
+		}
+		return out
+	case types.JSONRaw:
+		if len(v) == 0 || string(v) == "null" {
+			return nil
+		}
+		var out []int
+		if err := json.Unmarshal(v, &out); err != nil {
+			return nil
+		}
+		return out
+	case []byte:
+		if len(v) == 0 || string(v) == "null" {
+			return nil
+		}
+		var out []int
+		if err := json.Unmarshal(v, &out); err != nil {
+			return nil
 		}
 		return out
 	default:

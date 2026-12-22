@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -2638,5 +2640,191 @@ func TestAnalyticsDeviceSparkline24hAndETag(t *testing.T) {
 	env.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 Not Modified on unchanged sparkline poll, got %d", rec.Code)
+	}
+}
+
+func TestQueryPlanPartialIndexesAndSplicedRollups(t *testing.T) {
+	env := newTestEnv(t)
+	owner, ownerTok := env.createUser(t, "perf-owner@example.com", "member", "", false)
+	devRes := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", ownerTok, protocol.CreateDeviceRequest{Name: "perf-box"})
+	if devRes.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %s", devRes.Code, devRes.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(devRes.Body.Bytes(), &dev); err != nil {
+		t.Fatal(err)
+	}
+
+	explain := func(sqlStr string, params dbx.Params) string {
+		t.Helper()
+		type planRow struct {
+			Detail string `db:"detail"`
+		}
+		var rows []planRow
+		if err := env.app.DB().NewQuery("EXPLAIN QUERY PLAN " + sqlStr).Bind(params).All(&rows); err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN failed: %v\nSQL: %s", err, sqlStr)
+		}
+		var parts []string
+		for _, r := range rows {
+			parts = append(parts, r.Detail)
+		}
+		return strings.Join(parts, " | ")
+	}
+
+	// 1. Device token lookup must hit partial index idx_devices_token_hash.
+	devPlan := explain(
+		"SELECT * FROM devices WHERE token_hash != '' AND token_hash = {:hash} LIMIT 1",
+		dbx.Params{"hash": "deadbeef"},
+	)
+	if !strings.Contains(devPlan, "idx_devices_token_hash") {
+		t.Fatalf("expected device auth query to use idx_devices_token_hash, got: %s", devPlan)
+	}
+
+	// 2. Pricing backfill distinct zero-cost query must hit idx_usage_records_zero_cost.
+	backfillPlan := explain(
+		"SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0 AND cost_reported = 0",
+		nil,
+	)
+	if !strings.Contains(backfillPlan, "idx_usage_records_zero_cost") {
+		t.Fatalf("expected backfill query to use idx_usage_records_zero_cost, got: %s", backfillPlan)
+	}
+
+	// 3. Zero-cost analytics fallback query must hit idx_usage_records_zero_cost_recorded.
+	fallbackPlan := explain(
+		"SELECT model FROM usage_records WHERE recorded_at >= {:f} AND recorded_at < {:t} AND cost_usd <= 0 AND cost_reported = 0",
+		dbx.Params{"f": "2026-01-01 00:00:00.000Z", "t": "2026-12-31 00:00:00.000Z"},
+	)
+	if !strings.Contains(fallbackPlan, "idx_usage_records_zero_cost_recorded") {
+		t.Fatalf("expected fallbackCosts query to use idx_usage_records_zero_cost_recorded, got: %s", fallbackPlan)
+	}
+
+	// 4. Rolling non-hour-aligned 30d window with spliced rollups must match rawUsage identically.
+	now := time.Date(2026, 12, 22, 12, 34, 56, 0, time.UTC)
+	from := now.Add(-30 * 24 * time.Hour)
+	records := []protocol.UsageRecordDTO{
+		// Leading partial hour [12:34:56, 13:00:00) on start day
+		{DedupKey: "k-before", Tool: protocol.ToolClaudeCode, Model: "claude-sonnet-4-5-20250929", InputTokens: 999, OutputTokens: 111, RecordedAt: from.Add(-5 * time.Minute)},
+		{DedupKey: "k-lead", Tool: protocol.ToolClaudeCode, Model: "claude-sonnet-4-5-20250929", InputTokens: 100, OutputTokens: 50, RecordedAt: from.Add(5 * time.Minute)},
+		// Interior full rollup hours
+		{DedupKey: "k-mid-1", Tool: protocol.ToolClaudeCode, Model: "claude-sonnet-4-5-20250929", InputTokens: 400, OutputTokens: 200, CacheReadTokens: 100, RecordedAt: from.Add(24 * time.Hour)},
+		{DedupKey: "k-mid-2", Tool: protocol.ToolCodex, Model: "gpt-4o", InputTokens: 300, OutputTokens: 150, RecordedAt: from.Add(10 * 24 * time.Hour)},
+		// Trailing current hour [12:00:00, 12:34:56)
+		{DedupKey: "k-trail", Tool: protocol.ToolCodex, Model: "gpt-4o", InputTokens: 200, OutputTokens: 80, RecordedAt: now.Add(-10 * time.Minute)},
+		// After window
+		{DedupKey: "k-after", Tool: protocol.ToolCodex, Model: "gpt-4o", InputTokens: 888, OutputTokens: 222, RecordedAt: now.Add(5 * time.Minute)},
+	}
+	res := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records:  records,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("ingest failed: %d %s", res.Code, res.Body.String())
+	}
+
+	ctx := context.Background()
+	ready, hasArchive, err := rollupCoverage(ctx, env.app)
+	if err != nil || !ready || hasArchive {
+		t.Fatalf("expected ready=true hasArchive=false, got ready=%v hasArchive=%v err=%v", ready, hasArchive, err)
+	}
+	visWhere, visParams := buildVisibilityWhere(false, []string{owner.Id})
+	win := analyticsWindow{location: time.UTC, from: from, to: now}
+
+	splicedScope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: visWhere, params: visParams, archived: false, rollupsReady: true, rankings: true, rhythm: true, now: now}
+	rawScope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: visWhere, params: visParams, archived: false, rollupsReady: false, rankings: true, rhythm: true, now: now}
+
+	gotSpliced, err := splicedScope.queryPeriod(ctx, win, true)
+	if err != nil {
+		t.Fatalf("spliced queryPeriod: %v", err)
+	}
+	gotRaw, err := rawScope.queryPeriod(ctx, win, true)
+	if err != nil {
+		t.Fatalf("raw queryPeriod: %v", err)
+	}
+
+	if gotSpliced.kpi.TotalTokens != gotRaw.kpi.TotalTokens ||
+		gotSpliced.kpi.RecordCount != gotRaw.kpi.RecordCount ||
+		math.Abs(gotSpliced.kpi.TotalCostUSD-gotRaw.kpi.TotalCostUSD) > 1e-9 ||
+		len(gotSpliced.timeseries) != len(gotRaw.timeseries) {
+		t.Fatalf("spliced rollup mismatch vs raw:\nspliced=%+v (ts=%d)\nraw=%+v (ts=%d)",
+			gotSpliced.kpi, len(gotSpliced.timeseries), gotRaw.kpi, len(gotRaw.timeseries))
+	}
+	// Verify k-before and k-after were excluded (exact expected tokens: 150 + 700 + 450 + 280 = 1580).
+	if gotSpliced.kpi.TotalTokens != 1580 || gotSpliced.kpi.RecordCount != 4 {
+		t.Fatalf("unexpected spliced totals: tokens=%d records=%d", gotSpliced.kpi.TotalTokens, gotSpliced.kpi.RecordCount)
+	}
+}
+
+func BenchmarkHandleIngest(b *testing.B) {
+	b.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	t := &testing.T{}
+	env := newTestEnv(t)
+	_, ownerTok := env.createUser(t, "bench-ingest@example.com", "member", "", false)
+	devRes := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", ownerTok, protocol.CreateDeviceRequest{Name: "bench-box"})
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(devRes.Body.Bytes(), &dev)
+	baseTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		recs := make([]protocol.UsageRecordDTO, 50)
+		for j := range recs {
+			recs[j] = protocol.UsageRecordDTO{
+				DedupKey:        fmt.Sprintf("bench-%d-%d", i, j),
+				Tool:            protocol.ToolClaudeCode,
+				Model:           "claude-sonnet-4-5-20250929",
+				InputTokens:     1000,
+				OutputTokens:    250,
+				CacheReadTokens: 500,
+				RecordedAt:      baseTS.Add(time.Duration(i*50+j) * time.Second),
+			}
+		}
+		payload, _ := json.Marshal(protocol.IngestBatchRequest{DeviceID: dev.DeviceID, Records: recs})
+		req := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/ingest", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("ingest failed: %d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkComputeAnalytics(b *testing.B) {
+	t := &testing.T{}
+	env := newTestEnv(t)
+	_, ownerTok := env.createUser(t, "bench-analytics@example.com", "member", "", false)
+	devRes := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", ownerTok, protocol.CreateDeviceRequest{Name: "bench-box"})
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(devRes.Body.Bytes(), &dev)
+	now := time.Now().UTC()
+	recs := make([]protocol.UsageRecordDTO, 500)
+	for i := range recs {
+		recs[i] = protocol.UsageRecordDTO{
+			DedupKey:        fmt.Sprintf("ba-%d", i),
+			Tool:            protocol.ToolClaudeCode,
+			Model:           "claude-sonnet-4-5-20250929",
+			InputTokens:     1000,
+			OutputTokens:    200,
+			CacheReadTokens: 300,
+			RecordedAt:      now.Add(-time.Duration(i+1) * time.Hour),
+		}
+	}
+	env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		DeviceID: dev.DeviceID,
+		Records:  recs,
+	})
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC", nil)
+		req.Header.Set("Authorization", "Bearer "+ownerTok)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("analytics failed: %d", rec.Code)
+		}
 	}
 }

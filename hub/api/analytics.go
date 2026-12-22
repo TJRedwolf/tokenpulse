@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
@@ -172,6 +174,11 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	for _, u := range users {
 		userByID[u.Id] = u
 	}
+	if export && e.Auth != nil {
+		if u, ok := userByID[e.Auth.Id]; ok {
+			e.Set("tp_export_user", u)
+		}
+	}
 
 	// Load visible devices (reusing already-computed visibleOwners/isAll).
 	devices, err := findDevicesByOwners(e.App, visibleOwners, isAll)
@@ -191,23 +198,36 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 
 	// Build visibility WHERE clause (shared by FilterOptions and dimension queries).
 	visWhere, visParams := buildVisibilityWhere(isAll, visibleOwners)
+	includeExportJSON := !export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")
 
 	// Load FilterOptions across all visible data (cached with 60s TTL & write invalidation).
-	tools, rawModels, err := loadAnalyticsFilterOptionsCached(ctx, e.App, isAll, visibleOwners, visWhere, visParams, hasArchive)
-	if err != nil {
-		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query filter options.", err
-	}
-	canonicalToRaw := make(map[string][]string, len(rawModels))
-	canonicalSet := make(map[string]struct{}, len(rawModels))
-	for _, raw := range rawModels {
-		canon := canonicalModelName(raw)
-		if canon == "" {
-			continue
+	// For CSV exports without model filters, FilterOptions is unused so skip the distinct queries.
+	var (
+		tools     []string
+		rawModels []string
+		models    []string
+	)
+	canonicalToRaw := make(map[string][]string)
+	if includeExportJSON || len(modelSelections) > 0 {
+		tools, rawModels, err = loadAnalyticsFilterOptionsCached(ctx, e.App, isAll, visibleOwners, visWhere, visParams, hasArchive)
+		if err != nil {
+			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query filter options.", err
 		}
-		canonicalSet[canon] = struct{}{}
-		canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
+		canonicalToRaw = make(map[string][]string, len(rawModels))
+		canonicalSet := make(map[string]struct{}, len(rawModels))
+		for _, raw := range rawModels {
+			canon := canonicalModelName(raw)
+			if canon == "" {
+				continue
+			}
+			canonicalSet[canon] = struct{}{}
+			canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
+		}
+		models = sortedKeys(canonicalSet)
+	} else {
+		tools = []string{}
+		models = []string{}
 	}
-	models := sortedKeys(canonicalSet)
 
 	var modelFilters []string
 	if len(modelSelections) > 0 {
@@ -228,13 +248,17 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		}
 	}
 
+	// Pre-decode device tags once to avoid repeated JSON decoding across filter loops.
+	deviceTags := make(map[string][]string, len(devices))
 	groupSet := make(map[string]struct{})
 	tagSet := make(map[string]struct{})
 	for _, d := range devices {
 		if g := strings.TrimSpace(d.GetString("group_name")); g != "" {
 			groupSet[g] = struct{}{}
 		}
-		for _, tag := range decodeStringSlice(d.Get("tags")) {
+		tags := decodeStringSlice(d.Get("tags"))
+		deviceTags[d.Id] = tags
+		for _, tag := range tags {
 			if t := strings.TrimSpace(tag); t != "" {
 				tagSet[t] = struct{}{}
 			}
@@ -288,7 +312,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	var tagDeviceIDs []string
 	if len(tagFilters) > 0 {
 		for _, d := range devices {
-			if matchesAnyTag(d, tagFilters) {
+			if matchesAnyTagSlice(deviceTags[d.Id], tagFilters) {
 				tagDeviceIDs = append(tagDeviceIDs, d.Id)
 			}
 		}
@@ -300,14 +324,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	// Build dimension WHERE clause (visibility + owner/device/tool/model/group/tag filters).
 	dimWhere, dimParams := buildDimensionWhere(visWhere, visParams, ownerFilters, deviceFilters, toolFilters, modelFilters, groupDeviceIDs, groupOwnerIDs, tagDeviceIDs)
 
-	baseScope := analyticsScope{app: e.App, pricing: pricingSvc, where: dimWhere, params: dimParams, archived: hasArchive, now: now}
+	baseScope := analyticsScope{app: e.App, pricing: pricingSvc, where: dimWhere, params: dimParams, archived: hasArchive, rollupsReady: rollupsReady, now: now}
 	scope := baseScope
-	includeExportJSON := !export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")
 	scope.rankings = !isGuest
 	scope.rhythm = includeExportJSON
 	if drilldown.active() {
 		scope = drilldown.retainedScope(scope)
 		rollupsReady = false
+		scope.rollupsReady = false
 	}
 	guestDetailsOnly := isGuest && (!current.from.IsZero() || q.Get("to") != "")
 	today := calendarDay(now.In(current.location))
@@ -318,6 +342,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		if guestDetailsOnly {
 			scope.archived = false
 			rollupsReady = false
+			scope.rollupsReady = false
 		}
 		if current.from.After(heatWindow.from) {
 			heatWindow.from = current.from
@@ -329,33 +354,98 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			todayStart = current.from
 		}
 	}
-	heatmap, todayByDev, err := scope.queryActivity(ctx, heatWindow, todayStart, rollupsReady)
-	if err != nil {
-		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query activity.", err
-	}
+
+	periodScope := scope
 	if guestDetailsOnly {
-		scope.archived = false
-	}
-	selected, err := scope.queryPeriod(ctx, current, true)
-	if err != nil {
-		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query usage period.", err
-	}
-	var previous *protocol.AnalyticsPrevious
-	if prior != nil {
-		baseline, err := scope.queryPeriod(ctx, *prior, false)
-		if err != nil {
-			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query previous period.", err
-		}
-		previous = &protocol.AnalyticsPrevious{Period: baseline.period, KPI: baseline.kpi, Timeseries: baseline.timeseries, Available: baseline.kpi.RecordCount > 0}
+		periodScope.archived = false
+		periodScope.rollupsReady = false
 	}
 
-	var deviceSparklines map[string][]int64
-	if !export {
-		deviceSparklines, err = scope.queryDeviceSparkline24h(ctx, now)
-		if err != nil {
-			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query device activity.", err
+	// Execute independent read-only analytics sections concurrently on WAL ConcurrentDB.
+	qCtx, cancelQueries := context.WithCancel(ctx)
+	defer cancelQueries()
+	var (
+		qWG              sync.WaitGroup
+		qErrMu           sync.Mutex
+		qErr             error
+		qErrMsg          string
+		heatmap          []protocol.HeatmapDay
+		todayByDev       map[string]deviceAggRow
+		selected         periodStats
+		previous         *protocol.AnalyticsPrevious
+		deviceSparklines map[string][]int64
+	)
+	setQueryErr := func(msg string, e error) {
+		if e == nil {
+			return
 		}
+		qErrMu.Lock()
+		if qErr == nil {
+			qErr = e
+			qErrMsg = msg
+			cancelQueries()
+		}
+		qErrMu.Unlock()
 	}
+
+	if includeExportJSON {
+		qWG.Add(1)
+		go func(s analyticsScope) {
+			defer qWG.Done()
+			hm, tbd, e := s.queryActivity(qCtx, heatWindow, todayStart, rollupsReady)
+			if e != nil {
+				setQueryErr("Failed to query activity.", e)
+				return
+			}
+			heatmap = hm
+			todayByDev = tbd
+		}(scope)
+	} else {
+		heatmap = []protocol.HeatmapDay{}
+	}
+
+	qWG.Add(1)
+	go func(s analyticsScope) {
+		defer qWG.Done()
+		res, e := s.queryPeriod(qCtx, current, true)
+		if e != nil {
+			setQueryErr("Failed to query usage period.", e)
+			return
+		}
+		selected = res
+	}(periodScope)
+
+	if prior != nil {
+		qWG.Add(1)
+		go func(s analyticsScope, pWin analyticsWindow) {
+			defer qWG.Done()
+			baseline, e := s.queryPeriod(qCtx, pWin, false)
+			if e != nil {
+				setQueryErr("Failed to query previous period.", e)
+				return
+			}
+			previous = &protocol.AnalyticsPrevious{Period: baseline.period, KPI: baseline.kpi, Timeseries: baseline.timeseries, Available: baseline.kpi.RecordCount > 0}
+		}(periodScope, *prior)
+	}
+
+	if !export {
+		qWG.Add(1)
+		go func(s analyticsScope) {
+			defer qWG.Done()
+			sp, e := s.queryDeviceSparkline24h(qCtx, now)
+			if e != nil {
+				setQueryErr("Failed to query device activity.", e)
+				return
+			}
+			deviceSparklines = sp
+		}(periodScope)
+	}
+
+	qWG.Wait()
+	if qErr != nil {
+		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, qErrMsg, qErr
+	}
+	scope = periodScope
 
 	callerIsAdmin := !isGuest && auth.IsAdmin(e)
 	callerID := ""
@@ -382,7 +472,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		if len(groupFilters) > 0 && !matchesAnyGroup(d, ownerRec, groupFilters) {
 			continue
 		}
-		if len(tagFilters) > 0 && !matchesAnyTag(d, tagFilters) {
+		if len(tagFilters) > 0 && !matchesAnyTagSlice(deviceTags[d.Id], tagFilters) {
 			continue
 		}
 		if summary.Online {
@@ -458,6 +548,24 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		}
 	}
 	return response, http.StatusOK, "", nil
+}
+
+func matchesAnyTagSlice(tags []string, filters []string) bool {
+	if len(tags) == 0 || len(filters) == 0 {
+		return false
+	}
+	for _, t := range tags {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			continue
+		}
+		for _, f := range filters {
+			if strings.EqualFold(trimmed, f) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func matchesTag(d *core.Record, tagFilter string) bool {

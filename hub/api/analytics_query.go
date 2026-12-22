@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -22,6 +23,7 @@ type analyticsScope struct {
 	where          string
 	params         dbx.Params
 	archived       bool
+	rollupsReady   bool
 	rankings       bool
 	rhythm         bool
 	skipTimeseries bool
@@ -44,6 +46,7 @@ type periodStats struct {
 func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWindow, breakdowns bool) (periodStats, error) {
 	stats := periodStats{period: window.metadata()}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
+	baseArchived := scope.archived
 	archived, err := scope.hasArchiveIn(ctx, window)
 	if err != nil {
 		return stats, err
@@ -66,13 +69,120 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		}
 	}
 	bucketExpr, wholeHours := bucketWindow.bucketSQL()
-	source := scope.periodSource(window, params, archived && wholeHours)
-	var multi multiBreakdownResult
-	if breakdowns {
-		multi, err = queryMultiBreakdown(ctx, scope.app, source, where, params, scope.rhythm)
-		if err != nil {
-			return stats, err
+	useRollups := wholeHours && (archived || (scope.rollupsReady && !baseArchived))
+	source := scope.periodSource(window, params, useRollups)
+
+	var rhythmExpr string
+	if breakdowns && scope.rhythm {
+		rhythmExpr, _ = bucketWindow.rhythmSlotSQL()
+	}
+	fallbackBucketExpr := bucketExpr
+	if scope.skipTimeseries {
+		fallbackBucketExpr = `''`
+	}
+
+	// Execute independent read queries concurrently on PocketBase's WAL ConcurrentDB pool.
+	qCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	setErr := func(e error) {
+		if e == nil {
+			return
 		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	var multi multiBreakdownResult
+	var fallbackRows []fallbackCost
+
+	if breakdowns {
+		wg.Add(1)
+		go func(p dbx.Params) {
+			defer wg.Done()
+			res, e := queryMultiBreakdown(qCtx, scope.app, source, where, p, scope.rhythm)
+			if e != nil {
+				setErr(e)
+				return
+			}
+			multi = res
+		}(cloneParams(params))
+
+		if scope.rankings {
+			wg.Add(1)
+			go func(p dbx.Params) {
+				defer wg.Done()
+				res, e := queryBreakdown(qCtx, scope.app, rawUsage, "project_hash", where, p)
+				if e != nil {
+					setErr(e)
+					return
+				}
+				stats.byProject = res
+			}(cloneParams(params))
+		}
+		if scope.rhythm {
+			wg.Add(1)
+			go func(p dbx.Params) {
+				defer wg.Done()
+				res, e := queryActivityRhythm(qCtx, scope.app, source, where, p, rhythmExpr)
+				if e != nil {
+					setErr(e)
+					return
+				}
+				stats.activityRhythm = res
+			}(cloneParams(params))
+		}
+	} else {
+		wg.Add(1)
+		go func(p dbx.Params) {
+			defer wg.Done()
+			res, e := queryBreakdown(qCtx, scope.app, source, "model", where, p)
+			if e != nil {
+				setErr(e)
+				return
+			}
+			stats.byModel = res
+		}(cloneParams(params))
+	}
+
+	if !scope.skipTimeseries && !(breakdowns && scope.rhythm) {
+		wg.Add(1)
+		go func(p dbx.Params) {
+			defer wg.Done()
+			res, e := queryTimeseries(qCtx, scope.app, source, where, p, bucketExpr)
+			if e != nil {
+				setErr(e)
+				return
+			}
+			stats.timeseries = res
+		}(cloneParams(params))
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rows, e := scope.fallbackCosts(qCtx, window, fallbackBucketExpr, rhythmExpr, breakdowns && scope.rankings)
+		if e != nil {
+			setErr(e)
+			return
+		}
+		fallbackRows = rows
+	}()
+
+	wg.Wait()
+	if firstErr != nil {
+		return stats, firstErr
+	}
+
+	if breakdowns {
 		stats.byModel = multi.byModel
 		stats.byTool = multi.byTool
 		stats.byDevice = multi.byDevice
@@ -80,25 +190,8 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 			stats.byOwner = multi.byOwner
 			stats.byToolModel = multi.byToolModel
 		}
-		if scope.rankings {
-			stats.byProject, err = queryBreakdown(ctx, scope.app, rawUsage, "project_hash", where, params)
-			if err != nil {
-				return stats, err
-			}
-		}
-	} else {
-		stats.byModel, err = queryBreakdown(ctx, scope.app, source, "model", where, params)
-		if err != nil {
-			return stats, err
-		}
 	}
-	var rhythmExpr string
 	if breakdowns && scope.rhythm {
-		rhythmExpr, _ = bucketWindow.rhythmSlotSQL()
-		stats.activityRhythm, err = queryActivityRhythm(ctx, scope.app, source, where, params, rhythmExpr)
-		if err != nil {
-			return stats, err
-		}
 		toolKeys := make([]string, 0, len(stats.byTool))
 		for _, item := range stats.byTool {
 			toolKeys = append(toolKeys, item.Key)
@@ -120,28 +213,48 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 				return stats, err
 			}
 		} else {
-			stats.toolTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "tool", where, params, bucketExpr, toolKeys, stats.topTools, stats.hasOtherTool, false)
-			if err != nil {
-				return stats, err
+			tsCtx, tsCancel := context.WithCancel(ctx)
+			defer tsCancel()
+			var tsWG sync.WaitGroup
+			var tsErrMu sync.Mutex
+			var tsErr error
+			setTSErr := func(e error) {
+				if e == nil {
+					return
+				}
+				tsErrMu.Lock()
+				if tsErr == nil {
+					tsErr = e
+					tsCancel()
+				}
+				tsErrMu.Unlock()
 			}
-			stats.modelTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "model", where, params, bucketExpr, modelKeys, stats.topModels, stats.hasOtherModel, true)
-			if err != nil {
-				return stats, err
+			tsWG.Add(2)
+			go func(p dbx.Params) {
+				defer tsWG.Done()
+				res, e := queryDimensionTimeseries(tsCtx, scope.app, source, "tool", where, p, bucketExpr, toolKeys, stats.topTools, stats.hasOtherTool, false)
+				if e != nil {
+					setTSErr(e)
+					return
+				}
+				stats.toolTimeseries = res
+			}(cloneParams(params))
+			go func(p dbx.Params) {
+				defer tsWG.Done()
+				res, e := queryDimensionTimeseries(tsCtx, scope.app, source, "model", where, p, bucketExpr, modelKeys, stats.topModels, stats.hasOtherModel, true)
+				if e != nil {
+					setTSErr(e)
+					return
+				}
+				stats.modelTimeseries = res
+			}(cloneParams(params))
+			tsWG.Wait()
+			if tsErr != nil {
+				return stats, tsErr
 			}
 		}
 	}
-	fallbackBucketExpr := bucketExpr
-	if scope.skipTimeseries {
-		fallbackBucketExpr = `''`
-	} else if !(breakdowns && scope.rhythm) {
-		stats.timeseries, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
-		if err != nil {
-			return stats, err
-		}
-	}
-	if err := scope.applyZeroCostFallback(ctx, window, fallbackBucketExpr, rhythmExpr, &stats); err != nil {
-		return stats, err
-	}
+	scope.applyFallbackCostRows(fallbackRows, rhythmExpr, &stats)
 	kpi := &stats.kpi
 	for index := range stats.byModel {
 		model := &stats.byModel[index]
@@ -311,6 +424,20 @@ const historicalUsage = historicalRollups + currentHourUsage
 
 const historicalUsageSince = historicalRollups + ` AND bucket_hour >= {:first_hour}` + currentHourUsage
 
+const historicalUsageSpliced = `(
+	SELECT recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, 1 AS record_count
+	FROM usage_records WHERE recorded_at >= {:splice_from} AND recorded_at < {:first_hour_ts}
+	UNION ALL
+	SELECT substr(bucket_hour, 1, 19) || '.000Z' AS recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, record_count
+	FROM usage_hourly_rollups WHERE bucket_hour >= {:first_hour} AND bucket_hour < substr({:current_hour}, 1, 19) || 'Z'
+	UNION ALL
+	SELECT recorded_at, owner, device, tool, model, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, 1 AS record_count
+	FROM usage_records WHERE recorded_at >= substr({:current_hour}, 1, 19) || '.000Z'
+)`
+
 func (scope analyticsScope) hasArchiveIn(ctx context.Context, window analyticsWindow) (bool, error) {
 	if !scope.archived || !window.from.Before(window.to) {
 		return false, nil
@@ -329,13 +456,32 @@ func (scope analyticsScope) hasArchiveIn(ctx context.Context, window analyticsWi
 
 func (scope analyticsScope) periodSource(window analyticsWindow, params dbx.Params, useRollups bool) string {
 	endHour := window.to.UTC().Truncate(time.Hour)
-	if useRollups && window.from.Equal(window.from.Truncate(time.Hour)) && (window.to.Equal(endHour) || window.to.Equal(scope.now)) {
+	if useRollups && window.from.IsZero() && (window.to.Equal(endHour) || window.to.Equal(scope.now)) {
 		params["current_hour"] = endHour.Format(sqliteTimeLayout)
-		if window.from.IsZero() {
-			return historicalUsage
+		return historicalUsage
+	}
+	if useRollups && !window.from.IsZero() {
+		fromUTC := window.from.UTC()
+		firstHour := fromUTC.Truncate(time.Hour)
+		if fromUTC.Equal(firstHour) {
+			if window.to.Equal(endHour) || window.to.Equal(scope.now) || !scope.archived {
+				if firstHour.Before(endHour) {
+					params["current_hour"] = endHour.Format(sqliteTimeLayout)
+					params["first_hour"] = firstHour.Format(rollupHourLayout)
+					return historicalUsageSince
+				}
+			}
+		} else if !scope.archived {
+			// Splice non-hour-aligned rolling windows: partial leading hour (raw) + interior complete hours (rollups) + trailing hour (raw).
+			nextHour := firstHour.Add(time.Hour)
+			if nextHour.Before(endHour) {
+				params["splice_from"] = fromUTC.Format(sqliteTimeLayout)
+				params["first_hour_ts"] = nextHour.Format(sqliteTimeLayout)
+				params["first_hour"] = nextHour.Format(rollupHourLayout)
+				params["current_hour"] = endHour.Format(sqliteTimeLayout)
+				return historicalUsageSpliced
+			}
 		}
-		params["first_hour"] = window.from.UTC().Format(rollupHourLayout)
-		return historicalUsageSince
 	}
 	return scope.usageSource(window, params)
 }
@@ -509,8 +655,8 @@ func (scope analyticsScope) queryDeviceSparkline24h(ctx context.Context, now tim
 	}
 	where, params := buildRangeWhere(scope.where, scope.params, win.from, win.to)
 	source := rawUsage
-	if scope.archived {
-		source = scope.usageSource(win, params)
+	if scope.rollupsReady || scope.archived {
+		source = scope.periodSource(win, params, true)
 	}
 	type row struct {
 		DeviceID    string `db:"device_id"`

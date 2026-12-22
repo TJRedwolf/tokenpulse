@@ -455,7 +455,7 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 
 	var curStats, priorStats periodStats
 	if isAll || len(owners) > 0 {
-		_, hasArchive, err := rollupCoverage(ctx, n.app)
+		rollupsReady, hasArchive, err := rollupCoverage(ctx, n.app)
 		if err != nil {
 			return notify.Message{}, err
 		}
@@ -466,6 +466,7 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 			where:          visWhere,
 			params:         visParams,
 			archived:       hasArchive,
+			rollupsReady:   rollupsReady,
 			skipTimeseries: true,
 			now:            now.UTC(),
 		}

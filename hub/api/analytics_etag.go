@@ -11,14 +11,21 @@ import (
 )
 
 func ensureVaryHeader(h http.Header, value string) {
+	var merged []string
 	for _, existing := range h.Values("Vary") {
 		for _, part := range strings.Split(existing, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), value) {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if strings.EqualFold(trimmed, value) {
 				return
 			}
+			merged = append(merged, trimmed)
 		}
 	}
-	h.Add("Vary", value)
+	merged = append(merged, value)
+	h.Set("Vary", strings.Join(merged, ", "))
 }
 
 func truncateRFC3339ToHour(ts string) string {
