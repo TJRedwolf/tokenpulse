@@ -116,17 +116,17 @@ export function BudgetProgress({ statuses, onManage, stacked = false }: BudgetPr
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-xs font-medium text-foreground">{item.name}</span>
-                  <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                  <Badge variant="outline" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]">
                     {t(PERIOD_KEY[item.period] ?? 'budget.periodMonth')}
                   </Badge>
                   {!stacked && (
-                    <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                    <Badge variant="outline" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]">
                       {t(SCOPE_KEY[item.scope] ?? 'notify.scopePersonal')}
                       {item.scope === 'team' && item.team_group ? `: ${item.team_group}` : ''}
                     </Badge>
                   )}
                 </div>
-                <span className="shrink-0 font-mono text-xs font-medium text-foreground tabular-nums">
+                <span className="shrink-0 whitespace-nowrap font-mono text-xs font-medium text-foreground tabular-nums">
                   {usedStr} <span className="text-muted-foreground">/ {limitStr}</span>
                 </span>
               </div>
@@ -153,12 +153,12 @@ export function BudgetProgress({ statuses, onManage, stacked = false }: BudgetPr
               </div>
 
               <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
-                <span>
+                <span className="whitespace-nowrap">
                   {projection.remainingDays > 0
                     ? t('overview.budgetRemainingDays', { days: projection.remainingDays })
                     : `${pct.toFixed(pct >= 100 ? 0 : 1)}%`}
                 </span>
-                <span className="font-mono">
+                <span className="truncate whitespace-nowrap font-mono">
                   {projectedStr
                     ? t('overview.budgetProjected', { value: projectedStr })
                     : item.approximate

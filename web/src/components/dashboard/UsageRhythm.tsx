@@ -555,8 +555,8 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
             </div>
 
             {/* Matrix + Right Profile */}
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              <div className="min-w-0 lg:col-span-8">
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+              <div className="min-w-0 xl:col-span-8">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground">
                     {t('chart.rhythmMatrixTitle')}
@@ -617,9 +617,9 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                 </div>
               </div>
 
-              <div className="min-w-0 lg:col-span-4 lg:border-l lg:border-border/60 lg:pl-5">
+              <div className="min-w-0 xl:col-span-4 xl:border-l xl:border-border/60 xl:pl-5">
                 <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-[11px]">
+                  <div className="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5 text-[11px]">
                     {(['hourly', 'weekday'] as const).map((tab) => (
                       <button
                         key={tab}
@@ -627,7 +627,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                         aria-pressed={sideTab === tab}
                         onClick={() => setSideTab(tab)}
                         className={cn(
-                          'cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors',
+                          'cursor-pointer whitespace-nowrap rounded-sm px-2 py-0.5 font-medium transition-colors',
                           sideTab === tab
                             ? 'bg-card font-semibold text-foreground shadow-xs ring-1 ring-border/70 dark:ring-white/10'
                             : 'text-muted-foreground hover:text-foreground'
@@ -637,7 +637,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                       </button>
                     ))}
                   </div>
-                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground tabular-nums">
                     {metric === 'tokens'
                       ? formatTokens(summary.totalTokens)
                       : formatBucketCost(
@@ -655,7 +655,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                       height={156}
                       ariaLabel={t('chart.rhythmHourlyAria')}
                     />
-                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-2">
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-2">
                       {summary.timeBands.map((band) => {
                         const isDominant = band.key === dominantBandKey && band.value > 0;
                         return (
@@ -663,25 +663,25 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                             key={band.key}
                             title={`${t(`chart.rhythmBand.${band.key}` as TranslationKey)} (${BAND_HOURS[band.key]}) · ${formatMetricValue(band, metric)}`}
                             className={cn(
-                              'rounded-md border px-2.5 py-1.5 text-[11px]',
+                              'min-w-0 rounded-md border px-2.5 py-1.5 text-[11px]',
                               isDominant
                                 ? 'border-emerald-500/40 bg-emerald-500/10'
                                 : 'border-border/60 bg-muted/30'
                             )}
                           >
                             <div className="flex items-center justify-between gap-1">
-                              <span className="font-medium text-foreground">
+                              <span className="whitespace-nowrap font-medium text-foreground">
                                 {t(`chart.rhythmBand.${band.key}` as TranslationKey)}
                               </span>
-                              <span className="font-mono text-[10px] text-muted-foreground">
+                              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground">
                                 {BAND_HOURS[band.key]}
                               </span>
                             </div>
                             <div className="mt-0.5 flex items-baseline justify-between gap-1 font-mono tabular-nums">
-                              <span className="text-foreground">
+                              <span className="shrink-0 whitespace-nowrap text-foreground">
                                 {formatPercent(band.share)}
                               </span>
-                              <span className="truncate text-[10px] text-muted-foreground">
+                              <span className="min-w-0 truncate text-[10px] text-muted-foreground">
                                 {formatMetricValue(band, metric)}
                               </span>
                             </div>

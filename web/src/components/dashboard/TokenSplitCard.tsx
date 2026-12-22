@@ -93,10 +93,10 @@ export function TokenSplitCard({ kpi, expanded = false }: TokenSplitCardProps) {
   const cacheTokens = cacheRead + cacheWrite;
 
   return (
-    <Card className={expanded ? 'flex h-full flex-col' : undefined}>
+    <Card className={expanded ? '@container flex h-full flex-col' : '@container'}>
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
         <CardTitle>{t('overview.tokenComposition')}</CardTitle>
-        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+        <span className="whitespace-nowrap font-mono text-[11px] text-muted-foreground tabular-nums">
           {t('kpi.cacheHitRate')} {formatPercent(cacheRate)}
         </span>
       </CardHeader>
@@ -105,7 +105,7 @@ export function TokenSplitCard({ kpi, expanded = false }: TokenSplitCardProps) {
           className={
             expanded
               ? 'flex flex-1 flex-col items-center justify-center gap-5'
-              : 'flex flex-col items-center gap-3.5 sm:flex-row'
+              : 'flex flex-col items-center gap-3.5 @[340px]:flex-row'
           }
         >
           <div

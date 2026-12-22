@@ -841,10 +841,16 @@ export function FilterBar({
                 {period?.from && <span>{formatPeriod(period)}</span>}
                 {previous && (
                   <span className="text-muted-foreground/80">
-                    · {t('filter.previousPeriod')} {formatPeriod(previous.period)}
+                    {period?.from ? '· ' : ''}
+                    {t('filter.previousPeriod')} {formatPeriod(previous.period)}
                   </span>
                 )}
-                {query.tz && <span>· {query.tz}</span>}
+                {query.tz && (
+                  <span>
+                    {period?.from || previous ? '· ' : ''}
+                    {query.tz}
+                  </span>
+                )}
                 {query.tz && query.tz !== browserZone && (
                   <>
                     <button

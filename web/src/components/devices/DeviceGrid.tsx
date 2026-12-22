@@ -516,7 +516,7 @@ export function DeviceGrid({
   return (
     <div className="space-y-4">
       {/* Top 4 Summary Cards */}
-      <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3.5 xl:grid-cols-4">
         <div className="flex items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surface-3 text-up">
             <Server className="h-4 w-4" />
@@ -633,7 +633,7 @@ export function DeviceGrid({
               type="button"
               onClick={() => setStatusFilter(item.id)}
               className={cn(
-                'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors',
+                'inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs transition-colors',
                 statusFilter === item.id
                   ? 'bg-surface-3 font-medium text-foreground shadow-2xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -696,13 +696,13 @@ export function DeviceGrid({
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-border bg-surface-2 text-[11px] font-medium text-muted-foreground">
-                <th className="px-4 py-2.5">{t('device.sortName')}</th>
-                <th className="px-3 py-2.5">{t('device.filterAll')}</th>
-                <th className="px-3 py-2.5 text-right">{t('device.today')}</th>
-                <th className="px-3 py-2.5 text-right">{t('device.rangeTotal')}</th>
-                <th className="px-3 py-2.5">{t('device.sparkline24h')}</th>
-                <th className="px-3 py-2.5">{t('health.title')}</th>
-                <th className="px-3 py-2.5 text-right">{t('common.menu')}</th>
+                <th className="whitespace-nowrap px-4 py-2.5">{t('device.sortName')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5">{t('device.filterAll')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">{t('device.today')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">{t('device.rangeTotal')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5">{t('device.sparkline24h')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5">{t('health.title')}</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">{t('common.menu')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
@@ -783,7 +783,7 @@ export function DeviceGrid({
           </table>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3">
           {filteredDevices.map((d) => {
             const canManage =
               !enforcePermissions ||
@@ -1012,9 +1012,9 @@ export function DeviceGrid({
                 </div>
 
                 {/* Card Footer: Heartbeat + Health Summary + Update Pill + Quick Actions */}
-                <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[11.5px] text-muted-foreground">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                    <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums">
                       {d.last_seen_at
                         ? formatRelativeTime(d.last_seen_at, locale)
                         : t('device.awaitingHeartbeat')}
@@ -1030,7 +1030,7 @@ export function DeviceGrid({
                           e.stopPropagation();
                           onOpenUpdates();
                         }}
-                        className="inline-flex cursor-pointer items-center rounded-full bg-amber-500/14 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                        className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-full bg-amber-500/14 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
                       >
                         {t('device.updateBadge', { version: formatVersionLabel(latestVersion) })}
                       </button>

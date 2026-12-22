@@ -369,13 +369,13 @@ export function EfficiencyPanel({
                               {t(tab === 'model' ? 'efficiency.colModel' : 'efficiency.colTool')}
                             </div>
                           </th>
-                          <th className="px-3 py-2 font-medium">{t('efficiency.colCacheRate')}</th>
-                          <th className="px-3 py-2 text-right font-medium">{t('efficiency.colSavings')}</th>
-                          <th className="px-3 py-2 text-right font-medium">{t('efficiency.colIoRatio')}</th>
-                          <th className="px-3 py-2 text-right font-medium" title={t('efficiency.avgPerRecordHint')}>
+                          <th className="whitespace-nowrap px-3 py-2 font-medium">{t('efficiency.colCacheRate')}</th>
+                          <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('efficiency.colSavings')}</th>
+                          <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t('efficiency.colIoRatio')}</th>
+                          <th className="whitespace-nowrap px-3 py-2 text-right font-medium" title={t('efficiency.avgPerRecordHint')}>
                             {t('efficiency.colAvgRecord')}
                           </th>
-                          <th className="py-2 pl-3 pr-2.5 text-right font-medium">{t('efficiency.colCostPerM')}</th>
+                          <th className="whitespace-nowrap py-2 pl-3 pr-2.5 text-right font-medium">{t('efficiency.colCostPerM')}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border/50 font-mono tabular-nums">
@@ -476,7 +476,7 @@ export function EfficiencyPanel({
                               </td>
 
                               <td
-                                className="px-3 py-2.5 text-right text-foreground"
+                                className="whitespace-nowrap px-3 py-2.5 text-right text-foreground"
                                 title={
                                   row.regularIoRatio !== null
                                     ? t('efficiency.regularIoTooltip', { ratio: formatRatio(row.regularIoRatio) })
@@ -486,7 +486,7 @@ export function EfficiencyPanel({
                                 {formatRatio(row.ioRatio)}
                               </td>
 
-                              <td className="px-3 py-2.5 text-right">
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right">
                                 <div className="text-foreground">
                                   {row.recordCount > 0 ? formatTokens(Math.round(row.avgTokensPerRecord)) : '—'}
                                 </div>
@@ -497,13 +497,13 @@ export function EfficiencyPanel({
                                 )}
                               </td>
 
-                              <td className="py-2.5 pl-3 pr-2.5 text-right text-foreground">
+                              <td className="whitespace-nowrap py-2.5 pl-3 pr-2.5 text-right text-foreground">
                                 {row.effectiveCostPerMillion !== null ? (
-                                  <span className="inline-flex items-center justify-end gap-1.5">
+                                  <span className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                                     {overview.effectiveCostPerMillion !== null &&
                                       overview.effectiveCostPerMillion > 0 &&
                                       row.effectiveCostPerMillion > overview.effectiveCostPerMillion * 1.5 && (
-                                        <span className="rounded bg-rose-500/12 px-1 py-0.2 font-sans text-[10px] font-semibold text-down">
+                                        <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/12 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-down">
                                           {t('efficiency.highCost')}
                                         </span>
                                       )}

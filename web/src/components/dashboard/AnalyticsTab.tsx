@@ -99,28 +99,22 @@ export function AnalyticsTab({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 gap-4 2xl:grid-cols-12">
-        <div className="min-w-0 2xl:col-span-7">
-          <EfficiencyPanel
-            byModel={data?.by_model ?? []}
-            byTool={data?.by_tool ?? []}
-            kpi={data?.kpi}
-            coverage={data?.pricing_coverage}
-            selectedModel={visualQuery.model}
-            selectedTool={visualQuery.tool}
-            onSelectModel={onSelectModel}
-            onSelectTool={onSelectTool}
-          />
-        </div>
+      <EfficiencyPanel
+        byModel={data?.by_model ?? []}
+        byTool={data?.by_tool ?? []}
+        kpi={data?.kpi}
+        coverage={data?.pricing_coverage}
+        selectedModel={visualQuery.model}
+        selectedTool={visualQuery.tool}
+        onSelectModel={onSelectModel}
+        onSelectTool={onSelectTool}
+      />
 
-        <div className="min-w-0 2xl:col-span-5">
-          <UsageRhythm
-            data={data?.activity_rhythm ?? []}
-            period={data?.period}
-            tz={dataQuery.tz}
-          />
-        </div>
-      </div>
+      <UsageRhythm
+        data={data?.activity_rhythm ?? []}
+        period={data?.period}
+        tz={dataQuery.tz}
+      />
 
       <ToolModelMatrix
         items={data?.by_tool_model ?? []}

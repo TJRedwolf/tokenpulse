@@ -85,9 +85,9 @@ export function OverviewTab({
             <div className="h-[340px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-8" />
             <div className="h-[340px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-4" />
           </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 lg:col-span-5" />
-            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 lg:col-span-7" />
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-5" />
+            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-7" />
           </div>
           {!drilling && (
             <div className="h-44 animate-pulse rounded-2xl border border-border bg-card p-5" />

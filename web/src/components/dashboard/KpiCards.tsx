@@ -110,7 +110,7 @@ export function KpiCards({
 
   if (loading) {
     return (
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2 xl:grid-cols-4">
         {Array.from({ length: 4 }).map((_, i) => (
           <div key={i} className="rounded-2xl border border-border bg-card p-4">
             <div className="h-4 w-24 animate-pulse rounded bg-muted" />
@@ -195,11 +195,11 @@ export function KpiCards({
         </div>
 
         <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-          <span className="font-mono text-[26px] font-semibold leading-none tracking-tight text-foreground tabular-nums">
+          <span className="whitespace-nowrap font-mono text-[22px] font-semibold leading-none tracking-tight text-foreground tabular-nums 2xl:text-[26px]">
             {onlineCount}
-            <span className="text-lg font-normal text-muted-foreground"> / {totalDeviceCount}</span>
+            <span className="text-base font-normal text-muted-foreground 2xl:text-lg"> / {totalDeviceCount}</span>
           </span>
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+          <span className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums">
             {formatTokens(Math.round(burnRate))}/h
           </span>
           {previous && (
@@ -263,7 +263,7 @@ export function KpiCards({
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-            <span className="font-mono text-[26px] font-semibold leading-none tracking-tight text-foreground tabular-nums">
+            <span className="whitespace-nowrap font-mono text-[22px] font-semibold leading-none tracking-tight text-foreground tabular-nums 2xl:text-[26px]">
               {formatTokens(totalTokens)}
             </span>
             {previous && (
@@ -336,7 +336,7 @@ export function KpiCards({
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-            <span className="font-mono text-[26px] font-semibold leading-none tracking-tight text-foreground tabular-nums">
+            <span className="whitespace-nowrap font-mono text-[22px] font-semibold leading-none tracking-tight text-foreground tabular-nums 2xl:text-[26px]">
               {unknownCost ? '—' : formatCost(totalCost)}
             </span>
             {previous && (
@@ -404,7 +404,7 @@ export function KpiCards({
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-            <span className="font-mono text-[26px] font-semibold leading-none tracking-tight text-foreground tabular-nums">
+            <span className="whitespace-nowrap font-mono text-[22px] font-semibold leading-none tracking-tight text-foreground tabular-nums 2xl:text-[26px]">
               {formatPercent(computedCacheRate)}
             </span>
             {previous && (

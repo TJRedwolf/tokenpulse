@@ -303,8 +303,8 @@ export function BreakdownCharts({
   const hasSelectedInTail = tailTools.some((tl) => selectedTools.has(tl.key));
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <Card className="flex flex-col lg:col-span-5">
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <Card className="flex flex-col xl:col-span-5">
         <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
           <CardTitle>{t('chart.toolTitle')}</CardTitle>
           <MetricToggle
@@ -434,7 +434,7 @@ export function BreakdownCharts({
         </CardContent>
       </Card>
 
-      <Card className="flex flex-col lg:col-span-7">
+      <Card className="flex flex-col xl:col-span-7">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <div className="flex items-center gap-1.5">
