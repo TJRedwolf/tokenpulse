@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // Minimal zero-dependency protobuf wire decoder for OTLP ExportMetricsServiceRequest.
@@ -276,6 +277,7 @@ func decodeOTLPScopeMetrics(data []byte) (otlpScopeMetrics, error) {
 
 func decodeOTLPMetric(data []byte) (otlpMetric, error) {
 	var m otlpMetric
+	var rawGauge, rawSum []byte
 	c := protoCursor{b: data}
 	for !c.eof() {
 		field, wt, err := c.readTag()
@@ -294,26 +296,36 @@ func decodeOTLPMetric(data []byte) (otlpMetric, error) {
 			if err != nil {
 				return m, err
 			}
-			md, err := decodeOTLPMetricData(raw)
-			if err != nil {
-				return m, err
-			}
-			m.Gauge = md
+			rawGauge = raw
 		case field == 7 && wt == wireBytes: // Sum
 			raw, err := c.readBytes()
 			if err != nil {
 				return m, err
 			}
-			md, err := decodeOTLPMetricData(raw)
-			if err != nil {
-				return m, err
-			}
-			m.Sum = md
+			rawSum = raw
 		default:
 			if err := c.skip(wt); err != nil {
 				return m, err
 			}
 		}
+	}
+	// Skip decoding data points and attributes for non-token metrics that are discarded downstream.
+	if !strings.Contains(strings.ToLower(m.Name), "token") {
+		return m, nil
+	}
+	if rawGauge != nil {
+		md, err := decodeOTLPMetricData(rawGauge)
+		if err != nil {
+			return m, err
+		}
+		m.Gauge = md
+	}
+	if rawSum != nil {
+		md, err := decodeOTLPMetricData(rawSum)
+		if err != nil {
+			return m, err
+		}
+		m.Sum = md
 	}
 	return m, nil
 }

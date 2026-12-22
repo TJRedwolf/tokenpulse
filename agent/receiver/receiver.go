@@ -443,103 +443,135 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	// Serialize cumulative delta computation and in-memory staging under cumMu,
-	// then release cumMu BEFORE disk fsync so concurrent OTLP requests do not serialize on I/O.
-	var records []protocol.UsageRecordDTO
-	func() {
-		r.cumMu.Lock()
-		defer r.cumMu.Unlock()
-		var checkpoint *store.Checkpoint
-		if r.store != nil {
-			checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
-		}
-
-		for _, resource := range payload.ResourceMetrics {
-			resAttrs := attrsToMap(resource.Resource.Attributes)
-			for _, scope := range resource.ScopeMetrics {
-				for _, metric := range scope.Metrics {
-					if !strings.Contains(strings.ToLower(metric.Name), "token") {
+	// Pre-extract attribute maps and stream identities outside cumMu so concurrent OTLP requests
+	// do not contend on JSON marshaling or SHA-256 hashing while holding the cumulative lock.
+	type preparedMetricPoint struct {
+		cumulative  bool
+		isGauge     bool
+		temporality otlpTemporality
+		value       int64
+		tool        string
+		model       string
+		sessionID   string
+		projectPath string
+		bucket      string
+		streamKey   string
+		tsNano      int64
+	}
+	var prepared []preparedMetricPoint
+	for _, resource := range payload.ResourceMetrics {
+		resAttrs := attrsToMap(resource.Resource.Attributes)
+		for _, scope := range resource.ScopeMetrics {
+			for _, metric := range scope.Metrics {
+				if !strings.Contains(strings.ToLower(metric.Name), "token") {
+					continue
+				}
+				for _, series := range []*otlpMetricData{metric.Sum, metric.Gauge} {
+					if series == nil {
 						continue
 					}
-					for _, series := range []*otlpMetricData{metric.Sum, metric.Gauge} {
-						if series == nil {
+					cumulative := series == metric.Sum && series.AggregationTemporality == otlpTempCumulative
+					isGauge := series == metric.Gauge
+					for _, point := range series.DataPoints {
+						value := extractDataPointInt64(point)
+						if value < 0 || (value == 0 && !cumulative) {
 							continue
 						}
-						for _, point := range series.DataPoints {
-							if record, ok := r.recordFromMetricPoint(checkpoint, resAttrs, metric, series, point); ok {
-								records = append(records, record)
-							}
+						attrs := attrsToMap(point.Attributes)
+						model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
+						if model == "" {
+							continue
 						}
+						tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
+						sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
+						projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
+						tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
+						bucket := normalizeTokenBucket(tokenType)
+						identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(point.StartTimeUnixNano), 10)}
+						if tokenType != "" && tokenType != bucket {
+							identity = append(identity, "token_type", tokenType)
+						}
+						for _, dimension := range []string{"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.response.model", "gen_ai.system", "service.name"} {
+							label := firstNonEmpty(attrs[dimension], resAttrs[dimension])
+							if label == "" || (dimension == "gen_ai.response.model" && label == model) || ((dimension == "gen_ai.system" || dimension == "service.name") && label == tool) {
+								continue
+							}
+							identity = append(identity, dimension, label)
+						}
+						stream, _ := json.Marshal(identity)
+						prepared = append(prepared, preparedMetricPoint{
+							cumulative:  cumulative,
+							isGauge:     isGauge,
+							temporality: series.AggregationTemporality,
+							value:       value,
+							tool:        tool,
+							model:       model,
+							sessionID:   sessionID,
+							projectPath: projectPath,
+							bucket:      bucket,
+							streamKey:   "otlp:" + protocol.HashOneWay(string(stream)),
+							tsNano:      parseNano(point.TimeUnixNano),
+						})
 					}
 				}
 			}
 		}
-		r.stageRecords(checkpoint, records)
-	}()
+	}
+
+	// Hold cumMu only for cumulative delta computation and in-memory checkpoint staging,
+	// releasing before disk fsync so concurrent OTLP requests coalesce via Store.Save group commit.
+	var records []protocol.UsageRecordDTO
+	if len(prepared) > 0 {
+		records = make([]protocol.UsageRecordDTO, 0, len(prepared))
+		func() {
+			r.cumMu.Lock()
+			defer r.cumMu.Unlock()
+			var checkpoint *store.Checkpoint
+			if r.store != nil {
+				checkpoint = r.store.BeginCollection("otlp", store.ToolRoots)
+			}
+
+			for _, p := range prepared {
+				value := p.value
+				if p.cumulative {
+					value = r.applyCumulativeDelta(checkpoint, p.streamKey, value, p.tsNano)
+					if value <= 0 {
+						continue
+					}
+				}
+				tsNano := p.tsNano
+				messageID := fmt.Sprintf("%s|%t|%d|%d", p.streamKey, p.isGauge, p.temporality, tsNano)
+				if tsNano <= 0 {
+					tsNano = time.Now().UnixNano()
+					messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, r.seq.Add(1))
+				}
+				record := protocol.UsageRecordDTO{
+					DedupKey:    protocol.MakeDedupKey(r.deviceID, p.tool, p.sessionID, messageID),
+					Tool:        clampUTF8Bytes(p.tool, protocol.MaxToolLen),
+					Model:       clampUTF8Bytes(p.model, protocol.MaxModelLen),
+					ProjectHash: protocol.HashOneWay(p.projectPath),
+					SessionHash: protocol.HashOneWay(p.sessionID),
+					RecordedAt:  time.Unix(0, tsNano).UTC(),
+				}
+				switch p.bucket {
+				case "output":
+					record.OutputTokens = value
+				case "cache_read":
+					record.CacheReadTokens = value
+				case "cache_write":
+					record.CacheWriteTokens = value
+				default:
+					record.InputTokens = value
+				}
+				if protocol.ValidateUsageRecord(record) == nil {
+					records = append(records, record)
+				}
+			}
+			r.stageRecords(checkpoint, records)
+		}()
+	}
 
 	r.persistAndAck(w, len(records))
-}
-
-func (receiver *Receiver) recordFromMetricPoint(checkpoint *store.Checkpoint, resAttrs map[string]string, metric otlpMetric, series *otlpMetricData, point otlpDataPoint) (protocol.UsageRecordDTO, bool) {
-	cumulative := series == metric.Sum && series.AggregationTemporality == otlpTempCumulative
-	value := extractDataPointInt64(point)
-	if value < 0 || (value == 0 && !cumulative) {
-		return protocol.UsageRecordDTO{}, false
-	}
-	attrs := attrsToMap(point.Attributes)
-	model := firstNonEmpty(attrs["gen_ai.request.model"], attrs["gen_ai.response.model"], attrs["model"])
-	if model == "" {
-		return protocol.UsageRecordDTO{}, false
-	}
-	tool := firstNonEmpty(attrs["tool"], attrs["gen_ai.system"], resAttrs["gen_ai.system"], resAttrs["service.name"], protocol.ToolOTLP)
-	sessionID := firstNonEmpty(attrs["session.id"], attrs["session_id"])
-	projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
-	tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
-	bucket := normalizeTokenBucket(tokenType)
-	identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(point.StartTimeUnixNano), 10)}
-	if tokenType != "" && tokenType != bucket {
-		identity = append(identity, "token_type", tokenType)
-	}
-	for _, dimension := range []string{"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.response.model", "gen_ai.system", "service.name"} {
-		label := firstNonEmpty(attrs[dimension], resAttrs[dimension])
-		if label == "" || (dimension == "gen_ai.response.model" && label == model) || ((dimension == "gen_ai.system" || dimension == "service.name") && label == tool) {
-			continue
-		}
-		identity = append(identity, dimension, label)
-	}
-	stream, _ := json.Marshal(identity)
-	streamKey := "otlp:" + protocol.HashOneWay(string(stream))
-	tsNano := parseNano(point.TimeUnixNano)
-	if cumulative {
-		value = receiver.applyCumulativeDelta(checkpoint, streamKey, value, tsNano)
-		if value <= 0 {
-			return protocol.UsageRecordDTO{}, false
-		}
-	}
-	messageID := fmt.Sprintf("%s|%t|%d|%d", streamKey, series == metric.Gauge, series.AggregationTemporality, tsNano)
-	if tsNano <= 0 {
-		tsNano = time.Now().UnixNano()
-		messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, receiver.seq.Add(1))
-	}
-	record := protocol.UsageRecordDTO{
-		DedupKey:    protocol.MakeDedupKey(receiver.deviceID, tool, sessionID, messageID),
-		Tool:        clampUTF8Bytes(tool, protocol.MaxToolLen),
-		Model:       clampUTF8Bytes(model, protocol.MaxModelLen),
-		ProjectHash: protocol.HashOneWay(projectPath),
-		SessionHash: protocol.HashOneWay(sessionID),
-		RecordedAt:  time.Unix(0, tsNano).UTC(),
-	}
-	switch bucket {
-	case "output":
-		record.OutputTokens = value
-	case "cache_read":
-		record.CacheReadTokens = value
-	case "cache_write":
-		record.CacheWriteTokens = value
-	default:
-		record.InputTokens = value
-	}
-	return record, protocol.ValidateUsageRecord(record) == nil
 }
 
 func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) int64 {
@@ -592,14 +624,29 @@ func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 	return body, false, nil
 }
 
+var receiverGzipReaderPool sync.Pool
+
 func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
 	var reader io.Reader = req.Body
 	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "gzip") {
-		gr, err := gzip.NewReader(req.Body)
-		if err != nil {
-			return nil, false, err
+		var gr *gzip.Reader
+		if pooled := receiverGzipReaderPool.Get(); pooled != nil {
+			gr = pooled.(*gzip.Reader)
+			if err := gr.Reset(req.Body); err != nil {
+				receiverGzipReaderPool.Put(gr)
+				return nil, false, err
+			}
+		} else {
+			var err error
+			gr, err = gzip.NewReader(req.Body)
+			if err != nil {
+				return nil, false, err
+			}
 		}
-		defer gr.Close()
+		defer func() {
+			_ = gr.Close()
+			receiverGzipReaderPool.Put(gr)
+		}()
 		reader = gr
 	}
 	return readLimitedBody(reader, maxBytes)

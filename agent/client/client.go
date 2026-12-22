@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -153,14 +154,23 @@ func (c *Client) Ingest(ctx context.Context, deviceID string, records []protocol
 	}
 
 	agg := &protocol.IngestBatchResponse{}
-	valid := make([]protocol.UsageRecordDTO, 0, len(records))
+	// Fast path: avoid copying the records slice when all records pass validation.
+	valid := records
+	copied := false
 	for i, rec := range records {
 		if err := protocol.ValidateUsageRecord(rec); err != nil {
 			agg.Rejected++
 			agg.Errors = append(agg.Errors, fmt.Sprintf("record %d: %v", i, err))
+			if !copied {
+				valid = make([]protocol.UsageRecordDTO, i, len(records)-1)
+				copy(valid, records[:i])
+				copied = true
+			}
 			continue
 		}
-		valid = append(valid, rec)
+		if copied {
+			valid = append(valid, rec)
+		}
 	}
 	if len(valid) == 0 {
 		return agg, nil
@@ -192,10 +202,33 @@ func (c *Client) Ingest(ctx context.Context, deviceID string, records []protocol
 	return agg, nil
 }
 
+var clientGzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
 func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
+	}
+
+	// Compress once before the retry loop using a pooled gzip.Writer (~800 KiB deflate state reuse).
+	wireBody := body
+	compressed := false
+	if c.enableGzip && path == "/api/tokenpulse/ingest" && len(body) >= gzipCompressMinSize {
+		var buf bytes.Buffer
+		gw := clientGzipWriterPool.Get().(*gzip.Writer)
+		gw.Reset(&buf)
+		_, writeErr := gw.Write(body)
+		closeErr := gw.Close()
+		gw.Reset(io.Discard)
+		clientGzipWriterPool.Put(gw)
+		if writeErr == nil && closeErr == nil && buf.Len() < len(body) {
+			wireBody = buf.Bytes()
+			compressed = true
+		}
 	}
 
 	var lastErr error
@@ -208,7 +241,7 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		retryable, retryAfter, err := c.doPost(ctx, path, body, out)
+		retryable, retryAfter, err := c.doPost(ctx, path, wireBody, compressed, out)
 		if err == nil {
 			return nil
 		}
@@ -243,18 +276,7 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 	return lastErr
 }
 
-func (c *Client) doPost(ctx context.Context, path string, body []byte, out any) (bool, time.Duration, error) {
-	payload := body
-	compressed := false
-	if c.enableGzip && path == "/api/tokenpulse/ingest" && len(body) >= gzipCompressMinSize {
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		if _, err := gw.Write(body); err == nil && gw.Close() == nil && buf.Len() < len(body) {
-			payload = buf.Bytes()
-			compressed = true
-		}
-	}
-
+func (c *Client) doPost(ctx context.Context, path string, payload []byte, compressed bool, out any) (bool, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return false, 0, err

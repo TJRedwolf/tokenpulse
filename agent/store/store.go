@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -67,6 +68,7 @@ type Store struct {
 	ackedPrefix  int
 	version      uint64
 	savedVersion uint64
+	savedOnce    bool
 	dirty        bool
 	nowFn        func() time.Time
 }
@@ -282,17 +284,21 @@ func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 	if len(s.state.Watermarks) > maxPersistedWatermarks {
 		// Evict the oldest 10% to avoid pruning on every single write.
 		targetEvict := len(s.state.Watermarks) - maxPersistedWatermarks + maxPersistedWatermarks/10
-		keys := make([]string, 0, len(s.state.Watermarks)-1)
-		for k := range s.state.Watermarks {
+		type wmAge struct {
+			key string
+			at  time.Time
+		}
+		items := make([]wmAge, 0, len(s.state.Watermarks)-1)
+		for k, v := range s.state.Watermarks {
 			if k != key {
-				keys = append(keys, k)
+				items = append(items, wmAge{key: k, at: v.UpdatedAt})
 			}
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			return s.state.Watermarks[keys[i]].UpdatedAt.Before(s.state.Watermarks[keys[j]].UpdatedAt)
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].at.Before(items[j].at)
 		})
-		for _, k := range keys[:targetEvict] {
-			delete(s.state.Watermarks, k)
+		for i := 0; i < targetEvict && i < len(items); i++ {
+			delete(s.state.Watermarks, items[i].key)
 		}
 	}
 	s.version++
@@ -677,20 +683,24 @@ func (s *Store) cloneStateLocked() persistedState {
 }
 
 // Save atomically persists the current state to disk with 0600 permissions.
-// JSON encoding happens outside s.mu so large offline queues do not stall collectors or receivers.
+// JSON streaming happens outside s.mu so large offline queues do not stall collectors or receivers.
+// Concurrent callers coalesce via version-based group commit while still guaranteeing durability before returning.
 func (s *Store) Save() error {
+	s.mu.Lock()
+	targetVersion := s.version
+	s.mu.Unlock()
+
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 
 	s.mu.Lock()
+	if s.savedOnce && targetVersion > 0 && s.savedVersion >= targetVersion {
+		s.mu.Unlock()
+		return nil
+	}
 	snapVersion := s.version
 	snap := s.cloneStateLocked()
 	s.mu.Unlock()
-
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -710,7 +720,14 @@ func (s *Store) Save() error {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	bw := bufio.NewWriterSize(tmp, 64*1024)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(snap); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -733,6 +750,7 @@ func (s *Store) Save() error {
 		return renameErr
 	}
 	s.mu.Lock()
+	s.savedOnce = true
 	s.savedVersion = snapVersion
 	s.dirty = s.version != s.savedVersion
 	s.mu.Unlock()

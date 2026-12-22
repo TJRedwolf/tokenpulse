@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -506,4 +507,80 @@ func TestPruneMissingOffsetsAlsoPrunesStaleWatermarks(t *testing.T) {
 	if _, ok := st.GetWatermark("otlp:old-stream"); ok {
 		t.Fatal("expected expired anonymous watermark to be pruned")
 	}
+}
+
+func TestStoreSaveGroupCommitConcurrent(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st.Enqueue([]protocol.UsageRecordDTO{{
+				DedupKey:    fmt.Sprintf("gc-%02d", idx),
+				Tool:        protocol.ToolOTLP,
+				Model:       "gpt-4o",
+				InputTokens: int64(100 + idx),
+				RecordedAt:  time.Date(2026, 12, 20, 10, 0, idx, 0, time.UTC),
+			}})
+			if err := st.Save(); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Save error: %v", err)
+	}
+
+	// Reopen from disk and confirm all 16 records were durably persisted with 0600 permissions.
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 state permissions, got %#o", perm)
+	}
+	reopened, err := Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.QueueLen(); got != workers {
+		t.Fatalf("expected %d durable queued records after concurrent group-commit Save, got %d", workers, got)
+	}
+}
+
+func BenchmarkStoreSaveConcurrent(b *testing.B) {
+	statePath := filepath.Join(b.TempDir(), "state.json")
+	st, err := Open(statePath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < 500; i++ {
+		st.SetOffset(fmt.Sprintf("/var/log/tool/session-%03d.jsonl", i), int64(i*4096))
+	}
+	if err := st.Save(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			i++
+			st.SetOffset("/var/log/tool/active.jsonl", int64(i))
+			if err := st.Save(); err != nil {
+				b.Error(err)
+			}
+		}
+	})
 }
