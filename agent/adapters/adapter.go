@@ -267,14 +267,49 @@ func readFileBounded(ctx context.Context, state OffsetStore, path string, maxByt
 	return data, nil
 }
 
+var jsonlBufReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 64*1024)
+	},
+}
+
+func acquireJSONLReader(r io.Reader) *bufio.Reader {
+	br := jsonlBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func releaseJSONLReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	jsonlBufReaderPool.Put(br)
+}
+
 // readLineBounded reads a single '\n'-delimited line up to maxBytes without
 // unbounded memory growth. If a line exceeds maxBytes, its remaining bytes up to
 // '\n' (or EOF) are drained and discarded, n reports the exact byte length read,
 // and oversized is true.
+// Note: for single-fragment lines that fit in r's internal buffer, the returned
+// slice aliases r's buffer and is valid until the next read on r.
 func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, oversized bool, hasNewline bool, err error) {
+	frag, rerr := r.ReadSlice('\n')
+	if rerr != bufio.ErrBufferFull {
+		n = int64(len(frag))
+		if n > 0 {
+			if frag[n-1] == '\n' {
+				hasNewline = true
+			}
+			if int(n) > maxBytes {
+				return nil, n, true, hasNewline, rerr
+			}
+		}
+		return frag, n, false, hasNewline, rerr
+	}
+
 	var buf []byte
 	for {
-		frag, rerr := r.ReadSlice('\n')
 		if len(frag) > 0 {
 			n += int64(len(frag))
 			if !oversized {
@@ -289,10 +324,10 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, overs
 				hasNewline = true
 			}
 		}
-		if rerr == bufio.ErrBufferFull {
-			continue
+		if rerr != bufio.ErrBufferFull {
+			return buf, n, oversized, hasNewline, rerr
 		}
-		return buf, n, oversized, hasNewline, rerr
+		frag, rerr = r.ReadSlice('\n')
 	}
 }
 
@@ -520,6 +555,19 @@ var dirListCache = struct {
 	entries: make(map[string]cachedDirEntry),
 }
 
+var skipWalkDirs = map[string]struct{}{
+	".git":           {},
+	"node_modules":   {},
+	"__pycache__":    {},
+	"Cache":          {},
+	"GPUCache":       {},
+	"Code Cache":     {},
+	"CachedData":     {},
+	"DawnCache":      {},
+	"Crashpad":       {},
+	"Service Worker": {},
+}
+
 func pruneDirListCacheLocked(now time.Time) {
 	for k, v := range dirListCache.entries {
 		if now.Sub(v.lastAccess) > dirListCacheTTL {
@@ -529,22 +577,23 @@ func pruneDirListCacheLocked(now time.Time) {
 	if len(dirListCache.entries) <= maxDirListCacheEntries {
 		return
 	}
+	type dirCacheAge struct {
+		key        string
+		lastAccess time.Time
+	}
+	items := make([]dirCacheAge, 0, len(dirListCache.entries))
+	for k, v := range dirListCache.entries {
+		items = append(items, dirCacheAge{key: k, lastAccess: v.lastAccess})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].lastAccess.Before(items[j].lastAccess)
+	})
 	excess := len(dirListCache.entries) - maxDirListCacheEntries + maxDirListCacheEntries/8
-	for i := 0; i < excess && len(dirListCache.entries) > 0; i++ {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, v := range dirListCache.entries {
-			if first || v.lastAccess.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.lastAccess
-				first = false
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(dirListCache.entries, oldestKey)
+	if excess > len(items) {
+		excess = len(items)
+	}
+	for i := 0; i < excess; i++ {
+		delete(dirListCache.entries, items[i].key)
 	}
 }
 
@@ -620,12 +669,15 @@ func walkDirCached(root string, fn func(path string, d fs.DirEntry)) {
 		return
 	}
 	for _, d := range entries {
-		p := filepath.Join(root, d.Name())
+		name := d.Name()
 		if d.IsDir() {
-			walkDirCached(p, fn)
+			if _, skip := skipWalkDirs[name]; skip {
+				continue
+			}
+			walkDirCached(filepath.Join(root, name), fn)
 			continue
 		}
-		fn(p, d)
+		fn(filepath.Join(root, name), d)
 	}
 }
 
@@ -694,7 +746,7 @@ func detectWithRoots(tool string, roots []string, defaults []string, match func(
 		}
 		res.Paths = append(res.Paths, r)
 		if info.IsDir() {
-			if _, readErr := os.ReadDir(r); readErr != nil && res.Error == "" {
+			if _, readErr := readDirCached(r); readErr != nil && res.Error == "" {
 				res.Error = readErr.Error()
 			}
 		} else if !slices.Contains(files, r) {
@@ -760,6 +812,14 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 	if maxLineBytes <= 0 {
 		maxLineBytes = maxJSONLLineBytes
 	}
+	// Fast path: stat before open so unchanged historical JSONL files avoid open/close syscalls.
+	if state != nil {
+		if stInfo, stErr := os.Stat(path); stErr == nil {
+			if off := state.GetOffset(path); off > 0 && off == stInfo.Size() {
+				return nil
+			}
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -780,7 +840,8 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 		return err
 	}
 
-	reader := bufio.NewReaderSize(f, 64*1024)
+	reader := acquireJSONLReader(f)
+	defer releaseJSONLReader(reader)
 	curOffset := startOffset
 
 	for {
@@ -896,6 +957,15 @@ func parseTimestamp(v any) time.Time {
 		s := strings.TrimSpace(val)
 		if s == "" {
 			return time.Time{}
+		}
+		// Fast path for pure numeric strings (Unix epoch s/ms/us/ns) to avoid 5 failed time.Parse attempts.
+		if s[0] >= '0' && s[0] <= '9' && !strings.ContainsAny(s, "-T: ") {
+			if num, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return unixToTime(num)
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+				return unixToTime(int64(f))
+			}
 		}
 		for _, layout := range []string{
 			time.RFC3339Nano,

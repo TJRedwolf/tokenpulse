@@ -213,19 +213,27 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 	var recTable string
 	hasChatRecord := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_record'").Scan(&recTable) == nil
 
+	wmWhere := ""
+	wmOrder := "COALESCE(m.gmt_create, 0) ASC, m.id ASC"
+	var args []any
+	if watermark > 0 {
+		wmWhere = " AND m.gmt_create >= ?"
+		wmOrder = "m.gmt_create ASC, m.id ASC"
+		args = []any{watermark}
+	}
 	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), ''
 		FROM chat_message m
-		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND COALESCE(m.gmt_create, 0) >= ?
-		ORDER BY COALESCE(m.gmt_create, 0) ASC, m.id ASC`
+		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2` + wmWhere + `
+		ORDER BY ` + wmOrder
 	if hasChatRecord {
 		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), COALESCE(r.extra, '')
 			FROM chat_message m
 			LEFT JOIN chat_record r ON m.request_id = r.request_id
-			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND COALESCE(m.gmt_create, 0) >= ?
-			ORDER BY COALESCE(m.gmt_create, 0) ASC, m.id ASC`
+			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2` + wmWhere + `
+			ORDER BY ` + wmOrder
 	}
 
-	rows, err := db.QueryContext(ctx, q, watermark)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil
 	}

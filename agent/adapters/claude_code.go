@@ -22,14 +22,18 @@ func (a *ClaudeCodeAdapter) Name() string {
 
 func claudeDefaultRoots() []string {
 	roots := []string{"~/.claude/projects"}
-	coworkPatterns := []string{
-		expandHome("~/.config/Claude/local-agent-mode-sessions/*/*/local_*/.claude/projects"),
-		expandHome("~/Library/Application Support/Claude/local-agent-mode-sessions/*/*/local_*/.claude/projects"),
+	coworkBases := []string{
+		expandHome("~/.config/Claude/local-agent-mode-sessions"),
+		expandHome("~/Library/Application Support/Claude/local-agent-mode-sessions"),
 	}
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-		coworkPatterns = append(coworkPatterns, filepath.Join(appData, "Claude", "local-agent-mode-sessions", "*", "*", "local_*", ".claude", "projects"))
+		coworkBases = append(coworkBases, filepath.Join(appData, "Claude", "local-agent-mode-sessions"))
 	}
-	for _, pat := range coworkPatterns {
+	for _, base := range coworkBases {
+		if info, err := os.Stat(base); err != nil || !info.IsDir() {
+			continue
+		}
+		pat := filepath.Join(base, "*", "*", "local_*", ".claude", "projects")
 		if matches, err := filepath.Glob(pat); err == nil {
 			roots = append(roots, matches...)
 		}

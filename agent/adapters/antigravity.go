@@ -3,6 +3,7 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -17,13 +18,22 @@ import (
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
+type agStepCache struct {
+	maxStepIdx int
+	hasMax     bool
+	m35        map[string]agStepRef
+	m9         map[string]agStepRef
+	stepTS     map[int]int64
+}
+
 // AntigravityAdapter is a read-only adapter for Antigravity local conversation SQLite DBs
 // (~/.gemini/antigravity/conversations/*.db) with fallback to local transcript logs
 // (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl).
 type AntigravityAdapter struct {
-	mu       sync.Mutex
-	dbSigs   map[string]sqliteSigCacheEntry
-	validDBs map[string]bool
+	mu        sync.Mutex
+	dbSigs    map[string]sqliteSigCacheEntry
+	validDBs  map[string]bool
+	stepCache map[string]*agStepCache
 }
 
 func (a *AntigravityAdapter) Name() string {
@@ -104,6 +114,11 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 		for dbPath := range a.validDBs {
 			if _, ok := activeDBs[dbPath]; !ok {
 				delete(a.validDBs, dbPath)
+			}
+		}
+		for dbPath := range a.stepCache {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.stepCache, dbPath)
 			}
 		}
 		a.mu.Unlock()
@@ -264,32 +279,78 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 		return nil, true
 	}
 
-	m35 := make(map[string]agStepRef)
-	m9 := make(map[string]agStepRef)
-	stepTS := make(map[int]int64)
+	a.mu.Lock()
+	cached := a.stepCache[dbPath]
+	var sc *agStepCache
+	if cached != nil {
+		sc = &agStepCache{
+			maxStepIdx: cached.maxStepIdx,
+			hasMax:     cached.hasMax,
+			m35:        make(map[string]agStepRef, len(cached.m35)),
+			m9:         make(map[string]agStepRef, len(cached.m9)),
+			stepTS:     make(map[int]int64, len(cached.stepTS)),
+		}
+		for k, v := range cached.m35 {
+			sc.m35[k] = v
+		}
+		for k, v := range cached.m9 {
+			sc.m9[k] = v
+		}
+		for k, v := range cached.stepTS {
+			sc.stepTS[k] = v
+		}
+	} else {
+		sc = &agStepCache{
+			m35:    make(map[string]agStepRef),
+			m9:     make(map[string]agStepRef),
+			stepTS: make(map[int]int64),
+		}
+	}
+	a.mu.Unlock()
+
 	var stepsTable string
 	if db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='steps'").Scan(&stepsTable) == nil {
-		if sRows, sErr := db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL"); sErr == nil {
+		var (
+			sRows *sql.Rows
+			sErr  error
+		)
+		if sc.hasMax {
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL", sc.maxStepIdx)
+		} else {
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL")
+		}
+		if sErr == nil {
 			for sRows.Next() {
 				var sIdx int
 				var metaBytes []byte
 				if sRows.Scan(&sIdx, &metaBytes) != nil {
 					continue
 				}
+				if !sc.hasMax || sIdx > sc.maxStepIdx {
+					sc.maxStepIdx = sIdx
+					sc.hasMax = true
+				}
 				tsSec, r35, r9 := parseAntigravityStepMeta(metaBytes)
 				if tsSec > 0 {
-					stepTS[sIdx] = tsSec
+					sc.stepTS[sIdx] = tsSec
 				}
 				if r35 != "" {
-					m35[r35] = agStepRef{idx: sIdx, tsSec: tsSec}
+					sc.m35[r35] = agStepRef{idx: sIdx, tsSec: tsSec}
 				}
 				if r9 != "" {
-					m9[r9] = agStepRef{idx: sIdx, tsSec: tsSec}
+					sc.m9[r9] = agStepRef{idx: sIdx, tsSec: tsSec}
 				}
 			}
 			_ = sRows.Close()
 		}
 	}
+	a.mu.Lock()
+	if a.stepCache == nil {
+		a.stepCache = make(map[string]*agStepCache)
+	}
+	a.stepCache[dbPath] = sc
+	a.mu.Unlock()
+	m35, m9, stepTS := sc.m35, sc.m9, sc.stepTS
 
 	fallbackTS := time.Now().UTC()
 	if info, statErr := os.Stat(dbPath); statErr == nil {

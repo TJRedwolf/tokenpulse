@@ -3,7 +3,6 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -129,15 +128,32 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 	}
 
 	cols := sqliteTableColumns(ctx, db, "message")
-	wmExpr := "COALESCE(time_created, 0)"
+	var query string
+	var args []any
 	if cols["time_updated"] {
-		wmExpr = "COALESCE(time_updated, time_created, 0)"
+		if watermark > 0 {
+			query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data
+				FROM message
+				WHERE (time_updated >= ? OR (time_updated IS NULL AND time_created >= ?))
+				ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC`
+			args = []any{watermark, watermark}
+		} else {
+			query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data
+				FROM message
+				ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC`
+		}
+	} else if watermark > 0 {
+		query = `SELECT id, COALESCE(session_id, ''), time_created, time_created, data
+			FROM message
+			WHERE time_created >= ?
+			ORDER BY time_created ASC, id ASC`
+		args = []any{watermark}
+	} else {
+		query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_created, 0), data
+			FROM message
+			ORDER BY COALESCE(time_created, 0) ASC, id ASC`
 	}
-	query := fmt.Sprintf(
-		`SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), %s, data FROM message WHERE %s >= ? ORDER BY %s ASC, id ASC`,
-		wmExpr, wmExpr, wmExpr,
-	)
-	rows, err := db.QueryContext(ctx, query, watermark)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil
 	}

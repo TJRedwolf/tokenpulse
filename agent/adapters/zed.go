@@ -19,6 +19,32 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Shared zstd decoder pool for adapters that read zstd-compressed logs/DB payloads (Zed, Codex, DeepSeek Harness).
+var adapterZstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(32<<20))
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
+func acquireZstdDecoder() (*zstd.Decoder, error) {
+	if v := adapterZstdDecoderPool.Get(); v != nil {
+		return v.(*zstd.Decoder), nil
+	}
+	return zstd.NewReader(nil, zstd.WithDecoderMaxMemory(32<<20))
+}
+
+func releaseZstdDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	_ = dec.Reset(nil)
+	adapterZstdDecoderPool.Put(dec)
+}
+
 // ZedAdapter is a read-only adapter for Zed AI threads SQLite database (threads.db).
 type ZedAdapter struct {
 	mu          sync.Mutex
@@ -119,9 +145,9 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 
 	a.mu.Lock()
 	prevLastUpdated := a.lastUpdated[dbPath]
-	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
+	nextSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
 	for k, v := range a.seen[dbPath] {
-		prevDBSeen[k] = v
+		nextSeen[k] = v
 	}
 	a.mu.Unlock()
 
@@ -140,15 +166,11 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 	}
 	defer rows.Close()
 
-	dec, decErr := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(32<<20))
+	dec, decErr := acquireZstdDecoder()
 	if decErr == nil {
-		defer dec.Close()
+		defer releaseZstdDecoder(dec)
 	}
 
-	nextSeen := make(map[string]sessionTokenWatermark, len(prevDBSeen))
-	for k, v := range prevDBSeen {
-		nextSeen[k] = v
-	}
 	maxUpdated := prevLastUpdated
 	var out []protocol.UsageRecordDTO
 
@@ -214,18 +236,21 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 				cacheRead:  maxInt64Zero(thread.CumulativeTokenUsage.CacheReadInputTokens),
 				cacheWrite: maxInt64Zero(thread.CumulativeTokenUsage.CacheCreationInputTokens),
 			}
-		} else if len(thread.RequestTokenUsage) > 0 {
-			var arr []zedUsage
-			if json.Unmarshal(thread.RequestTokenUsage, &arr) == nil {
-				for _, u := range arr {
-					wm.input += maxInt64Zero(u.InputTokens)
-					wm.output += maxInt64Zero(u.OutputTokens)
-					wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
-					wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+		} else if trimmed := bytes.TrimSpace(thread.RequestTokenUsage); len(trimmed) > 0 {
+			switch trimmed[0] {
+			case '[':
+				var arr []zedUsage
+				if json.Unmarshal(trimmed, &arr) == nil {
+					for _, u := range arr {
+						wm.input += maxInt64Zero(u.InputTokens)
+						wm.output += maxInt64Zero(u.OutputTokens)
+						wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
+						wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+					}
 				}
-			} else {
+			case '{':
 				var objMap map[string]zedUsage
-				if json.Unmarshal(thread.RequestTokenUsage, &objMap) == nil {
+				if json.Unmarshal(trimmed, &objMap) == nil {
 					for _, u := range objMap {
 						wm.input += maxInt64Zero(u.InputTokens)
 						wm.output += maxInt64Zero(u.OutputTokens)
@@ -236,8 +261,8 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 			}
 		}
 
+		prev, hasPrev := nextSeen[id]
 		nextSeen[id] = wm
-		prev, hasPrev := prevDBSeen[id]
 		if !hasPrev {
 			prev, hasPrev = loadSessionWatermark(state, "zed:"+dbPath+":"+id)
 		}

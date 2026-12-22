@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -59,6 +60,8 @@ func (a *ClineAdapter) Detect(roots []string) DetectResult {
 
 type clineFileState struct {
 	lastLen int
+	size    int64
+	modNano int64
 	emitted map[int]struct{}
 	totals  map[string]sessionTokenWatermark
 }
@@ -68,19 +71,19 @@ type clineUIMessage struct {
 	Usage *clineAPIReqPayload
 }
 
+var clineAPIReqStartedMarker = []byte(`"api_req_started"`)
+
 // Inspect the event kind before decoding the string payload of a usage event.
 func (m *clineUIMessage) UnmarshalJSON(data []byte) error {
-	var header struct {
-		Say string `json:"say"`
-	}
-	if err := json.Unmarshal(data, &header); err != nil || header.Say != "api_req_started" {
-		return err
+	if !bytes.Contains(data, clineAPIReqStartedMarker) {
+		return nil
 	}
 	var event struct {
+		Say  string `json:"say"`
 		TS   any    `json:"ts"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(data, &event); err != nil {
+	if err := json.Unmarshal(data, &event); err != nil || event.Say != "api_req_started" {
 		return err
 	}
 	var usage clineAPIReqPayload
@@ -328,6 +331,13 @@ func collectClineTaskFiles(
 				noteReadFailure(ctx, state, tf.taskMetadata, metaStatErr)
 				continue
 			}
+			activeUI[tf.taskMetadata] = struct{}{}
+			mu.Lock()
+			previous := (*uiStates)[tf.taskMetadata]
+			mu.Unlock()
+			if previous != nil && previous.size == metaInfo.Size() && previous.modNano == metaInfo.ModTime().UnixNano() {
+				continue
+			}
 			data, err := readFileBounded(ctx, state, tf.taskMetadata, maxReadFileBytes)
 			if err != nil {
 				continue
@@ -336,10 +346,6 @@ func collectClineTaskFiles(
 			if json.Unmarshal(data, &meta) != nil {
 				continue
 			}
-			activeUI[tf.taskMetadata] = struct{}{}
-			mu.Lock()
-			previous := (*uiStates)[tf.taskMetadata]
-			mu.Unlock()
 			totals := make(map[string]sessionTokenWatermark)
 			var models []string
 			for _, usage := range meta.ModelUsage {
@@ -383,7 +389,11 @@ func collectClineTaskFiles(
 			if *uiStates == nil {
 				*uiStates = make(map[string]*clineFileState)
 			}
-			(*uiStates)[tf.taskMetadata] = &clineFileState{totals: totals}
+			(*uiStates)[tf.taskMetadata] = &clineFileState{
+				size:    metaInfo.Size(),
+				modNano: metaInfo.ModTime().UnixNano(),
+				totals:  totals,
+			}
 			mu.Unlock()
 			if state != nil {
 				state.SetOffset("cline-totals\x00"+tf.taskMetadata, 1)

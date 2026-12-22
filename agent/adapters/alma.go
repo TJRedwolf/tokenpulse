@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -73,34 +74,40 @@ func (a *AlmaAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 }
 
 func (a *AlmaAdapter) collectAlmaDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	var out []protocol.UsageRecordDTO
-	for _, tbl := range []string{"usage_records", "aux_usage_records"} {
-		out = append(out, a.collectAlmaTable(ctx, dbPath, tbl, deviceID, state)...)
-	}
-	return out
-}
+	tables := []string{"usage_records", "aux_usage_records"}
+	sig, hasSig := statSQLiteSig(dbPath)
 
-func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, dbPath, tableName, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	offsetKey := tableName + "\x00" + dbPath
-	var watermark int64
-	if state != nil {
-		watermark = state.GetOffset(offsetKey)
-		if watermark == 0 {
-			// Migrate legacy "<dbPath>#<tableName>" key format that failed path-based offset pruning.
-			if legacy := state.GetOffset(dbPath + "#" + tableName); legacy > 0 {
-				watermark = legacy
-				state.SetOffset(offsetKey, watermark)
+	type pendingTable struct {
+		name      string
+		offsetKey string
+		watermark int64
+	}
+	pending := make([]pendingTable, 0, len(tables))
+	for _, tableName := range tables {
+		offsetKey := tableName + "\x00" + dbPath
+		var watermark int64
+		if state != nil {
+			watermark = state.GetOffset(offsetKey)
+			if watermark == 0 {
+				// Migrate legacy "<dbPath>#<tableName>" key format that failed path-based offset pruning.
+				if legacy := state.GetOffset(dbPath + "#" + tableName); legacy > 0 {
+					watermark = legacy
+					state.SetOffset(offsetKey, watermark)
+				}
 			}
 		}
-	}
-	sig, hasSig := statSQLiteSig(dbPath)
-	if hasSig {
-		a.mu.Lock()
-		prevSig, ok := a.dbSigs[offsetKey]
-		a.mu.Unlock()
-		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
-			return nil
+		if hasSig {
+			a.mu.Lock()
+			prevSig, ok := a.dbSigs[offsetKey]
+			a.mu.Unlock()
+			if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+				continue
+			}
 		}
+		pending = append(pending, pendingTable{name: tableName, offsetKey: offsetKey, watermark: watermark})
+	}
+	if len(pending) == 0 {
+		return nil
 	}
 
 	db, err := openSQLiteReadOnly(ctx, state, dbPath)
@@ -109,6 +116,17 @@ func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, dbPath, tableName, d
 	}
 	defer db.Close()
 
+	var out []protocol.UsageRecordDTO
+	for _, pt := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		out = append(out, a.collectAlmaTable(ctx, db, pt.name, pt.offsetKey, pt.watermark, sig, hasSig, deviceID, state)...)
+	}
+	return out
+}
+
+func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, db *sql.DB, tableName, offsetKey string, watermark int64, sig sqliteFileSig, hasSig bool, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var found string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tableName).Scan(&found); err != nil {
 		return nil

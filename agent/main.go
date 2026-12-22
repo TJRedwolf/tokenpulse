@@ -517,25 +517,94 @@ func runAgent(parent context.Context, args []string) error {
 			if !full && dw != nil {
 				targets = dw.matchingAdapters(paths, adapterList)
 			}
-			for _, a := range targets {
-				if ctx.Err() != nil {
-					break
+			// Keep sequential execution when shared AGENT_SCAN_ROOTS is active so first-adapter-wins
+			// file claiming order remains deterministic. Otherwise use a small bounded worker pool so
+			// slow SQLite/archive adapters (e.g. Cursor) do not stall fast JSONL adapters.
+			workers := 1
+			if len(targets) > 1 && len(cfg.ScanRoots.Global) == 0 {
+				workers = min(4, max(1, runtime.GOMAXPROCS(0)))
+				if workers > len(targets) {
+					workers = len(targets)
 				}
-				roots := cfg.ScanRoots.RootsFor(a.Name())
-				// Overrides can share a file. A legacy path-only cursor cannot identify its reader.
-				checkpoint := st.BeginCollection(a.Name(), scanScope(cfg.ScanRoots, a.Name()))
-				recs, diagnostics, err := adapters.CollectWithDiagnostics(ctx, a, roots, checkpoint)
-				if err != nil {
-					if ctx.Err() == nil {
-						diagnostics.ReadErrors++
-						monitor.scanned(a.Name(), diagnostics, false)
+			}
+			if workers <= 1 {
+				for _, a := range targets {
+					if ctx.Err() != nil {
+						break
 					}
-					log.Printf("adapter %s collect error: %v", a.Name(), err)
-					continue
+					roots := cfg.ScanRoots.RootsFor(a.Name())
+					// Overrides can share a file. A legacy path-only cursor cannot identify its reader.
+					checkpoint := st.BeginCollection(a.Name(), scanScope(cfg.ScanRoots, a.Name()))
+					recs, diagnostics, err := adapters.CollectWithDiagnostics(ctx, a, roots, checkpoint)
+					if err != nil {
+						if ctx.Err() == nil {
+							diagnostics.ReadErrors++
+							monitor.scanned(a.Name(), diagnostics, false)
+						}
+						log.Printf("adapter %s collect error: %v", a.Name(), err)
+						continue
+					}
+					enqueueCollected(ctx, st, checkpoint, cfg.HubURL != "", runFlush, triggerFlush, recs)
+					if ctx.Err() == nil {
+						monitor.scanned(a.Name(), diagnostics, len(recs) > 0)
+					}
 				}
-				enqueueCollected(ctx, st, checkpoint, cfg.HubURL != "", runFlush, triggerFlush, recs)
-				if ctx.Err() == nil {
-					monitor.scanned(a.Name(), diagnostics, len(recs) > 0)
+			} else {
+				type collectOutcome struct {
+					adapter     adapters.AgentAdapter
+					checkpoint  *store.Checkpoint
+					recs        []protocol.UsageRecordDTO
+					diagnostics adapters.ScanDiagnostics
+					err         error
+				}
+				outcomes := make([]collectOutcome, len(targets))
+				jobs := make(chan int, len(targets))
+				for i := range targets {
+					jobs <- i
+				}
+				close(jobs)
+
+				var cwg sync.WaitGroup
+				cwg.Add(workers)
+				for w := 0; w < workers; w++ {
+					go func() {
+						defer cwg.Done()
+						for idx := range jobs {
+							if ctx.Err() != nil {
+								return
+							}
+							a := targets[idx]
+							roots := cfg.ScanRoots.RootsFor(a.Name())
+							checkpoint := st.BeginCollection(a.Name(), scanScope(cfg.ScanRoots, a.Name()))
+							recs, diagnostics, err := adapters.CollectWithDiagnostics(ctx, a, roots, checkpoint)
+							outcomes[idx] = collectOutcome{
+								adapter:     a,
+								checkpoint:  checkpoint,
+								recs:        recs,
+								diagnostics: diagnostics,
+								err:         err,
+							}
+						}
+					}()
+				}
+				cwg.Wait()
+
+				for _, res := range outcomes {
+					if res.adapter == nil {
+						continue
+					}
+					if res.err != nil {
+						if ctx.Err() == nil {
+							res.diagnostics.ReadErrors++
+							monitor.scanned(res.adapter.Name(), res.diagnostics, false)
+						}
+						log.Printf("adapter %s collect error: %v", res.adapter.Name(), res.err)
+						continue
+					}
+					enqueueCollected(ctx, st, res.checkpoint, cfg.HubURL != "", runFlush, triggerFlush, res.recs)
+					if ctx.Err() == nil {
+						monitor.scanned(res.adapter.Name(), res.diagnostics, len(res.recs) > 0)
+					}
 				}
 			}
 			if st.Dirty() {
@@ -1130,13 +1199,18 @@ func (dw *dirWatcher) close() error {
 
 func (dw *dirWatcher) removePath(path string) {
 	cleanPath := filepath.Clean(path)
+	prefix := cleanPath + string(filepath.Separator)
 	dw.mu.Lock()
 	defer dw.mu.Unlock()
 	if dw.watcher == nil {
 		return
 	}
+	if _, exact := dw.watched[cleanPath]; exact {
+		_ = dw.watcher.Remove(cleanPath)
+		delete(dw.watched, cleanPath)
+	}
 	for p := range dw.watched {
-		if p == cleanPath || isPathUnder(p, cleanPath) {
+		if strings.HasPrefix(p, prefix) {
 			_ = dw.watcher.Remove(p)
 			delete(dw.watched, p)
 		}
@@ -1257,6 +1331,16 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 	if len(paths) == 0 {
 		return all
 	}
+	cleanedPaths := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p != "" {
+			cleanedPaths = append(cleanedPaths, filepath.Clean(p))
+		}
+	}
+	if len(cleanedPaths) == 0 {
+		return all
+	}
+
 	dw.mu.Lock()
 	defer dw.mu.Unlock()
 
@@ -1267,9 +1351,9 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 			continue
 		}
 		found := false
-		for _, p := range paths {
+		for _, p := range cleanedPaths {
 			for _, root := range roots {
-				if isPathUnder(p, root) || isSQLiteSidecarOf(p, root) {
+				if isCleanPathUnder(p, root) || isCleanSQLiteSidecarOf(p, root) {
 					found = true
 					break
 				}
@@ -1283,6 +1367,26 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 		}
 	}
 	return matched
+}
+
+func isCleanPathUnder(cleanPath, cleanRoot string) bool {
+	if cleanPath == cleanRoot {
+		return true
+	}
+	if len(cleanPath) <= len(cleanRoot) {
+		return false
+	}
+	if cleanRoot == string(filepath.Separator) {
+		return strings.HasPrefix(cleanPath, cleanRoot)
+	}
+	return strings.HasPrefix(cleanPath, cleanRoot) && cleanPath[len(cleanRoot)] == filepath.Separator
+}
+
+func isCleanSQLiteSidecarOf(cleanPath, cleanRoot string) bool {
+	if cleanPath == cleanRoot+"-wal" || cleanPath == cleanRoot+"-journal" || cleanPath == cleanRoot+"-shm" {
+		return true
+	}
+	return false
 }
 
 func isSQLiteSidecarOf(path, root string) bool {

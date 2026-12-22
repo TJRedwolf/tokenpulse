@@ -1,7 +1,6 @@
 package adapters
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
-	"github.com/klauspost/compress/zstd"
 )
 
 const maxCodexZstdDecompressedBytes = 512 * 1024 * 1024 // 512 MiB
@@ -334,7 +332,12 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 
 		if strings.HasSuffix(strings.ToLower(path), ".zst") {
 			_ = scanTrackedFile(ctx, path, state, &records, func() error {
-				return scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, handleLine)
+				return scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, func(line []byte, offset int64, emit bool) error {
+					if len(line) == 0 || !codexLineMatches(line) {
+						return nil
+					}
+					return handleLine(line, offset, emit)
+				})
 			})
 			continue
 		}
@@ -425,6 +428,15 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 	return records, nil
 }
 
+func codexLineMatches(line []byte) bool {
+	return bytes.Contains(line, []byte(`"usage"`)) ||
+		bytes.Contains(line, []byte(`"last_token_usage"`)) ||
+		bytes.Contains(line, []byte(`"token_usage_record"`)) ||
+		bytes.Contains(line, []byte(`"session_meta"`)) ||
+		bytes.Contains(line, []byte(`"turn_context"`)) ||
+		bytes.Contains(line, []byte(`"model"`))
+}
+
 func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -446,17 +458,21 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 	}
 	defer f.Close()
 
-	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	zr, err := acquireZstdDecoder()
 	if err != nil {
 		return err
 	}
-	defer zr.Close()
+	if err := zr.Reset(f); err != nil {
+		releaseZstdDecoder(zr)
+		return err
+	}
+	defer releaseZstdDecoder(zr)
 
 	// Zstd streams are not seekable. Replay the prefix for session/model context,
 	// emitting only complete records that end beyond the previous checkpoint.
-	decoded := bufio.NewReaderSize(zr, 64*1024)
-	window := &io.LimitedReader{R: decoded, N: resume + budget}
-	reader := bufio.NewReaderSize(window, 64*1024)
+	window := &io.LimitedReader{R: zr, N: resume + budget}
+	reader := acquireJSONLReader(window)
+	defer releaseJSONLReader(reader)
 	var offset, next int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -467,10 +483,12 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 			return readErr
 		}
 		if readErr == io.EOF && window.N == 0 {
-			if _, err := decoded.Peek(1); err == nil {
+			var probe [1]byte
+			pn, perr := zr.Read(probe[:])
+			if pn > 0 {
 				next = offset + n
-			} else if err != io.EOF {
-				return err
+			} else if perr != nil && perr != io.EOF {
+				return perr
 			}
 		}
 		if !oversized && len(line) > 0 && (newline || next == 0) {
@@ -506,7 +524,8 @@ func peekCodexSessionMeta(path string, maxOffset int64) codexFileMeta {
 	}
 	defer f.Close()
 
-	r := bufio.NewReaderSize(io.LimitReader(f, maxOffset), 64*1024)
+	r := acquireJSONLReader(io.LimitReader(f, maxOffset))
+	defer releaseJSONLReader(r)
 	for {
 		line, n, oversized, _, readErr := readLineBounded(r, maxJSONLLineBytes)
 		if n > 0 && !oversized {

@@ -99,12 +99,18 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 		return nil
 	}
 
+	whereClause := ""
+	var args []any
+	if watermark > 0 {
+		whereClause = " WHERE create_time >= ?"
+		args = []any{watermark}
+	}
 	rows, err := db.QueryContext(ctx,
 		`WITH messages AS (
 			SELECT COALESCE(message_id, '') AS id, COALESCE(conversation_id, '') AS conversation,
 			       COALESCE(create_time, 0) AS created,
 			       CASE WHEN json_valid(CAST(content AS TEXT)) THEN CAST(content AS TEXT) ELSE '{}' END AS data
-			FROM t_ui_messages WHERE COALESCE(create_time, 0) >= ?
+			FROM t_ui_messages`+whereClause+`
 		)
 		SELECT id, conversation, created, COALESCE(json_extract(data, '$.responseId'), ''),
 		       COALESCE(json_extract(data, '$.actualUseModelName'), ''),
@@ -115,7 +121,7 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 		       COALESCE(json_extract(data, '$.tokenUsage.prompt_tokens_details.cached_tokens'), 0)
 		FROM messages WHERE json_type(data, '$.tokenUsage') = 'object'
 		ORDER BY created ASC, id ASC`,
-		watermark,
+		args...,
 	)
 	if err != nil {
 		return nil

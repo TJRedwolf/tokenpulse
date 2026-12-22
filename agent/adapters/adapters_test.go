@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -3684,5 +3685,43 @@ func TestCodexMidSessionDeltaRecoveryAndResetFallback(t *testing.T) {
 	}
 	if recs2[1].InputTokens != 200 || recs2[1].CacheReadTokens != 100 || recs2[1].OutputTokens != 25 {
 		t.Fatalf("expected counter reset to fall back to last_token_usage, got %+v", recs2[1])
+	}
+}
+
+func BenchmarkReadLineBounded(b *testing.B) {
+	line := strings.Repeat(`{"type":"assistant","model":"claude-sonnet-4-5","usage":{"input":100,"output":25}}`+"\n", 1000)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r := acquireJSONLReader(strings.NewReader(line))
+		for {
+			_, _, _, _, err := readLineBounded(r, maxJSONLLineBytes)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		releaseJSONLReader(r)
+	}
+}
+
+func BenchmarkScanJSONLUnchanged(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	content := `{"type":"assistant","usage":{"input_tokens":10,"output_tokens":5}}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	st := newMemStore()
+	st.SetOffset(path, int64(len(content)))
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := scanJSONLIncrementalFilteredWithLimit(context.Background(), path, st, maxJSONLLineBytes, nil, func([]byte, int64) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

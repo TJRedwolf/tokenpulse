@@ -129,6 +129,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		if toolName == "" {
 			toolName = protocol.ToolCustom
 		}
+		compiledFields := compileCustomFields(rule.Fields)
 		var scoped OffsetStore
 
 		for _, path := range filesByRule[i] {
@@ -157,10 +158,10 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				if err != nil {
 					continue
 				}
-				if !json.Valid(data) {
+				recs, valid := extractCustomJSON(deviceID, toolName, path, compiledFields, data)
+				if !valid {
 					continue
 				}
-				recs := extractCustomJSON(deviceID, toolName, path, rule.Fields, data)
 				records = append(records, recs...)
 				if readerState != nil {
 					readerState.SetOffset(path, int64(len(data)))
@@ -171,7 +172,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 					if err := json.Unmarshal(line, &obj); err != nil {
 						return nil
 					}
-					if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("off-%d", lineOffset), rule.Fields, obj); ok {
+					if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("off-%d", lineOffset), compiledFields, obj); ok {
 						records = append(records, rec)
 					}
 					return nil
@@ -183,11 +184,49 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 	return records, nil
 }
 
-func extractCustomJSON(deviceID, toolName, path string, fields config.CustomRuleFields, data []byte) []protocol.UsageRecordDTO {
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+type compiledCustomFields struct {
+	model       []string
+	input       []string
+	output      []string
+	cacheRead   []string
+	cacheWrite  []string
+	sessionID   []string
+	messageID   []string
+	projectPath []string
+	timestamp   []string
+}
+
+func compileDotPath(dotPath string) []string {
+	dotPath = strings.TrimSpace(dotPath)
+	if dotPath == "" {
+		return nil
+	}
+	return strings.Split(dotPath, ".")
+}
+
+func compileCustomFields(f config.CustomRuleFields) compiledCustomFields {
+	return compiledCustomFields{
+		model:       compileDotPath(f.Model),
+		input:       compileDotPath(f.InputTokens),
+		output:      compileDotPath(f.OutputTokens),
+		cacheRead:   compileDotPath(f.CacheReadTokens),
+		cacheWrite:  compileDotPath(f.CacheWriteTokens),
+		sessionID:   compileDotPath(f.SessionID),
+		messageID:   compileDotPath(f.MessageID),
+		projectPath: compileDotPath(f.ProjectPath),
+		timestamp:   compileDotPath(f.Timestamp),
+	}
+}
+
+func extractCustomJSON(deviceID, toolName, path string, fields compiledCustomFields, data []byte) ([]protocol.UsageRecordDTO, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	if trimmed[0] == '[' {
 		var items []map[string]any
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil, false
 		}
 		var out []protocol.UsageRecordDTO
 		for i, obj := range items {
@@ -195,50 +234,48 @@ func extractCustomJSON(deviceID, toolName, path string, fields config.CustomRule
 				out = append(out, rec)
 			}
 		}
-		return out
+		return out, true
 	}
 
 	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return nil
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, false
 	}
 	if rec, ok := extractCustomRecord(deviceID, toolName, path, filepath.Base(path), fields, obj); ok {
-		return []protocol.UsageRecordDTO{rec}
+		return []protocol.UsageRecordDTO{rec}, true
 	}
-	return nil
+	return nil, true
 }
 
-func extractCustomRecord(deviceID, toolName, path, fallbackMsgID string, fields config.CustomRuleFields, obj map[string]any) (protocol.UsageRecordDTO, bool) {
-	model := lookupString(obj, fields.Model)
+func extractCustomRecord(deviceID, toolName, path, fallbackMsgID string, fields compiledCustomFields, obj map[string]any) (protocol.UsageRecordDTO, bool) {
+	model := lookupStringParts(obj, fields.model)
 	if model == "" {
 		return protocol.UsageRecordDTO{}, false
 	}
 
-	in := lookupInt64(obj, fields.InputTokens)
-	out := lookupInt64(obj, fields.OutputTokens)
-	cacheRead := lookupInt64(obj, fields.CacheReadTokens)
-	cacheWrite := lookupInt64(obj, fields.CacheWriteTokens)
+	in := lookupInt64Parts(obj, fields.input)
+	out := lookupInt64Parts(obj, fields.output)
+	cacheRead := lookupInt64Parts(obj, fields.cacheRead)
+	cacheWrite := lookupInt64Parts(obj, fields.cacheWrite)
 
-	sessionID := lookupString(obj, fields.SessionID)
+	sessionID := lookupStringParts(obj, fields.sessionID)
 	if sessionID == "" {
 		sessionID = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	}
-	msgID := lookupString(obj, fields.MessageID)
+	msgID := lookupStringParts(obj, fields.messageID)
 	if msgID == "" {
 		msgID = fallbackMsgID
 	}
-	projectPath := lookupString(obj, fields.ProjectPath)
-	ts := parseTimestamp(lookupAny(obj, fields.Timestamp))
+	projectPath := lookupStringParts(obj, fields.projectPath)
+	ts := parseTimestamp(lookupAnyParts(obj, fields.timestamp))
 
 	return buildRecord(deviceID, toolName, model, sessionID, msgID, projectPath, in, out, cacheRead, cacheWrite, ts)
 }
 
-func lookupAny(obj map[string]any, dotPath string) any {
-	dotPath = strings.TrimSpace(dotPath)
-	if dotPath == "" || obj == nil {
+func lookupAnyParts(obj map[string]any, parts []string) any {
+	if len(parts) == 0 || obj == nil {
 		return nil
 	}
-	parts := strings.Split(dotPath, ".")
 	var cur any = obj
 	for _, p := range parts {
 		m, ok := cur.(map[string]any)
@@ -253,16 +290,16 @@ func lookupAny(obj map[string]any, dotPath string) any {
 	return cur
 }
 
-func lookupString(obj map[string]any, dotPath string) string {
-	v := lookupAny(obj, dotPath)
+func lookupStringParts(obj map[string]any, parts []string) string {
+	v := lookupAnyParts(obj, parts)
 	if s, ok := v.(string); ok {
 		return strings.TrimSpace(s)
 	}
 	return ""
 }
 
-func lookupInt64(obj map[string]any, dotPath string) int64 {
-	v := lookupAny(obj, dotPath)
+func lookupInt64Parts(obj map[string]any, parts []string) int64 {
+	v := lookupAnyParts(obj, parts)
 	switch n := v.(type) {
 	case float64:
 		return int64(n)

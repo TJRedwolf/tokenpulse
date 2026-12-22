@@ -231,8 +231,16 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 		return nil
 	}
 
-	query := fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s WHERE COALESCE(time_updated, 0) >= ? ORDER BY COALESCE(time_updated, 0) ASC", tableName)
-	rows, err := db.QueryContext(ctx, query, watermark)
+	var query string
+	var args []any
+	if watermark > 0 {
+		// Avoid wrapping time_updated in COALESCE so SQLite can use an index on time_updated.
+		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), time_updated, data FROM %s WHERE time_updated >= ? ORDER BY time_updated ASC", tableName)
+		args = []any{watermark}
+	} else {
+		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s ORDER BY COALESCE(time_updated, 0) ASC", tableName)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil
 	}

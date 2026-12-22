@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
-	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -392,12 +391,17 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			return nil, sessionID, model, false
 		}
 		defer f.Close()
-		zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+		zr, err := acquireZstdDecoder()
 		if err != nil {
 			noteReadFailure(ctx, state, path, err)
 			return nil, sessionID, model, false
 		}
-		defer zr.Close()
+		if err := zr.Reset(f); err != nil {
+			releaseZstdDecoder(zr)
+			noteReadFailure(ctx, state, path, err)
+			return nil, sessionID, model, false
+		}
+		defer releaseZstdDecoder(zr)
 		replaying = start == info.Size()
 		err = scanReader(io.LimitReader(zr, maxDSHZstdDecompressedBytes))
 		if err != nil {
