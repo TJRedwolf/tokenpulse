@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Monitor, Moon, Sun, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { ManagementPageShell } from '@/components/ui/management-page-shell';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { browserTimeZone } from '@/lib/analyticsQuery';
@@ -41,7 +41,7 @@ const skinSwatches: Record<ProfileCardSkin, [string, string]> = {
 
 const accentPresets = ['10b981', '3b82f6', '8b5cf6', 'f59e0b', 'ec4899'] as const;
 
-export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boolean) => void }) {
+export function ProfileCardsPage() {
   const { locale: dashboardLocale, t: translate } = useI18n();
   const [tab, setTab] = React.useState('static');
   const [saving, setSaving] = React.useState(false);
@@ -56,7 +56,6 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
   const [staticRange, setStaticRange] = React.useState<ProfileCardRange>('all');
   const [staticShowCost, setStaticShowCost] = React.useState(false);
   const [badgeMetric, setBadgeMetric] = React.useState<ProfileBadgeMetric>('tokens');
-  const close = () => { if (!saving) onOpenChange(false); };
 
   const validAccent = isValidHexAccent(accentInput);
   const normalizedAccent = normalizeHexAccent(accentInput) || undefined;
@@ -73,12 +72,8 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
   }, []);
 
   return (
-    <Dialog open onOpenChange={close}>
-      <DialogContent className="max-h-[92vh] max-w-3xl p-4 sm:p-5" onClose={close}>
-        <DialogHeader className="mb-3 space-y-1">
-          <DialogTitle>{translate('cards.title')}</DialogTitle>
-          <DialogDescription className="leading-relaxed">{translate('cards.scope')}</DialogDescription>
-        </DialogHeader>
+    <ManagementPageShell title={translate('cards.title')} description={translate('cards.scope')}>
+      <div className="rounded-2xl border border-border bg-card p-4 sm:p-6">
         <Tabs value={tab} onValueChange={setTab}>
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -270,7 +265,7 @@ export function ProfileCardsModal({ onOpenChange }: { onOpenChange: (open: boole
             onSyncAppearance={syncAppearanceFromPage}
           />
         </Tabs>
-      </DialogContent>
-    </Dialog>
+      </div>
+    </ManagementPageShell>
   );
 }

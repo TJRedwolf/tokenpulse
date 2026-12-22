@@ -1,5 +1,10 @@
 import * as React from 'react';
-import type { DashboardTab } from '@/components/dashboard/DashboardHeader';
+import {
+  canAccessTab,
+  isManagementTab,
+  parseTabFromSearch,
+  type DashboardTab,
+} from '@/lib/dashboardNav';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { usePolling } from '@/hooks/usePolling';
@@ -45,10 +50,9 @@ function parseQueryFromUrl(): AnalyticsQuery {
   return parseAnalyticsQuery(typeof window === 'undefined' ? '' : window.location.search);
 }
 
-function parseTabFromUrl(): DashboardTab {
+function parseTabFromUrl(isAuthenticated: boolean): DashboardTab {
   if (typeof window === 'undefined') return 'overview';
-  const tab = new URLSearchParams(window.location.search).get('tab');
-  return tab === 'analytics' || tab === 'devices' ? tab : 'overview';
+  return parseTabFromSearch(window.location.search, isAuthenticated);
 }
 
 function syncUrl(query: AnalyticsQuery, tab: DashboardTab, replace: boolean) {
@@ -83,8 +87,16 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
   const stagedSelectionRef = React.useRef<AnalyticsQuery | null>(null);
   const selectionRef = React.useRef(selection);
   selectionRef.current = selection;
-  const [activeTab, setActiveTab] = React.useState<DashboardTab>(parseTabFromUrl);
+  const [activeTab, setActiveTab] = React.useState<DashboardTab>(() =>
+    parseTabFromUrl(isAuthenticated)
+  );
   const restoringUrl = React.useRef(true);
+
+  React.useEffect(() => {
+    if (!canAccessTab(activeTab, isAuthenticated)) {
+      setActiveTab('overview');
+    }
+  }, [activeTab, isAuthenticated]);
 
   const query = React.useMemo(
     () => (isGuest ? guestAnalyticsQuery(selection) : selection),
@@ -122,12 +134,19 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
   const updatesAbortRef = React.useRef<AbortController | null>(null);
   const budgetAbortRef = React.useRef<AbortController | null>(null);
 
-  const selectTab = React.useCallback((tab: DashboardTab) => {
-    setActiveTab(tab);
-    if (typeof window !== 'undefined' && window.scrollY > 64) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, []);
+  const selectTab = React.useCallback(
+    (tab: DashboardTab) => {
+      if (!canAccessTab(tab, isAuthenticated)) {
+        setActiveTab('overview');
+        return;
+      }
+      setActiveTab(tab);
+      if (typeof window !== 'undefined' && window.scrollY > 64) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [isAuthenticated]
+  );
 
   React.useEffect(() => {
     syncUrl(selection, activeTab, restoringUrl.current);
@@ -153,11 +172,11 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     const onPopState = () => {
       restoringUrl.current = true;
       setQuery(parseQueryFromUrl());
-      setActiveTab(parseTabFromUrl());
+      setActiveTab(parseTabFromUrl(isAuthenticated));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [isAuthenticated]);
 
   const loadAnalytics = React.useCallback(
     async (options?: { silent?: boolean }) => {
@@ -333,7 +352,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     },
     {
       intervalMs: refreshIntervalMs,
-      paused: paused || refreshIntervalMs <= 0,
+      paused: paused || refreshIntervalMs <= 0 || isManagementTab(activeTab),
       runOnVisible: true,
     }
   );

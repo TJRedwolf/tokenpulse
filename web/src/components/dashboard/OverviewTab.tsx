@@ -3,6 +3,7 @@ import { BreakdownCharts } from '@/components/dashboard/BreakdownCharts';
 import { BudgetProgress } from '@/components/dashboard/BudgetProgress';
 import { KpiCards } from '@/components/dashboard/KpiCards';
 import { TeamBreakdown } from '@/components/dashboard/TeamBreakdown';
+import { TokenSplitCard } from '@/components/dashboard/TokenSplitCard';
 import { TrendChart } from '@/components/dashboard/TrendChart';
 import { useI18n } from '@/contexts/I18nContext';
 import type { AnalyticsQuery, AnalyticsResponse, BudgetStatus } from '@/types/api';
@@ -59,78 +60,76 @@ export function OverviewTab({
   onSelectOwner,
 }: OverviewTabProps) {
   const { t } = useI18n();
+  const showBudgets =
+    !noRetainedRecords && isAuthenticated && hasUserId && budgetStatuses.length > 0;
 
   return (
-    <>
+    <div className="space-y-4">
       {!noRetainedRecords && (
         <KpiCards
           kpi={data?.kpi}
           coverage={data?.pricing_coverage}
           previous={isStale || partialHistory ? undefined : data?.previous}
           devices={data?.by_device}
+          timeseries={data?.timeseries}
+          budgetStatuses={showBudgets ? budgetStatuses : []}
           loading={loading && !hasResult}
           onOpenDevices={onOpenDevices}
           onAddModelPrice={isAdmin ? onAddModelPrice : undefined}
         />
       )}
 
-      {!noRetainedRecords && isAuthenticated && hasUserId && budgetStatuses.length > 0 && (
-        <BudgetProgress statuses={budgetStatuses} onManage={onManageBudgets} />
-      )}
-
       {noRetainedRecords ? null : !hasResult && loading ? (
         <div className="space-y-4">
-          <div className="rounded-lg border border-border bg-card p-4 sm:px-5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="h-4 w-40 animate-pulse rounded bg-muted" />
-              <div className="h-7 w-44 animate-pulse rounded-md bg-muted" />
-            </div>
-            <div className="mt-4 h-[280px] animate-pulse rounded-md bg-muted/60" />
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+            <div className="h-[340px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-8" />
+            <div className="h-[340px] animate-pulse rounded-2xl border border-border bg-card p-5 xl:col-span-4" />
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5 lg:col-span-5">
-              <div className="h-4 w-32 rounded bg-muted" />
-              <div className="mt-6 h-56 rounded-md bg-muted/60" />
-            </div>
-            <div className="h-[320px] animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5 lg:col-span-7">
-              <div className="h-4 w-32 rounded bg-muted" />
-              <div className="mt-6 h-56 rounded-md bg-muted/60" />
-            </div>
+            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 lg:col-span-5" />
+            <div className="h-[300px] animate-pulse rounded-2xl border border-border bg-card p-5 lg:col-span-7" />
           </div>
           {!drilling && (
-            <div className="animate-pulse rounded-lg border border-border bg-card p-4 sm:px-5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="h-4 w-44 rounded bg-muted" />
-                <div className="h-3.5 w-48 rounded bg-muted" />
-              </div>
-              <div className="mt-4 h-36 rounded-md bg-muted/60" />
-            </div>
+            <div className="h-44 animate-pulse rounded-2xl border border-border bg-card p-5" />
           )}
         </div>
       ) : (
         <>
-          <div id="usage-trend" className="scroll-mt-24 md:scroll-mt-16">
-            {query.session && (
-              <h2 className="mb-1.5 text-sm font-medium">
-                {t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}
-              </h2>
-            )}
-            <TrendChart
-              data={data?.timeseries ?? []}
-              toolTimeseries={data?.tool_timeseries ?? []}
-              modelTimeseries={data?.model_timeseries ?? []}
-              range={dataQuery.range}
-              period={data?.period}
-              previous={
-                partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous')
-                  ? undefined
-                  : data?.previous
-              }
-              coverage={data?.pricing_coverage}
-              sparse={Boolean(dataDrilling && data?.detail?.archived)}
-            />
+          {/* Row 2 Bento: Trend (8 cols) + Token Split & Budgets (4 cols) */}
+          <div className="grid grid-cols-1 items-stretch gap-4 xl:grid-cols-12">
+            <div id="usage-trend" className="flex min-w-0 flex-col scroll-mt-24 xl:col-span-8">
+              {query.session && (
+                <h2 className="mb-1.5 text-sm font-medium">
+                  {t('filter.sessionTimeline', { hash: query.session.slice(0, 8) })}
+                </h2>
+              )}
+              <div className="min-h-0 flex-1">
+                <TrendChart
+                  data={data?.timeseries ?? []}
+                  toolTimeseries={data?.tool_timeseries ?? []}
+                  modelTimeseries={data?.model_timeseries ?? []}
+                  range={dataQuery.range}
+                  period={data?.period}
+                  previous={
+                    partialHistory || dataPartialHistory || (isStale && query.compare !== 'previous')
+                      ? undefined
+                      : data?.previous
+                  }
+                  coverage={data?.pricing_coverage}
+                  sparse={Boolean(dataDrilling && data?.detail?.archived)}
+                />
+              </div>
+            </div>
+
+            <div className="flex min-w-0 flex-col gap-4 xl:col-span-4">
+              <TokenSplitCard kpi={data?.kpi} expanded={!showBudgets} />
+              {showBudgets && (
+                <BudgetProgress statuses={budgetStatuses} onManage={onManageBudgets} stacked />
+              )}
+            </div>
           </div>
 
+          {/* Row 3: Breakdown & Team */}
           <BreakdownCharts
             byTool={data?.by_tool ?? []}
             byModel={data?.by_model ?? []}
@@ -147,6 +146,7 @@ export function OverviewTab({
             onSelectOwner={onSelectOwner}
           />
 
+          {/* Row 4: 365-day Activity Heatmap with Streaks */}
           {!drilling && (
             <ActivityHeatmap
               data={data?.heatmap ?? []}
@@ -163,6 +163,6 @@ export function OverviewTab({
           )}
         </>
       )}
-    </>
+    </div>
   );
 }

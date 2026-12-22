@@ -31,6 +31,8 @@ import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
 import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
+import { canAccessTab, isManagementTab, isMonitoringTab, parseTabFromSearch } from '../.tmp-test/lib/dashboardNav.js';
+import { computeBudgetProjection, computeHeatmapStreaks } from '../.tmp-test/lib/dashboardMetrics.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
 import {
   compareVersions,
@@ -1599,5 +1601,51 @@ describe('update status and version badge resolution', () => {
       resolveAgentsSummaryBadge([{ agent_version: '0.2.0' }], '0.3.0', 0),
       null,
     );
+  });
+});
+
+describe('dashboardNav & dashboardMetrics', () => {
+  it('parses monitoring and management tabs with guest fallback', () => {
+    assert.equal(parseTabFromSearch('?tab=analytics', false), 'analytics');
+    assert.equal(parseTabFromSearch('?tab=pricing', false), 'pricing');
+    assert.equal(parseTabFromSearch('?tab=updates', false), 'updates');
+    assert.equal(parseTabFromSearch('?tab=notifications', false), 'overview');
+    assert.equal(parseTabFromSearch('?tab=cards', false), 'overview');
+    assert.equal(parseTabFromSearch('?tab=notifications', true), 'notifications');
+    assert.equal(parseTabFromSearch('?tab=cards', true), 'cards');
+    assert.equal(parseTabFromSearch('?tab=unknown', true), 'overview');
+    assert.equal(canAccessTab('cards', false), false);
+    assert.equal(isMonitoringTab('devices'), true);
+    assert.equal(isManagementTab('pricing'), true);
+  });
+
+  it('computes heatmap active days, current streak and longest streak', () => {
+    const streaks = computeHeatmapStreaks(
+      [
+        { date: '2026-12-15', total_tokens: 100 },
+        { date: '2026-12-16', total_tokens: 200 },
+        { date: '2026-12-17', total_tokens: 300 },
+        { date: '2026-12-18', total_tokens: 400 },
+        { date: '2026-12-20', total_tokens: 50 },
+        { date: '2026-12-21', total_tokens: 80 },
+      ],
+      '2026-12-22',
+      365
+    );
+    assert.equal(streaks.activeDays, 6);
+    assert.equal(streaks.currentStreak, 2); // counting from yesterday since today has no activity yet
+    assert.equal(streaks.longestStreak, 4);
+  });
+
+  it('computes linear budget projections safely', () => {
+    const start = '2026-12-01T00:00:00Z';
+    const end = '2026-12-31T00:00:00Z';
+    const mid = Date.parse('2026-12-16T00:00:00Z');
+    const proj = computeBudgetProjection(25, start, end, mid);
+    assert.equal(proj.remainingDays, 15);
+    assert.ok(proj.projectedUsed !== null && Math.abs(proj.projectedUsed - 50) < 0.01);
+
+    const early = computeBudgetProjection(5, start, end, Date.parse('2026-12-01T01:00:00Z'));
+    assert.equal(early.projectedUsed, null);
   });
 });

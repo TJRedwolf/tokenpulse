@@ -16,13 +16,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { ManagementPageShell } from '@/components/ui/management-page-shell';
 import { useI18n } from '@/contexts/I18nContext';
 import {
   ApiError,
@@ -47,9 +41,7 @@ import {
 import { formatRelativeTime } from '@/lib/utils';
 import type { DeviceSummary, UpdatesResponse } from '@/types/api';
 
-interface UpdatesModalProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+export interface UpdatesPageProps {
   devices: DeviceSummary[];
   isAdmin: boolean;
   currentUserId?: string;
@@ -361,16 +353,14 @@ function UpdateStatusBadge({
   return <Badge variant="outline">{badge.rawStatus}</Badge>;
 }
 
-export function UpdatesModal({
-  open,
-  onOpenChange,
+export function UpdatesPage({
   devices,
   isAdmin,
   currentUserId,
   updatesInfo,
   onUpdatesChange,
   onRefreshAnalytics,
-}: UpdatesModalProps) {
+}: UpdatesPageProps) {
   const { locale, t } = useI18n();
   const [loading, setLoading] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
@@ -415,23 +405,22 @@ export function UpdatesModal({
   }, [onUpdatesChange, t]);
 
   React.useEffect(() => {
-    if (open) {
-      setConfirmHubOpen(false);
-      setActionMsg(null);
-      setShowOlderReleases(false);
-      void loadUpdates();
-    } else {
+    setConfirmHubOpen(false);
+    setActionMsg(null);
+    setShowOlderReleases(false);
+    void loadUpdates();
+    return () => {
       stopPolling();
       setReconnecting(false);
-    }
-  }, [open, loadUpdates, stopPolling]);
+    };
+  }, [loadUpdates, stopPolling]);
 
   const hasActiveUpdate =
     isUpdateInProgress(updatesInfo?.hub.update_status) ||
     devices.some((d) => isUpdateInProgress(d.update_status));
 
   React.useEffect(() => {
-    if (!open || !hasActiveUpdate || reconnecting) return;
+    if (!hasActiveUpdate || reconnecting) return;
     let cancelled = false;
     let activeController: AbortController | null = null;
     const timer = window.setInterval(() => {
@@ -645,35 +634,24 @@ export function UpdatesModal({
     isAdmin && Boolean(hub?.update_available) && Boolean(hub?.can_self_update || hub?.webhook_enabled);
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="max-w-3xl max-h-[85vh] flex flex-col"
-        onClose={() => onOpenChange(false)}
-      >
-        <DialogHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
-            <div>
-              <DialogTitle className="flex items-center gap-2">
-                <ArrowUpCircle className="h-4 w-4 text-primary" />
-                {t('updates.title')}
-              </DialogTitle>
-              <DialogDescription className="mt-1">{t('updates.desc')}</DialogDescription>
-            </div>
-            {isAdmin && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleCheckNow}
-                disabled={checking || loading || reconnecting}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
-                {checking ? t('updates.checking') : t('updates.checkNow')}
-              </Button>
-            )}
-          </div>
-        </DialogHeader>
-
-        <div className="min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto pr-1">
+    <ManagementPageShell
+      title={t('updates.title')}
+      description={t('updates.desc')}
+      actions={
+        isAdmin ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleCheckNow}
+            disabled={checking || loading || reconnecting}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
+            {checking ? t('updates.checking') : t('updates.checkNow')}
+          </Button>
+        ) : undefined
+      }
+    >
+      <div className="min-w-0 space-y-5">
           {error && (
             <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
               {error}
@@ -1103,7 +1081,6 @@ export function UpdatesModal({
             </>
           )}
         </div>
-      </DialogContent>
-    </Dialog>
+    </ManagementPageShell>
   );
 }

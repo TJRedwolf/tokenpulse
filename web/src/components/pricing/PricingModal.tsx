@@ -2,21 +2,13 @@ import * as React from 'react';
 import { Pencil, Search, Check, X, RefreshCw, Plus, RotateCcw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { ManagementPageShell } from '@/components/ui/management-page-shell';
 import { Input } from '@/components/ui/input';
 import { useI18n } from '@/contexts/I18nContext';
 import { fetchPricing, resetPricing, syncPricing, updatePricing } from '@/lib/api';
 import type { ModelPrice } from '@/types/api';
 
-interface PricingModalProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+export interface PricingPageProps {
   onUpdated?: () => void;
   canEdit?: boolean;
   initialModel?: string;
@@ -32,13 +24,11 @@ function hasCacheReadPrice(p: ModelPrice): boolean {
   return Boolean(p.cache_read_price_set || p.cache_read_cost_per_token > 0);
 }
 
-export function PricingModal({
-  open,
-  onOpenChange,
+export function PricingPage({
   onUpdated,
   canEdit = true,
   initialModel,
-}: PricingModalProps) {
+}: PricingPageProps) {
   const { t } = useI18n();
   const [prices, setPrices] = React.useState<ModelPrice[]>([]);
   const [loading, setLoading] = React.useState(false);
@@ -76,22 +66,20 @@ export function PricingModal({
   }, [t]);
 
   React.useEffect(() => {
-    if (open) {
-      load();
-    }
-  }, [open, load]);
+    void load();
+  }, [load]);
 
   React.useEffect(() => {
-    if (open && canEdit && initialModel) {
+    if (canEdit && initialModel) {
       setAddingNew(true);
       setNewModelName(initialModel);
       setSearch('');
     }
-  }, [open, canEdit, initialModel]);
+  }, [canEdit, initialModel]);
 
   React.useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [search, open]);
+  }, [search]);
 
   function startEdit(p: ModelPrice) {
     if (!canEdit) return;
@@ -237,23 +225,11 @@ export function PricingModal({
   const colCount = canEdit ? 7 : 6;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl" onClose={() => onOpenChange(false)}>
-        <DialogHeader>
-          <DialogTitle>{t('pricing.title')}</DialogTitle>
-          <DialogDescription>{t('pricing.desc')}</DialogDescription>
-        </DialogHeader>
-
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t('pricing.searchPlaceholder')}
-              className="pl-8"
-            />
-          </div>
+    <ManagementPageShell
+      title={t('pricing.title')}
+      description={t('pricing.desc')}
+      actions={
+        <>
           {canEdit && (
             <>
               <Button
@@ -279,6 +255,26 @@ export function PricingModal({
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
             {t('common.refresh')}
           </Button>
+        </>
+      }
+    >
+      <div className="rounded-2xl border border-border bg-card p-4 sm:p-6">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] max-w-md flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('pricing.searchPlaceholder')}
+              className="pl-8"
+            />
+          </div>
+          <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
+            {t('pricing.showingCount', {
+              visible: visibleItems.length,
+              total: filtered.length,
+            })}
+          </span>
         </div>
 
         {canEdit && addingNew && (
@@ -348,7 +344,7 @@ export function PricingModal({
         {notice && <p className="mb-2 text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
         {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
 
-        <div className="max-h-[48vh] overflow-auto rounded-lg border border-border">
+        <div className="overflow-x-auto rounded-xl border border-border">
           {/* Mobile Card List (<md): show all 4 prices and edit controls without horizontal table scrolling */}
           <div className="divide-y divide-border md:hidden">
             {loading && prices.length === 0 ? (
@@ -661,26 +657,24 @@ export function PricingModal({
           </table>
         </div>
 
-        {filtered.length > 0 && (
-          <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
+        {filtered.length > 0 && hasMore && (
+          <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
             <span>
               {t('pricing.showingCount', {
                 visible: visibleItems.length,
                 total: filtered.length,
               })}
             </span>
-            {hasMore && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-              >
-                {t('pricing.showMore')}
-              </Button>
-            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+            >
+              {t('pricing.showMore')}
+            </Button>
           </div>
         )}
-      </DialogContent>
-    </Dialog>
+      </div>
+    </ManagementPageShell>
   );
 }

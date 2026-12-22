@@ -207,7 +207,7 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
     </span>
   );
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <CardTitle>{t('chart.compareTitle')}</CardTitle>
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
@@ -644,7 +644,7 @@ function StackedTrend({
   const hasDimData = mode === 'breakdown' || alignedDim.length > 0;
 
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <CardTitle>{t('chart.trendTitle')}</CardTitle>
@@ -765,17 +765,24 @@ function StackedTrend({
           )}
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="flex flex-1 flex-col">
         {buckets.length === 0 || !hasDimData ? (
-          <div className="flex h-[280px] items-center justify-center text-xs text-muted-foreground">
+          <div className="flex min-h-[280px] flex-1 items-center justify-center text-xs text-muted-foreground">
             {t('chart.trendEmpty')}
           </div>
         ) : !hasDimCost ? (
-          <div className="flex h-[280px] items-center justify-center text-center text-xs text-muted-foreground">
+          <div className="flex min-h-[280px] flex-1 items-center justify-center text-center text-xs text-muted-foreground">
             {t('chart.trendCostUnavailable')}
           </div>
         ) : (
-          <EChartBox option={activeOption} height={280} ariaLabel={t('chart.trendTitle')} />
+          <div className="min-h-[280px] flex-1">
+            <EChartBox
+              option={activeOption}
+              height="100%"
+              className="h-full min-h-[280px]"
+              ariaLabel={t('chart.trendTitle')}
+            />
+          </div>
         )}
       </CardContent>
     </Card>

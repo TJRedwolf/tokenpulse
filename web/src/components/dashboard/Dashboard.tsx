@@ -1,33 +1,33 @@
 import * as React from 'react';
+import { Plus } from 'lucide-react';
 import { AnalyticsTab } from '@/components/dashboard/AnalyticsTab';
+import { CommandPalette } from '@/components/dashboard/CommandPalette';
 import { CurrencyModal } from '@/components/dashboard/CurrencyModal';
-import {
-  DashboardHeader,
-  NAV_TABS,
-} from '@/components/dashboard/DashboardHeader';
+import { DashboardSidebar, SIDEBAR_NAV_ITEMS } from '@/components/dashboard/DashboardSidebar';
 import {
   DeviceActionDialogs,
   type RotatedTokenInfo,
 } from '@/components/dashboard/DeviceActionDialogs';
 import { FilterBar } from '@/components/dashboard/FilterBar';
+import { MobileBottomNav } from '@/components/dashboard/MobileBottomNav';
 import { OverviewTab } from '@/components/dashboard/OverviewTab';
 import { useDashboardUrlAndPolling } from '@/components/dashboard/useDashboardUrlAndPolling';
 import { DeviceGrid } from '@/components/devices/DeviceGrid';
 import { Button } from '@/components/ui/button';
 import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
+import { downloadAnalyticsExport, updateDevice } from '@/lib/api';
 import {
-  downloadAnalyticsExport,
-  updateDevice,
-} from '@/lib/api';
-import {
+  clearDimensions,
   joinDimensionValues,
   MAX_MULTI_FILTER_ITEMS,
   setDimensionValues,
   splitDimensionValues,
   toggleDimensionValue,
 } from '@/lib/analyticsQuery';
+import { isMonitoringTab } from '@/lib/dashboardNav';
 import { canViewDeviceHealth } from '@/lib/utils';
 import type { DeviceSummary } from '@/types/api';
 
@@ -40,43 +40,65 @@ const EditDeviceModal = React.lazy(() =>
 const DeviceHealthModal = React.lazy(() =>
   import('@/components/devices/DeviceHealthModal').then((m) => ({ default: m.DeviceHealthModal }))
 );
-const PricingModal = React.lazy(() =>
-  import('@/components/pricing/PricingModal').then((m) => ({ default: m.PricingModal }))
+const PricingPage = React.lazy(() =>
+  import('@/components/pricing/PricingModal').then((m) => ({ default: m.PricingPage }))
 );
-const UpdatesModal = React.lazy(() =>
-  import('@/components/updates/UpdatesModal').then((m) => ({ default: m.UpdatesModal }))
+const UpdatesPage = React.lazy(() =>
+  import('@/components/updates/UpdatesModal').then((m) => ({ default: m.UpdatesPage }))
 );
 const LoginModal = React.lazy(() =>
   import('@/components/auth/LoginModal').then((m) => ({ default: m.LoginModal }))
 );
-const ProfileCardsModal = React.lazy(() =>
-  import('@/components/profile/ProfileCardsModal').then((module) => ({ default: module.ProfileCardsModal }))
+const ProfileCardsPage = React.lazy(() =>
+  import('@/components/profile/ProfileCardsModal').then((m) => ({ default: m.ProfileCardsPage }))
 );
-const NotificationsModal = React.lazy(() =>
+const NotificationsPage = React.lazy(() =>
   import('@/components/notifications/NotificationsModal').then((m) => ({
-    default: m.NotificationsModal,
+    default: m.NotificationsPage,
   }))
 );
 
+const SIDEBAR_COLLAPSED_KEY = 'tokenpulse_sidebar_collapsed';
+
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    return typeof window !== 'undefined' && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function Dashboard() {
   const { user, isAuthenticated, isGuest, hubVersion } = useAuth();
+  const { currency, symbol } = useCurrency();
   const { t } = useI18n();
 
+  const [sidebarCollapsed, setSidebarCollapsed] = React.useState<boolean>(readInitialSidebarCollapsed);
+  const [commandOpen, setCommandOpen] = React.useState(false);
+
   const [addOpen, setAddOpen] = React.useState(false);
-  const [pricingOpen, setPricingOpen] = React.useState(false);
   const [pricingInitialModel, setPricingInitialModel] = React.useState<string | undefined>(undefined);
   const [currencyOpen, setCurrencyOpen] = React.useState(false);
-  const [updatesOpen, setUpdatesOpen] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
   const [rotatedTokenInfo, setRotatedTokenInfo] = React.useState<RotatedTokenInfo | null>(null);
   const [rotatingDevice, setRotatingDevice] = React.useState<DeviceSummary | null>(null);
   const [loginModalOpen, setLoginModalOpen] = React.useState(false);
-  const [cardsOpen, setCardsOpen] = React.useState(false);
-  const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [editingDevice, setEditingDevice] = React.useState<DeviceSummary | null>(null);
   const [healthDevice, setHealthDevice] = React.useState<DeviceSummary | null>(null);
   const [deletingDevice, setDeletingDevice] = React.useState<DeviceSummary | null>(null);
   const [deletedDeviceName, setDeletedDeviceName] = React.useState<string | null>(null);
+
+  const toggleSidebarCollapsed = React.useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const role = (isGuest ? 'guest' : user?.role || 'member').toLowerCase();
   const isAdmin = isAuthenticated && role === 'admin';
@@ -92,12 +114,9 @@ export function Dashboard() {
 
   const anyModalOpen =
     addOpen ||
-    pricingOpen ||
     currencyOpen ||
-    updatesOpen ||
     loginModalOpen ||
-    cardsOpen ||
-    notificationsOpen ||
+    commandOpen ||
     Boolean(editingDevice) ||
     canOpenHealthDevice ||
     Boolean(deletingDevice) ||
@@ -256,9 +275,12 @@ export function Dashboard() {
     [applyInteractiveQuery]
   );
 
-  const handleSelectDevice = React.useCallback((deviceId: string, additive?: boolean) => {
-    setQuery((prev) => toggleDimensionValue(prev, 'device', deviceId, additive));
-  }, []);
+  const handleSelectDevice = React.useCallback(
+    (deviceId: string, additive?: boolean) => {
+      setQuery((prev) => toggleDimensionValue(prev, 'device', deviceId, additive));
+    },
+    [setQuery]
+  );
 
   const handleDeviceDeleted = React.useCallback(
     (removedId: string) => {
@@ -278,7 +300,22 @@ export function Dashboard() {
         loadAnalytics();
       }
     },
-    [healthDevice?.device_id, query.device, loadAnalytics]
+    [healthDevice?.device_id, query.device, loadAnalytics, setQuery]
+  );
+
+  const handleExport = React.useCallback(
+    async (format: 'csv' | 'json') => {
+      if (exporting) return;
+      setExporting(true);
+      try {
+        await downloadAnalyticsExport(query, format);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t('export.failed'));
+      } finally {
+        setExporting(false);
+      }
+    },
+    [exporting, query, setError, t]
   );
 
   const hasUpdates = Boolean(
@@ -301,23 +338,40 @@ export function Dashboard() {
     const online = data.by_device.filter((d) => d.online).length;
     return { online, total };
   }, [data]);
-  const activeTabMeta = NAV_TABS.find((tab) => tab.id === activeTab) ?? NAV_TABS[0];
+
+  const activeNavMeta = SIDEBAR_NAV_ITEMS.find((tab) => tab.id === activeTab) ?? SIDEBAR_NAV_ITEMS[0];
+  const activeTitle = t(activeNavMeta.labelKey);
+  const showMonitoringBar = isMonitoringTab(activeTab);
+  const hasActiveFilters = Boolean(
+    selection.group ||
+      selection.tag ||
+      selection.owner ||
+      selection.device ||
+      selection.tool ||
+      selection.model ||
+      selection.project ||
+      selection.session
+  );
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <DashboardHeader
+    <div className="min-h-screen bg-background text-foreground md:flex">
+      <DashboardSidebar
         activeTab={activeTab}
-        onSelectTab={selectTab}
+        onSelectTab={(tab) => {
+          if (tab !== 'pricing') setPricingInitialModel(undefined);
+          selectTab(tab);
+        }}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={toggleSidebarCollapsed}
         deviceCounts={deviceCounts}
         hasUpdates={hasUpdates}
-        loading={loading}
-        anyModalOpen={anyModalOpen}
-        onRefresh={() => loadAnalytics()}
-        onOpenUpdates={() => setUpdatesOpen(true)}
-        onOpenCurrency={() => setCurrencyOpen(true)}
-        onOpenPricing={() => setPricingOpen(true)}
-        onOpenNotifications={() => setNotificationsOpen(true)}
-        onOpenCards={() => setCardsOpen(true)}
+        formattedVersion={formattedVersion}
+        refreshIntervalMs={refreshIntervalMs}
+        onCycleRefreshInterval={cycleRefreshInterval}
+        lastSyncText={lastSyncText}
+        syncError={syncError}
+        tz={query.tz}
+        onOpenCommandPalette={() => setCommandOpen(true)}
         onOpenLogin={() => setLoginModalOpen(true)}
         onTeamShareUpdated={() => {
           setResult(null);
@@ -326,222 +380,246 @@ export function Dashboard() {
         onError={setError}
       />
 
-      {/* Main Content */}
-      <main className="mx-auto max-w-[1440px] space-y-4 px-4 pb-8 pt-3 sm:px-6">
-        <ErrorBoundary onReset={() => loadAnalytics()}>
-          <FilterBar
-            selection={selection}
-            query={query}
-            filters={result?.data.filters}
-            projectAliases={isAuthenticated ? projectAliases : undefined}
-            period={isStale ? undefined : data?.period}
-            previous={isStale ? undefined : data?.previous}
-            allowCalendar={isAuthenticated}
-            showCompare={activeTab !== 'devices'}
-            onChange={setQuery}
-            exporting={exporting}
-            modalOpen={anyModalOpen}
-            onExport={async (format) => {
-              if (exporting) return;
-              setExporting(true);
-              try {
-                await downloadAnalyticsExport(query, format);
-              } catch (err) {
-                setError(err instanceof Error ? err.message : t('export.failed'));
-              } finally {
-                setExporting(false);
-              }
-            }}
-          />
+      <div className="min-w-0 flex-1">
+        <MobileBottomNav
+          activeTab={activeTab}
+          activeTitle={activeTitle}
+          onSelectTab={(tab) => {
+            if (tab !== 'pricing') setPricingInitialModel(undefined);
+            selectTab(tab);
+          }}
+          hasUpdates={hasUpdates}
+          formattedVersion={formattedVersion}
+          refreshIntervalMs={refreshIntervalMs}
+          onCycleRefreshInterval={cycleRefreshInterval}
+          lastSyncText={lastSyncText}
+          onOpenCommandPalette={() => setCommandOpen(true)}
+          onOpenCurrency={() => setCurrencyOpen(true)}
+          onOpenLogin={() => setLoginModalOpen(true)}
+          onTeamShareUpdated={() => {
+            setResult(null);
+            setQuery((prev) => ({ ...prev }));
+          }}
+          onError={setError}
+        />
 
-          {isGuest && query !== selection && (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-2 text-xs">
-              <span>{t('filter.dateLogin')}</span>
-              <Button
-                size="sm"
-                className="shrink-0"
-                onClick={() => setLoginModalOpen(true)}
-              >
-                {t('login.submit')}
-              </Button>
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
-              {error}
-            </div>
-          )}
-
-          {partialHistory && (
-            <p role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-400">
-              {t(noRetainedRecords ? 'filter.noRetainedRecords' : 'filter.partialHistory')}
-            </p>
-          )}
-
-          <div
-            role="tabpanel"
-            id={`dashboard-tabpanel-${activeTab}`}
-            aria-label={t(activeTabMeta.labelKey)}
-            className="space-y-4"
-          >
-            {activeTab === 'overview' && (
-              <OverviewTab
-                data={data}
-                hasResult={Boolean(result)}
-                loading={loading}
-                isStale={isStale}
+        <main className="mx-auto max-w-[1600px] px-4 pb-24 sm:px-7 md:pb-10">
+          <ErrorBoundary onReset={() => loadAnalytics()}>
+            {showMonitoringBar && (
+              <FilterBar
+                pageTitle={activeTitle}
+                selection={selection}
                 query={query}
-                dataQuery={dataQuery}
-                visualQuery={visualQuery}
-                drilling={drilling}
-                dataDrilling={dataDrilling}
-                noRetainedRecords={noRetainedRecords}
-                partialHistory={partialHistory}
-                dataPartialHistory={dataPartialHistory}
-                isAuthenticated={isAuthenticated}
-                isAdmin={isAdmin}
-                hasUserId={Boolean(user?.id)}
-                budgetStatuses={budgetStatuses}
-                onOpenDevices={() => selectTab('devices')}
-                onAddModelPrice={(model) => {
-                  setPricingInitialModel(model);
-                  setPricingOpen(true);
-                }}
-                onManageBudgets={() => setNotificationsOpen(true)}
-                onSelectTool={handleSelectTool}
-                onSelectModel={handleSelectModel}
-                onSelectModels={handleSelectModels}
-                onSelectOwner={handleSelectOwner}
-              />
-            )}
-
-            {activeTab === 'analytics' && (
-              <AnalyticsTab
-                data={data}
-                hasResult={Boolean(result)}
+                filters={result?.data.filters}
+                projectAliases={isAuthenticated ? projectAliases : undefined}
+                period={isStale ? undefined : data?.period}
+                previous={isStale ? undefined : data?.previous}
+                allowCalendar={isAuthenticated}
+                showCompare={activeTab !== 'devices'}
+                onChange={setQuery}
+                exporting={exporting}
+                modalOpen={anyModalOpen}
+                currencyLabel={`${symbol} ${currency}`}
+                onOpenCurrency={() => setCurrencyOpen(true)}
+                onRefresh={() => loadAnalytics()}
                 loading={loading}
-                noRetainedRecords={noRetainedRecords}
-                dataQuery={dataQuery}
-                visualQuery={visualQuery}
-                onSelectModel={handleSelectModel}
-                onSelectTool={handleSelectTool}
-                onSelectToolModel={handleSelectToolModel}
-                onSelectModels={handleSelectModels}
+                onExport={activeTab !== 'devices' ? handleExport : undefined}
+                primaryAction={
+                  activeTab === 'devices' && isAuthenticated ? (
+                    <Button
+                      size="sm"
+                      onClick={() => setAddOpen(true)}
+                      className="h-8 gap-1.5 rounded-lg bg-brand px-3 text-xs font-semibold text-white hover:bg-brand/90 dark:text-zinc-950"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{t('device.addDevice')}</span>
+                    </Button>
+                  ) : undefined
+                }
               />
             )}
 
-            {activeTab === 'devices' && (
-              !result && loading ? (
-                <div className="rounded-lg border border-border bg-card p-4 shadow-xs dark:shadow-none sm:px-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <div className="h-4 w-28 animate-pulse rounded bg-muted" />
-                      <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
-                    </div>
-                    <div className="h-8 w-28 animate-pulse rounded-md bg-muted" />
-                  </div>
-                  <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-                    {Array.from({ length: 4 }).map((_, i) => (
-                      <div
-                        key={i}
-                        className="animate-pulse rounded-lg border border-border bg-background/50 p-4"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="h-4 w-28 rounded bg-muted" />
-                          <div className="h-5 w-14 rounded-full bg-muted" />
-                        </div>
-                        <div className="mt-3 grid grid-cols-2 gap-2">
-                          <div className="h-10 rounded bg-muted/60" />
-                          <div className="h-10 rounded bg-muted/60" />
-                        </div>
-                        <div className="mt-3 h-3 w-3/4 rounded bg-muted/50" />
-                        <div className="mt-3 flex gap-1.5">
-                          <div className="h-5 w-16 rounded bg-muted/60" />
-                          <div className="h-5 w-14 rounded bg-muted/60" />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+            <div className={showMonitoringBar ? 'mt-5 space-y-5' : ''}>
+              {showMonitoringBar && isGuest && query !== selection && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-2.5 text-xs">
+                  <span>{t('filter.dateLogin')}</span>
+                  <Button
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => setLoginModalOpen(true)}
+                  >
+                    {t('login.submit')}
+                  </Button>
                 </div>
-              ) : (
-                <DeviceGrid
-                  devices={data?.by_device ?? []}
-                  byTool={data?.by_tool ?? []}
-                  selectedDeviceId={query.device}
-                  currentUserId={user?.id}
-                  isAdmin={isAdmin}
-                  canAdd={isAuthenticated}
-                  onViewHealth={isAuthenticated ? setHealthDevice : undefined}
-                  onSelectDevice={handleSelectDevice}
-                  onAddDevice={() => {
-                    if (isAuthenticated) {
-                      setAddOpen(true);
-                    }
-                  }}
-                  onEditDevice={(d) => {
-                    if (isAuthenticated) setEditingDevice(d);
-                  }}
-                  onDeleteDevice={(d) => {
-                    if (isAuthenticated) {
-                      setDeletingDevice(d);
-                    }
-                  }}
-                  onRotateToken={(d) => {
-                    if (isAuthenticated) {
-                      setRotatingDevice(d);
-                    }
-                  }}
-                  onToggleDisabled={async (d) => {
-                    if (!isAuthenticated) return;
-                    try {
-                      await updateDevice(d.device_id, { disabled: !d.disabled });
-                      loadAnalytics();
-                    } catch (err) {
-                      setError(err instanceof Error ? err.message : t('device.toggleFailed'));
-                    }
-                  }}
-                />
-              )
-            )}
-          </div>
-        </ErrorBoundary>
+              )}
 
-        <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-4 font-mono text-[11px] text-muted-foreground">
-          <span className="tabular-nums">
-            TokenPulse{formattedVersion ? ` ${formattedVersion}` : ''}
-          </span>
-          <div className="flex flex-wrap items-center gap-2 tabular-nums">
-            <button
-              type="button"
-              onClick={cycleRefreshInterval}
-              title={t('footer.autoRefreshToggleTitle')}
-              className="cursor-pointer rounded px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
-            >
-              {refreshIntervalMs > 0
-                ? t('footer.autoRefreshInterval', { seconds: refreshIntervalMs / 1000 })
-                : t('footer.autoRefreshPaused')}
-            </button>
-            {lastSyncText && (
-              <span>· {t('footer.lastSync', { time: lastSyncText })}</span>
-            )}
-            {syncError && (
-              <span
-                title={syncError}
-                className="text-amber-700 dark:text-amber-400"
+              {showMonitoringBar && error && (
+                <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
+                  {error}
+                </div>
+              )}
+
+              {showMonitoringBar && partialHistory && (
+                <p
+                  role="status"
+                  className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {t(noRetainedRecords ? 'filter.noRetainedRecords' : 'filter.partialHistory')}
+                </p>
+              )}
+
+              <div
+                role="tabpanel"
+                id={`dashboard-tabpanel-${activeTab}`}
+                aria-label={activeTitle}
+                className="space-y-5"
               >
-                · {t('footer.syncFailed')}
-              </span>
-            )}
-          </div>
-        </footer>
-      </main>
+                {activeTab === 'overview' && (
+                  <OverviewTab
+                    data={data}
+                    hasResult={Boolean(result)}
+                    loading={loading}
+                    isStale={isStale}
+                    query={query}
+                    dataQuery={dataQuery}
+                    visualQuery={visualQuery}
+                    drilling={drilling}
+                    dataDrilling={dataDrilling}
+                    noRetainedRecords={noRetainedRecords}
+                    partialHistory={partialHistory}
+                    dataPartialHistory={dataPartialHistory}
+                    isAuthenticated={isAuthenticated}
+                    isAdmin={isAdmin}
+                    hasUserId={Boolean(user?.id)}
+                    budgetStatuses={budgetStatuses}
+                    onOpenDevices={() => selectTab('devices')}
+                    onAddModelPrice={(model) => {
+                      setPricingInitialModel(model);
+                      selectTab('pricing');
+                    }}
+                    onManageBudgets={() => selectTab('notifications')}
+                    onSelectTool={handleSelectTool}
+                    onSelectModel={handleSelectModel}
+                    onSelectModels={handleSelectModels}
+                    onSelectOwner={handleSelectOwner}
+                  />
+                )}
+
+                {activeTab === 'analytics' && (
+                  <AnalyticsTab
+                    data={data}
+                    hasResult={Boolean(result)}
+                    loading={loading}
+                    noRetainedRecords={noRetainedRecords}
+                    dataQuery={dataQuery}
+                    visualQuery={visualQuery}
+                    onSelectModel={handleSelectModel}
+                    onSelectTool={handleSelectTool}
+                    onSelectToolModel={handleSelectToolModel}
+                    onSelectModels={handleSelectModels}
+                  />
+                )}
+
+                {activeTab === 'devices' &&
+                  (!result && loading ? (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                        {Array.from({ length: 4 }).map((_, i) => (
+                          <div key={i} className="h-20 animate-pulse rounded-2xl border border-border bg-card" />
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {Array.from({ length: 3 }).map((_, i) => (
+                          <div key={i} className="h-60 animate-pulse rounded-2xl border border-border bg-card" />
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <DeviceGrid
+                      devices={data?.by_device ?? []}
+                      byTool={data?.by_tool ?? []}
+                      selectedDeviceId={query.device}
+                      currentUserId={user?.id}
+                      isAdmin={isAdmin}
+                      canAdd={isAuthenticated}
+                      latestVersion={updatesInfo?.latest_release?.tag_name}
+                      onOpenUpdates={() => selectTab('updates')}
+                      onViewHealth={isAuthenticated ? setHealthDevice : undefined}
+                      onSelectDevice={handleSelectDevice}
+                      onAddDevice={() => {
+                        if (isAuthenticated) setAddOpen(true);
+                      }}
+                      onEditDevice={(d) => {
+                        if (isAuthenticated) setEditingDevice(d);
+                      }}
+                      onDeleteDevice={(d) => {
+                        if (isAuthenticated) setDeletingDevice(d);
+                      }}
+                      onRotateToken={(d) => {
+                        if (isAuthenticated) setRotatingDevice(d);
+                      }}
+                      onToggleDisabled={async (d) => {
+                        if (!isAuthenticated) return;
+                        try {
+                          await updateDevice(d.device_id, { disabled: !d.disabled });
+                          loadAnalytics();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : t('device.toggleFailed'));
+                        }
+                      }}
+                    />
+                  ))}
+
+                <React.Suspense
+                  fallback={
+                    <div className="space-y-4 py-6">
+                      <div className="h-12 w-64 animate-pulse rounded-xl bg-muted/60" />
+                      <div className="h-64 animate-pulse rounded-2xl border border-border bg-card" />
+                    </div>
+                  }
+                >
+                  {activeTab === 'notifications' && isAuthenticated && user?.id && (
+                    <NotificationsPage
+                      currentUserId={user.id}
+                      isAdmin={isAdmin}
+                      userTeamGroup={user?.team_group}
+                      userShareTeamView={user?.share_team_view}
+                      onBudgetsChanged={loadBudgetStatusQuiet}
+                    />
+                  )}
+
+                  {activeTab === 'pricing' && (
+                    <PricingPage
+                      onUpdated={() => loadAnalytics()}
+                      canEdit={isAdmin}
+                      initialModel={pricingInitialModel}
+                    />
+                  )}
+
+                  {activeTab === 'updates' && (
+                    <UpdatesPage
+                      devices={data?.filters.devices ?? data?.by_device ?? []}
+                      isAdmin={isAdmin}
+                      currentUserId={user?.id}
+                      updatesInfo={updatesInfo}
+                      onUpdatesChange={setUpdatesInfo}
+                      onRefreshAnalytics={() => loadAnalytics()}
+                    />
+                  )}
+
+                  {activeTab === 'cards' && isAuthenticated && user?.id && <ProfileCardsPage />}
+                </React.Suspense>
+              </div>
+            </div>
+          </ErrorBoundary>
+        </main>
+      </div>
 
       {stagedSelection && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-emerald-500/45 bg-card/95 px-3.5 py-2 text-xs text-foreground shadow-lg backdrop-blur-sm"
+          className="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-emerald-500/45 bg-card/95 px-3.5 py-2 text-xs text-foreground shadow-lg backdrop-blur-sm md:bottom-5"
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
           <span className="whitespace-nowrap font-medium">
@@ -571,16 +649,46 @@ export function Dashboard() {
         </div>
       )}
 
-      {/* Lazy-loaded Modals */}
+      {/* Command Palette (⌘K) */}
+      <CommandPalette
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        filters={result?.data.filters}
+        hasActiveFilters={hasActiveFilters}
+        onSelectTab={(tab) => {
+          if (tab !== 'pricing') setPricingInitialModel(undefined);
+          selectTab(tab);
+        }}
+        onFilterTool={(tool) => {
+          setQuery((prev) => setDimensionValues(prev, 'tool', [tool]));
+          if (!isMonitoringTab(activeTab)) selectTab('overview');
+        }}
+        onFilterModel={(model) => {
+          setQuery((prev) => setDimensionValues(prev, 'model', [model]));
+          if (!isMonitoringTab(activeTab)) selectTab('overview');
+        }}
+        onFilterDevice={(deviceId) => {
+          setQuery((prev) => setDimensionValues(prev, 'device', [deviceId]));
+          if (!isMonitoringTab(activeTab)) selectTab('overview');
+        }}
+        onFilterGroup={(group) => {
+          setQuery((prev) => setDimensionValues(prev, 'group', [group]));
+          if (!isMonitoringTab(activeTab)) selectTab('overview');
+        }}
+        onClearFilters={() => setQuery((prev) => clearDimensions(prev))}
+        onAddDevice={isAuthenticated ? () => setAddOpen(true) : undefined}
+        onRefresh={() => loadAnalytics()}
+        onOpenCurrency={() => setCurrencyOpen(true)}
+        onExport={handleExport}
+      />
+
+      {/* Lightweight Action Modals */}
       <ErrorBoundary
         onReset={() => {
           setAddOpen(false);
           setHealthDevice(null);
           setEditingDevice(null);
-          setPricingOpen(false);
           setCurrencyOpen(false);
-          setUpdatesOpen(false);
-          setCardsOpen(false);
           setLoginModalOpen(false);
         }}
       >
@@ -612,60 +720,12 @@ export function Dashboard() {
             />
           )}
 
-          {pricingOpen && (
-            <PricingModal
-              open={pricingOpen}
-              onOpenChange={(open) => {
-                setPricingOpen(open);
-                if (!open) setPricingInitialModel(undefined);
-              }}
-              onUpdated={() => loadAnalytics()}
-              canEdit={isAdmin}
-              initialModel={pricingInitialModel}
-            />
-          )}
-
           {currencyOpen && (
-            <CurrencyModal
-              open={currencyOpen}
-              onOpenChange={setCurrencyOpen}
-            />
-          )}
-
-          {updatesOpen && (
-            <UpdatesModal
-              open={updatesOpen}
-              onOpenChange={setUpdatesOpen}
-              devices={data?.filters.devices ?? data?.by_device ?? []}
-              isAdmin={isAdmin}
-              currentUserId={user?.id}
-              updatesInfo={updatesInfo}
-              onUpdatesChange={setUpdatesInfo}
-              onRefreshAnalytics={() => loadAnalytics()}
-            />
-          )}
-
-          {isAuthenticated && user?.id && cardsOpen && (
-            <ProfileCardsModal onOpenChange={setCardsOpen} />
-          )}
-
-          {isAuthenticated && user?.id && notificationsOpen && (
-            <NotificationsModal
-              open={notificationsOpen}
-              onOpenChange={setNotificationsOpen}
-              currentUserId={user.id}
-              isAdmin={isAdmin}
-              userTeamGroup={user?.team_group}
-              userShareTeamView={user?.share_team_view}
-              onBudgetsChanged={loadBudgetStatusQuiet}
-            />
+            <CurrencyModal open={currencyOpen} onOpenChange={setCurrencyOpen} />
           )}
 
           {loginModalOpen && (
-            <LoginModal
-              open={loginModalOpen}
-              onOpenChange={setLoginModalOpen}
-            />
+            <LoginModal open={loginModalOpen} onOpenChange={setLoginModalOpen} />
           )}
         </React.Suspense>
       </ErrorBoundary>

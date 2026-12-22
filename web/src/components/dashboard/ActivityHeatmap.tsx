@@ -7,6 +7,7 @@ import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { zonedDate } from '@/lib/analyticsQuery';
+import { computeHeatmapStreaks } from '@/lib/dashboardMetrics';
 import { cn, formatTokens } from '@/lib/utils';
 import type { HeatmapDay } from '@/types/api';
 
@@ -92,7 +93,12 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
     return () => window.cancelAnimationFrame(rafId);
   }, [data, innerWidth, containerWidth, snapToLatest]);
 
-  const todayMs = Date.parse(zonedDate(Date.now(), tz));
+  const todayIso = zonedDate(Date.now(), tz);
+  const todayMs = Date.parse(todayIso);
+  const streaks = React.useMemo(
+    () => computeHeatmapStreaks(data, todayIso, 365),
+    [data, todayIso]
+  );
   const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
     const end = new Date(todayMs);
     const start = new Date(end);
@@ -348,30 +354,62 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
         </div>
       </CardHeader>
       <CardContent>
-        <div className="relative">
-          {scrollEdge.left && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-card via-card/85 to-transparent pl-0.5 text-muted-foreground/75"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-center">
+          <div className="grid shrink-0 grid-cols-3 gap-3 lg:w-36 lg:grid-cols-1 lg:gap-4">
+            <div>
+              <div className="text-[11px] text-muted-foreground">{t('heatmap.activeDays')}</div>
+              <div className="mt-0.5 font-mono text-lg font-semibold text-foreground tabular-nums">
+                {streaks.activeDays}
+                <span className="ml-1 text-xs font-normal text-muted-foreground">
+                  / {streaks.totalDays}
+                </span>
+              </div>
             </div>
-          )}
-          {scrollEdge.right && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-card via-card/85 to-transparent pr-0.5 text-muted-foreground/75"
-            >
-              <ChevronRight className="h-3.5 w-3.5" />
+            <div>
+              <div className="text-[11px] text-muted-foreground">{t('heatmap.currentStreak')}</div>
+              <div className="mt-0.5 font-mono text-lg font-semibold text-foreground tabular-nums">
+                {streaks.currentStreak}
+                <span className="ml-1 text-xs font-normal text-muted-foreground">
+                  {t('heatmap.daysUnit')}
+                </span>
+              </div>
             </div>
-          )}
-          <div
-            ref={scrollRef}
-            onScroll={updateScrollEdge}
-            className="overflow-x-auto no-scrollbar"
-          >
-            <div className="mx-auto" style={{ width: innerWidth }}>
-              <EChartBox option={option} height={chartHeight} ariaLabel={t('chart.heatmapTitle')} />
+            <div>
+              <div className="text-[11px] text-muted-foreground">{t('heatmap.longestStreak')}</div>
+              <div className="mt-0.5 font-mono text-lg font-semibold text-foreground tabular-nums">
+                {streaks.longestStreak}
+                <span className="ml-1 text-xs font-normal text-muted-foreground">
+                  {t('heatmap.daysUnit')}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative min-w-0 flex-1">
+            {scrollEdge.left && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-card via-card/85 to-transparent pl-0.5 text-muted-foreground/75"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </div>
+            )}
+            {scrollEdge.right && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-card via-card/85 to-transparent pr-0.5 text-muted-foreground/75"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </div>
+            )}
+            <div
+              ref={scrollRef}
+              onScroll={updateScrollEdge}
+              className="overflow-x-auto no-scrollbar"
+            >
+              <div className="mx-auto" style={{ width: innerWidth }}>
+                <EChartBox option={option} height={chartHeight} ariaLabel={t('chart.heatmapTitle')} />
+              </div>
             </div>
           </div>
         </div>

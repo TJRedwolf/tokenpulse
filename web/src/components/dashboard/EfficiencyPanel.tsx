@@ -498,9 +498,20 @@ export function EfficiencyPanel({
                               </td>
 
                               <td className="py-2.5 pl-3 pr-2.5 text-right text-foreground">
-                                {row.effectiveCostPerMillion !== null
-                                  ? formatCost(row.effectiveCostPerMillion)
-                                  : '—'}
+                                {row.effectiveCostPerMillion !== null ? (
+                                  <span className="inline-flex items-center justify-end gap-1.5">
+                                    {overview.effectiveCostPerMillion !== null &&
+                                      overview.effectiveCostPerMillion > 0 &&
+                                      row.effectiveCostPerMillion > overview.effectiveCostPerMillion * 1.5 && (
+                                        <span className="rounded bg-rose-500/12 px-1 py-0.2 font-sans text-[10px] font-semibold text-down">
+                                          {t('efficiency.highCost')}
+                                        </span>
+                                      )}
+                                    <span>{formatCost(row.effectiveCostPerMillion)}</span>
+                                  </span>
+                                ) : (
+                                  '—'
+                                )}
                               </td>
                             </tr>
                           );
