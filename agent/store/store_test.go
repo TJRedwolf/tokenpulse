@@ -541,13 +541,15 @@ func TestStoreSaveGroupCommitConcurrent(t *testing.T) {
 		t.Fatalf("concurrent Save error: %v", err)
 	}
 
-	// Reopen from disk and confirm all 16 records were durably persisted with 0600 permissions.
+	// Reopen from disk and confirm all 16 records were durably persisted with 0600 permissions (POSIX).
 	info, err := os.Stat(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 state permissions, got %#o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 state permissions, got %#o", perm)
+		}
 	}
 	reopened, err := Open(statePath)
 	if err != nil {
