@@ -23,6 +23,7 @@ interface RateDef {
   input: number;
   output: number;
   cacheRead: number;
+  cacheReadPriceSet?: boolean;
   cacheWrite: number;
   source: string;
   isOverride: boolean;
@@ -200,6 +201,7 @@ function aggToBreakdown(key: string, agg: AggBucket): BreakdownItem {
     total_tokens: agg.totT,
     cost_usd: agg.totalC,
     cost_unavailable: agg.pricedT === 0 && agg.unpricedT > 0,
+    partial_cost: agg.pricedT > 0 && agg.unpricedT > 0,
     cache_savings_usd: agg.savC,
     record_count: agg.rec,
   };
@@ -494,11 +496,13 @@ export function installDemoMock(): void {
     if (!rate) {
       return { priced: false, inC: 0, outC: 0, crC: 0, cwC: 0, totalC: 0, savC: 0 };
     }
+    const effectiveCacheRead =
+      rate.cacheReadPriceSet === false && rate.cacheRead <= 0 ? rate.input * 0.25 : rate.cacheRead;
     const inC = (e.inT / 1e6) * rate.input;
     const outC = (e.outT / 1e6) * rate.output;
-    const crC = (e.crT / 1e6) * rate.cacheRead;
+    const crC = (e.crT / 1e6) * effectiveCacheRead;
     const cwC = (e.cwT / 1e6) * rate.cacheWrite;
-    const savC = Math.max(0, (e.crT / 1e6) * (rate.input - rate.cacheRead));
+    const savC = Math.max(0, (e.crT / 1e6) * (rate.input - effectiveCacheRead));
     return { priced: true, inC, outC, crC, cwC, totalC: inC + outC + crC + cwC, savC };
   }
 
@@ -864,7 +868,7 @@ export function installDemoMock(): void {
     }
 
     const dayCount = Math.max(1, endIdx - startIdx);
-    const hitDenom = totalAgg.crT + totalAgg.inT;
+    const hitDenom = totalAgg.crT + totalAgg.inT + totalAgg.cwT;
     const activeDevices = devices.filter((d) => d.online && !d.disabled).length;
     const kpi = {
       total_tokens: totalAgg.totT,
@@ -877,6 +881,8 @@ export function installDemoMock(): void {
       output_cost_usd: totalAgg.outC,
       cache_read_cost_usd: totalAgg.crC,
       cache_write_cost_usd: totalAgg.cwC,
+      cost_unavailable: totalAgg.totalC === 0 && totalAgg.unpricedT > 0,
+      partial_cost: totalAgg.totalC > 0 && totalAgg.unpricedT > 0,
       record_count: totalAgg.rec,
       active_devices: activeDevices,
       cache_hit_rate: hitDenom > 0 ? totalAgg.crT / hitDenom : 0,
@@ -899,14 +905,15 @@ export function installDemoMock(): void {
         cache_read_cost_usd: agg.crC,
         cache_write_cost_usd: agg.cwC,
         cost_unavailable: agg.pricedT === 0 && agg.unpricedT > 0,
+        partial_cost: agg.pricedT > 0 && agg.unpricedT > 0,
         cache_savings_usd: agg.savC,
         record_count: agg.rec,
       }))
       .sort((a, b) => b.total_tokens - a.total_tokens);
 
     const coverage = {
-      reported_tokens: Math.round(totalAgg.pricedT * 0.42),
-      estimated_tokens: Math.max(0, totalAgg.pricedT - Math.round(totalAgg.pricedT * 0.42)),
+      reported_tokens: 0,
+      estimated_tokens: totalAgg.pricedT,
       unpriced_tokens: totalAgg.unpricedT,
       archived_tokens: 0,
       coverage_rate: totalAgg.totT > 0 ? totalAgg.pricedT / totalAgg.totT : 1,
@@ -1338,7 +1345,7 @@ export function installDemoMock(): void {
         input_cost_per_token: r.input / 1e6,
         output_cost_per_token: r.output / 1e6,
         cache_read_cost_per_token: r.cacheRead / 1e6,
-        cache_read_price_set: true,
+        cache_read_price_set: r.cacheReadPriceSet !== false || r.cacheRead > 0,
         cache_write_cost_per_token: r.cacheWrite / 1e6,
         source: r.source,
         is_override: r.isOverride,
@@ -1499,10 +1506,12 @@ export function installDemoMock(): void {
     if (pathname === '/api/tokenpulse/pricing') {
       if (method === 'GET') return jsonResp(getPricingList());
       if (method === 'PUT' && typeof body.model === 'string' && body.model) {
+        const cacheReadPerM = Number(body.cache_read_cost_per_token || 0) * 1e6;
         pricingState.set(body.model, {
           input: Number(body.input_cost_per_token || 0) * 1e6,
           output: Number(body.output_cost_per_token || 0) * 1e6,
-          cacheRead: Number(body.cache_read_cost_per_token || 0) * 1e6,
+          cacheRead: cacheReadPerM,
+          cacheReadPriceSet: Boolean(body.cache_read_price_set) || cacheReadPerM > 0,
           cacheWrite: Number(body.cache_write_cost_per_token || 0) * 1e6,
           source: 'manual',
           isOverride: true,

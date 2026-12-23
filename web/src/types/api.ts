@@ -45,6 +45,8 @@ export interface KPISummary {
   output_cost_usd?: number;
   cache_read_cost_usd?: number;
   cache_write_cost_usd?: number;
+  cost_unavailable?: boolean;
+  partial_cost?: boolean;
   record_count: number;
   active_devices: number;
   cache_hit_rate?: number;
@@ -77,6 +79,7 @@ export interface BreakdownItem {
   total_tokens: number;
   cost_usd: number;
   cost_unavailable?: boolean;
+  partial_cost?: boolean;
   cache_savings_usd?: number;
   record_count: number;
 }
@@ -95,6 +98,7 @@ export interface ToolModelBreakdown {
   cache_read_cost_usd?: number;
   cache_write_cost_usd?: number;
   cost_unavailable?: boolean;
+  partial_cost?: boolean;
   cache_savings_usd?: number;
   record_count: number;
 }
@@ -126,6 +130,7 @@ export interface OwnerSummary {
   total_tokens: number;
   cost_usd: number;
   cost_unavailable?: boolean;
+  partial_cost?: boolean;
   cache_savings_usd?: number;
   record_count: number;
 }
@@ -151,9 +156,11 @@ export interface DeviceSummary {
   total_tokens: number;
   cost_usd: number;
   cost_unavailable?: boolean;
+  partial_cost?: boolean;
   today_tokens?: number;
   today_cost_usd?: number;
   today_cost_unavailable?: boolean;
+  today_partial_cost?: boolean;
   active_tools?: string[];
   group_name?: string;
   tags?: string[];
@@ -571,6 +578,8 @@ export interface BudgetStatus {
   period_start: string;
   period_end: string;
   approximate: boolean;
+  cost_unavailable?: boolean;
+  partial_cost?: boolean;
 }
 
 export interface ReportScheduleDTO {

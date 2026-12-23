@@ -12,6 +12,7 @@ export interface EfficiencyRow {
   totalTokens: number;
   costUSD: number;
   costUnavailable: boolean;
+  partialCost: boolean;
   cacheSavingsUSD: number;
   recordCount: number;
   cacheHitRate: number | null;
@@ -39,6 +40,7 @@ export function computeEfficiencyRows(items: BreakdownItem[]): EfficiencyRow[] {
     const total = Math.max(0, item.total_tokens);
     const records = Math.max(0, item.record_count);
     const costUnavailable = Boolean(item.cost_unavailable);
+    const partialCost = Boolean(item.partial_cost);
     const costUSD = costUnavailable ? 0 : Math.max(0, item.cost_usd);
     const cacheSavingsUSD = Math.max(0, item.cache_savings_usd ?? 0);
 
@@ -47,8 +49,8 @@ export function computeEfficiencyRows(items: BreakdownItem[]): EfficiencyRow[] {
     const ioRatio = output > 0 ? cacheDenom / output : null;
     const regularIoRatio = output > 0 ? input / output : null;
     const avgTokensPerRecord = records > 0 ? total / records : 0;
-    const avgCostPerRecord = !costUnavailable && records > 0 ? costUSD / records : null;
-    const effectiveCostPerMillion = !costUnavailable && total > 0 ? (costUSD / total) * 1_000_000 : null;
+    const avgCostPerRecord = !costUnavailable && !partialCost && records > 0 ? costUSD / records : null;
+    const effectiveCostPerMillion = !costUnavailable && !partialCost && total > 0 ? (costUSD / total) * 1_000_000 : null;
 
     return {
       key: item.key,
@@ -60,6 +62,7 @@ export function computeEfficiencyRows(items: BreakdownItem[]): EfficiencyRow[] {
       totalTokens: total,
       costUSD,
       costUnavailable,
+      partialCost,
       cacheSavingsUSD,
       recordCount: records,
       cacheHitRate,
@@ -101,7 +104,7 @@ export function sortEfficiencyRows(rows: EfficiencyRow[], sortBy: EfficiencySort
   });
 }
 
-export function summarizeEfficiency(rows: EfficiencyRow[], kpi?: KPISummary, unknownCost = false): EfficiencyOverview {
+export function summarizeEfficiency(rows: EfficiencyRow[], kpi?: KPISummary, incompleteCost = false): EfficiencyOverview {
   const totalTokens = kpi?.total_tokens ?? rows.reduce((s, r) => s + r.totalTokens, 0);
   const totalCost = kpi?.total_cost_usd ?? rows.reduce((s, r) => s + (r.costUnavailable ? 0 : r.costUSD), 0);
   const totalRecords = kpi?.record_count ?? rows.reduce((s, r) => s + r.recordCount, 0);
@@ -120,7 +123,7 @@ export function summarizeEfficiency(rows: EfficiencyRow[], kpi?: KPISummary, unk
   }
 
   return {
-    effectiveCostPerMillion: !unknownCost && totalTokens > 0 ? (totalCost / totalTokens) * 1_000_000 : null,
+    effectiveCostPerMillion: !incompleteCost && totalTokens > 0 ? (totalCost / totalTokens) * 1_000_000 : null,
     overallIoRatio: totalOutput > 0 ? totalInput / totalOutput : null,
     overallRegularIoRatio: totalOutput > 0 ? regularInput / totalOutput : null,
     avgTokensPerRecord: totalRecords > 0 ? totalTokens / totalRecords : 0,

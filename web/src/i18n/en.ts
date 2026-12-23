@@ -145,7 +145,7 @@ export const en: Record<TranslationKey, string> = {
   'kpi.partialCost': 'Partial API Cost',
   'coverage.title': 'Pricing coverage',
   'coverage.retained': 'Pricing coverage (retained)',
-  'coverage.basis': 'Coverage is the share of {count} retained tokens with a tool-reported or Hub-estimated cost. This includes cache reads and writes.',
+  'coverage.basis': 'Coverage is the share of {count} retained tokens matched in the Hub pricing table (manual overrides > LiteLLM > fallback), including cache reads and writes. Raw device-reported prices are preserved separately and excluded from billing.',
   'coverage.noDetails': 'No tokens in retained records for this period. Coverage is unavailable.',
   'coverage.noComparison': 'Only tokens can be compared. One or both periods lack complete pricing data.',
   'coverage.reported': 'Reported by tools (including zero cost)',
@@ -466,7 +466,7 @@ export const en: Record<TranslationKey, string> = {
 
   'pricing.title': 'Model Pricing & Overrides',
   'pricing.desc': 'Rates synced from LiteLLM (shown in USD per 1M tokens). Manual overrides are preserved across syncs.',
-  'pricing.overrideScope': 'The Hub applies new rates to future usage and recalculates its estimates for retained usage records. Archived costs and costs reported by devices stay unchanged.',
+  'pricing.overrideScope': 'The Hub applies new rates to future usage and recalculates all retained usage records using the pricing table. Raw device-reported prices stay preserved separately and archived hourly rollups stay unchanged.',
   'pricing.searchPlaceholder': 'Search model (e.g. claude-3-7-sonnet, gpt-4o, gemini-2.5)...',
   'pricing.colModel': 'Model',
   'pricing.colInput': 'Input ($/1M)',

@@ -131,12 +131,14 @@ export function EfficiencyPanel({
     updateScrollEdge();
   }, [desktopRows.length, tab, updateScrollEdge]);
 
-  const unknownTotalCost =
-    (kpi?.total_cost_usd ?? 0) === 0 &&
-    Boolean(coverage?.unpriced_tokens || coverage?.archived_tokens);
+  const incompleteTotalCost =
+    Boolean(kpi?.cost_unavailable) ||
+    Boolean(kpi?.partial_cost) ||
+    Boolean(coverage?.unpriced_tokens) ||
+    ((kpi?.total_cost_usd ?? 0) === 0 && Boolean(coverage?.archived_tokens));
   const overview = React.useMemo(
-    () => summarizeEfficiency(rows, kpi, unknownTotalCost),
-    [rows, kpi, unknownTotalCost]
+    () => summarizeEfficiency(rows, kpi, incompleteTotalCost),
+    [rows, kpi, incompleteTotalCost]
   );
 
   const sortOptions = React.useMemo(

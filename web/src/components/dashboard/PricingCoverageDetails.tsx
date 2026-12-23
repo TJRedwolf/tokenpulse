@@ -25,7 +25,9 @@ export function PricingCoverageDetails({
   const [open, setOpen] = useState(false);
   const retained = coverage.reported_tokens + coverage.estimated_tokens + coverage.unpriced_tokens;
   const parts = [
-    { label: translate('coverage.reported'), tokens: coverage.reported_tokens, color: 'bg-emerald-500' },
+    ...(coverage.reported_tokens > 0
+      ? [{ label: translate('coverage.reported'), tokens: coverage.reported_tokens, color: 'bg-emerald-500' }]
+      : []),
     { label: translate('coverage.estimated'), tokens: coverage.estimated_tokens, color: 'bg-sky-500' },
     { label: translate('coverage.unpriced'), tokens: coverage.unpriced_tokens, color: 'bg-amber-500' },
   ];

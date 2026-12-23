@@ -163,10 +163,25 @@ export function DeviceGrid({
     () => devices.reduce((sum, d) => sum + (d.today_tokens || 0), 0),
     [devices]
   );
-  const totalTodayCost = React.useMemo(
-    () => devices.reduce((sum, d) => sum + (d.today_cost_usd || 0), 0),
-    [devices]
-  );
+  const todayCostSummary = React.useMemo(() => {
+    let total = 0;
+    let hasIncomplete = false;
+    for (const d of devices) {
+      if (d.today_cost_unavailable) {
+        hasIncomplete = true;
+      } else {
+        total += d.today_cost_usd || 0;
+        if (d.today_partial_cost) {
+          hasIncomplete = true;
+        }
+      }
+    }
+    return {
+      total,
+      unavailable: hasIncomplete && total === 0,
+      partial: hasIncomplete && total > 0,
+    };
+  }, [devices]);
 
   const counts = React.useMemo(() => {
     let online = 0;
@@ -521,7 +536,11 @@ export function DeviceGrid({
             <div className="truncate font-mono text-lg font-semibold text-foreground tabular-nums">
               {formatTokens(totalTodayTokens)}
               <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                {formatCost(totalTodayCost)}
+                {todayCostSummary.unavailable
+                  ? '—'
+                  : todayCostSummary.partial
+                    ? `≥${formatCost(todayCostSummary.total)}`
+                    : formatCost(todayCostSummary.total)}
               </span>
             </div>
           </div>

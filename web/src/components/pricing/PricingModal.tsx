@@ -101,7 +101,7 @@ export function PricingPage({
     const parsedOut = parseNonNegative(outPerM);
     const hasCachePrice = cacheReadPerM.trim() !== '';
     const parsedCacheRead = hasCachePrice ? parseNonNegative(cacheReadPerM) : 0;
-    const parsedCacheWrite = parseNonNegative(cacheWritePerM);
+    const parsedCacheWrite = cacheWritePerM.trim() === '' ? 0 : parseNonNegative(cacheWritePerM);
 
     if (
       ![parsedIn, parsedOut, parsedCacheRead, parsedCacheWrite].every(

@@ -830,6 +830,27 @@ describe('cache and cost efficiency metrics', () => {
     assert.equal(sorted[0].key, 'low-cache-high-fresh');
     assert.equal(sorted[1].key, 'high-cache-low-fresh');
   });
+
+  it('suppresses per-million and avg-record unit costs when pricing is partial or incomplete', () => {
+    const rows = computeEfficiencyRows([
+      {
+        key: 'mixed-tool',
+        input_tokens: 500_000,
+        output_tokens: 500_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 1_000_000,
+        cost_usd: 2.5,
+        partial_cost: true,
+        record_count: 5,
+      },
+    ]);
+    assert.equal(rows[0].partialCost, true);
+    assert.equal(rows[0].effectiveCostPerMillion, null);
+    assert.equal(rows[0].avgCostPerRecord, null);
+    const overview = summarizeEfficiency(rows, undefined, true);
+    assert.equal(overview.effectiveCostPerMillion, null);
+  });
 });
 
 describe('unified token category palette & matrix cost breakdown propagation', () => {

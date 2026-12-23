@@ -150,7 +150,7 @@ export const zh = {
   'kpi.partialCost': 'API 等效费用（部分）',
   'coverage.title': '定价覆盖率',
   'coverage.retained': '明细定价覆盖率',
-  'coverage.basis': '按留存明细中的 {count} 个 Token 计算，含缓存读写。工具上报或 Hub 可估算费用的 Token 均计入覆盖范围。',
+  'coverage.basis': '按留存明细中的 {count} 个 Token 计算（含缓存读写）。所有费用统一按 Hub 定价表（手动覆盖 > LiteLLM > 内置兜底）估算，设备上报的原始价格单独保留不参与计费。',
   'coverage.noDetails': '本期没有可用于计算覆盖率的明细 Token。',
   'coverage.noComparison': '本期或上期费用依据不完整，仅对比 Token。',
   'coverage.reported': '工具上报（含零费用）',
@@ -482,7 +482,7 @@ export const zh = {
   // PricingModal
   'pricing.title': '模型定价与手动覆盖',
   'pricing.desc': '自动同步 LiteLLM 开源定价表（单位：美元 / 百万 Token）。手动覆盖的价格在后续同步时会被保留。',
-  'pricing.overrideScope': '修改单价后，Hub 将按新价格估算后续用量，并重算留存明细中由 Hub 估算的费用。已归档的费用和设备明确上报的费用不变。',
+  'pricing.overrideScope': '修改单价后，Hub 将按新价格估算后续用量并重算全部留存明细费用（设备上报的原始价格仍单独保留，已归档的小时汇总不变）。',
   'pricing.searchPlaceholder': '搜索模型（如 claude-3-7-sonnet、gpt-4o、gemini-2.5）…',
   'pricing.colModel': '模型名称',
   'pricing.colInput': '输入 ($/1M)',

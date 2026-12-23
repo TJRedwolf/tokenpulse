@@ -129,8 +129,14 @@ export function KpiCards({
   const cacheRead = kpi?.cache_read_tokens ?? 0;
   const cacheWrite = kpi?.cache_write_tokens ?? 0;
   const totalCost = kpi?.total_cost_usd ?? 0;
-  const missingPrices = Boolean(coverage?.unpriced_tokens);
-  const unknownCost = totalCost === 0 && (missingPrices || Boolean(coverage?.archived_tokens));
+  const unknownCost =
+    kpi?.cost_unavailable !== undefined
+      ? kpi.cost_unavailable
+      : totalCost === 0 && (Boolean(coverage?.unpriced_tokens) || Boolean(coverage?.archived_tokens));
+  const missingPrices =
+    Boolean(kpi?.partial_cost) ||
+    Boolean(coverage?.unpriced_tokens) ||
+    (unknownCost && totalTokens > 0);
 
   const cacheDenom = inputTokens + cacheRead + cacheWrite;
   const computedCacheRate =
