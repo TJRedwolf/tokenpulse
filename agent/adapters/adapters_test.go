@@ -1782,11 +1782,11 @@ func TestGrokAdapter(t *testing.T) {
 func TestCodeBuddyAdapterCLIAndIDE(t *testing.T) {
 	dir := t.TempDir()
 	writeFixture(t, filepath.Join(dir, "cli", "s1.jsonl"),
-		`{"id":"cb1","model":"glm-5","timestamp":1764580000,"providerData":{"rawUsage":{"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":70,"completion_tokens":25,"prompt_cache_write_tokens":5}}}`+"\n")
+		`{"id":"cb1","model":"glm-5","timestamp":1764580000,"providerData":{"rawUsage":{"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":70,"completion_tokens":25,"completion_thinking_tokens":10,"prompt_cache_write_tokens":5}}}`+"\n")
 	writeFixture(t, filepath.Join(dir, "ide", "conv1", "messages", "m1.json"),
 		`{"role":"user","message":"SECRET_PROMPT_DO_NOT_LEAK","createdAt":"2026-12-01T10:00:00Z"}`)
 	writeFixture(t, filepath.Join(dir, "ide", "conv1", "messages", "m2.json"),
-		`{"role":"assistant","message":"SECRET_RESPONSE_DO_NOT_LEAK","createdAt":"2026-12-01T10:00:05Z","extra":"{\"statsSnapshot\":{\"model\":\"deepseek-v3\",\"cachedInputTokens\":40,\"cacheMissTokens\":60,\"lastOutputTokens\":35}}"}`)
+		`{"role":"assistant","message":"SECRET_RESPONSE_DO_NOT_LEAK","createdAt":"2026-12-01T10:00:05Z","extra":"{\"statsSnapshot\":{\"model\":\"deepseek-v3\",\"cachedInputTokens\":40,\"cacheMissTokens\":60,\"lastOutputTokens\":35,\"thinkingTokens\":12}}"}`)
 
 	adapter := &CodeBuddyAdapter{}
 	st := newMemStore()
@@ -1798,6 +1798,14 @@ func TestCodeBuddyAdapterCLIAndIDE(t *testing.T) {
 		t.Fatalf("expected 2 records (CLI + IDE), got %d", len(recs))
 	}
 	assertNoSecretLeak(t, recs)
+	for _, r := range recs {
+		if r.Model == "glm-5" && r.OutputTokens != 25 {
+			t.Fatalf("codebuddy CLI must not double-count completion_thinking_tokens: got OutputTokens=%d, want 25", r.OutputTokens)
+		}
+		if r.Model == "deepseek-v3" && r.OutputTokens != 35 {
+			t.Fatalf("codebuddy IDE must not double-count thinkingTokens: got OutputTokens=%d, want 35", r.OutputTokens)
+		}
+	}
 }
 
 func TestCodeFuseAdapter(t *testing.T) {
@@ -1999,7 +2007,8 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	writeFixture(t, logFile,
 		`{"id":"wb-1","sessionId":"sess-wb-1","cwd":"/tmp/SECRET_PROMPT_DO_NOT_LEAK","timestamp":1764580000000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":200,"completion_tokens":60,"prompt_cache_hit_tokens":50,"prompt_cache_write_tokens":25,"completion_thinking_tokens":10}}}`+"\n"+
 			`{"id":"wb-2","sessionId":"sess-wb-1","timestamp":1764580005000,"type":"message","role":"assistant","providerData":{"requestModelId":"glm-5"},"message":{"usage":{"input_tokens":90,"output_tokens":30,"cache_read_input_tokens":20}}}`+"\n"+
-			`{"id":"wb-3","sessionId":"sess-wb-1","timestamp":1764580010000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":100,"completion_tokens":0,"completion_thinking_tokens":15}}}`+"\n")
+			`{"id":"wb-3","sessionId":"sess-wb-1","timestamp":1764580010000,"type":"message","role":"assistant","providerData":{"model":"claude-sonnet-4-5","rawUsage":{"prompt_tokens":100,"completion_tokens":0,"completion_thinking_tokens":15}}}`+"\n"+
+			`{"id":"wb-4","sessionId":"sess-wb-1","timestamp":1764580015000,"type":"message","role":"assistant","providerData":{"requestModelId":"glm-5"},"message":{"usage":{"input_tokens":50,"output_tokens":10,"cache_read_input_tokens":50}}}`+"\n")
 
 	adapter := &WorkBuddyAdapter{}
 	det := adapter.Detect([]string{dir})
@@ -2008,8 +2017,8 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	}
 	st := newMemStore()
 	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
-	if err != nil || len(recs) != 3 {
-		t.Fatalf("expected 3 workbuddy records, got %d (err=%v)", len(recs), err)
+	if err != nil || len(recs) != 4 {
+		t.Fatalf("expected 4 workbuddy records, got %d (err=%v)", len(recs), err)
 	}
 	assertNoSecretLeak(t, recs)
 	if recs[0].Tool != protocol.ToolWorkBuddy || recs[0].Model != "claude-sonnet-4-5" ||
@@ -2022,6 +2031,9 @@ func TestWorkBuddyAdapterAndPrivacy(t *testing.T) {
 	}
 	if recs[2].InputTokens != 100 || recs[2].OutputTokens != 15 {
 		t.Fatalf("unexpected workbuddy record[2] fallback: %+v", recs[2])
+	}
+	if recs[3].InputTokens != 0 || recs[3].CacheReadTokens != 50 || recs[3].OutputTokens != 10 {
+		t.Fatalf("workbuddy 100%% cache hit must subtract full cache_read from input_tokens, got %+v", recs[3])
 	}
 }
 

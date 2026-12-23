@@ -123,9 +123,7 @@ func (a *CodeFuseAdapter) Collect(ctx context.Context, roots []string, state Off
 				u := entry.Usage
 				model = entry.Model
 				crTok = u.CachedTokens
-				if u.PromptTokens > crTok {
-					inTok = u.PromptTokens - crTok
-				}
+				inTok = subtractCacheRead(u.PromptTokens, crTok)
 				outTok = u.CompletionTokens
 			case entry.Payload != nil && (entry.Payload.LastTokenUsage != nil || (entry.Payload.Info != nil && entry.Payload.Info.LastTokenUsage != nil)):
 				ltu := entry.Payload.LastTokenUsage
@@ -143,9 +141,7 @@ func (a *CodeFuseAdapter) Collect(ctx context.Context, roots []string, state Off
 					entry.Model,
 				)
 				crTok = ltu.CachedInputTokens
-				if ltu.InputTokens > crTok {
-					inTok = ltu.InputTokens - crTok
-				}
+				inTok = subtractCacheRead(ltu.InputTokens, crTok)
 				outTok = ltu.OutputTokens + ltu.ReasoningOutputTokens
 			default:
 				return nil

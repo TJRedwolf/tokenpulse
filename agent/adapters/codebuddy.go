@@ -183,16 +183,13 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 				inTok = *ru.PromptCacheMissTokens
 			} else {
 				prompt := firstPositiveInt64(ru.PromptTokens, ru.InputTokens)
-				if prompt > crTok {
-					inTok = prompt - crTok
-				}
+				inTok = subtractCacheRead(prompt, crTok)
 			}
-			outTok = firstPositiveInt64(ru.CompletionTokens, ru.OutputTokens)
 			think := ru.CompletionThinkingToken
 			if think == 0 && ru.CompletionTokensDetails != nil {
 				think = ru.CompletionTokensDetails.ReasoningTokens
 			}
-			outTok += think
+			outTok = outputOrReasoning(firstPositiveInt64(ru.CompletionTokens, ru.OutputTokens), think)
 			cwTok = firstPositiveInt64(ru.PromptCacheWriteTokens, ru.CacheCreationInputToken)
 		} else if entry.Message != nil && entry.Message.Usage != nil {
 			mu := entry.Message.Usage
@@ -201,10 +198,8 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 				crTok = mu.PromptTokensDetails.CachedTokens
 			}
 			rawIn := firstPositiveInt64(mu.InputTokens, mu.PromptTokens)
-			if rawIn > crTok {
-				inTok = rawIn - crTok
-			}
-			outTok = firstPositiveInt64(mu.OutputTokens, mu.CompletionTokens) + firstPositiveInt64(mu.ThinkingTokens, mu.ReasoningTokens)
+			inTok = subtractCacheRead(rawIn, crTok)
+			outTok = outputOrReasoning(firstPositiveInt64(mu.OutputTokens, mu.CompletionTokens), firstPositiveInt64(mu.ThinkingTokens, mu.ReasoningTokens))
 			cwTok = firstPositiveInt64(mu.CacheCreationInputTokens, mu.CacheWriteInputTokens)
 		} else {
 			return nil
@@ -325,16 +320,14 @@ func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, 
 		}
 		if s.CacheMissTokens != nil && *s.CacheMissTokens >= 0 {
 			inTok = *s.CacheMissTokens
-		} else if latestExtra.LastStepInputTokens > crTok {
-			inTok = latestExtra.LastStepInputTokens - crTok
+		} else {
+			inTok = subtractCacheRead(latestExtra.LastStepInputTokens, crTok)
 		}
-		outTok = firstPositiveInt64(s.LastOutputTokens, latestExtra.LastStepOutputTokens) + s.ThinkingTokens
+		outTok = outputOrReasoning(firstPositiveInt64(s.LastOutputTokens, latestExtra.LastStepOutputTokens), s.ThinkingTokens)
 		cwTok = s.CacheWriteTokens
 	} else {
 		crTok = latestExtra.LastStepCachedInput
-		if latestExtra.LastStepInputTokens > crTok {
-			inTok = latestExtra.LastStepInputTokens - crTok
-		}
+		inTok = subtractCacheRead(latestExtra.LastStepInputTokens, crTok)
 		outTok = latestExtra.LastStepOutputTokens
 	}
 
