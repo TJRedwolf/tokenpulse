@@ -1,12 +1,11 @@
 import * as React from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select } from '@/components/ui/select';
 import {
   CollapsibleSection,
   SmoothHeight,
-  scrollCardIntoViewOnCollapse,
   useSmoothTableCollapse,
 } from '@/components/ui/smooth-height';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -65,15 +64,10 @@ export function EfficiencyPanel({
   const [showAll, setShowAll] = React.useState(false);
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
-  const cardRef = React.useRef<HTMLDivElement | null>(null);
+  const toggleBtnRef = React.useRef<HTMLButtonElement | null>(null);
 
   const handleToggleShowAll = React.useCallback(() => {
-    setShowAll((prev) => {
-      if (prev) {
-        scrollCardIntoViewOnCollapse(cardRef.current);
-      }
-      return !prev;
-    });
+    setShowAll((prev) => !prev);
   }, []);
 
   const selectedModels = React.useMemo(
@@ -112,7 +106,8 @@ export function EfficiencyPanel({
   const { containerRef: tableCollapseRef, renderedCount } = useSmoothTableCollapse(
     showAll,
     DEFAULT_VISIBLE_ROWS,
-    sortedRows.length
+    sortedRows.length,
+    { resetKey: tab, anchorRef: toggleBtnRef }
   );
   const primaryMobileRows = React.useMemo(
     () => sortedRows.slice(0, DEFAULT_VISIBLE_ROWS),
@@ -156,7 +151,7 @@ export function EfficiencyPanel({
   const hasAnyItems = byModel.length > 0 || byTool.length > 0;
 
   return (
-    <Card ref={cardRef}>
+    <Card>
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2.5">
           <CardTitle>{t('efficiency.title')}</CardTitle>
@@ -413,7 +408,12 @@ export function EfficiencyPanel({
                     })}
                   </div>
                   {overflowMobileRows.length > 0 && (
-                    <CollapsibleSection open={showAll} contentClassName="space-y-2 pt-2">
+                    <CollapsibleSection
+                      open={showAll}
+                      resetKey={tab}
+                      anchorRef={toggleBtnRef}
+                      contentClassName="space-y-2 pt-2"
+                    >
                       {overflowMobileRows.map((row) => {
                         const isSelected =
                           tab === 'model' ? selectedModels.has(row.key) : selectedTools.has(row.key);
@@ -746,21 +746,24 @@ export function EfficiencyPanel({
 
                 {sortedRows.length > DEFAULT_VISIBLE_ROWS && (
                   <button
+                    ref={toggleBtnRef}
                     type="button"
+                    aria-expanded={showAll}
                     onClick={handleToggleShowAll}
                     className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
-                    {showAll ? (
-                      <>
-                        <ChevronUp className="h-3.5 w-3.5" />
-                        <span>{t('chart.showLessModels')}</span>
-                      </>
-                    ) : (
-                      <>
-                        <ChevronDown className="h-3.5 w-3.5" />
-                        <span>{t('chart.showAllModels', { count: sortedRows.length })}</span>
-                      </>
-                    )}
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={cn(
+                        'h-3.5 w-3.5 transition-transform duration-200',
+                        showAll && 'rotate-180'
+                      )}
+                    />
+                    <span>
+                      {showAll
+                        ? t('chart.showLessModels')
+                        : t('chart.showAllModels', { count: sortedRows.length })}
+                    </span>
                   </button>
                 )}
               </div>

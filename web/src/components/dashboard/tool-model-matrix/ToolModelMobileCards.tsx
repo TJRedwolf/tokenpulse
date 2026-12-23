@@ -1,8 +1,15 @@
 import type * as React from 'react';
 import { Check } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
+import { CollapsibleSection } from '@/components/ui/smooth-height';
 import { MAX_MULTI_FILTER_ITEMS } from '@/lib/analyticsQuery';
-import type { MatrixCell, MatrixColumn, MatrixMetric, MatrixRow } from '@/lib/toolModelMatrix';
+import {
+  DEFAULT_MATRIX_MAX_ROWS,
+  type MatrixCell,
+  type MatrixColumn,
+  type MatrixMetric,
+  type MatrixRow,
+} from '@/lib/toolModelMatrix';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import {
   getHeatStyle,
@@ -11,7 +18,10 @@ import {
 } from './heatStyles';
 
 export interface ToolModelMobileCardsProps {
-  visibleRows: MatrixRow[];
+  rows: MatrixRow[];
+  showAllRows: boolean;
+  resetKey?: string | number;
+  toggleAnchorRef?: React.RefObject<HTMLElement | null>;
   columns: MatrixColumn[];
   metric: MatrixMetric;
   isDark: boolean;
@@ -33,7 +43,10 @@ export interface ToolModelMobileCardsProps {
 }
 
 export function ToolModelMobileCards({
-  visibleRows,
+  rows,
+  showAllRows,
+  resetKey,
+  toggleAnchorRef,
   columns,
   metric,
   isDark,
@@ -46,9 +59,10 @@ export function ToolModelMobileCards({
   onSelectTool,
   onCellClick,
 }: ToolModelMobileCardsProps) {
-  return (
-    <div className="space-y-2.5 sm:hidden">
-      {visibleRows.map((row) => {
+  const primaryRows = rows.slice(0, DEFAULT_MATRIX_MAX_ROWS);
+  const overflowRows = rows.slice(DEFAULT_MATRIX_MAX_ROWS);
+
+  const renderRowCard = (row: MatrixRow) => {
         const toolSelected = selectedTools.has(row.tool);
         const activeCols = columns
           .map((col) => ({ col, cell: row.cells[col.key] }))
@@ -219,9 +233,23 @@ export function ToolModelMobileCards({
                 );
               })}
             </div>
-          </div>
-        );
-      })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="sm:hidden">
+      <div className="space-y-2.5">{primaryRows.map(renderRowCard)}</div>
+      {overflowRows.length > 0 && (
+        <CollapsibleSection
+          open={showAllRows}
+          resetKey={resetKey}
+          anchorRef={toggleAnchorRef}
+          contentClassName="space-y-2.5 pt-2.5"
+        >
+          {overflowRows.map(renderRowCard)}
+        </CollapsibleSection>
+      )}
     </div>
   );
 }

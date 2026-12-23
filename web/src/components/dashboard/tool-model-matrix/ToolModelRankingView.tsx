@@ -1,4 +1,5 @@
-import { Check, ChevronDown, ChevronUp } from 'lucide-react';
+import * as React from 'react';
+import { Check, ChevronDown } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { CollapsibleSection } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
@@ -19,6 +20,7 @@ import {
 export interface ToolModelRankingViewProps {
   pairs: MatrixRankedPair[];
   showAllPairs: boolean;
+  resetKey?: string | number;
   onToggleShowAllPairs: () => void;
   metric: MatrixMetric;
   selectedTools: Set<string>;
@@ -40,6 +42,7 @@ export interface ToolModelRankingViewProps {
 export function ToolModelRankingView({
   pairs,
   showAllPairs,
+  resetKey,
   onToggleShowAllPairs,
   metric,
   selectedTools,
@@ -51,6 +54,7 @@ export function ToolModelRankingView({
   onSelectToolModel,
 }: ToolModelRankingViewProps) {
   const { t } = useI18n();
+  const toggleBtnRef = React.useRef<HTMLButtonElement | null>(null);
   const primaryPairs = pairs.slice(0, DEFAULT_MATRIX_RANKING_ROWS);
   const overflowPairs = pairs.slice(DEFAULT_MATRIX_RANKING_ROWS);
 
@@ -178,7 +182,12 @@ export function ToolModelRankingView({
           {primaryPairs.map((pair, idx) => renderPairButton(pair, idx))}
         </div>
         {overflowPairs.length > 0 && (
-          <CollapsibleSection open={showAllPairs} contentClassName="space-y-1.5 pt-1.5">
+          <CollapsibleSection
+            open={showAllPairs}
+            resetKey={resetKey}
+            anchorRef={toggleBtnRef}
+            contentClassName="space-y-1.5 pt-1.5"
+          >
             {overflowPairs.map((pair, idx) =>
               renderPairButton(pair, DEFAULT_MATRIX_RANKING_ROWS + idx)
             )}
@@ -188,21 +197,24 @@ export function ToolModelRankingView({
 
       {pairs.length > DEFAULT_MATRIX_RANKING_ROWS && (
         <button
+          ref={toggleBtnRef}
           type="button"
+          aria-expanded={showAllPairs}
           onClick={onToggleShowAllPairs}
           className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
         >
-          {showAllPairs ? (
-            <>
-              <ChevronUp className="h-3.5 w-3.5" />
-              <span>{t('chart.showLessModels')}</span>
-            </>
-          ) : (
-            <>
-              <ChevronDown className="h-3.5 w-3.5" />
-              <span>{t('matrix.showAllPairs', { count: pairs.length })}</span>
-            </>
-          )}
+          <ChevronDown
+            aria-hidden="true"
+            className={cn(
+              'h-3.5 w-3.5 transition-transform duration-200',
+              showAllPairs && 'rotate-180'
+            )}
+          />
+          <span>
+            {showAllPairs
+              ? t('chart.showLessModels')
+              : t('matrix.showAllPairs', { count: pairs.length })}
+          </span>
         </button>
       )}
     </div>

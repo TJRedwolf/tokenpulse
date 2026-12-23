@@ -1,11 +1,10 @@
 import * as React from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   CollapsibleSection,
   SmoothHeight,
-  scrollCardIntoViewOnCollapse,
 } from '@/components/ui/smooth-height';
 import { EChartBox, escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
@@ -117,19 +116,42 @@ export function BreakdownCharts({
   const [modelView, setModelView] = React.useState<ModelViewMode>('model');
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
-  const modelCardRef = React.useRef<HTMLDivElement | null>(null);
+  const [canScrollModelsDown, setCanScrollModelsDown] = React.useState(false);
   const modelListScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const toggleModelsBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  const [modelListScrollEl, setModelListScrollEl] = React.useState<HTMLDivElement | null>(null);
+
+  const attachModelListScrollRef = React.useCallback((el: HTMLDivElement | null) => {
+    modelListScrollRef.current = el;
+    setModelListScrollEl(el);
+  }, []);
+
+  const updateModelListScrollHint = React.useCallback(() => {
+    const el = modelListScrollRef.current;
+    if (!el) {
+      setCanScrollModelsDown(false);
+      return;
+    }
+    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
+    setCanScrollModelsDown(remaining > 6);
+  }, []);
+
+  React.useEffect(() => {
+    if (!modelListScrollEl) {
+      setCanScrollModelsDown(false);
+      return;
+    }
+    updateModelListScrollHint();
+    const ro = new ResizeObserver(updateModelListScrollHint);
+    ro.observe(modelListScrollEl);
+    for (const child of Array.from(modelListScrollEl.children)) {
+      ro.observe(child);
+    }
+    return () => ro.disconnect();
+  }, [modelListScrollEl, modelView, showAllModels, updateModelListScrollHint]);
 
   const handleToggleAllModels = React.useCallback(() => {
-    setShowAllModels((prev) => {
-      if (prev) {
-        if (modelListScrollRef.current && modelListScrollRef.current.scrollTop > 0) {
-          modelListScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-        scrollCardIntoViewOnCollapse(modelCardRef.current);
-      }
-      return !prev;
-    });
+    setShowAllModels((prev) => !prev);
   }, []);
 
   const selectedTools = React.useMemo(
@@ -342,7 +364,7 @@ export function BreakdownCharts({
             costLabel={t('common.cost')}
           />
         </CardHeader>
-        <CardContent className="@container flex flex-1 flex-col justify-center">
+        <CardContent className="@container flex flex-1 flex-col justify-start">
           {byTool.length === 0 ? (
             <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.toolEmpty')}
@@ -383,7 +405,8 @@ export function BreakdownCharts({
                       <button
                         key={item.key}
                         type="button"
-                        aria-pressed={isOther ? showOtherDetails : isSelected}
+                        aria-pressed={isOther ? undefined : isSelected}
+                        aria-expanded={isOther ? (showOtherDetails || hasSelectedInTail) : undefined}
                         title={`${item.label || item.key} · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
                         onClick={(e) => {
                           if (isOther) {
@@ -410,6 +433,15 @@ export function BreakdownCharts({
                           <span className="truncate font-medium text-foreground">
                             {item.label || item.key}
                           </span>
+                          {isOther && (
+                            <ChevronDown
+                              aria-hidden="true"
+                              className={cn(
+                                'h-3 w-3 shrink-0 text-muted-foreground transition-transform duration-200',
+                                (showOtherDetails || hasSelectedInTail) && 'rotate-180'
+                              )}
+                            />
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
                           <span className="hidden text-[11px] text-muted-foreground @[340px]:inline">
@@ -469,7 +501,7 @@ export function BreakdownCharts({
         </CardContent>
       </Card>
 
-      <Card ref={modelCardRef} className="flex min-w-0 flex-col xl:col-span-7">
+      <Card className="flex min-w-0 flex-col xl:col-span-7">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <div className="flex items-center gap-1.5">
@@ -515,14 +547,16 @@ export function BreakdownCharts({
             >
               {modelView === 'family' ? (
                 <div className="flex flex-1 flex-col">
-                  <div
-                    ref={modelListScrollRef}
-                    className={cn(
-                      'max-h-[372px] overflow-y-auto',
-                      overflowFamilies.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
-                    )}
-                  >
-                    <div className="space-y-1.5">
+                  <div className="relative">
+                    <div
+                      ref={attachModelListScrollRef}
+                      onScroll={updateModelListScrollHint}
+                      className={cn(
+                        'max-h-[372px] overflow-y-auto',
+                        overflowFamilies.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
+                      )}
+                    >
+                      <div className="space-y-1.5">
                     {primaryFamilies.map((fam) => {
                       const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
                       const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -600,7 +634,13 @@ export function BreakdownCharts({
                   </div>
 
                   {overflowFamilies.length > 0 && (
-                      <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
+                      <CollapsibleSection
+                        open={showAllModels}
+                        resetKey={modelView}
+                        scrollContainerRef={modelListScrollRef}
+                        anchorRef={toggleModelsBtnRef}
+                        contentClassName="space-y-1.5 pt-1.5"
+                      >
                         {overflowFamilies.map((fam) => {
                           const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
                           const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -677,38 +717,51 @@ export function BreakdownCharts({
                         })}
                       </CollapsibleSection>
                   )}
+                    </div>
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        'pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-card via-card/75 to-transparent transition-opacity duration-200',
+                        showAllModels && canScrollModelsDown ? 'opacity-100' : 'opacity-0'
+                      )}
+                    />
                   </div>
 
                   {overflowFamilies.length > 0 && (
                       <button
+                        ref={toggleModelsBtnRef}
                         type="button"
+                        aria-expanded={showAllModels}
                         onClick={handleToggleAllModels}
-                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                       >
-                        {showAllModels ? (
-                          <>
-                            <ChevronUp className="h-3.5 w-3.5" />
-                            <span>{t('chart.showLessModels')}</span>
-                          </>
-                        ) : (
-                          <>
-                            <ChevronDown className="h-3.5 w-3.5" />
-                            <span>{t('chart.showAllModels', { count: sortedFamilies.length })}</span>
-                          </>
-                        )}
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            'h-3.5 w-3.5 transition-transform duration-200',
+                            showAllModels && 'rotate-180'
+                          )}
+                        />
+                        <span>
+                          {showAllModels
+                            ? t('chart.showLessModels')
+                            : t('chart.showAllModels', { count: sortedFamilies.length })}
+                        </span>
                       </button>
                   )}
                 </div>
               ) : (
                 <div className="flex flex-1 flex-col">
-                  <div
-                    ref={modelListScrollRef}
-                    className={cn(
-                      'max-h-[372px] overflow-y-auto',
-                      overflowModels.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
-                    )}
-                  >
-                    <div className="space-y-1.5">
+                  <div className="relative">
+                    <div
+                      ref={attachModelListScrollRef}
+                      onScroll={updateModelListScrollHint}
+                      className={cn(
+                        'max-h-[372px] overflow-y-auto',
+                        overflowModels.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
+                      )}
+                    >
+                      <div className="space-y-1.5">
                     {primaryModels.map((item) => {
                       const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
                       const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -772,7 +825,13 @@ export function BreakdownCharts({
                   </div>
 
                   {overflowModels.length > 0 && (
-                      <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
+                      <CollapsibleSection
+                        open={showAllModels}
+                        resetKey={modelView}
+                        scrollContainerRef={modelListScrollRef}
+                        anchorRef={toggleModelsBtnRef}
+                        contentClassName="space-y-1.5 pt-1.5"
+                      >
                         {overflowModels.map((item) => {
                           const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
                           const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -835,25 +894,36 @@ export function BreakdownCharts({
                         })}
                       </CollapsibleSection>
                   )}
+                    </div>
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        'pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-card via-card/75 to-transparent transition-opacity duration-200',
+                        showAllModels && canScrollModelsDown ? 'opacity-100' : 'opacity-0'
+                      )}
+                    />
                   </div>
 
                   {overflowModels.length > 0 && (
                       <button
+                        ref={toggleModelsBtnRef}
                         type="button"
+                        aria-expanded={showAllModels}
                         onClick={handleToggleAllModels}
-                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                       >
-                        {showAllModels ? (
-                          <>
-                            <ChevronUp className="h-3.5 w-3.5" />
-                            <span>{t('chart.showLessModels')}</span>
-                          </>
-                        ) : (
-                          <>
-                            <ChevronDown className="h-3.5 w-3.5" />
-                            <span>{t('chart.showAllModels', { count: sortedModels.length })}</span>
-                          </>
-                        )}
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            'h-3.5 w-3.5 transition-transform duration-200',
+                            showAllModels && 'rotate-180'
+                          )}
+                        />
+                        <span>
+                          {showAllModels
+                            ? t('chart.showLessModels')
+                            : t('chart.showAllModels', { count: sortedModels.length })}
+                        </span>
                       </button>
                   )}
                 </div>

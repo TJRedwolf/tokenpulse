@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { MultiSelect, type MultiSelectOption } from '@/components/ui/multi-select';
+import { CollapsibleSection } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
 import {
   CALENDAR_RANGES, FIRST_DATE, MAX_MULTI_FILTER_ITEMS, ROLLING_RANGES, browserTimeZone, clearDimensions,
@@ -244,7 +245,7 @@ function MobileDimensionSection({
         )}
       </div>
 
-      {expanded && (
+      <CollapsibleSection open={expanded}>
         <div className="border-t border-border/60 px-3 pb-3 pt-2.5">
           {showSearch && (
             <div className="mb-2 flex items-center gap-1.5">
@@ -317,7 +318,7 @@ function MobileDimensionSection({
             </div>
           )}
         </div>
-      )}
+      </CollapsibleSection>
     </div>
   );
 }

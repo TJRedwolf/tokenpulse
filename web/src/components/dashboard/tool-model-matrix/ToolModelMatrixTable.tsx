@@ -361,7 +361,7 @@ export function ToolModelMatrixTable({
             })}
           </tbody>
 
-          <tfoot>
+          <tfoot className="bg-card">
             <tr className="border-t border-border/80 bg-muted/20 font-mono text-[11px] tabular-nums">
               <td
                 className={cn(

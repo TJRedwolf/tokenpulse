@@ -40,6 +40,12 @@ import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInp
 import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCache.js';
 import { canAccessTab, isManagementTab, isMonitoringTab, parseTabFromSearch } from '../.tmp-test/lib/dashboardNav.js';
 import { computeBudgetProjection, computeHeatmapStreaks } from '../.tmp-test/lib/dashboardMetrics.js';
+import {
+  computeAnchorScrollY,
+  computeMotionDuration,
+  easeOutDecel,
+  parseTranslateY,
+} from '../.tmp-test/lib/motion.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
 import { getTokenPalette } from '../.tmp-test/lib/tokenPalette.js';
 import {
@@ -1957,5 +1963,55 @@ describe('PWA manifest and static assets', () => {
     }
     assert.ok(purposes.has('any'), 'manifest should declare at least one "any" icon');
     assert.ok(purposes.has('maskable'), 'manifest should declare at least one "maskable" icon');
+  });
+});
+
+describe('motion helpers for smooth card expand/collapse', () => {
+  it('scales duration smoothly by distance and runs collapse slightly brisker than expand', () => {
+    const shortExpand = computeMotionDuration(40, 'expand');
+    const medExpand = computeMotionDuration(220, 'expand');
+    const tallExpand = computeMotionDuration(900, 'expand');
+    assert.ok(shortExpand >= 200 && shortExpand < medExpand);
+    assert.ok(medExpand < tallExpand && tallExpand <= 360);
+
+    const medCollapse = computeMotionDuration(220, 'collapse');
+    const tallCollapse = computeMotionDuration(900, 'collapse');
+    assert.ok(medCollapse < medExpand);
+    assert.ok(tallCollapse >= 175 && tallCollapse <= 310);
+
+    const resizeDur = computeMotionDuration(180, 'resize');
+    assert.ok(resizeDur >= 190 && resizeDur <= 320);
+
+    assert.equal(computeMotionDuration(500, 'expand', 120), 120);
+    assert.equal(computeMotionDuration(500, 'expand', -10), 0);
+    assert.equal(computeMotionDuration(Number.NaN, 'expand'), 200);
+  });
+
+  it('evaluates easeOutDecel monotonically within [0, 1]', () => {
+    assert.equal(easeOutDecel(-0.5), 0);
+    assert.equal(easeOutDecel(0), 0);
+    assert.equal(easeOutDecel(1), 1);
+    assert.equal(easeOutDecel(2), 1);
+    const q1 = easeOutDecel(0.25);
+    const q2 = easeOutDecel(0.5);
+    const q3 = easeOutDecel(0.75);
+    assert.ok(q1 > 0.5 && q1 < q2 && q2 < q3 && q3 < 1);
+  });
+
+  it('parses translateY from computed 2d/3d matrix strings safely', () => {
+    assert.equal(parseTranslateY('none'), 0);
+    assert.equal(parseTranslateY(''), 0);
+    assert.equal(parseTranslateY(null), 0);
+    assert.equal(parseTranslateY('matrix(1, 0, 0, 1, 0, -4.5)'), -4.5);
+    assert.equal(parseTranslateY('matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -6, 0, 1)'), -6);
+    assert.equal(parseTranslateY('invalid'), 0);
+  });
+
+  it('computes anchor scrollY to pin the collapse button under the pointer without overshooting page top', () => {
+    assert.equal(computeAnchorScrollY(0, 480, 520), null);
+    assert.equal(computeAnchorScrollY(500, 520, 520), null);
+    assert.equal(computeAnchorScrollY(500, 540, 520), null);
+    assert.equal(computeAnchorScrollY(500, 480, 520), 460);
+    assert.equal(computeAnchorScrollY(20, 470, 520), 0);
   });
 });

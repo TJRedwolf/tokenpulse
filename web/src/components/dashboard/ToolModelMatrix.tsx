@@ -1,7 +1,6 @@
 import * as React from 'react';
 import {
   ChevronDown,
-  ChevronUp,
   Columns3,
   Filter,
   Grid3x3,
@@ -11,7 +10,6 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   SmoothHeight,
-  scrollCardIntoViewOnCollapse,
   useSmoothTableCollapse,
 } from '@/components/ui/smooth-height';
 import { useCurrency } from '@/contexts/CurrencyContext';
@@ -80,7 +78,7 @@ export function ToolModelMatrix({
   const [expandAllCols, setExpandAllCols] = React.useState(false);
   const [showAllRows, setShowAllRows] = React.useState(false);
   const [showAllPairs, setShowAllPairs] = React.useState(false);
-  const cardRef = React.useRef<HTMLDivElement | null>(null);
+  const toggleRowsBtnRef = React.useRef<HTMLButtonElement | null>(null);
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
   const [hoveredMatrix, setHoveredMatrix] = React.useState<{ tool: string; colKey: string } | null>(
@@ -110,8 +108,14 @@ export function ToolModelMatrix({
     [items, view, metric, isDark, expandAllCols, thresholdMode, minThreshold]
   );
 
+  const matrixTransitionKey = `${displayMode}:${view}:${thresholdMode}:${minThreshold}`;
   const { containerRef: matrixTableCollapseRef, renderedCount: renderedRowCount } =
-    useSmoothTableCollapse(showAllRows, DEFAULT_MATRIX_MAX_ROWS, matrix.rows.length);
+    useSmoothTableCollapse(
+      showAllRows,
+      DEFAULT_MATRIX_MAX_ROWS,
+      matrix.rows.length,
+      { resetKey: matrixTransitionKey, anchorRef: toggleRowsBtnRef }
+    );
 
   const visibleRows = React.useMemo(
     () => matrix.rows.slice(0, renderedRowCount),
@@ -119,21 +123,11 @@ export function ToolModelMatrix({
   );
 
   const handleToggleShowAllRows = React.useCallback(() => {
-    setShowAllRows((prev) => {
-      if (prev) {
-        scrollCardIntoViewOnCollapse(cardRef.current);
-      }
-      return !prev;
-    });
+    setShowAllRows((prev) => !prev);
   }, []);
 
   const handleToggleShowAllPairs = React.useCallback(() => {
-    setShowAllPairs((prev) => {
-      if (prev) {
-        scrollCardIntoViewOnCollapse(cardRef.current);
-      }
-      return !prev;
-    });
+    setShowAllPairs((prev) => !prev);
   }, []);
 
   const updateScrollEdge = React.useCallback(() => {
@@ -356,7 +350,7 @@ export function ToolModelMatrix({
   }, [matrix.columns.length, expandAllCols]);
 
   return (
-    <Card ref={cardRef}>
+    <Card>
       <CardHeader className="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2">
@@ -631,7 +625,7 @@ export function ToolModelMatrix({
             </div>
 
             <SmoothHeight
-              transitionKey={`${displayMode}:${view}:${thresholdMode}:${minThreshold}`}
+              transitionKey={matrixTransitionKey}
               contentClassName="space-y-3.5"
             >
               {displayMode === 'ranking' ? (
@@ -639,6 +633,7 @@ export function ToolModelMatrix({
               <ToolModelRankingView
                 pairs={matrix.rankedPairs}
                 showAllPairs={showAllPairs}
+                resetKey={matrixTransitionKey}
                 onToggleShowAllPairs={handleToggleShowAllPairs}
                 metric={metric}
                 selectedTools={selectedTools}
@@ -653,7 +648,10 @@ export function ToolModelMatrix({
               <>
                 {/* Mobile Card View (<sm) */}
                 <ToolModelMobileCards
-                  visibleRows={visibleRows}
+                  rows={matrix.rows}
+                  showAllRows={showAllRows}
+                  resetKey={matrixTransitionKey}
+                  toggleAnchorRef={toggleRowsBtnRef}
                   columns={matrix.columns}
                   metric={metric}
                   isDark={isDark}
@@ -695,21 +693,24 @@ export function ToolModelMatrix({
 
                 {matrix.rows.length > DEFAULT_MATRIX_MAX_ROWS && (
                   <button
+                    ref={toggleRowsBtnRef}
                     type="button"
+                    aria-expanded={showAllRows}
                     onClick={handleToggleShowAllRows}
                     className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                   >
-                    {showAllRows ? (
-                      <>
-                        <ChevronUp className="h-3.5 w-3.5" />
-                        <span>{t('chart.showLessModels')}</span>
-                      </>
-                    ) : (
-                      <>
-                        <ChevronDown className="h-3.5 w-3.5" />
-                        <span>{t('matrix.showAllTools', { count: matrix.rows.length })}</span>
-                      </>
-                    )}
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={cn(
+                        'h-3.5 w-3.5 transition-transform duration-200',
+                        showAllRows && 'rotate-180'
+                      )}
+                    />
+                    <span>
+                      {showAllRows
+                        ? t('chart.showLessModels')
+                        : t('matrix.showAllTools', { count: matrix.rows.length })}
+                    </span>
                   </button>
                 )}
               </>

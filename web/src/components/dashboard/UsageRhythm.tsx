@@ -649,7 +649,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                   </span>
                 </div>
 
-                <SmoothHeight>
+                <SmoothHeight transitionKey={sideTab}>
                   {sideTab === 'hourly' ? (
                   <div className="space-y-3">
                     <EChartBox
