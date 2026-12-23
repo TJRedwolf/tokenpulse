@@ -553,7 +553,15 @@ export function EfficiencyPanel({
                     onScroll={updateScrollEdge}
                     className="overflow-x-auto"
                   >
-                    <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                    <table className="w-full min-w-[720px] table-fixed border-collapse text-left text-xs">
+                      <colgroup>
+                        <col className="w-[28%]" />
+                        <col className="w-[19%]" />
+                        <col className="w-[12%]" />
+                        <col className="w-[13%]" />
+                        <col className="w-[13%]" />
+                        <col className="w-[15%]" />
+                      </colgroup>
                       <thead>
                         <tr className="border-b border-border/80 bg-muted/25 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                           <th
@@ -617,7 +625,7 @@ export function EfficiencyPanel({
                             >
                               <td
                                 className={cn(
-                                  'sticky left-0 z-10 max-w-[160px] bg-card p-0 font-sans sm:max-w-[260px] lg:max-w-[380px]',
+                                  'sticky left-0 z-10 overflow-hidden bg-card p-0 font-sans',
                                   scrollEdge.left &&
                                     'shadow-[4px_0_8px_-4px_rgba(0,0,0,0.18)] dark:shadow-[4px_0_10px_-4px_rgba(0,0,0,0.55)]'
                                 )}
@@ -631,7 +639,7 @@ export function EfficiencyPanel({
                                         'bg-emerald-500/10 shadow-[inset_2px_0_0_0_rgb(16_185_129),inset_0_1px_0_0_rgb(16_185_129/0.45),inset_0_-1px_0_0_rgb(16_185_129/0.45)] group-hover/row:bg-emerald-500/15'
                                     )}
                                   />
-                                <div className="relative z-10 flex items-center gap-2 py-2.5 pl-2.5 pr-3">
+                                <div className="relative z-10 flex min-w-0 items-center gap-2 py-2.5 pl-2.5 pr-3">
                                   {familyColor && (
                                     <span
                                       className="h-3.5 w-0.5 shrink-0 rounded-full"
@@ -650,7 +658,7 @@ export function EfficiencyPanel({
                                 </div>
                               </td>
 
-                              <td className="w-40 px-3 py-2.5 lg:w-48">
+                              <td className="px-3 py-2.5">
                                 {row.cacheHitRate !== null ? (
                                   <div className="flex items-center gap-2.5">
                                     <div className="h-1.5 w-16 overflow-hidden rounded-full bg-track lg:w-20">

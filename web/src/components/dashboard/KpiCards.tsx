@@ -4,12 +4,10 @@ import { MiniSparkline } from '@/components/charts/MiniSparkline';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { budgetLevel } from '@/lib/budget';
 import { canCompareCosts, formatChange } from '@/lib/trend';
 import { cn, formatPercent, formatTokens } from '@/lib/utils';
 import type {
   AnalyticsPrevious,
-  BudgetStatus,
   DeviceSummary,
   KPISummary,
   PricingCoverage,
@@ -21,7 +19,6 @@ interface KpiCardsProps {
   kpi?: KPISummary;
   devices?: DeviceSummary[];
   timeseries?: TimeseriesPoint[];
-  budgetStatuses?: BudgetStatus[];
   loading?: boolean;
   previous?: AnalyticsPrevious;
   coverage?: PricingCoverage;
@@ -68,7 +65,6 @@ export function KpiCards({
   kpi,
   devices = [],
   timeseries = [],
-  budgetStatuses = [],
   loading = false,
   previous,
   coverage,
@@ -171,10 +167,6 @@ export function KpiCards({
     false
   );
   const burnChange = formatChange(burnRate, prior?.burn_rate_tokens_per_hour, formatTokens);
-
-  const primaryBudget = budgetStatuses.find((b) => b.metric === 'cost') ?? budgetStatuses[0];
-  const primaryBudgetPct = primaryBudget ? Math.min(100, Math.max(0, primaryBudget.ratio * 100)) : 0;
-  const primaryBudgetLevel = primaryBudget ? budgetLevel(primaryBudget.ratio) : 'ok';
 
   const recordsSubtitle = t('kpi.recordsCount', {
     count: (kpi?.record_count ?? 0).toLocaleString('en-US'),
@@ -355,33 +347,9 @@ export function KpiCards({
             )}
           </div>
 
-          {primaryBudget ? (
-            <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
-              <span className="shrink-0 truncate max-w-[84px]" title={primaryBudget.name}>
-                {primaryBudget.name}
-              </span>
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3">
-                <div
-                  className={cn(
-                    'h-full rounded-full transition-all',
-                    primaryBudgetLevel === 'over'
-                      ? 'bg-rose-500'
-                      : primaryBudgetLevel === 'warn'
-                        ? 'bg-amber-500'
-                        : 'bg-brand'
-                  )}
-                  style={{ width: `${primaryBudgetPct}%` }}
-                />
-              </div>
-              <span className="shrink-0 font-mono tabular-nums">
-                {Math.round(primaryBudget.ratio * 100)}%
-              </span>
-            </div>
-          ) : (
-            <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-              {recordsSubtitle}
-            </div>
-          )}
+          <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+            {recordsSubtitle}
+          </div>
 
           {coverage && (
             <PricingCoverageDetails coverage={coverage} onAddModelPrice={onAddModelPrice} />

@@ -118,10 +118,14 @@ export function BreakdownCharts({
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
   const modelCardRef = React.useRef<HTMLDivElement | null>(null);
+  const modelListScrollRef = React.useRef<HTMLDivElement | null>(null);
 
   const handleToggleAllModels = React.useCallback(() => {
     setShowAllModels((prev) => {
       if (prev) {
+        if (modelListScrollRef.current && modelListScrollRef.current.scrollTop > 0) {
+          modelListScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+        }
         scrollCardIntoViewOnCollapse(modelCardRef.current);
       }
       return !prev;
@@ -327,8 +331,8 @@ export function BreakdownCharts({
   const hasSelectedInTail = tailTools.some((tl) => selectedTools.has(tl.key));
 
   return (
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-      <Card className="flex flex-col xl:col-span-5">
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 xl:items-stretch">
+      <Card className="flex min-w-0 flex-col xl:col-span-5">
         <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
           <CardTitle>{t('chart.toolTitle')}</CardTitle>
           <MetricToggle
@@ -338,15 +342,15 @@ export function BreakdownCharts({
             costLabel={t('common.cost')}
           />
         </CardHeader>
-        <CardContent className="@container flex-1">
+        <CardContent className="@container flex flex-1 flex-col justify-center">
           {byTool.length === 0 ? (
             <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.toolEmpty')}
             </div>
           ) : (
             <div className="space-y-0">
-              <div className="flex flex-col items-center gap-4 @[370px]:flex-row @[370px]:items-center @[370px]:gap-4 @[450px]:gap-5">
-                <div className="relative h-[148px] w-[148px] shrink-0 @[450px]:h-[168px] @[450px]:w-[168px] @[510px]:h-[180px] @[510px]:w-[180px]">
+              <div className="flex flex-col items-center gap-4 @[560px]:flex-row @[560px]:items-center @[560px]:gap-5">
+                <div className="relative h-[156px] w-[156px] shrink-0 @[560px]:h-[168px] @[560px]:w-[168px]">
                   <EChartBox
                     option={toolOption}
                     height="100%"
@@ -356,7 +360,7 @@ export function BreakdownCharts({
                   <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-3 text-center">
                     <span
                       title={formattedToolTotal}
-                      className="pointer-events-auto max-w-[78%] truncate font-mono text-sm font-semibold tabular-nums tracking-tight text-foreground @[500px]:text-base"
+                      className="pointer-events-auto max-w-[78%] truncate font-mono text-sm font-semibold tabular-nums tracking-tight text-foreground @[560px]:text-base"
                     >
                       {formattedToolTotal}
                     </span>
@@ -389,7 +393,7 @@ export function BreakdownCharts({
                           }
                         }}
                         className={cn(
-                          'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
+                          'flex w-full min-w-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
                           isOther || onSelectTool
                             ? 'cursor-pointer hover:bg-muted/70'
                             : 'cursor-default',
@@ -407,12 +411,12 @@ export function BreakdownCharts({
                             {item.label || item.key}
                           </span>
                         </span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-                          <span className="hidden text-[11px] text-muted-foreground @[450px]:inline">
+                        <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
+                          <span className="hidden text-[11px] text-muted-foreground @[340px]:inline">
                             {secondaryVal}
                           </span>
                           <span className="font-medium text-foreground">{formattedVal}</span>
-                          <span className="w-12 text-right text-muted-foreground">
+                          <span className="w-11 text-right text-muted-foreground">
                             {toolMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
                           </span>
                         </span>
@@ -441,7 +445,7 @@ export function BreakdownCharts({
                           aria-pressed={isSelected}
                           onClick={(e) => onSelectTool?.(tl.key, e.ctrlKey || e.metaKey || e.shiftKey)}
                           className={cn(
-                            'flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong cursor-pointer',
+                            'flex w-full min-w-0 items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong cursor-pointer',
                             isSelected && 'bg-emerald-500/10 ring-1 ring-emerald-500/40 hover:bg-emerald-500/15'
                           )}
                         >
@@ -465,7 +469,7 @@ export function BreakdownCharts({
         </CardContent>
       </Card>
 
-      <Card ref={modelCardRef} className="flex flex-col xl:col-span-7">
+      <Card ref={modelCardRef} className="flex min-w-0 flex-col xl:col-span-7">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <div className="flex items-center gap-1.5">
@@ -498,16 +502,27 @@ export function BreakdownCharts({
             />
           </div>
         </CardHeader>
-        <CardContent className="flex-1">
+        <CardContent className="flex flex-1 flex-col">
           {byModel.length === 0 ? (
             <div className="flex h-[248px] items-center justify-center text-xs text-muted-foreground">
               {t('chart.modelEmpty')}
             </div>
           ) : (
-            <SmoothHeight transitionKey={modelView}>
+            <SmoothHeight
+              transitionKey={modelView}
+              className="flex flex-1 flex-col"
+              contentClassName="flex flex-1 flex-col"
+            >
               {modelView === 'family' ? (
-                <div>
-                  <div className="space-y-1.5">
+                <div className="flex flex-1 flex-col">
+                  <div
+                    ref={modelListScrollRef}
+                    className={cn(
+                      'max-h-[372px] overflow-y-auto',
+                      overflowFamilies.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
+                    )}
+                  >
+                    <div className="space-y-1.5">
                     {primaryFamilies.map((fam) => {
                       const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
                       const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -585,7 +600,6 @@ export function BreakdownCharts({
                   </div>
 
                   {overflowFamilies.length > 0 && (
-                    <>
                       <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
                         {overflowFamilies.map((fam) => {
                           const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
@@ -662,11 +676,14 @@ export function BreakdownCharts({
                           );
                         })}
                       </CollapsibleSection>
+                  )}
+                  </div>
 
+                  {overflowFamilies.length > 0 && (
                       <button
                         type="button"
                         onClick={handleToggleAllModels}
-                        className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
                       >
                         {showAllModels ? (
                           <>
@@ -680,12 +697,18 @@ export function BreakdownCharts({
                           </>
                         )}
                       </button>
-                    </>
                   )}
                 </div>
               ) : (
-                <div>
-                  <div className="space-y-1.5">
+                <div className="flex flex-1 flex-col">
+                  <div
+                    ref={modelListScrollRef}
+                    className={cn(
+                      'max-h-[372px] overflow-y-auto',
+                      overflowModels.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
+                    )}
+                  >
+                    <div className="space-y-1.5">
                     {primaryModels.map((item) => {
                       const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
                       const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
@@ -749,7 +772,6 @@ export function BreakdownCharts({
                   </div>
 
                   {overflowModels.length > 0 && (
-                    <>
                       <CollapsibleSection open={showAllModels} contentClassName="space-y-1.5 pt-1.5">
                         {overflowModels.map((item) => {
                           const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
@@ -812,11 +834,14 @@ export function BreakdownCharts({
                           );
                         })}
                       </CollapsibleSection>
+                  )}
+                  </div>
 
+                  {overflowModels.length > 0 && (
                       <button
                         type="button"
                         onClick={handleToggleAllModels}
-                        className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
+                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground"
                       >
                         {showAllModels ? (
                           <>
@@ -830,7 +855,6 @@ export function BreakdownCharts({
                           </>
                         )}
                       </button>
-                    </>
                   )}
                 </div>
               )}

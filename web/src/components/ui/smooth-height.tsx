@@ -78,6 +78,7 @@ export function SmoothHeight({
       outer.style.transition = 'none';
       outer.style.height = `${fromHeight}px`;
       outer.style.overflow = 'hidden';
+      outer.style.willChange = 'height';
       void outer.offsetHeight;
       outer.style.transition = `height ${durationMs}ms ${EASING}`;
       outer.style.height = `${nextHeight}px`;
@@ -90,6 +91,7 @@ export function SmoothHeight({
         outer.style.transition = '';
         outer.style.height = '';
         outer.style.overflow = '';
+        outer.style.willChange = '';
         prevHeightRef.current = inner.getBoundingClientRect().height;
         prevWidthRef.current = outer.getBoundingClientRect().width;
       }, durationMs + 80);
@@ -111,6 +113,7 @@ export function SmoothHeight({
       outer.style.transition = '';
       outer.style.height = '';
       outer.style.overflow = '';
+      outer.style.willChange = '';
       prevHeightRef.current = inner.getBoundingClientRect().height;
       prevWidthRef.current = outer.getBoundingClientRect().width;
     };
@@ -186,8 +189,8 @@ export function SmoothHeight({
   }, [transitionKey, keyedMode, animateHeight]);
 
   return (
-    <div ref={outerRef} className={className}>
-      <div ref={innerRef} className={cn('flow-root', contentClassName)}>
+    <div ref={outerRef} className={cn('min-w-0', className)}>
+      <div ref={innerRef} className={cn('flow-root min-w-0', contentClassName)}>
         {children}
       </div>
     </div>
@@ -258,6 +261,7 @@ export function CollapsibleSection({
       outer.style.height = `${fromHeight}px`;
       outer.style.opacity = fromHeight > 0 ? outer.style.opacity || '1' : '0';
       outer.style.overflow = 'hidden';
+      outer.style.willChange = 'height, opacity';
       void outer.offsetHeight;
       outer.style.transition = `height ${durationMs}ms ${EASING}, opacity ${Math.round(durationMs * 0.85)}ms ease-out`;
       outer.style.height = `${targetHeight}px`;
@@ -274,6 +278,7 @@ export function CollapsibleSection({
         outer.style.height = '';
         outer.style.opacity = '';
         outer.style.overflow = '';
+        outer.style.willChange = '';
       };
       const onEnd = (e: TransitionEvent) => {
         if (e.target !== outer || e.propertyName !== 'height') return;
@@ -292,6 +297,7 @@ export function CollapsibleSection({
       outer.style.height = `${fromHeight}px`;
       outer.style.opacity = '1';
       outer.style.overflow = 'hidden';
+      outer.style.willChange = 'height, opacity';
       void outer.offsetHeight;
       outer.style.transition = `height ${durationMs}ms ${EASING}, opacity ${Math.round(durationMs * 0.75)}ms ease-out`;
       outer.style.height = '0px';
@@ -310,6 +316,7 @@ export function CollapsibleSection({
         outer.style.height = '0px';
         outer.style.opacity = '0';
         outer.style.overflow = 'hidden';
+        outer.style.willChange = '';
         setRendered(false);
       };
       const onEnd = (e: TransitionEvent) => {
@@ -334,8 +341,8 @@ export function CollapsibleSection({
   if (!rendered) return null;
 
   return (
-    <div ref={outerRef} className={className} aria-hidden={!open || undefined}>
-      <div ref={innerRef} className={cn('flow-root', contentClassName)}>
+    <div ref={outerRef} className={cn('min-w-0', className)} aria-hidden={!open || undefined}>
+      <div ref={innerRef} className={cn('flow-root min-w-0', contentClassName)}>
         {children}
       </div>
     </div>
@@ -373,6 +380,7 @@ export function useSmoothTableCollapse(
       el.style.transition = '';
       el.style.height = '';
       el.style.overflowY = '';
+      el.style.willChange = '';
     }
   }, [keepExpanded, expanded]);
 
@@ -441,6 +449,7 @@ export function useSmoothTableCollapse(
       el.style.transition = 'none';
       el.style.height = `${fromHeight}px`;
       el.style.overflowY = 'hidden';
+      el.style.willChange = 'height';
       void el.offsetHeight;
       el.style.transition = `height ${durationMs}ms ${EASING}`;
       el.style.height = `${fullHeight}px`;
@@ -455,6 +464,7 @@ export function useSmoothTableCollapse(
         el.style.transition = '';
         el.style.height = '';
         el.style.overflowY = '';
+        el.style.willChange = '';
       };
       const onEnd = (e: TransitionEvent) => {
         if (e.target !== el || e.propertyName !== 'height') return;
@@ -473,6 +483,7 @@ export function useSmoothTableCollapse(
       el.style.transition = 'none';
       el.style.height = `${fromHeight}px`;
       el.style.overflowY = 'hidden';
+      el.style.willChange = 'height';
       void el.offsetHeight;
       el.style.transition = `height ${durationMs}ms ${EASING}`;
       el.style.height = `${collapsedHeight}px`;
@@ -489,6 +500,7 @@ export function useSmoothTableCollapse(
         el.style.transition = 'none';
         el.style.height = `${collapsedHeight}px`;
         el.style.overflowY = 'hidden';
+        el.style.willChange = '';
         pendingStyleClearRef.current = true;
         setKeepExpanded(false);
       };

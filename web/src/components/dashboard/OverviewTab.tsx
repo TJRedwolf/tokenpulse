@@ -72,7 +72,6 @@ export function OverviewTab({
           previous={isStale || partialHistory ? undefined : data?.previous}
           devices={data?.by_device}
           timeseries={data?.timeseries}
-          budgetStatuses={showBudgets ? budgetStatuses : []}
           loading={loading && !hasResult}
           onOpenDevices={onOpenDevices}
           onAddModelPrice={isAdmin ? onAddModelPrice : undefined}

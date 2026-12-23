@@ -95,9 +95,17 @@ export function BudgetProgress({ statuses, onManage, stacked = false }: BudgetPr
           const level = budgetLevel(item.ratio);
           const pct = Math.max(0, item.ratio * 100);
           const barWidth = Math.min(100, pct);
-          const usedStr = formatBudgetValue(item.metric, item.used, currency);
+          const costUnavailable = item.metric === 'cost' && Boolean(item.cost_unavailable);
+          const partialCost = item.metric === 'cost' && Boolean(item.partial_cost);
+          const usedStr = costUnavailable
+            ? '—'
+            : partialCost
+              ? `≥${formatBudgetValue(item.metric, item.used, currency)}`
+              : formatBudgetValue(item.metric, item.used, currency);
           const limitStr = formatBudgetValue(item.metric, item.limit, currency);
-          const projection = computeBudgetProjection(item.used, item.period_start, item.period_end);
+          const projection = costUnavailable
+            ? { remainingDays: 0, projectedUsed: null, progressRatio: 0 }
+            : computeBudgetProjection(item.used, item.period_start, item.period_end);
           const projectedStr =
             projection.projectedUsed !== null
               ? formatBudgetValue(item.metric, projection.projectedUsed, currency)

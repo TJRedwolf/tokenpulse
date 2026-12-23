@@ -74,7 +74,7 @@ export function ToolModelRankingView({
           onSelectToolModel?.(pair.tool, pair.models, e.ctrlKey || e.metaKey || e.shiftKey)
         }
         className={cn(
-          'group flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong sm:flex-row sm:items-center sm:gap-3',
+          'group flex w-full min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong sm:flex-row sm:items-center sm:gap-3',
           isSelected && 'border-foreground/70 bg-foreground/[0.06] ring-1 ring-foreground/50'
         )}
       >
@@ -89,9 +89,12 @@ export function ToolModelRankingView({
               `#${idx + 1}`
             )}
           </span>
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
-            <ToolIcon tool={pair.tool} className="h-3.5 w-3.5" />
-            <span>{pair.tool}</span>
+          <span
+            className="inline-flex max-w-[140px] shrink-0 items-center gap-1.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground"
+            title={pair.tool}
+          >
+            <ToolIcon tool={pair.tool} className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{pair.tool}</span>
           </span>
           <span className="shrink-0 text-[11px] text-muted-foreground">×</span>
           {pair.colKey === MATRIX_OTHER_KEY ? (
