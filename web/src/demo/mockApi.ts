@@ -17,6 +17,7 @@ import type {
   UserProfileResponse,
   UserRecord,
 } from '@/types/api';
+import { renderDemoProfileCardSvg } from './profileCardSvg';
 
 interface RateDef {
   input: number;
@@ -122,24 +123,6 @@ function dateSeed(key: string): number {
   return Number(key.replace(/-/g, '')) || 20261223;
 }
 
-function fmtCompact(n: number): string {
-  if (!Number.isFinite(n)) return '0';
-  const abs = Math.abs(n);
-  if (abs >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (abs >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (abs >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
-  return String(Math.round(n));
-}
-
-function escXml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
 // Realistic model pricing aligned with hub/pricing/pricing.go (USD per 1M tokens)
 const BASE_PRICING: Record<string, Omit<RateDef, 'updatedAt'>> = {
   'claude-sonnet-4-5': { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75, source: 'litellm', isOverride: false },
@@ -198,42 +181,6 @@ const HOUR_WEIGHTS = [
   0.42, 0.88, 1.15, 1.1, 0.58, 0.72, 1.18, 1.28,
   1.22, 1.05, 0.68, 0.55, 0.96, 1.14, 0.98, 0.62,
 ];
-
-interface SkinPalette {
-  bg: string;
-  card: string;
-  border: string;
-  text: string;
-  muted: string;
-  accent: string;
-}
-
-const CARD_SKINS: Record<string, { dark: SkinPalette; light: SkinPalette }> = {
-  default: {
-    dark: { bg: '#0c0f14', card: '#141922', border: '#232a36', text: '#f4f4f5', muted: '#9ca3af', accent: '#10b981' },
-    light: { bg: '#ffffff', card: '#f8fafc', border: '#e2e8f0', text: '#0f172a', muted: '#64748b', accent: '#059669' },
-  },
-  github: {
-    dark: { bg: '#0d1117', card: '#161b22', border: '#30363d', text: '#e6edf3', muted: '#8b949e', accent: '#3fb950' },
-    light: { bg: '#ffffff', card: '#f6f8fa', border: '#d0d7de', text: '#1f2328', muted: '#656d76', accent: '#1a7f37' },
-  },
-  tokyo: {
-    dark: { bg: '#1a1b26', card: '#24283b', border: '#3b4261', text: '#c0caf5', muted: '#7aa2f7', accent: '#7dcfff' },
-    light: { bg: '#e1e2e7', card: '#d5d6db', border: '#b4b5b9', text: '#3760bf', muted: '#6172b0', accent: '#007197' },
-  },
-  dracula: {
-    dark: { bg: '#282a36', card: '#343746', border: '#44475a', text: '#f8f8f2', muted: '#bd93f9', accent: '#50fa7b' },
-    light: { bg: '#f8f8f2', card: '#efefef', border: '#d4d4d8', text: '#282a36', muted: '#6272a4', accent: '#7c3aed' },
-  },
-  nord: {
-    dark: { bg: '#2e3440', card: '#3b4252', border: '#4c566a', text: '#eceff4', muted: '#88c0d0', accent: '#8fbcbb' },
-    light: { bg: '#eceff4', card: '#e5e9f0', border: '#d8dee9', text: '#2e3440', muted: '#4c566a', accent: '#5e81ac' },
-  },
-  catppuccin: {
-    dark: { bg: '#1e1e2e', card: '#313244', border: '#45475a', text: '#cdd6f4', muted: '#a6adc8', accent: '#a6e3a1' },
-    light: { bg: '#eff1f5', card: '#e6e9ef', border: '#ccd0da', text: '#4c4f69', muted: '#6c6f85', accent: '#40a02b' },
-  },
-};
 
 function emptyAgg(): AggBucket {
   return {
@@ -363,7 +310,7 @@ export function installDemoMock(): void {
   };
 
   let publicPageState: ProfilePageSettings = {
-    enabled: true,
+    enabled: false,
     username: 'alex',
     nickname: 'Alex',
     bio: 'Building self-hosted developer tools & AI coding workflows.',
@@ -377,9 +324,9 @@ export function installDemoMock(): void {
     trend: true,
     badge: true,
     badge_metrics: ['tokens', '30d', 'streak'],
-    breakdown_range: '30d',
-    show_cost: true,
-    theme: 'dark',
+    breakdown_range: 'all',
+    show_cost: false,
+    theme: 'auto',
     skin: 'default',
     accent: '',
     compact: false,
@@ -1309,205 +1256,78 @@ export function installDemoMock(): void {
   }
 
   function renderDemoCardSvg(params: URLSearchParams): string {
-    const kind = params.get('kind') || 'overview';
-    const isEn = params.get('locale') === 'en';
-    const rawSkin = params.get('skin') || 'default';
-    const skinKey = rawSkin in CARD_SKINS ? rawSkin : 'default';
-    const mode = params.get('theme') === 'light' ? 'light' : 'dark';
-    const pal: SkinPalette = { ...CARD_SKINS[skinKey][mode] };
-    const customAccent = params.get('accent');
-    if (customAccent && /^[0-9a-fA-F]{6}$/.test(customAccent)) pal.accent = `#${customAccent}`;
-    const hideBorder = params.get('hide_border') === '1';
-    const transparent = params.get('bg') === 'transparent';
-    const showCost = params.get('show_cost') === '1';
-    const range = params.get('range') || 'all';
     const noFilter = { matches: () => true, scale: 1 };
-
+    const range = params.get('range') || 'all';
     const allWin = aggregateWindow(0, dayRecords.length, false, noFilter, 'Asia/Shanghai');
-    const w30 = aggregateWindow(dayRecords.length - 30, dayRecords.length, false, noFilter, 'Asia/Shanghai');
     const pickWin =
       range === '30d'
-        ? w30
+        ? aggregateWindow(dayRecords.length - 30, dayRecords.length, false, noFilter, 'Asia/Shanghai')
         : range === '365d'
           ? aggregateWindow(dayRecords.length - 365, dayRecords.length, false, noFilter, 'Asia/Shanghai')
           : allWin;
 
     const last365 = dayRecords.slice(-365);
+    const days = last365.map((d) => d.entries.reduce((s, e) => s + e.totT, 0));
     let activeDays = 0;
     let curStreak = 0;
-    for (const d of last365) {
-      if (d.entries.reduce((s, e) => s + e.totT, 0) > 0) activeDays++;
-    }
-    for (let i = last365.length - 1; i >= 0; i--) {
-      if (last365[i].entries.reduce((s, e) => s + e.totT, 0) > 0) curStreak++;
-      else if (i < last365.length - 1) break;
-    }
-
-    const hitPct = `${((allWin.kpi.cache_hit_rate ?? 0) * 100).toFixed(1)}%`;
-    const bgFill = transparent ? 'none' : pal.bg;
-    const strokeAttr = hideBorder ? 'none' : pal.border;
-
-    if (kind === 'badge') {
-      const metric = params.get('metric') || 'tokens';
-      let val = `${fmtCompact(allWin.kpi.total_tokens)} tok`;
-      if (metric === '30d') val = `${isEn ? '30d ' : '近30天 '}${fmtCompact(w30.kpi.total_tokens)}`;
-      else if (metric === 'streak') val = `${isEn ? 'Streak ' : '连续 '}${curStreak}${isEn ? 'd' : ' 天'}`;
-      else if (metric === 'active') val = `${isEn ? 'Active ' : '活跃 '}${activeDays}${isEn ? 'd' : ' 天'}`;
-      const lw = 86;
-      const rw = Math.max(96, val.length * 8 + 24);
-      const tw = lw + rw;
-      return `<svg xmlns="http://www.w3.org/2000/svg" width="${tw}" height="28" viewBox="0 0 ${tw} 28">
-        <rect width="${tw}" height="28" rx="6" fill="${pal.card}" stroke="${strokeAttr}"/>
-        <rect width="${lw}" height="28" rx="6" fill="${pal.bg}"/>
-        <rect x="${lw - 6}" width="6" height="28" fill="${pal.bg}"/>
-        <circle cx="14" cy="14" r="4" fill="${pal.accent}"/>
-        <text x="24" y="18" fill="${pal.text}" font-family="system-ui,-apple-system,sans-serif" font-size="11.5" font-weight="600">TokenPulse</text>
-        <text x="${lw + rw / 2}" y="18" text-anchor="middle" fill="${pal.accent}" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">${escXml(val)}</text>
-      </svg>`;
-    }
-
-    const W = 760;
-    let H = 310;
-    if (kind === 'stats') H = 190;
-    else if (kind === 'heatmap') H = 195;
-    else if (kind === 'trend') H = 220;
-    else if (kind === 'tools' || kind === 'models') H = 250;
-
-    const titleMap: Record<string, string> = {
-      overview: isEn ? 'TokenPulse · Usage Overview' : 'TokenPulse · 综合用量总览',
-      stats: isEn ? 'TokenPulse · Core Stats' : 'TokenPulse · 综合统计',
-      heatmap: isEn ? 'TokenPulse · 365d Activity' : 'TokenPulse · 年度活跃热力图',
-      trend: isEn ? 'TokenPulse · 30-Day Trend' : 'TokenPulse · 近 30 天趋势',
-      tools: isEn ? 'TokenPulse · Top AI Tools' : 'TokenPulse · 常用 AI 工具',
-      models: isEn ? 'TokenPulse · Top Models' : 'TokenPulse · 常用模型',
-    };
-
-    const header = `
-      <circle cx="28" cy="28" r="5" fill="${pal.accent}"/>
-      <text x="42" y="32" fill="${pal.text}" font-family="system-ui,-apple-system,sans-serif" font-size="14" font-weight="700">${escXml(titleMap[kind] || titleMap.overview)}</text>
-      <text x="${W - 24}" y="32" text-anchor="end" fill="${pal.muted}" font-family="ui-monospace,monospace" font-size="11">${escXml(dateKeyInTZ(new Date(), 'Asia/Shanghai'))} · Demo</text>
-    `;
-
-    let body = '';
-    if (kind === 'overview' || kind === 'stats') {
-      const costText = showCost ? `~$${allWin.kpi.total_cost_usd.toFixed(0)}` : '';
-      body += `
-        <rect x="24" y="48" width="230" height="72" rx="10" fill="${pal.card}" stroke="${pal.border}"/>
-        <text x="38" y="70" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? 'All-Time Tokens' : '累计 Token 消耗'}</text>
-        <text x="38" y="102" fill="${pal.text}" font-family="ui-monospace,monospace" font-size="24" font-weight="700">${fmtCompact(allWin.kpi.total_tokens)}</text>
-        <text x="240" y="70" text-anchor="end" fill="${pal.accent}" font-family="ui-monospace,monospace" font-size="11" font-weight="600">${isEn ? 'Hit ' : '缓存 '}${hitPct}</text>
-        ${costText ? `<text x="240" y="102" text-anchor="end" fill="${pal.muted}" font-family="ui-monospace,monospace" font-size="11">${escXml(costText)}</text>` : ''}
-
-        <rect x="268" y="48" width="146" height="72" rx="10" fill="${pal.card}" stroke="${pal.border}"/>
-        <text x="282" y="70" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? '30d Tokens' : '近 30 天'}</text>
-        <text x="282" y="102" fill="${pal.text}" font-family="ui-monospace,monospace" font-size="21" font-weight="700">${fmtCompact(w30.kpi.total_tokens)}</text>
-
-        <rect x="428" y="48" width="146" height="72" rx="10" fill="${pal.card}" stroke="${pal.border}"/>
-        <text x="442" y="70" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? 'Active Days (1y)' : '年度活跃'}</text>
-        <text x="442" y="102" fill="${pal.text}" font-family="ui-monospace,monospace" font-size="21" font-weight="700">${activeDays}${isEn ? 'd' : ' 天'}</text>
-
-        <rect x="588" y="48" width="148" height="72" rx="10" fill="${pal.card}" stroke="${pal.border}"/>
-        <text x="602" y="70" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? 'Current Streak' : '当前连续'}</text>
-        <text x="602" y="102" fill="${pal.accent}" font-family="ui-monospace,monospace" font-size="21" font-weight="700">${curStreak}${isEn ? 'd' : ' 天'}</text>
-      `;
-      if (kind === 'stats') {
-        const tot = Math.max(1, allWin.kpi.total_tokens);
-        const segs = [
-          { k: isEn ? 'Cache Read' : '缓存读取', v: allWin.kpi.cache_read_tokens / tot, c: pal.accent },
-          { k: isEn ? 'Input' : '常规输入', v: allWin.kpi.input_tokens / tot, c: '#38bdf8' },
-          { k: isEn ? 'Cache Write' : '缓存写入', v: allWin.kpi.cache_write_tokens / tot, c: '#f59e0b' },
-          { k: isEn ? 'Output' : '输出', v: allWin.kpi.output_tokens / tot, c: '#a855f7' },
-        ];
-        let x = 24;
-        const barW = W - 48;
-        body += '<g>';
-        for (const s of segs) {
-          const w = Math.max(4, Math.round(barW * s.v));
-          body += `<rect x="${x}" y="138" width="${w - 2}" height="10" rx="3" fill="${s.c}"/>`;
-          x += w;
-        }
-        segs.forEach((s, i) => {
-          const lx = 24 + i * 178;
-          body += `<circle cx="${lx + 5}" cy="166" r="4" fill="${s.c}"/><text x="${lx + 15}" y="170" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${escXml(s.k)} ${(s.v * 100).toFixed(1)}%</text>`;
-        });
-        body += '</g>';
+    let maxStreak = 0;
+    let run = 0;
+    for (const v of days) {
+      if (v > 0) {
+        activeDays++;
+        run++;
+        if (run > maxStreak) maxStreak = run;
       } else {
-        const max30 = Math.max(1, ...w30.timeseries.map((p) => p.total_tokens));
-        body += `<rect x="24" y="132" width="384" height="92" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-        body += `<text x="38" y="152" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? 'Last 30 Days' : '近 30 天趋势'}</text>`;
-        w30.timeseries.forEach((pt, idx) => {
-          const bh = pt.total_tokens <= 0 ? 2 : Math.max(4, Math.round((pt.total_tokens / max30) * 52));
-          const bx = 38 + idx * 11.8;
-          const by = 214 - bh;
-          const op = pt.total_tokens <= 0 ? 0.12 : 0.45 + 0.55 * (pt.total_tokens / max30);
-          body += `<rect x="${bx.toFixed(1)}" y="${by}" width="8.5" height="${bh}" rx="2" fill="${pal.accent}" opacity="${op.toFixed(2)}"/>`;
-        });
-
-        body += `<rect x="422" y="132" width="314" height="92" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-        body += `<text x="436" y="152" fill="${pal.muted}" font-family="system-ui,sans-serif" font-size="11">${isEn ? 'Top Tools' : '常用工具'}</text>`;
-        const top3 = pickWin.by_tool.slice(0, 3);
-        const tTot = Math.max(1, pickWin.kpi.total_tokens);
-        top3.forEach((item, idx) => {
-          const yy = 171 + idx * 20;
-          const pct = item.total_tokens / tTot;
-          body += `<text x="436" y="${yy}" fill="${pal.text}" font-family="ui-monospace,monospace" font-size="11">${escXml(item.key)}</text>`;
-          body += `<rect x="532" y="${yy - 8}" width="142" height="7" rx="3.5" fill="${pal.bg}"/>`;
-          body += `<rect x="532" y="${yy - 8}" width="${Math.max(6, Math.round(142 * pct))}" height="7" rx="3.5" fill="${pal.accent}" opacity="${(1 - idx * 0.22).toFixed(2)}"/>`;
-          body += `<text x="722" y="${yy}" text-anchor="end" fill="${pal.muted}" font-family="ui-monospace,monospace" font-size="10.5">${(pct * 100).toFixed(1)}%</text>`;
-        });
-
-        const slice = last365.slice(-260);
-        const maxH = Math.max(1, ...slice.map((d) => d.entries.reduce((s, e) => s + e.totT, 0)));
-        body += `<rect x="24" y="236" width="712" height="56" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-        for (let col = 0; col < 52; col++) {
-          for (let row = 0; row < 5; row++) {
-            const d = slice[col * 5 + row];
-            const v = d ? d.entries.reduce((s, e) => s + e.totT, 0) : 0;
-            const op = v <= 0 ? 0.06 : 0.22 + 0.78 * Math.sqrt(v / maxH);
-            body += `<rect x="${38 + col * 13.2}" y="${246 + row * 7.8}" width="9.6" height="5.8" rx="1.5" fill="${v <= 0 ? pal.muted : pal.accent}" opacity="${op.toFixed(2)}"/>`;
-          }
-        }
+        run = 0;
       }
-    } else if (kind === 'trend') {
-      const max30 = Math.max(1, ...w30.timeseries.map((p) => p.total_tokens));
-      body += `<rect x="24" y="48" width="712" height="148" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-      w30.timeseries.forEach((pt, idx) => {
-        const bh = pt.total_tokens <= 0 ? 2 : Math.max(4, Math.round((pt.total_tokens / max30) * 104));
-        const bx = 42 + idx * 22.8;
-        const by = 176 - bh;
-        const op = pt.total_tokens <= 0 ? 0.12 : 0.45 + 0.55 * (pt.total_tokens / max30);
-        body += `<rect x="${bx.toFixed(1)}" y="${by}" width="15" height="${bh}" rx="3" fill="${pal.accent}" opacity="${op.toFixed(2)}"/>`;
-      });
-    } else if (kind === 'heatmap') {
-      const maxH = Math.max(1, ...last365.map((d) => d.entries.reduce((s, e) => s + e.totT, 0)));
-      body += `<rect x="24" y="48" width="712" height="122" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-      for (let col = 0; col < 52; col++) {
-        for (let row = 0; row < 7; row++) {
-          const d = last365[col * 7 + row];
-          const v = d ? d.entries.reduce((s, e) => s + e.totT, 0) : 0;
-          const op = v <= 0 ? 0.08 : 0.22 + 0.78 * Math.sqrt(v / maxH);
-          body += `<rect x="${40 + col * 13.1}" y="${64 + row * 13.2}" width="10" height="10" rx="2" fill="${v <= 0 ? pal.muted : pal.accent}" opacity="${op.toFixed(2)}"/>`;
-        }
-      }
-    } else {
-      const items = (kind === 'models' ? pickWin.by_model : pickWin.by_tool).slice(0, 6);
-      const tot = Math.max(1, pickWin.kpi.total_tokens);
-      body += `<rect x="24" y="48" width="712" height="180" rx="10" fill="${pal.card}" stroke="${pal.border}"/>`;
-      items.forEach((item, idx) => {
-        const yy = 76 + idx * 26;
-        const pct = item.total_tokens / tot;
-        body += `<text x="42" y="${yy}" fill="${pal.text}" font-family="ui-monospace,monospace" font-size="12">${escXml(item.key)}</text>`;
-        body += `<rect x="235" y="${yy - 10}" width="370" height="9" rx="4.5" fill="${pal.bg}"/>`;
-        body += `<rect x="235" y="${yy - 10}" width="${Math.max(8, Math.round(370 * pct))}" height="9" rx="4.5" fill="${pal.accent}" opacity="${(1 - idx * 0.12).toFixed(2)}"/>`;
-        body += `<text x="718" y="${yy}" text-anchor="end" fill="${pal.muted}" font-family="ui-monospace,monospace" font-size="11.5">${fmtCompact(item.total_tokens)} (${(pct * 100).toFixed(1)}%)</text>`;
-      });
+    }
+    for (let i = days.length - 1; i >= 0; i--) {
+      if (days[i] > 0) curStreak++;
+      else if (i < days.length - 1) break;
     }
 
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
-      <rect width="${W}" height="${H}" rx="14" fill="${bgFill}" stroke="${strokeAttr}"/>
-      ${header}
-      ${body}
-    </svg>`;
+    const rawTheme = params.get('theme');
+    const theme = rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : 'auto';
+    const endDate = last365[last365.length - 1].date;
+
+    return renderDemoProfileCardSvg(
+      {
+        kind: params.get('kind') || 'overview',
+        locale: params.get('locale') === 'en' ? 'en' : 'zh',
+        theme,
+        skin: params.get('skin') || 'default',
+        accent: params.get('accent') || '',
+        compact: params.get('compact') === '1',
+        hideBorder: params.get('hide_border') === '1',
+        transparentBg: params.get('bg') === 'transparent',
+        showCost: params.get('show_cost') === '1',
+        range,
+        metric: params.get('metric') || 'tokens',
+      },
+      {
+        firstDay: last365[0].date,
+        days,
+        totalTokens: allWin.kpi.total_tokens,
+        inputTokens: allWin.kpi.input_tokens,
+        outputTokens: allWin.kpi.output_tokens,
+        cacheReadTokens: allWin.kpi.cache_read_tokens,
+        cacheWriteTokens: allWin.kpi.cache_write_tokens,
+        totalCostUSD: allWin.kpi.total_cost_usd,
+        activeDays,
+        currentStreak: curStreak,
+        longestStreak: maxStreak,
+      },
+      {
+        endDate,
+        totalTokens: pickWin.kpi.total_tokens,
+        items: pickWin.by_tool.map((t) => ({ name: t.key, tokens: t.total_tokens })),
+      },
+      {
+        endDate,
+        totalTokens: pickWin.kpi.total_tokens,
+        items: pickWin.by_model.map((m) => ({ name: m.key, tokens: m.total_tokens })),
+      }
+    );
   }
 
   function getPricingList(): ModelPrice[] {
