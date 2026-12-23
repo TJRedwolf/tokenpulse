@@ -155,20 +155,20 @@ const BASE_PRICING: Record<string, Omit<RateDef, 'updatedAt'>> = {
 
 const STREAMS: StreamDef[] = [
   // macbook-pro
-  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-sonnet-4-5', tier: 'premium', weight: 21.0, hitRate: 0.935, outRatio: 0.0078, cwRatio: 0.088, avgRec: 132000, ramp: [0.65, 1.12] },
-  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-opus-4-5', tier: 'premium', weight: 6.5, hitRate: 0.91, outRatio: 0.0095, cwRatio: 0.115, avgRec: 145000, ramp: [0.3, 1.35] },
-  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-haiku-4-5', tier: 'budget', weight: 4.0, hitRate: 0.915, outRatio: 0.011, cwRatio: 0.062, avgRec: 64000, ramp: [0.75, 1.05] },
+  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-sonnet-4-5', tier: 'premium', weight: 21.0, hitRate: 0.935, outRatio: 0.0078, cwRatio: 0.0038, avgRec: 132000, ramp: [0.65, 1.12] },
+  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-opus-4-5', tier: 'premium', weight: 6.5, hitRate: 0.91, outRatio: 0.0095, cwRatio: 0.0052, avgRec: 145000, ramp: [0.3, 1.35] },
+  { device: 'dev-macbook-pro', tool: 'claude-code', model: 'claude-haiku-4-5', tier: 'budget', weight: 4.0, hitRate: 0.915, outRatio: 0.011, cwRatio: 0.0025, avgRec: 64000, ramp: [0.75, 1.05] },
   { device: 'dev-macbook-pro', tool: 'antigravity', model: 'gemini-2.5-pro', tier: 'mid', weight: 11.5, hitRate: 0.922, outRatio: 0.007, cwRatio: 0, avgRec: 174000, ramp: [0.22, 1.5] },
   { device: 'dev-macbook-pro', tool: 'antigravity', model: 'gemini-2.5-flash', tier: 'budget', weight: 6.2, hitRate: 0.938, outRatio: 0.0078, cwRatio: 0, avgRec: 152000, ramp: [0.25, 1.38] },
   { device: 'dev-macbook-pro', tool: 'codex', model: 'gpt-5.3-codex', tier: 'mid', weight: 8.0, hitRate: 0.872, outRatio: 0.0062, cwRatio: 0, avgRec: 108000, ramp: [0.38, 1.34] },
-  { device: 'dev-macbook-pro', tool: 'cursor', model: 'claude-sonnet-4-5', tier: 'premium', weight: 3.8, hitRate: 0.848, outRatio: 0.0125, cwRatio: 0.048, avgRec: 74000, ramp: [1.3, 0.7] },
+  { device: 'dev-macbook-pro', tool: 'cursor', model: 'claude-sonnet-4-5', tier: 'premium', weight: 3.8, hitRate: 0.848, outRatio: 0.0125, cwRatio: 0.0022, avgRec: 74000, ramp: [1.3, 0.7] },
   { device: 'dev-macbook-pro', tool: 'cursor', model: 'gpt-5', tier: 'mid', weight: 2.1, hitRate: 0.818, outRatio: 0.0135, cwRatio: 0, avgRec: 68000, ramp: [1.2, 0.78] },
 
   // linux-devbox
   { device: 'dev-linux-devbox', tool: 'codex', model: 'gpt-5.3-codex', tier: 'mid', weight: 10.2, hitRate: 0.858, outRatio: 0.0058, cwRatio: 0, avgRec: 104000, ramp: [0.45, 1.28] },
   { device: 'dev-linux-devbox', tool: 'opencode', model: 'deepseek-v3.2', tier: 'budget', weight: 8.2, hitRate: 0.954, outRatio: 0.0062, cwRatio: 0, avgRec: 198000, ramp: [0.55, 1.26] },
   { device: 'dev-linux-devbox', tool: 'opencode', model: 'deepseek-reasoner', tier: 'budget', weight: 2.6, hitRate: 0.916, outRatio: 0.0102, cwRatio: 0, avgRec: 158000, ramp: [0.5, 1.15] },
-  { device: 'dev-linux-devbox', tool: 'claude-code', model: 'claude-sonnet-4-5', tier: 'premium', weight: 4.0, hitRate: 0.93, outRatio: 0.0078, cwRatio: 0.088, avgRec: 126000, ramp: [0.7, 1.08] },
+  { device: 'dev-linux-devbox', tool: 'claude-code', model: 'claude-sonnet-4-5', tier: 'premium', weight: 4.0, hitRate: 0.93, outRatio: 0.0078, cwRatio: 0.0034, avgRec: 126000, ramp: [0.7, 1.08] },
   { device: 'dev-linux-devbox', tool: 'gemini-cli', model: 'gemini-2.5-pro', tier: 'mid', weight: 3.0, hitRate: 0.77, outRatio: 0.0112, cwRatio: 0, avgRec: 86000, ramp: [0.85, 1.0] },
   { device: 'dev-linux-devbox', tool: 'opencode', model: 'ollama/qwen3-coder-32b', tier: 'budget', weight: 1.4, hitRate: 0.79, outRatio: 0.0155, cwRatio: 0, avgRec: 54000, ramp: [0.4, 1.25] },
 
@@ -178,8 +178,8 @@ const STREAMS: StreamDef[] = [
   { device: 'dev-tokyo-vps', tool: 'codex', model: 'gpt-5', tier: 'mid', weight: 2.3, hitRate: 0.842, outRatio: 0.0082, cwRatio: 0, avgRec: 96000, ramp: [0.85, 0.95] },
 
   // windows-desktop (offline last 3 days)
-  { device: 'dev-windows-pc', tool: 'cursor', model: 'claude-sonnet-4-5', tier: 'premium', weight: 2.0, hitRate: 0.845, outRatio: 0.013, cwRatio: 0.045, avgRec: 72000, ramp: [1.1, 0.85] },
-  { device: 'dev-windows-pc', tool: 'cline', model: 'claude-sonnet-4-5', tier: 'premium', weight: 1.5, hitRate: 0.872, outRatio: 0.0095, cwRatio: 0.056, avgRec: 88000, ramp: [1.15, 0.8] },
+  { device: 'dev-windows-pc', tool: 'cursor', model: 'claude-sonnet-4-5', tier: 'premium', weight: 2.0, hitRate: 0.845, outRatio: 0.013, cwRatio: 0.002, avgRec: 72000, ramp: [1.1, 0.85] },
+  { device: 'dev-windows-pc', tool: 'cline', model: 'claude-sonnet-4-5', tier: 'premium', weight: 1.5, hitRate: 0.872, outRatio: 0.0095, cwRatio: 0.0025, avgRec: 88000, ramp: [1.15, 0.8] },
   { device: 'dev-windows-pc', tool: 'cline', model: 'deepseek-v3.2', tier: 'budget', weight: 1.1, hitRate: 0.842, outRatio: 0.012, cwRatio: 0, avgRec: 82000, ramp: [0.9, 0.95] },
   { device: 'dev-windows-pc', tool: 'antigravity', model: 'gemini-2.5-flash', tier: 'budget', weight: 1.5, hitRate: 0.905, outRatio: 0.009, cwRatio: 0, avgRec: 132000, ramp: [0.35, 1.25] },
 ];
@@ -519,15 +519,15 @@ export function installDemoMock(): void {
       let outBase = st.outRatio;
       if (regime === 'expensive') {
         hitBase = Math.max(0.68, st.hitRate - (0.08 + rng() * 0.1));
-        cwBase = st.cwRatio > 0 ? st.cwRatio * (1.35 + rng() * 0.55) : 0;
+        cwBase = st.cwRatio > 0 ? st.cwRatio * (0.9 + rng() * 1.1) : 0;
         outBase = st.outRatio * (1.15 + rng() * 0.45);
       } else if (regime === 'high_cache_cheap') {
         hitBase = Math.min(0.985, st.hitRate + (0.025 + rng() * 0.04));
-        cwBase = st.cwRatio > 0 ? st.cwRatio * (0.45 + rng() * 0.3) : 0;
+        cwBase = st.cwRatio > 0 ? st.cwRatio * (0.25 + rng() * 0.45) : 0;
         outBase = st.outRatio * (0.7 + rng() * 0.3);
       } else {
         hitBase = Math.max(0.62, Math.min(0.98, st.hitRate + (rng() - 0.5) * 0.08));
-        cwBase = st.cwRatio > 0 ? st.cwRatio * (0.75 + rng() * 0.5) : 0;
+        cwBase = st.cwRatio > 0 ? st.cwRatio * (0.4 + rng() * 1.15) : 0;
         outBase = st.outRatio * (0.8 + rng() * 0.4);
       }
 
@@ -1214,7 +1214,7 @@ export function installDemoMock(): void {
       scope: 'personal',
       metric: 'cost',
       period: 'month',
-      limit: 260,
+      limit: 360,
       thresholds: [80, 100],
       tz: 'Asia/Shanghai',
       locale: 'zh',
@@ -1227,7 +1227,7 @@ export function installDemoMock(): void {
       scope: 'personal',
       metric: 'tokens',
       period: 'week',
-      limit: 120000000,
+      limit: 160000000,
       thresholds: [75, 100],
       tz: 'Asia/Shanghai',
       locale: 'zh',
@@ -1967,19 +1967,4 @@ export function installDemoMock(): void {
     }
     return handleApi(method, parsed.pathname, parsed.searchParams, isAuthed, body);
   };
-
-  // Subtle floating demo pill
-  const isEn = document.documentElement.lang === 'en';
-  const badge = document.createElement('a');
-  badge.href = 'https://github.com/TJRedwolf/tokenpulse';
-  badge.target = '_blank';
-  badge.rel = 'noreferrer';
-  badge.textContent = isEn
-    ? 'Live Demo · Admin (demo/demo) · GitHub ↗'
-    : '在线演示 · 已自动登录管理员 (demo/demo) · GitHub ↗';
-  badge.style.cssText =
-    'position:fixed;right:14px;bottom:14px;z-index:9999;padding:6px 12px;border-radius:999px;background:rgba(24,24,27,.86);color:#fafafa;font-size:12px;text-decoration:none;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px);box-shadow:0 4px 16px rgba(0,0,0,.25)';
-  const mountBadge = () => document.body?.appendChild(badge);
-  if (document.body) mountBadge();
-  else document.addEventListener('DOMContentLoaded', mountBadge);
 }
