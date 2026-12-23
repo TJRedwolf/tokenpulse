@@ -37,8 +37,10 @@ func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownIte
 		acc.CacheReadTokens += item.CacheReadTokens
 		acc.CacheWriteTokens += item.CacheWriteTokens
 		acc.TotalTokens += item.TotalTokens
+		hasMissing := acc.CostUnavailable || acc.PartialCost || item.CostUnavailable || item.PartialCost
 		acc.CostUSD += item.CostUSD
-		acc.CostUnavailable = acc.CostUSD == 0 && (acc.CostUnavailable || item.CostUnavailable)
+		acc.CostUnavailable = acc.CostUSD == 0 && hasMissing
+		acc.PartialCost = acc.CostUSD > 0 && hasMissing
 		acc.CacheSavingsUSD += item.CacheSavingsUSD
 		acc.RecordCount += item.RecordCount
 		grouped[key] = acc
@@ -69,7 +71,6 @@ type fallbackCost struct {
 	OutputTokens     int64   `db:"output_tokens"`
 	CacheReadTokens  int64   `db:"cache_read_tokens"`
 	CacheWriteTokens int64   `db:"cache_write_tokens"`
-	Reported         bool    `db:"cost_reported"`
 	Quoted           bool    `db:"-"`
 	CostUSD          float64 `db:"-"`
 }
@@ -87,9 +88,6 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	if slotExpr != "" {
 		rhythmSelect = slotExpr
 	}
-	if !scope.archived {
-		where += ` AND cost_reported = 0`
-	}
 	query := fmt.Sprintf(`SELECT
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
 		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
@@ -98,23 +96,19 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		%s AS bucket,
 		%s AS project_key,
 		%s AS slot,
-		cost_reported,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 	FROM usage_records
 	WHERE %s AND cost_usd <= 0
-	GROUP BY model, tool, owner, device_id, bucket, project_key, slot, cost_reported`, bucketExpr, projectExpr, rhythmSelect, where)
+	GROUP BY model, tool, owner, device_id, bucket, project_key, slot`, bucketExpr, projectExpr, rhythmSelect, where)
 	var rows []fallbackCost
 	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	for index := range rows {
 		row := &rows[index]
-		if row.Reported {
-			continue
-		}
 		row.CostUSD, row.Quoted = scope.pricing.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
 	}
 	return rows, nil
@@ -187,7 +181,7 @@ func (scope analyticsScope) applyFallbackCostRows(rows []fallbackCost, slotExpr 
 	}
 	for index := range stats.timeseries {
 		point := &stats.timeseries[index]
-		point.CostUSD, point.CostUnavailable = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)
+		point.CostUSD, point.CostUnavailable, _ = points[point.Timestamp].apply(point.CostUSD, point.TotalTokens, scope.archived)
 	}
 }
 

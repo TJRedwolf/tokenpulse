@@ -1023,3 +1023,49 @@ func TestM4ChannelsMonthlyReportsAndDeviceAlerts(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestUnifiedUSDFormattingAndBudgetCostUnavailable(t *testing.T) {
+	// Sub-cent precision & thousands commas must match profile cards and web currency formatting.
+	if got := formatUSD(0.0042); got != "$0.0042" {
+		t.Fatalf("formatUSD(0.0042) = %q, want $0.0042", got)
+	}
+	if got := formatUSD(1234.56); got != "$1,234.56" {
+		t.Fatalf("formatUSD(1234.56) = %q, want $1,234.56", got)
+	}
+	if got := formatUSD(0); got != "$0.00" {
+		t.Fatalf("formatUSD(0) = %q, want $0.00", got)
+	}
+
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "budget-unpriced@example.com", "member", "", false)
+	env.addDeviceUsage(t, tok, protocol.UsageRecordDTO{
+		Tool:        "claude-code",
+		Model:       "totally-unpriced-budget-model",
+		InputTokens: 50_000,
+		RecordedAt:  time.Now().UTC(),
+	})
+
+	limit := 10.0
+	metric := protocol.BudgetMetricCost
+	period := protocol.BudgetPeriodMonth
+	tz := "UTC"
+	name := "Unpriced Cost Budget"
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", tok, protocol.UpsertBudgetRequest{
+		Name:   &name,
+		Metric: &metric,
+		Period: &period,
+		Limit:  &limit,
+		TZ:     &tz,
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("create budget: HTTP %d %s", r.Code, r.Body.String())
+	}
+
+	stResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/notify/budgets/status", tok, nil)
+	var statuses []protocol.BudgetStatus
+	if stResp.Code != http.StatusOK || json.Unmarshal(stResp.Body.Bytes(), &statuses) != nil || len(statuses) != 1 {
+		t.Fatalf("budget status: HTTP %d %s", stResp.Code, stResp.Body.String())
+	}
+	if !statuses[0].CostUnavailable || statuses[0].PartialCost || statuses[0].Used != 0 {
+		t.Fatalf("expected CostUnavailable=true Used=0 for unpriced cost budget, got %+v", statuses[0])
+	}
+}

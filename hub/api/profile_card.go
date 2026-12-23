@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -244,6 +246,11 @@ func invalidateProfileCachesOwner(app core.App, ownerID string) {
 	defaultProfileBreakdownCache.invalidateOwner(app, ownerID)
 }
 
+// InvalidateProfileCachesApp clears cached profile card payloads for the given app instance.
+func InvalidateProfileCachesApp(app core.App) {
+	invalidateProfileCachesApp(app)
+}
+
 func invalidateProfileCachesApp(app core.App) {
 	defaultProfileActivityCache.invalidateApp(app)
 	defaultProfileBreakdownCache.invalidateApp(app)
@@ -276,6 +283,7 @@ type profileActivity struct {
 	cacheReadTokens  int64
 	cacheWriteTokens int64
 	totalCostUSD     float64
+	costUnavailable  bool
 	activeDays       int
 	currentStreak    int
 	longestStreak    int
@@ -346,100 +354,102 @@ func parseProfileBoolParam(raw string) (bool, bool) {
 	}
 }
 
-func handleProfileCard(event *core.RequestEvent) error {
-	headers := event.Response.Header()
-	headers.Set("Cache-Control", "private, no-store")
-	params, err := url.ParseQuery(event.Request.URL.RawQuery)
-	if err != nil {
-		return event.BadRequestError("Invalid profile card options.", nil)
-	}
-	for _, values := range params {
-		if len(values) != 1 {
-			return event.BadRequestError("Repeated profile card option.", nil)
-		}
-	}
-	options := protocol.ProfileCardQuery{
-		Kind:     params.Get("kind"),
-		TimeZone: params.Get("tz"),
-		Locale:   params.Get("locale"),
-		Theme:    params.Get("theme"),
-	}
-	if !isValidProfileCardKind(options.Kind) ||
-		!isValidProfileTheme(options.Theme) ||
-		(options.Locale != "zh" && options.Locale != "en") ||
-		options.TimeZone == "" || options.TimeZone == "Local" || len(options.TimeZone) > 64 {
-		return event.BadRequestError("Invalid profile card options.", nil)
-	}
-	supportsRange := options.Kind == "tools" || options.Kind == "models" || options.Kind == "overview"
-	supportsCost := options.Kind == "stats" || options.Kind == "overview"
-	if supportsRange {
-		options.Range = "all"
-	}
-	if options.Kind == "badge" {
-		options.Metric = "tokens"
-	}
-	for key, values := range params {
-		val := values[0]
-		switch key {
-		case "kind", "tz", "locale", "theme":
-			// already validated above
-		case "skin":
-			if !isValidProfileSkin(val) {
-				return event.BadRequestError("Invalid profile card skin.", nil)
-			}
-			options.Skin = val
-		case "accent":
-			normalized, ok := normalizeProfileAccent(val)
-			if !ok {
-				return event.BadRequestError("Invalid accent color.", nil)
-			}
-			options.Accent = normalized
-		case "compact":
-			parsed, ok := parseProfileBoolParam(val)
-			if !ok {
-				return event.BadRequestError("Invalid compact option.", nil)
-			}
-			options.Compact = parsed
-		case "metric":
-			if options.Kind != "badge" || !isValidProfileBadgeMetric(val) {
-				return event.BadRequestError("Invalid badge metric.", nil)
-			}
-			options.Metric = val
-		case "range":
-			if !supportsRange || !isValidProfileRange(val) {
-				return event.BadRequestError("Invalid profile card range.", nil)
-			}
-			options.Range = val
-		case "show_cost":
-			if !supportsCost {
-				return event.BadRequestError("Invalid profile card option.", nil)
-			}
-			parsed, ok := parseProfileBoolParam(val)
-			if !ok {
-				return event.BadRequestError("Invalid show_cost option.", nil)
-			}
-			options.ShowCost = parsed
-		case "hide_border":
-			parsed, ok := parseProfileBoolParam(val)
-			if !ok {
-				return event.BadRequestError("Invalid hide_border option.", nil)
-			}
-			options.HideBorder = parsed
-		case "bg":
-			if val != "transparent" {
-				return event.BadRequestError("Invalid bg option.", nil)
-			}
-			options.TransparentBg = true
-		default:
+func handleProfileCard(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(event *core.RequestEvent) error {
+		headers := event.Response.Header()
+		headers.Set("Cache-Control", "private, no-store")
+		params, err := url.ParseQuery(event.Request.URL.RawQuery)
+		if err != nil {
 			return event.BadRequestError("Invalid profile card options.", nil)
 		}
+		for _, values := range params {
+			if len(values) != 1 {
+				return event.BadRequestError("Repeated profile card option.", nil)
+			}
+		}
+		options := protocol.ProfileCardQuery{
+			Kind:     params.Get("kind"),
+			TimeZone: params.Get("tz"),
+			Locale:   params.Get("locale"),
+			Theme:    params.Get("theme"),
+		}
+		if !isValidProfileCardKind(options.Kind) ||
+			!isValidProfileTheme(options.Theme) ||
+			(options.Locale != "zh" && options.Locale != "en") ||
+			options.TimeZone == "" || options.TimeZone == "Local" || len(options.TimeZone) > 64 {
+			return event.BadRequestError("Invalid profile card options.", nil)
+		}
+		supportsRange := options.Kind == "tools" || options.Kind == "models" || options.Kind == "overview"
+		supportsCost := options.Kind == "stats" || options.Kind == "overview"
+		if supportsRange {
+			options.Range = "all"
+		}
+		if options.Kind == "badge" {
+			options.Metric = "tokens"
+		}
+		for key, values := range params {
+			val := values[0]
+			switch key {
+			case "kind", "tz", "locale", "theme":
+				// already validated above
+			case "skin":
+				if !isValidProfileSkin(val) {
+					return event.BadRequestError("Invalid profile card skin.", nil)
+				}
+				options.Skin = val
+			case "accent":
+				normalized, ok := normalizeProfileAccent(val)
+				if !ok {
+					return event.BadRequestError("Invalid accent color.", nil)
+				}
+				options.Accent = normalized
+			case "compact":
+				parsed, ok := parseProfileBoolParam(val)
+				if !ok {
+					return event.BadRequestError("Invalid compact option.", nil)
+				}
+				options.Compact = parsed
+			case "metric":
+				if options.Kind != "badge" || !isValidProfileBadgeMetric(val) {
+					return event.BadRequestError("Invalid badge metric.", nil)
+				}
+				options.Metric = val
+			case "range":
+				if !supportsRange || !isValidProfileRange(val) {
+					return event.BadRequestError("Invalid profile card range.", nil)
+				}
+				options.Range = val
+			case "show_cost":
+				if !supportsCost {
+					return event.BadRequestError("Invalid profile card option.", nil)
+				}
+				parsed, ok := parseProfileBoolParam(val)
+				if !ok {
+					return event.BadRequestError("Invalid show_cost option.", nil)
+				}
+				options.ShowCost = parsed
+			case "hide_border":
+				parsed, ok := parseProfileBoolParam(val)
+				if !ok {
+					return event.BadRequestError("Invalid hide_border option.", nil)
+				}
+				options.HideBorder = parsed
+			case "bg":
+				if val != "transparent" {
+					return event.BadRequestError("Invalid bg option.", nil)
+				}
+				options.TransparentBg = true
+			default:
+				return event.BadRequestError("Invalid profile card options.", nil)
+			}
+		}
+		return serveProfileCard(event, event.Auth.Id, options, pricingSvc, false)
 	}
-	return serveProfileCard(event, event.Auth.Id, options, false)
 }
 
-func loadProfileActivityCached(ctx context.Context, app core.App, ownerID, tz string, now time.Time, useCache bool) (profileActivity, error) {
+func loadProfileActivityCached(ctx context.Context, app core.App, pricingSvc *pricing.Service, ownerID, tz string, now time.Time, useCache bool) (profileActivity, error) {
 	if !useCache {
-		return queryProfileActivity(ctx, app, ownerID, now)
+		return queryProfileActivity(ctx, app, pricingSvc, ownerID, now)
 	}
 	key := profileActivityCacheKey{
 		appScope: profileCacheAppScope(app),
@@ -448,7 +458,7 @@ func loadProfileActivityCached(ctx context.Context, app core.App, ownerID, tz st
 		day:      now.Format(time.DateOnly),
 	}
 	return defaultProfileActivityCache.getOrLoad(ctx, key, func(loadCtx context.Context) (profileActivity, error) {
-		return queryProfileActivity(loadCtx, app, ownerID, now)
+		return queryProfileActivity(loadCtx, app, pricingSvc, ownerID, now)
 	})
 }
 
@@ -469,7 +479,7 @@ func loadProfileBreakdownCached(ctx context.Context, app core.App, ownerID, tz, 
 	})
 }
 
-func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery, useCache bool) error {
+func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol.ProfileCardQuery, pricingSvc *pricing.Service, useCache bool) error {
 	location, err := time.LoadLocation(options.TimeZone)
 	if err != nil {
 		return event.BadRequestError("Invalid IANA time zone.", nil)
@@ -507,7 +517,7 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 		go func() {
 			defer ovWG.Done()
 			var e error
-			activity, e = loadProfileActivityCached(ovCtx, event.App, ownerID, options.TimeZone, now, useCache)
+			activity, e = loadProfileActivityCached(ovCtx, event.App, pricingSvc, ownerID, options.TimeZone, now, useCache)
 			if e != nil {
 				actErr = e
 				ovCancel()
@@ -534,13 +544,13 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 		if options.Metric == "" {
 			options.Metric = "tokens"
 		}
-		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
+		activity, err := loadProfileActivityCached(ctx, event.App, pricingSvc, ownerID, options.TimeZone, now, useCache)
 		if err != nil {
 			return event.InternalServerError("Failed to load personal activity.", err)
 		}
 		return event.Blob(http.StatusOK, "image/svg+xml; charset=utf-8", renderProfileBadgeCard(options, activity))
 	default:
-		activity, err := loadProfileActivityCached(ctx, event.App, ownerID, options.TimeZone, now, useCache)
+		activity, err := loadProfileActivityCached(ctx, event.App, pricingSvc, ownerID, options.TimeZone, now, useCache)
 		if err != nil {
 			return event.InternalServerError("Failed to load personal activity.", err)
 		}
@@ -574,25 +584,30 @@ func profileDayExpr(now time.Time, params dbx.Params) (string, bool) {
 	return "substr(" + shifts.String() + ", 1, 10)", hourAligned
 }
 
-func profileRollupDelta(ctx context.Context, reader dbx.Builder, ownerWhere string, ownerParams dbx.Params) (int64, error) {
-	// Fast O(1) path via usage_table_stats: when global rollup_count == raw_count,
-	// no records have been archived and every raw record is represented in rollups.
-	var globalDelta int64
-	err := reader.NewQuery(`SELECT rollup_count - raw_count FROM usage_table_stats WHERE id = 1`).
-		WithContext(ctx).Row(&globalDelta)
-	if err == nil && globalDelta == 0 {
-		return 0, nil
+func profileRollupCoverage(ctx context.Context, reader dbx.Builder, ownerWhere string, ownerParams dbx.Params) (ready bool, archived bool, err error) {
+	// Fast O(1) path via usage_table_stats: when global rollup_count == raw_count and cost matches,
+	// no records have been archived and every raw record's cost matches rollups.
+	var globalCountDelta int64
+	var globalCostDelta float64
+	err = reader.NewQuery(`SELECT rollup_count - raw_count, rollup_cost_usd - raw_cost_usd FROM usage_table_stats WHERE id = 1`).
+		WithContext(ctx).Row(&globalCountDelta, &globalCostDelta)
+	if err == nil && globalCountDelta == 0 && math.Abs(globalCostDelta) < 1e-6 {
+		return true, false, nil
 	}
 	var countDelta int64
-	coverage := `SELECT (SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
-		- (SELECT COUNT(*) FROM usage_records WHERE ` + ownerWhere + `)`
-	if err := reader.NewQuery(coverage).WithContext(ctx).Bind(ownerParams).Row(&countDelta); err != nil {
-		return 0, err
+	var costDelta float64
+	coverage := `SELECT
+		(SELECT COALESCE(SUM(record_count), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
+		- (SELECT COUNT(*) FROM usage_records WHERE ` + ownerWhere + `),
+		(SELECT COALESCE(SUM(cost_usd), 0) FROM usage_hourly_rollups WHERE ` + ownerWhere + `)
+		- (SELECT COALESCE(SUM(cost_usd), 0) FROM usage_records WHERE ` + ownerWhere + `)`
+	if err := reader.NewQuery(coverage).WithContext(ctx).Bind(ownerParams).Row(&countDelta, &costDelta); err != nil {
+		return false, false, err
 	}
-	return countDelta, nil
+	return countDelta > 0 || (countDelta == 0 && math.Abs(costDelta) < 1e-6), countDelta > 0, nil
 }
 
-func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now time.Time) (profileActivity, error) {
+func queryProfileActivity(ctx context.Context, app core.App, pricingSvc *pricing.Service, ownerID string, now time.Time) (profileActivity, error) {
 	reader := app.ConcurrentDB()
 	if database, ok := reader.(*dbx.DB); ok {
 		snapshot, err := database.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -604,17 +619,17 @@ func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now
 	}
 
 	ownerWhere, ownerParams := buildVisibilityWhere(false, []string{ownerID})
-	countDelta, err := profileRollupDelta(ctx, reader, ownerWhere, ownerParams)
+	rollupsReady, archived, err := profileRollupCoverage(ctx, reader, ownerWhere, ownerParams)
 	if err != nil {
 		return profileActivity{}, err
 	}
 	where, params := buildRangeWhere(ownerWhere, ownerParams, time.Time{}, now)
 	dayExpr, hourAligned := profileDayExpr(now, params)
 	source := rawUsage
-	if hourAligned && countDelta >= 0 {
+	if hourAligned && rollupsReady {
 		source = historicalUsage
 		params["current_hour"] = now.UTC().Truncate(time.Hour).Format(sqliteTimeLayout)
-	} else if countDelta > 0 {
+	} else if archived {
 		source = usageWithRetainedTimes(ownerWhere)
 	}
 	query := fmt.Sprintf(`SELECT %s AS day,
@@ -653,6 +668,47 @@ func queryProfileActivity(ctx context.Context, app core.App, ownerID string, now
 		}
 		byDay[row.Day] = row.Tokens
 	}
+	if activity.totalTokens > 0 {
+		if pricingSvc != nil {
+			fbWhere, fbParams := buildRangeWhere(ownerWhere, ownerParams, time.Time{}, now)
+			var fbRows []struct {
+				Model            string `db:"model"`
+				InputTokens      int64  `db:"input_tokens"`
+				OutputTokens     int64  `db:"output_tokens"`
+				CacheReadTokens  int64  `db:"cache_read_tokens"`
+				CacheWriteTokens int64  `db:"cache_write_tokens"`
+			}
+			fbQuery := `SELECT
+				CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+				COALESCE(SUM(input_tokens), 0) AS input_tokens,
+				COALESCE(SUM(output_tokens), 0) AS output_tokens,
+				COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+				COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
+				FROM usage_records
+				WHERE ` + fbWhere + ` AND cost_usd <= 0
+				GROUP BY model`
+			if err := reader.NewQuery(fbQuery).WithContext(ctx).Bind(fbParams).All(&fbRows); err != nil {
+				return profileActivity{}, err
+			}
+			var fallbackCost float64
+			var knownZeroTokens int64
+			unpriced := false
+			for _, row := range fbRows {
+				tokens := row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheWriteTokens
+				cost, quoted := pricingSvc.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
+				fallbackCost += cost
+				if quoted {
+					knownZeroTokens += tokens
+				} else if cost == 0 && tokens > 0 {
+					unpriced = true
+				}
+			}
+			activity.totalCostUSD += fallbackCost
+			activity.costUnavailable = activity.totalCostUSD == 0 && (unpriced || (archived && knownZeroTokens < activity.totalTokens))
+		} else {
+			activity.costUnavailable = activity.totalCostUSD == 0 && archived
+		}
+	}
 	streak := 0
 	for index := range activity.days {
 		date := activity.firstDay.AddDate(0, 0, index).Format(time.DateOnly)
@@ -686,7 +742,7 @@ func queryProfileBreakdown(ctx context.Context, app core.App, ownerID, kind, per
 	}
 
 	ownerWhere, ownerParams := buildVisibilityWhere(false, []string{ownerID})
-	countDelta, err := profileRollupDelta(ctx, reader, ownerWhere, ownerParams)
+	rollupsReady, archived, err := profileRollupCoverage(ctx, reader, ownerWhere, ownerParams)
 	if err != nil {
 		return profileBreakdown{}, err
 	}
@@ -706,15 +762,15 @@ func queryProfileBreakdown(ctx context.Context, app core.App, ownerID, kind, per
 	where, params := buildRangeWhere(ownerWhere, ownerParams, fromTime, now)
 	source := rawUsage
 	if fromTime.IsZero() {
-		if countDelta >= 0 {
+		if rollupsReady {
 			source = historicalUsage
 			params["current_hour"] = now.UTC().Truncate(time.Hour).Format(sqliteTimeLayout)
 		}
-	} else if countDelta >= 0 && fromTime.Equal(fromTime.UTC().Truncate(time.Hour)) {
+	} else if rollupsReady && fromTime.Equal(fromTime.UTC().Truncate(time.Hour)) {
 		source = historicalUsageSince
 		params["current_hour"] = now.UTC().Truncate(time.Hour).Format(sqliteTimeLayout)
 		params["first_hour"] = fromTime.UTC().Format(rollupHourLayout)
-	} else if countDelta > 0 {
+	} else if archived {
 		source = usageWithRetainedTimes(ownerWhere)
 	}
 

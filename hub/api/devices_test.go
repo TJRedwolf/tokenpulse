@@ -985,10 +985,12 @@ func TestIngestRollsBackStorageFailuresAndPreservesReportedZero(t *testing.T) {
 		t.Fatalf("retry after rollback: %d %+v", r.Code, ack)
 	}
 	exec(`UPDATE usage_records SET cost_usd=0 WHERE tool='legacy'`)
+	// All three records use gpt-4o (1M input = $2.50 each via unified Hub/LiteLLM pricing),
+	// while raw device-reported costs ($1 for paid, $0 for free) stay preserved in reported_cost_usd.
 	for _, tc := range []struct {
 		query string
 		cost  float64
-	}{{"", 3.5}, {"&tool=paid", 1}, {"&tool=legacy", 2.5}, {"&tool=free", 0}} {
+	}{{"", 7.5}, {"&tool=paid", 2.5}, {"&tool=legacy", 2.5}, {"&tool=free", 2.5}} {
 		r := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h"+tc.query, token, nil)
 		var res protocol.AnalyticsResponse
 		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &res) != nil || len(res.ByDevice) != 1 || len(res.Heatmap) != 1 || len(res.Timeseries) != 1 || len(res.ByModel) != 1 {
@@ -998,6 +1000,19 @@ func TestIngestRollsBackStorageFailuresAndPreservesReportedZero(t *testing.T) {
 			if math.Abs(got-tc.cost) > 1e-8 {
 				t.Fatalf("%s cost %v want %v", tc.query, got, tc.cost)
 			}
+		}
+	}
+	for _, want := range []struct {
+		tool     string
+		reported bool
+		rawCost  float64
+	}{{"paid", true, 1}, {"legacy", false, 0}, {"free", true, 0}} {
+		rec, err := env.app.FindFirstRecordByData("usage_records", "tool", want.tool)
+		if err != nil {
+			t.Fatalf("find usage_record %s: %v", want.tool, err)
+		}
+		if rec.GetBool("cost_reported") != want.reported || math.Abs(rec.GetFloat("reported_cost_usd")-want.rawCost) > 1e-9 {
+			t.Fatalf("tool=%s reported=%v raw=%v, want reported=%v raw=%v", want.tool, rec.GetBool("cost_reported"), rec.GetFloat("reported_cost_usd"), want.reported, want.rawCost)
 		}
 	}
 	shifted := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h&tool=legacy&tz_offset=-60", token, nil)

@@ -329,23 +329,25 @@ func handleBudgetStatus(pricingSvc *pricing.Service) func(*core.RequestEvent) er
 			if limit <= 0 {
 				continue
 			}
-			used, _, start, fullEnd, approx, err := n.computeBudgetUsage(e.Request.Context(), rec, now)
+			used, _, start, fullEnd, approx, costUnavailable, partialCost, err := n.computeBudgetUsage(e.Request.Context(), rec, now)
 			if err != nil {
 				continue
 			}
 			out = append(out, protocol.BudgetStatus{
-				BudgetID:    rec.Id,
-				Name:        rec.GetString("name"),
-				Scope:       rec.GetString("scope"),
-				TeamGroup:   rec.GetString("team_group"),
-				Metric:      rec.GetString("metric"),
-				Period:      rec.GetString("period"),
-				Limit:       limit,
-				Used:        used,
-				Ratio:       used / limit,
-				PeriodStart: start.UTC().Format(time.RFC3339),
-				PeriodEnd:   fullEnd.UTC().Format(time.RFC3339),
-				Approximate: approx,
+				BudgetID:        rec.Id,
+				Name:            rec.GetString("name"),
+				Scope:           rec.GetString("scope"),
+				TeamGroup:       rec.GetString("team_group"),
+				Metric:          rec.GetString("metric"),
+				Period:          rec.GetString("period"),
+				Limit:           limit,
+				Used:            used,
+				Ratio:           used / limit,
+				PeriodStart:     start.UTC().Format(time.RFC3339),
+				PeriodEnd:       fullEnd.UTC().Format(time.RFC3339),
+				Approximate:     approx,
+				CostUnavailable: costUnavailable,
+				PartialCost:     partialCost,
 			})
 		}
 
@@ -427,25 +429,25 @@ func budgetPeriodWindow(period string, loc *time.Location, now time.Time) (analy
 	}
 }
 
-func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now time.Time) (used float64, periodKey string, start time.Time, fullEnd time.Time, approximate bool, err error) {
+func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now time.Time) (used float64, periodKey string, start time.Time, fullEnd time.Time, approximate bool, costUnavailable bool, partialCost bool, err error) {
 	loc, err := protocol.ValidateTimeZone(rec.GetString("tz"))
 	if err != nil {
-		return 0, "", time.Time{}, time.Time{}, false, err
+		return 0, "", time.Time{}, time.Time{}, false, false, false, err
 	}
 	win, pKey, pEnd, err := budgetPeriodWindow(rec.GetString("period"), loc, now)
 	if err != nil {
-		return 0, "", time.Time{}, time.Time{}, false, err
+		return 0, "", time.Time{}, time.Time{}, false, false, false, err
 	}
 	owners, isAll, err := n.scopeOwners(rec.GetString("owner"), rec.GetString("scope"), rec.GetString("team_group"))
 	if err != nil {
-		return 0, pKey, win.from, pEnd, false, err
+		return 0, pKey, win.from, pEnd, false, false, false, err
 	}
 	if !isAll && len(owners) == 0 {
-		return 0, pKey, win.from, pEnd, false, nil
+		return 0, pKey, win.from, pEnd, false, false, false, nil
 	}
 	rollupsReady, hasArchive, err := rollupCoverage(ctx, n.app)
 	if err != nil {
-		return 0, pKey, win.from, pEnd, false, err
+		return 0, pKey, win.from, pEnd, false, false, false, err
 	}
 	visWhere, visParams := buildVisibilityWhere(isAll, owners)
 	scope := analyticsScope{
@@ -460,22 +462,24 @@ func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now
 	}
 	stats, err := scope.queryPeriod(ctx, win, false)
 	if err != nil {
-		return 0, pKey, win.from, pEnd, false, err
+		return 0, pKey, win.from, pEnd, false, false, false, err
 	}
 	switch rec.GetString("metric") {
 	case protocol.BudgetMetricTokens:
 		used = float64(stats.kpi.TotalTokens)
 	case protocol.BudgetMetricCost:
 		used = stats.kpi.TotalCostUSD
+		costUnavailable = stats.kpi.CostUnavailable
+		partialCost = stats.kpi.PartialCost
 	default:
-		return 0, pKey, win.from, pEnd, false, fmt.Errorf("invalid budget metric")
+		return 0, pKey, win.from, pEnd, false, false, false, fmt.Errorf("invalid budget metric")
 	}
-	return used, pKey, win.from, pEnd, stats.period.Approximate, nil
+	return used, pKey, win.from, pEnd, stats.period.Approximate, costUnavailable, partialCost, nil
 }
 
 func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 	now := n.now().UTC()
-	used, periodKey, _, _, approximate, err := n.computeBudgetUsage(ctx, rec, now)
+	used, periodKey, _, _, approximate, _, _, err := n.computeBudgetUsage(ctx, rec, now)
 	if err != nil {
 		_ = updateBudgetEvaluationError(n.app, rec.Id, notify.SanitizeError(err), now)
 		return nil

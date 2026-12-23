@@ -19,7 +19,7 @@ func (adjustments costAdjustments) add(key string, row fallbackCost) {
 	adjustment := adjustments[key]
 	adjustment.amount += row.CostUSD
 	tokens := row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheWriteTokens
-	if row.Reported || row.Quoted {
+	if row.Quoted {
 		adjustment.knownZeroTokens += tokens
 	} else if row.CostUSD == 0 && tokens > 0 {
 		adjustment.unpriced = true
@@ -27,21 +27,24 @@ func (adjustments costAdjustments) add(key string, row fallbackCost) {
 	adjustments[key] = adjustment
 }
 
-func (adjustment costAdjustment) apply(amount float64, tokens int64, archived bool) (float64, bool) {
+func (adjustment costAdjustment) apply(amount float64, tokens int64, archived bool) (float64, bool, bool) {
 	amount += adjustment.amount
-	return amount, amount == 0 && (adjustment.unpriced || (archived && adjustment.knownZeroTokens < tokens))
+	missingArchived := archived && amount == 0 && adjustment.knownZeroTokens < tokens
+	unavailable := amount == 0 && (adjustment.unpriced || missingArchived)
+	partial := amount > 0 && adjustment.unpriced
+	return amount, unavailable, partial
 }
 
 func (adjustments costAdjustments) applyBreakdown(items []protocol.BreakdownItem, archived bool) {
 	for index := range items {
 		item := &items[index]
-		item.CostUSD, item.CostUnavailable = adjustments[item.Key].apply(item.CostUSD, item.TotalTokens, archived)
+		item.CostUSD, item.CostUnavailable, item.PartialCost = adjustments[item.Key].apply(item.CostUSD, item.TotalTokens, archived)
 	}
 }
 
 func (adjustments costAdjustments) applyDevices(devices map[string]deviceAggRow, archived bool) {
 	for key, device := range devices {
-		device.CostUSD, device.CostUnavailable = adjustments[key].apply(device.CostUSD, device.TotalTokens, archived)
+		device.CostUSD, device.CostUnavailable, device.PartialCost = adjustments[key].apply(device.CostUSD, device.TotalTokens, archived)
 		devices[key] = device
 	}
 }
@@ -50,7 +53,7 @@ func (adjustments costAdjustments) applyActivityRhythm(slots []protocol.Activity
 	for index := range slots {
 		slot := &slots[index]
 		key := strconv.Itoa(slot.Weekday*24 + slot.Hour)
-		slot.CostUSD, slot.CostUnavailable = adjustments[key].apply(slot.CostUSD, slot.TotalTokens, archived)
+		slot.CostUSD, slot.CostUnavailable, _ = adjustments[key].apply(slot.CostUSD, slot.TotalTokens, archived)
 	}
 }
 
@@ -59,7 +62,7 @@ func (adjustments costAdjustments) applyDimensionSeries(series []protocol.Dimens
 		s := &series[i]
 		for j := range s.Points {
 			pt := &s.Points[j]
-			pt.CostUSD, pt.CostUnavailable = adjustments[s.Key+"\x00"+pt.Timestamp].apply(pt.CostUSD, pt.TotalTokens, archived)
+			pt.CostUSD, pt.CostUnavailable, _ = adjustments[s.Key+"\x00"+pt.Timestamp].apply(pt.CostUSD, pt.TotalTokens, archived)
 		}
 	}
 }
@@ -67,7 +70,7 @@ func (adjustments costAdjustments) applyDimensionSeries(series []protocol.Dimens
 func (adjustments costAdjustments) applyToolModel(items []protocol.ToolModelBreakdown, archived bool) {
 	for i := range items {
 		item := &items[i]
-		item.CostUSD, item.CostUnavailable = adjustments[item.Tool+"\x00"+item.Model].apply(item.CostUSD, item.TotalTokens, archived)
+		item.CostUSD, item.CostUnavailable, item.PartialCost = adjustments[item.Tool+"\x00"+item.Model].apply(item.CostUSD, item.TotalTokens, archived)
 	}
 }
 
@@ -78,7 +81,7 @@ func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window ana
 	}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
 	query := `SELECT model,
-		CASE WHEN cost_reported THEN 'reported' WHEN cost_usd > 0 THEN 'estimated' ELSE 'unresolved' END AS source,
+		CASE WHEN cost_usd > 0 THEN 'estimated' ELSE 'unresolved' END AS source,
 		SUM(` + usageTokensSQL + `) AS total_tokens
 	FROM usage_records WHERE ` + where + `
 	GROUP BY model, source HAVING total_tokens > 0
@@ -93,8 +96,6 @@ func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window ana
 	}
 	for _, row := range rows {
 		switch row.Source {
-		case "reported":
-			coverage.ReportedTokens += row.TotalTokens
 		case "estimated":
 			coverage.EstimatedTokens += row.TotalTokens
 		default:
@@ -110,10 +111,12 @@ func (scope analyticsScope) queryPricingCoverage(ctx context.Context, window ana
 	}
 	covered := coverage.ReportedTokens + coverage.EstimatedTokens
 	retained := covered + coverage.UnpricedTokens
-	if retained > totalTokens || (!scope.archived && retained != totalTokens) {
+	if scope.archived && retained > totalTokens {
 		return nil, nil
 	}
-	coverage.ArchivedTokens = totalTokens - retained
+	if scope.archived {
+		coverage.ArchivedTokens = totalTokens - retained
+	}
 	if retained > 0 {
 		rate := float64(covered) / float64(retained)
 		coverage.CoverageRate = &rate

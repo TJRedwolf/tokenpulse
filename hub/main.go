@@ -78,6 +78,9 @@ func setupApp(app core.App) error {
 	})
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
+		pricingSvc.SetOnPricingChanged(func() {
+			api.InvalidateProfileCachesApp(app)
+		})
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
 		fxSvc.StartSyncLoop(ctx)

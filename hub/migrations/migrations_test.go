@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
@@ -637,5 +638,102 @@ func TestNotificationSchemaIdempotentUpgrade(t *testing.T) {
 	repRec.Set("locale", "en")
 	if err := app.Save(repRec); err != nil {
 		t.Fatalf("expected upgraded report_schedules to accept frequency=monthly: %v", err)
+	}
+}
+
+func TestEnsureSchemaMigratesLegacyReportedCostToReportedCostUSD(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("initial EnsureSchema: %v", err)
+	}
+
+	usersCol, _ := app.FindCollectionByNameOrId("users")
+	u := core.NewRecord(usersCol)
+	u.SetEmail("legacy-reported@example.com")
+	u.SetRaw("password", &core.PasswordFieldValue{Hash: testPasswordHash})
+	if err := app.Save(u); err != nil {
+		t.Fatal(err)
+	}
+	devCol, _ := app.FindCollectionByNameOrId("devices")
+	d := core.NewRecord(devCol)
+	d.Set("name", "legacy-box")
+	d.Set("owner", u.Id)
+	if err := app.Save(d); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate pre-upgrade schema: remove reported_cost_usd field and seed a cost_reported=1 row with cost_usd=12.5
+	// and a cost_reported=0 row with cost_usd=2.5, along with matching usage_hourly_rollups.
+	usageCol, _ := app.FindCollectionByNameOrId("usage_records")
+	usageCol.Fields.RemoveByName("reported_cost_usd")
+	if err := app.Save(usageCol); err != nil {
+		t.Fatalf("downgrade usage_records: %v", err)
+	}
+
+	const ts = "2026-05-01 10:15:00.000Z"
+	const bucket = "2026-05-01 10:00:00Z"
+	for _, r := range []struct {
+		key      string
+		cost     float64
+		reported bool
+	}{
+		{"legacy-rep", 12.5, true},
+		{"legacy-est", 2.5, false},
+	} {
+		rec := core.NewRecord(usageCol)
+		rec.Set("dedup_key", r.key)
+		rec.Set("device", d.Id)
+		rec.Set("owner", u.Id)
+		rec.Set("tool", "opencode")
+		rec.Set("model", "gpt-4o")
+		rec.Set("input_tokens", 1_000_000)
+		rec.Set("cost_usd", r.cost)
+		rec.Set("cost_reported", r.reported)
+		rec.Set("recorded_at", ts)
+		if err := app.Save(rec); err != nil {
+			t.Fatalf("seed %s: %v", r.key, err)
+		}
+	}
+	if _, err := app.DB().NewQuery(`
+		INSERT INTO usage_hourly_rollups
+			(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
+		VALUES ({:b}, {:d}, {:o}, 'opencode', 'gpt-4o', 2000000, 0, 0, 0, 15.0, 2)
+	`).Bind(dbx.Params{"b": bucket, "d": d.Id, "o": u.Id}).Execute(); err != nil {
+		t.Fatalf("seed rollup: %v", err)
+	}
+
+	// Re-run EnsureSchema: must preserve 12.5 in reported_cost_usd, reset cost_usd to 0 on cost_reported=1 row,
+	// leave cost_reported=0 row untouched at 2.5, and adjust rollup cost from 15.0 -> 2.5 via trigger.
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatalf("upgrade EnsureSchema: %v", err)
+	}
+
+	repRec, err := app.FindFirstRecordByData("usage_records", "dedup_key", "legacy-rep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repRec.GetFloat("reported_cost_usd") != 12.5 || repRec.GetFloat("cost_usd") != 0 || !repRec.GetBool("cost_reported") {
+		t.Fatalf("unexpected migrated reported row: reported_cost_usd=%v cost_usd=%v cost_reported=%v",
+			repRec.GetFloat("reported_cost_usd"), repRec.GetFloat("cost_usd"), repRec.GetBool("cost_reported"))
+	}
+	estRec, err := app.FindFirstRecordByData("usage_records", "dedup_key", "legacy-est")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if estRec.GetFloat("cost_usd") != 2.5 || estRec.GetFloat("reported_cost_usd") != 0 {
+		t.Fatalf("unexpected non-reported row after migration: cost_usd=%v reported_cost_usd=%v",
+			estRec.GetFloat("cost_usd"), estRec.GetFloat("reported_cost_usd"))
+	}
+	var rollupCost float64
+	if err := app.DB().NewQuery(`SELECT cost_usd FROM usage_hourly_rollups WHERE bucket_hour = {:b} AND device = {:d}`).
+		Bind(dbx.Params{"b": bucket, "d": d.Id}).Row(&rollupCost); err != nil {
+		t.Fatal(err)
+	}
+	if rollupCost != 2.5 {
+		t.Fatalf("rollup cost after migration = %v, want 2.5", rollupCost)
 	}
 }

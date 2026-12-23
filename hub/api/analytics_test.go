@@ -499,16 +499,27 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 func TestAnalyticsMixedPricingExports(test *testing.T) {
 	env := newTestEnv(test)
 	_, token := env.createUser(test, "coverage@example.invalid", "member", "", false)
+	// Explicitly configure fixture-free-model at $0/token in pricing catalog to verify known-zero vs unpriced.
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "fixture-free-model",
+		InputCostPerToken:  0,
+		OutputCostPerToken: 0,
+	}); err != nil {
+		test.Fatalf("UpsertManualPrice zero model: %v", err)
+	}
 	start := time.Date(2024, 5, 11, 10, 0, 0, 0, time.UTC)
 	zero := 0.0
-	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "unknown-price", Model: "fixture-unpriced", InputTokens: 10, RecordedAt: start})
-	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "reported", Model: "fixture-reported", InputTokens: 20, CostUSD: &zero, RecordedAt: start.Add(time.Hour)})
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "unknown-price", Model: "fixture-unpriced", InputTokens: 10, CostUSD: &zero, RecordedAt: start})
+	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "free-catalog", Model: "fixture-free-model", InputTokens: 20, RecordedAt: start.Add(time.Hour)})
 	env.addDeviceUsage(test, token, protocol.UsageRecordDTO{Tool: "estimated", Model: "gpt-4o", InputTokens: 1_000_000, RecordedAt: start.Add(2 * time.Hour)})
 	const path = "/api/tokenpulse/analytics/export?range=custom&from=2024-05-11&to=2024-05-11&tz=UTC&format="
 	response := env.doJSON(test, http.MethodGet, path+"json", token, nil)
 	var data protocol.AnalyticsResponse
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil || len(data.ByModel) != 3 || len(data.ByTool) != 3 || len(data.ByDevice) != 3 || len(data.Timeseries) != 3 {
 		test.Fatalf("expected three distinct rows per dimension: %s", response.Body.String())
+	}
+	if !data.KPI.PartialCost || data.KPI.CostUnavailable {
+		test.Fatalf("expected mixed pricing KPI PartialCost=true CostUnavailable=false, got %+v", data.KPI)
 	}
 	export := env.doJSON(test, http.MethodGet, path+"csv", token, nil)
 	rows, err := csv.NewReader(export.Body).ReadAll()
@@ -541,16 +552,21 @@ func TestAnalyticsMixedPricingExports(test *testing.T) {
 		check("timeseries", point.TotalTokens, point.CostUSD, point.CostUnavailable)
 	}
 
-	// Guest CSV export (PricingCoverage == nil) must leave kpi,total cost blank for unpriced-only
-	// models, while keeping 0.000000 for explicitly reported zero-cost models.
+	// Guest mode (PricingCoverage == nil) must expose KPI.CostUnavailable=true and blank CSV total
+	// for unpriced-only models (even if device sent CostUSD=0), while keeping 0.000000 for catalog $0 models.
 	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	unpricedGuestJSON := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics?range=all&model=fixture-unpriced", "", nil)
+	var guestData protocol.AnalyticsResponse
+	if unpricedGuestJSON.Code != http.StatusOK || json.Unmarshal(unpricedGuestJSON.Body.Bytes(), &guestData) != nil || !guestData.KPI.CostUnavailable {
+		test.Fatalf("expected guest KPI.CostUnavailable=true for unpriced model: HTTP %d kpi=%+v", unpricedGuestJSON.Code, guestData.KPI)
+	}
 	unpricedGuest := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-unpriced", "", nil)
 	if unpricedGuest.Code != http.StatusOK || !strings.Contains(unpricedGuest.Body.String(), "kpi,total,10,0,0,0,10,,1") {
 		test.Fatalf("expected blank kpi total cost for unpriced guest CSV: HTTP %d\n%s", unpricedGuest.Code, unpricedGuest.Body.String())
 	}
-	zeroGuest := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-reported", "", nil)
+	zeroGuest := env.doJSON(test, http.MethodGet, "/api/tokenpulse/analytics/export?format=csv&range=all&model=fixture-free-model", "", nil)
 	if zeroGuest.Code != http.StatusOK || !strings.Contains(zeroGuest.Body.String(), "kpi,total,20,0,0,0,20,0.000000,1") {
-		test.Fatalf("expected 0.000000 kpi total cost for reported-zero guest CSV: HTTP %d\n%s", zeroGuest.Code, zeroGuest.Body.String())
+		test.Fatalf("expected 0.000000 kpi total cost for catalog-zero guest CSV: HTTP %d\n%s", zeroGuest.Code, zeroGuest.Body.String())
 	}
 }
 
@@ -606,9 +622,9 @@ func TestAnalyticsUsageDetails(test *testing.T) {
 		test.Fatalf("session identity and timeline: %+v", top)
 	}
 	coverage := data.PricingCoverage
-	if coverage == nil || coverage.ReportedTokens != 30 || coverage.EstimatedTokens != 40 || coverage.UnpricedTokens != 30 || coverage.CoverageRate == nil || *coverage.CoverageRate != 0.7 ||
+	if coverage == nil || coverage.ReportedTokens != 0 || coverage.EstimatedTokens != 70 || coverage.UnpricedTokens != 30 || coverage.CoverageRate == nil || *coverage.CoverageRate != 0.7 ||
 		!slices.Equal(coverage.UnpricedModels, []protocol.UnpricedModel{{Model: "fixture-model", TotalTokens: 30}}) {
-		test.Fatalf("token-weighted coverage including reported zero and cached tokens: %+v", coverage)
+		test.Fatalf("token-weighted coverage under unified Hub pricing: %+v", coverage)
 	}
 	if merged := read(window + "&project=" + first + "," + second); merged.KPI.TotalTokens != 80 || len(merged.ByProject) != 2 || merged.Detail == nil || merged.Detail.UnidentifiedSessionTokens != 0 {
 		test.Fatalf("merged project filter: %+v", merged)
@@ -629,9 +645,10 @@ func TestAnalyticsUsageDetails(test *testing.T) {
 	}
 	query := window + filter + "&project=" + first
 	selected := read(query)
+	wantSelectedCost := env.pricingSvc.CalculateCost("gpt-4o", 10, 20, 30, 0)
 	if selected.Previous == nil || selected.Previous.KPI.TotalTokens != 7 || selected.KPI.TotalTokens != 60 || selected.PricingCoverage == nil || selected.PricingCoverage.UnpricedTokens != 0 ||
-		selected.KPI.TotalCostUSD != env.pricingSvc.CalculateCost("gpt-4o", 10, 20, 0, 0) {
-		test.Fatalf("combined filters or reported zero ignored: %+v", selected)
+		math.Abs(selected.KPI.TotalCostUSD-wantSelectedCost) > 1e-12 {
+		test.Fatalf("combined filters under unified pricing: got cost=%v want=%v resp=%+v", selected.KPI.TotalCostUSD, wantSelectedCost, selected)
 	}
 	if baseline := selected.Previous.PricingCoverage; baseline == nil || baseline.UnpricedTokens != 7 || baseline.CoverageRate == nil || *baseline.CoverageRate != 0 {
 		test.Fatalf("previous coverage must use the same filters and prior window: %+v", baseline)
@@ -670,7 +687,7 @@ func TestAnalyticsUsageDetails(test *testing.T) {
 	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "fixture-model"}); err != nil {
 		test.Fatal(err)
 	}
-	if priced := read(window).PricingCoverage; priced == nil || priced.ReportedTokens != 30 || priced.EstimatedTokens != 70 || len(priced.UnpricedModels) != 0 || priced.CoverageRate == nil || *priced.CoverageRate != 1 {
+	if priced := read(window).PricingCoverage; priced == nil || priced.ReportedTokens != 0 || priced.EstimatedTokens != 100 || len(priced.UnpricedModels) != 0 || priced.CoverageRate == nil || *priced.CoverageRate != 1 {
 		test.Fatalf("a matched zero rate is not missing pricing: %+v", priced)
 	}
 }
@@ -1091,6 +1108,15 @@ func TestAnalyticsActivityRhythm(t *testing.T) {
 		},
 	)
 
+	// Register fixture-rhythm-zero-reported as a $0 catalog rate to verify known-zero vs unpriced slots.
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "fixture-rhythm-zero-reported",
+		InputCostPerToken:  0,
+		OutputCostPerToken: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Force gpt-4o record cost_usd=0 in DB to verify fallback pricing populates slot CostUSD.
 	if _, err := env.app.DB().NewQuery("UPDATE usage_records SET cost_usd = 0, cost_reported = 0 WHERE model = 'gpt-4o'").Execute(); err != nil {
 		t.Fatal(err)
@@ -1496,7 +1522,7 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		source := scope.periodSource(win, params, archived && wholeHours)
 
 		// Compare queryMultiBreakdown vs individual legacy SQL queries.
-		multi, err := queryMultiBreakdown(ctx, env.app, env.pricingSvc, source, where, params, true)
+		multi, err := queryMultiBreakdown(ctx, env.app, source, where, params, true)
 		if err != nil {
 			t.Fatalf("%s queryMultiBreakdown: %v", name, err)
 		}
@@ -1583,18 +1609,20 @@ func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 		}
 		topModels, hasOtherModel := selectTopSeriesKeys(modelKeys)
 
-		gotTS, gotToolTS, gotModelTS, err := queryCombinedTimeseries(
-			ctx, env.app, env.pricingSvc, source, where, params, bucketExpr,
+		gotTS, gotTSRows, gotToolTS, gotModelTS, err := queryCombinedTimeseries(
+			ctx, env.app, source, where, params, bucketExpr,
 			toolKeys, topTools, hasOtherTool,
 			modelKeys, topModels, hasOtherModel,
 		)
 		if err != nil {
 			t.Fatalf("%s queryCombinedTimeseries: %v", name, err)
 		}
-		wantTS, err := queryTimeseries(ctx, env.app, env.pricingSvc, source, where, params, bucketExpr)
+		wantTS, wantTSRows, err := queryTimeseries(ctx, env.app, source, where, params, bucketExpr)
 		if err != nil {
 			t.Fatalf("%s queryTimeseries: %v", name, err)
 		}
+		populateTimeseriesCostBreakdown(gotTS, gotTSRows, nil, env.pricingSvc, archived)
+		populateTimeseriesCostBreakdown(wantTS, wantTSRows, nil, env.pricingSvc, archived)
 		wantToolTS, err := queryDimensionTimeseries(ctx, env.app, source, "tool", where, params, bucketExpr, toolKeys, topTools, hasOtherTool, false)
 		if err != nil {
 			t.Fatalf("%s queryDimensionTimeseries(tool): %v", name, err)
@@ -2719,7 +2747,7 @@ func TestQueryPlanPartialIndexesAndSplicedRollups(t *testing.T) {
 
 	// 2. Pricing backfill distinct zero-cost query must hit idx_usage_records_zero_cost.
 	backfillPlan := explain(
-		"SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0 AND cost_reported = 0",
+		"SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0",
 		nil,
 	)
 	if !strings.Contains(backfillPlan, "idx_usage_records_zero_cost") {
@@ -2728,7 +2756,7 @@ func TestQueryPlanPartialIndexesAndSplicedRollups(t *testing.T) {
 
 	// 3. Zero-cost analytics fallback query must hit idx_usage_records_zero_cost_recorded.
 	fallbackPlan := explain(
-		"SELECT model FROM usage_records WHERE recorded_at >= {:f} AND recorded_at < {:t} AND cost_usd <= 0 AND cost_reported = 0",
+		"SELECT model FROM usage_records WHERE recorded_at >= {:f} AND recorded_at < {:t} AND cost_usd <= 0",
 		dbx.Params{"f": "2026-01-01 00:00:00.000Z", "t": "2026-12-31 00:00:00.000Z"},
 	)
 	if !strings.Contains(fallbackPlan, "idx_usage_records_zero_cost_recorded") {
@@ -2862,6 +2890,109 @@ func BenchmarkComputeAnalytics(b *testing.B) {
 		env.handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			b.Fatalf("analytics failed: %d", rec.Code)
+		}
+	}
+}
+
+func TestUnifiedLiteLLMBillingReconciliationAndActivityScope(t *testing.T) {
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "unified-bill@example.com", "admin", "", false)
+
+	// 1. Archived historical rate reconciliation:
+	// Insert an old record, prune it into archive with a historical rollup cost ($10) different from current rate ($3),
+	// and verify KPI, Timeseries, and ToolModel cost breakdowns strictly reconcile to the archived $10 cost.
+	oldDay := time.Now().UTC().AddDate(0, 0, -20).Truncate(time.Hour)
+	reported := 99.0
+	env.addDeviceUsage(t, tok,
+		protocol.UsageRecordDTO{
+			Tool:            "claude-code",
+			Model:           "claude-sonnet-4-20250514",
+			InputTokens:     1_000_000, // current rate: $3
+			OutputTokens:    200_000,   // current rate: $3 (total current = $6)
+			CacheReadTokens: 0,
+			CostUSD:         &reported, // must be preserved in reported_cost_usd, NOT used for cost_usd
+			RecordedAt:      oldDay,
+		},
+	)
+	// Confirm reported_cost_usd is preserved while cost_usd is Hub LiteLLM rate ($6).
+	rawRec, err := env.app.FindFirstRecordByData("usage_records", "model", "claude-sonnet-4-20250514")
+	if err != nil {
+		t.Fatalf("find usage_record: %v", err)
+	}
+	if !rawRec.GetBool("cost_reported") || math.Abs(rawRec.GetFloat("reported_cost_usd")-99.0) > 1e-9 || math.Abs(rawRec.GetFloat("cost_usd")-6.0) > 1e-9 {
+		t.Fatalf("unexpected ingested record: reported=%v reported_cost=%v cost=%v", rawRec.GetBool("cost_reported"), rawRec.GetFloat("reported_cost_usd"), rawRec.GetFloat("cost_usd"))
+	}
+
+	// Simulate archived historical cost of $12 (2x current rate) and prune raw row.
+	if _, err := env.app.DB().NewQuery(`UPDATE usage_hourly_rollups SET cost_usd = 12.0 WHERE model = 'claude-sonnet-4-20250514'`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 10); err != nil {
+		t.Fatalf("prune old record: %v", err)
+	}
+
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=30d&tz=UTC", tok, nil)
+	var data protocol.AnalyticsResponse
+	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil {
+		t.Fatalf("analytics 30d: HTTP %d %s", resp.Code, resp.Body.String())
+	}
+	if math.Abs(data.KPI.TotalCostUSD-12.0) > 1e-9 {
+		t.Fatalf("archived KPI TotalCostUSD = %v, want 12.0", data.KPI.TotalCostUSD)
+	}
+	kpiBreakdownSum := data.KPI.InputCostUSD + data.KPI.OutputCostUSD + data.KPI.CacheReadCostUSD + data.KPI.CacheWriteCostUSD
+	if math.Abs(kpiBreakdownSum-12.0) > 1e-9 || math.Abs(data.KPI.InputCostUSD-6.0) > 1e-9 || math.Abs(data.KPI.OutputCostUSD-6.0) > 1e-9 {
+		t.Fatalf("archived KPI breakdown not reconciled to $12 (6+6): %+v", data.KPI)
+	}
+	var tsIn, tsOut float64
+	for _, pt := range data.Timeseries {
+		tsIn += pt.InputCostUSD
+		tsOut += pt.OutputCostUSD
+	}
+	var tmIn, tmOut float64
+	for _, tm := range data.ByToolModel {
+		tmIn += tm.InputCostUSD
+		tmOut += tm.OutputCostUSD
+	}
+	if math.Abs(tsIn-data.KPI.InputCostUSD) > 1e-9 || math.Abs(tsOut-data.KPI.OutputCostUSD) > 1e-9 ||
+		math.Abs(tmIn-data.KPI.InputCostUSD) > 1e-9 || math.Abs(tmOut-data.KPI.OutputCostUSD) > 1e-9 {
+		t.Fatalf("breakdown mismatch across KPI/TS/ToolModel: kpi=(%v,%v) ts=(%v,%v) tm=(%v,%v)",
+			data.KPI.InputCostUSD, data.KPI.OutputCostUSD, tsIn, tsOut, tmIn, tmOut)
+	}
+
+	// 2. Mid-day export todayByDev isolation:
+	// Add two zero-cost gpt-4o records today: one at 01:00 UTC and one at 10:00 UTC.
+	// Export starting at 08:00 UTC must NOT include the 01:00 UTC zero-cost fallback in device.TodayCostUSD.
+	todayBase := time.Now().UTC().Truncate(24 * time.Hour)
+	earlyToday := todayBase.Add(1 * time.Hour)
+	lateToday := todayBase.Add(10 * time.Hour)
+	if lateToday.After(time.Now().UTC()) {
+		// If test runs before 10:00 UTC, use two timestamps within the past hour on the same UTC day.
+		nowUTC := time.Now().UTC()
+		if nowUTC.Sub(todayBase) >= 20*time.Minute {
+			earlyToday = todayBase.Add(2 * time.Minute)
+			lateToday = nowUTC.Add(-2 * time.Minute)
+		}
+	}
+	if !lateToday.After(time.Now().UTC()) && lateToday.After(earlyToday.Add(2*time.Minute)) {
+		dev := env.addDeviceUsage(t, tok,
+			protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 1_000_000, RecordedAt: earlyToday},
+			protocol.UsageRecordDTO{Tool: "codex", Model: "gpt-4o", InputTokens: 1_000_000, RecordedAt: lateToday},
+		)
+		if _, err := env.app.DB().NewQuery(`UPDATE usage_records SET cost_usd = 0 WHERE device = {:dev}`).Bind(dbx.Params{"dev": dev.DeviceID}).Execute(); err != nil {
+			t.Fatal(err)
+		}
+		midCut := earlyToday.Add(time.Minute).Format(time.RFC3339)
+		expResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?format=json&from="+url.QueryEscape(midCut)+"&tz=UTC", tok, nil)
+		var expData protocol.AnalyticsResponse
+		if expResp.Code != http.StatusOK || json.Unmarshal(expResp.Body.Bytes(), &expData) != nil {
+			t.Fatalf("export json: HTTP %d %s", expResp.Code, expResp.Body.String())
+		}
+		for _, d := range expData.ByDevice {
+			if d.DeviceID == dev.DeviceID {
+				if math.Abs(d.TodayCostUSD-2.5) > 1e-8 {
+					t.Fatalf("mid-day export device TodayCostUSD = %v, want 2.5 (must exclude earlyToday fallback)", d.TodayCostUSD)
+				}
+			}
 		}
 	}
 }

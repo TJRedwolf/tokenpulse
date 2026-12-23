@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase/core"
 )
@@ -304,108 +305,110 @@ func profileCardEnabled(page protocol.ProfilePageSettings, card string) bool {
 	}
 }
 
-func handlePublicProfile(event *core.RequestEvent) error {
-	headers := event.Response.Header()
-	headers.Set("Cache-Control", "no-store")
-	headers.Set("CDN-Cache-Control", "no-store")
-	headers.Set("Cloudflare-CDN-Cache-Control", "no-store")
-	headers.Set("Pragma", "no-cache")
-	headers.Set("X-Content-Type-Options", "nosniff")
-	headers.Set("X-Robots-Tag", "noindex, nofollow")
-	headers.Set("Referrer-Policy", "no-referrer")
-	username := event.Request.PathValue("username")
-	card := event.Request.PathValue("card")
-	cardKind := strings.TrimSuffix(card, ".svg")
-	if strings.HasSuffix(event.Request.URL.Path, "/") ||
-		!profileUsername.MatchString(username) ||
-		(card != "" && (!strings.HasSuffix(card, ".svg") || !isValidProfileCardKind(cardKind))) {
-		return event.NotFoundError("Not found.", nil)
-	}
-	record, err := event.App.FindFirstRecordByData("profile_pages", "username", username)
-	if errors.Is(err, sql.ErrNoRows) {
-		return event.NotFoundError("Not found.", nil)
-	}
-	if err != nil {
-		return event.InternalServerError("Failed to load public profile.", err)
-	}
-	page := profilePageSettings(record)
-	if !page.Enabled || !profilePageHasCards(page) || (card != "" && !profileCardEnabled(page, card)) {
-		return event.NotFoundError("Not found.", nil)
-	}
-	defaultTheme := page.Theme
-	if defaultTheme == "" {
-		defaultTheme = "auto"
-	}
-	options := protocol.ProfileCardQuery{
-		Kind:          cardKind,
-		TimeZone:      page.TimeZone,
-		Locale:        "zh",
-		Theme:         defaultTheme,
-		Skin:          page.Skin,
-		Accent:        page.Accent,
-		Compact:       page.Compact,
-		HideBorder:    page.HideBorder,
-		TransparentBg: page.TransparentBg,
-		Range:         page.BreakdownRange,
-		ShowCost:      page.ShowCost && (cardKind == "stats" || cardKind == "overview"),
-	}
-	if cardKind == "badge" {
-		if len(page.BadgeMetrics) > 0 {
-			options.Metric = page.BadgeMetrics[0]
-		} else {
-			options.Metric = "tokens"
+func handlePublicProfile(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
+	return func(event *core.RequestEvent) error {
+		headers := event.Response.Header()
+		headers.Set("Cache-Control", "no-store")
+		headers.Set("CDN-Cache-Control", "no-store")
+		headers.Set("Cloudflare-CDN-Cache-Control", "no-store")
+		headers.Set("Pragma", "no-cache")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		headers.Set("X-Robots-Tag", "noindex, nofollow")
+		headers.Set("Referrer-Policy", "no-referrer")
+		username := event.Request.PathValue("username")
+		card := event.Request.PathValue("card")
+		cardKind := strings.TrimSuffix(card, ".svg")
+		if strings.HasSuffix(event.Request.URL.Path, "/") ||
+			!profileUsername.MatchString(username) ||
+			(card != "" && (!strings.HasSuffix(card, ".svg") || !isValidProfileCardKind(cardKind))) {
+			return event.NotFoundError("Not found.", nil)
 		}
-	}
-	params, err := url.ParseQuery(event.Request.URL.RawQuery)
-	if err != nil {
-		return event.BadRequestError("Invalid profile options.", nil)
-	}
-	for key, values := range params {
-		if len(values) != 1 {
-			return event.BadRequestError("Invalid profile options.", nil)
+		record, err := event.App.FindFirstRecordByData("profile_pages", "username", username)
+		if errors.Is(err, sql.ErrNoRows) {
+			return event.NotFoundError("Not found.", nil)
 		}
-		val := values[0]
-		switch {
-		case key == "locale" && (val == "zh" || val == "en"):
-			options.Locale = val
-		case key == "theme" && isValidProfileTheme(val):
-			options.Theme = val
-		case key == "skin" && isValidProfileSkin(val) && val != "":
-			if val == "default" {
-				options.Skin = ""
+		if err != nil {
+			return event.InternalServerError("Failed to load public profile.", err)
+		}
+		page := profilePageSettings(record)
+		if !page.Enabled || !profilePageHasCards(page) || (card != "" && !profileCardEnabled(page, card)) {
+			return event.NotFoundError("Not found.", nil)
+		}
+		defaultTheme := page.Theme
+		if defaultTheme == "" {
+			defaultTheme = "auto"
+		}
+		options := protocol.ProfileCardQuery{
+			Kind:          cardKind,
+			TimeZone:      page.TimeZone,
+			Locale:        "zh",
+			Theme:         defaultTheme,
+			Skin:          page.Skin,
+			Accent:        page.Accent,
+			Compact:       page.Compact,
+			HideBorder:    page.HideBorder,
+			TransparentBg: page.TransparentBg,
+			Range:         page.BreakdownRange,
+			ShowCost:      page.ShowCost && (cardKind == "stats" || cardKind == "overview"),
+		}
+		if cardKind == "badge" {
+			if len(page.BadgeMetrics) > 0 {
+				options.Metric = page.BadgeMetrics[0]
 			} else {
-				options.Skin = val
+				options.Metric = "tokens"
 			}
-		case key == "accent":
-			normalized, ok := normalizeProfileAccent(val)
-			if !ok {
-				return event.BadRequestError("Invalid profile options.", nil)
-			}
-			options.Accent = normalized
-		case card != "" && key == "compact":
-			parsed, ok := parseProfileBoolParam(val)
-			if !ok {
-				return event.BadRequestError("Invalid profile options.", nil)
-			}
-			options.Compact = parsed
-		case card == "badge.svg" && key == "metric" && isValidProfileBadgeMetric(val):
-			options.Metric = val
-		case card != "" && key == "hide_border":
-			parsed, ok := parseProfileBoolParam(val)
-			if !ok {
-				return event.BadRequestError("Invalid profile options.", nil)
-			}
-			options.HideBorder = parsed
-		case card != "" && key == "bg" && val == "transparent":
-			options.TransparentBg = true
-		case card != "" && key == "bg" && val == "solid":
-			options.TransparentBg = false
-		default:
+		}
+		params, err := url.ParseQuery(event.Request.URL.RawQuery)
+		if err != nil {
 			return event.BadRequestError("Invalid profile options.", nil)
 		}
+		for key, values := range params {
+			if len(values) != 1 {
+				return event.BadRequestError("Invalid profile options.", nil)
+			}
+			val := values[0]
+			switch {
+			case key == "locale" && (val == "zh" || val == "en"):
+				options.Locale = val
+			case key == "theme" && isValidProfileTheme(val):
+				options.Theme = val
+			case key == "skin" && isValidProfileSkin(val) && val != "":
+				if val == "default" {
+					options.Skin = ""
+				} else {
+					options.Skin = val
+				}
+			case key == "accent":
+				normalized, ok := normalizeProfileAccent(val)
+				if !ok {
+					return event.BadRequestError("Invalid profile options.", nil)
+				}
+				options.Accent = normalized
+			case card != "" && key == "compact":
+				parsed, ok := parseProfileBoolParam(val)
+				if !ok {
+					return event.BadRequestError("Invalid profile options.", nil)
+				}
+				options.Compact = parsed
+			case card == "badge.svg" && key == "metric" && isValidProfileBadgeMetric(val):
+				options.Metric = val
+			case card != "" && key == "hide_border":
+				parsed, ok := parseProfileBoolParam(val)
+				if !ok {
+					return event.BadRequestError("Invalid profile options.", nil)
+				}
+				options.HideBorder = parsed
+			case card != "" && key == "bg" && val == "transparent":
+				options.TransparentBg = true
+			case card != "" && key == "bg" && val == "solid":
+				options.TransparentBg = false
+			default:
+				return event.BadRequestError("Invalid profile options.", nil)
+			}
+		}
+		if card != "" {
+			return serveProfileCard(event, record.GetString("owner"), options, pricingSvc, true)
+		}
+		return serveProfilePage(event, page, options)
 	}
-	if card != "" {
-		return serveProfileCard(event, record.GetString("owner"), options, true)
-	}
-	return serveProfilePage(event, page, options)
 }

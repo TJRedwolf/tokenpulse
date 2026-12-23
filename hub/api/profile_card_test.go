@@ -547,9 +547,17 @@ func TestProfileExtendedCardsAndOptions(test *testing.T) {
 	if toolsAll.Code != http.StatusOK || !strings.Contains(toolsAll.Body.String(), "legacy-tool") || !strings.Contains(toolsAll.Body.String(), "All time") {
 		test.Fatalf("all-time tools card should include archived legacy-tool: HTTP %d", toolsAll.Code)
 	}
+	wantExtCost := formatProfileUSD(
+		env.pricingSvc.CalculateCost("claude-sonnet-4", 6000, 0, 0, 0) +
+			env.pricingSvc.CalculateCost("gpt-4o", 3000, 0, 0, 0) +
+			env.pricingSvc.CalculateCost("o3", 2000, 0, 0, 0) +
+			env.pricingSvc.CalculateCost("gemini-2.5-pro", 1500, 0, 0, 0) +
+			env.pricingSvc.CalculateCost("deepseek-r1", 1000, 0, 0, 0) +
+			env.pricingSvc.CalculateCost("qwen3-coder", 500, 0, 0, 0),
+	)
 	statsWithCost := env.doJSON(test, http.MethodGet, "/u/ext_user/stats.svg?locale=en&theme=light", "", nil)
-	if statsWithCost.Code != http.StatusOK || !strings.Contains(statsWithCost.Body.String(), "Est. cost") || !strings.Contains(statsWithCost.Body.String(), "$123.46") {
-		test.Fatalf("show_cost=true stats card missing formatted cost: HTTP %d", statsWithCost.Code)
+	if statsWithCost.Code != http.StatusOK || !strings.Contains(statsWithCost.Body.String(), "Est. cost") || !strings.Contains(statsWithCost.Body.String(), wantExtCost) {
+		test.Fatalf("show_cost=true stats card missing formatted cost %q: HTTP %d\n%s", wantExtCost, statsWithCost.Code, statsWithCost.Body.String())
 	}
 
 	// Authenticated preview endpoint supports range/show_cost/hide_border/bg with strict validation.
@@ -719,7 +727,8 @@ func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
 		test.Fatalf("overview.svg with persisted defaults failed: HTTP %d", ovCost.Code)
 	}
 	ovCostBody := ovCost.Body.String()
-	for _, want := range []string{"$42.50", "#ec4899", `fill="none" stroke="none"`} {
+	wantShowcaseCost := formatProfileUSD(env.pricingSvc.CalculateCost("claude-sonnet-4-20250514", 5000, 2000, 5000, 0))
+	for _, want := range []string{wantShowcaseCost, "#ec4899", `fill="none" stroke="none"`} {
 		if !strings.Contains(ovCostBody, want) {
 			test.Fatalf("overview.svg missing persisted default %q", want)
 		}
@@ -915,5 +924,70 @@ func TestProfileBrandIconsRenderingAndSafety(test *testing.T) {
 		if strings.Contains(tc.path, "theme=auto") && !strings.Contains(svg, ".icon-ink{color:var(--ink)}") {
 			test.Fatalf("%s: auto theme SVG missing .icon-ink adaptive CSS rule", tc.name)
 		}
+	}
+}
+
+func TestProfileCardUnifiedPricingFallbackUnavailableAndCacheInvalidation(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	_, adminTok := env.createUser(test, "card-admin@example.invalid", "admin", "", false)
+	_, unpricedTok := env.createUser(test, "card-unpriced@example.invalid", "member", "", false)
+
+	now := time.Now().UTC()
+	recent := now.Add(-30 * time.Minute)
+
+	// 1. User with only unpriced model must render "—" (not "$0.00") when show_cost=true.
+	env.addDeviceUsage(test, unpricedTok, protocol.UsageRecordDTO{
+		RecordedAt:  recent,
+		Tool:        "claude-code",
+		Model:       "totally-unpriced-card-model",
+		InputTokens: 100_000,
+	})
+	unpricedSVG := env.doJSON(test, http.MethodGet, "/api/tokenpulse/me/card.svg?kind=stats&locale=en&theme=light&tz=UTC&show_cost=1", unpricedTok, nil)
+	if unpricedSVG.Code != http.StatusOK || !strings.Contains(unpricedSVG.Body.String(), ">—</text>") || strings.Contains(unpricedSVG.Body.String(), "$0.00") {
+		test.Fatalf("expected unpriced stats card to show em-dash, got HTTP %d\n%s", unpricedSVG.Code, unpricedSVG.Body.String())
+	}
+
+	// 2. Priced model with forced cost_usd=0 in DB must still render fallback estimated cost on profile card,
+	// and PUT /api/tokenpulse/pricing must immediately invalidate the public profile card cache.
+	env.addDeviceUsage(test, adminTok, protocol.UsageRecordDTO{
+		RecordedAt:  recent,
+		Tool:        "codex",
+		Model:       "gpt-4o",
+		InputTokens: 1_000_000, // $2.50 default fallback
+	})
+	if _, err := env.app.DB().NewQuery(`UPDATE usage_records SET cost_usd = 0 WHERE model = 'gpt-4o'`).Execute(); err != nil {
+		test.Fatal(err)
+	}
+	page := protocol.ProfilePageSettings{
+		Enabled:        true,
+		Username:       "priced_admin",
+		TimeZone:       "UTC",
+		Stats:          true,
+		BreakdownRange: "all",
+		ShowCost:       true,
+	}
+	if r := env.doJSON(test, http.MethodPut, profileSettingsPath, adminTok, page); r.Code != http.StatusOK {
+		test.Fatalf("publish priced_admin profile: HTTP %d %s", r.Code, r.Body.String())
+	}
+	firstPublic := env.doJSON(test, http.MethodGet, "/u/priced_admin/stats.svg?locale=en&theme=light", "", nil)
+	if firstPublic.Code != http.StatusOK || !strings.Contains(firstPublic.Body.String(), "$2.50") {
+		test.Fatalf("expected fallback cost $2.50 on cached public stats card, got HTTP %d\n%s", firstPublic.Code, firstPublic.Body.String())
+	}
+
+	// Update gpt-4o rate to $10/1M via admin API -> must invalidate profile cache immediately.
+	overrideTrue := true
+	if r := env.doJSON(test, http.MethodPut, "/api/tokenpulse/pricing", adminTok, protocol.UpdateModelPriceRequest{
+		Model:              "gpt-4o",
+		InputCostPerToken:  0.00001,
+		OutputCostPerToken: 0.00001,
+		IsOverride:         &overrideTrue,
+	}); r.Code != http.StatusOK {
+		test.Fatalf("PUT /pricing: HTTP %d %s", r.Code, r.Body.String())
+	}
+	secondPublic := env.doJSON(test, http.MethodGet, "/u/priced_admin/stats.svg?locale=en&theme=light", "", nil)
+	if secondPublic.Code != http.StatusOK || !strings.Contains(secondPublic.Body.String(), "$10.00") {
+		test.Fatalf("expected updated cost $10.00 immediately after pricing override, got HTTP %d\n%s", secondPublic.Code, secondPublic.Body.String())
 	}
 }

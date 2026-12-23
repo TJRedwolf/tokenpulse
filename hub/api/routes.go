@@ -64,10 +64,11 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	gzipResp := apis.GzipWithConfig(apis.GzipConfig{MinLength: 1024})
 
 	pageLimit := RateLimitByIP("tp_rl_public_page", 2, 20)
-	r.GET("/u", handlePublicProfile).Bind(pageLimit, gzipResp)
-	r.GET("/u/{$}", handlePublicProfile).Bind(pageLimit, gzipResp)
-	r.GET("/u/{username}", handlePublicProfile).Bind(pageLimit, gzipResp)
-	r.GET("/u/{username}/{card...}", handlePublicProfile).Bind(pageLimit, gzipResp)
+	publicProfileHandler := handlePublicProfile(pricingSvc)
+	r.GET("/u", publicProfileHandler).Bind(pageLimit, gzipResp)
+	r.GET("/u/{$}", publicProfileHandler).Bind(pageLimit, gzipResp)
+	r.GET("/u/{username}", publicProfileHandler).Bind(pageLimit, gzipResp)
+	r.GET("/u/{username}/{card...}", publicProfileHandler).Bind(pageLimit, gzipResp)
 
 	// Agent endpoints authenticated via per-device Bearer token.
 	agentGroup := r.Group("/api/tokenpulse")
@@ -105,7 +106,7 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 			return event.Auth.Id, true
 		}))
 	webGroup.DELETE("/me/page", handleProfilePageSettings).Bind(apis.RequireAuth("users"))
-	webGroup.GET("/me/card.svg", handleProfileCard).
+	webGroup.GET("/me/card.svg", handleProfileCard(pricingSvc)).
 		Bind(apis.RequireAuth("users")).
 		Bind(rateLimitMiddleware("tp_rl_profile_card", 15, 50, func(event *core.RequestEvent) (string, bool) {
 			return event.Auth.Id, true

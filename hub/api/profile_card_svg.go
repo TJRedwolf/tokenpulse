@@ -180,7 +180,7 @@ func formatCompactTokens(value int64) string {
 	return strconv.FormatInt(value, 10)
 }
 
-func formatProfileUSD(cost float64) string {
+func formatUSDDisplay(cost float64) string {
 	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
 		return "$0.00"
 	}
@@ -195,6 +195,17 @@ func formatProfileUSD(cost float64) string {
 		cents -= 100
 	}
 	return fmt.Sprintf("$%s.%02d", formatIntWithCommas(whole), cents)
+}
+
+func formatProfileUSD(cost float64) string {
+	return formatUSDDisplay(cost)
+}
+
+func formatProfileCost(cost float64, unavailable bool) string {
+	if unavailable {
+		return "—"
+	}
+	return formatUSDDisplay(cost)
 }
 
 func truncateSVGLabel(raw string, maxUnits int) string {
@@ -464,7 +475,7 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 		}
 		card.text(24, 98, min(32, maxSpan/len(total)), 700, card.accent, "accent", true, "start", total)
 		if showCost {
-			costText := formatProfileUSD(activity.totalCostUSD)
+			costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
 			fmt.Fprintf(card, `<line x1="484" y1="54" x2="484" y2="104" stroke="%s"%s opacity="0.7"/>`,
 				card.border, card.classAttr("divider", false))
 			card.text(504, 64, 12, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
@@ -515,7 +526,7 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 		fmt.Sprintf(card.label("近 30 天 %s · 近 365 天活跃概览", "Last 30d: %s · 365-day activity"), formatCompactTokens(last30)))
 
 	if showCost {
-		costText := formatProfileUSD(activity.totalCostUSD)
+		costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
 		fmt.Fprintf(card, `<line x1="484" y1="64" x2="484" y2="136" stroke="%s"%s opacity="0.7"/>`,
 			card.border, card.classAttr("divider", false))
 		card.text(504, 74, 13, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
@@ -917,7 +928,7 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 		card.text(38, kpiTop+53, 25, 700, card.accent, "accent", true, "start", totalCompact)
 		fmt.Fprintf(card, `<line x1="184" y1="%d" x2="184" y2="%d" stroke="%s"%s opacity="0.65"/>`,
 			kpiTop+14, kpiTop+kpiH-12, card.border, card.classAttr("divider", false))
-		costText := formatProfileUSD(activity.totalCostUSD)
+		costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
 		card.text(198, kpiTop+21, 12, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
 		card.text(198, kpiTop+53, min(23, 220/len(costText)), 700, card.ink, "ink", true, "start", costText)
 	} else {

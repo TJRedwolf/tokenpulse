@@ -404,13 +404,14 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		ownerID := device.GetString("owner")
 
 		type preparedRecord struct {
-			id          string
-			item        protocol.UsageRecordDTO
-			tool        string
-			model       string
-			costUSD     float64
-			recordedStr string
-			bucketHour  string
+			id              string
+			item            protocol.UsageRecordDTO
+			tool            string
+			model           string
+			costUSD         float64
+			reportedCostUSD float64
+			recordedStr     string
+			bucketHour      string
 		}
 		prepared := make([]preparedRecord, 0, len(req.Records))
 		// Validate, price, and generate IDs outside the SQLite write transaction to minimize write lock duration.
@@ -423,10 +424,10 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 				continue
 			}
 
+			// Always calculate billing cost from Hub's unified pricing table (manual override > LiteLLM > fallback).
+			// Preserve any device/tool-reported price separately in reported_cost_usd without affecting cost_usd.
 			costUSD := 0.0
-			if item.CostUSD != nil {
-				costUSD = *item.CostUSD
-			} else if pricingSvc != nil {
+			if pricingSvc != nil {
 				costUSD = pricingSvc.CalculateCost(
 					item.Model,
 					item.InputTokens,
@@ -435,17 +436,22 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					item.CacheWriteTokens,
 				)
 			}
+			reportedCostUSD := 0.0
+			if item.CostUSD != nil {
+				reportedCostUSD = *item.CostUSD
+			}
 
 			utcTime := item.RecordedAt.UTC()
 			recordedStr := utcTime.Format(sqliteTimeLayout)
 			prepared = append(prepared, preparedRecord{
-				id:          security.RandomString(15),
-				item:        item,
-				tool:        strings.TrimSpace(item.Tool),
-				model:       strings.TrimSpace(item.Model),
-				costUSD:     costUSD,
-				recordedStr: recordedStr,
-				bucketHour:  utcTime.Format("2006-01-02 15") + ":00:00Z",
+				id:              security.RandomString(15),
+				item:            item,
+				tool:            strings.TrimSpace(item.Tool),
+				model:           strings.TrimSpace(item.Model),
+				costUSD:         costUSD,
+				reportedCostUSD: reportedCostUSD,
+				recordedStr:     recordedStr,
+				bucketHour:      utcTime.Format("2006-01-02 15") + ":00:00Z",
 			})
 		}
 		if len(prepared) == 0 {
@@ -453,8 +459,8 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		const insertSQL = `INSERT INTO usage_records
-			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, cost_reported, recorded_at)
-			SELECT {:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:cost_reported}, {:recorded_at}
+			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, project_hash, session_hash, cost_usd, reported_cost_usd, cost_reported, recorded_at)
+			SELECT {:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:project_hash}, {:session_hash}, {:cost_usd}, {:reported_cost_usd}, {:cost_reported}, {:recorded_at}
 			WHERE NOT EXISTS (SELECT 1 FROM usage_archived_keys WHERE device = {:device} AND dedup_key = {:dedup_key})
 			ON CONFLICT(device, dedup_key) DO NOTHING`
 
@@ -500,6 +506,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 					"project_hash":       p.item.ProjectHash,
 					"session_hash":       p.item.SessionHash,
 					"cost_usd":           p.costUSD,
+					"reported_cost_usd":  p.reportedCostUSD,
 					"cost_reported":      p.item.CostUSD != nil,
 					"recorded_at":        p.recordedStr,
 				}).Execute()

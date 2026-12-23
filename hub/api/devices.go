@@ -480,6 +480,7 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 		if err != nil {
 			return e.InternalServerError("Failed to update model price.", err)
 		}
+		invalidateProfileCachesApp(e.App)
 		return e.JSON(http.StatusOK, updated)
 	}
 }
@@ -489,14 +490,11 @@ func handleSyncPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) err
 		if !auth.IsAdmin(e) {
 			return e.ForbiddenError("Admin permission required to sync pricing.", nil)
 		}
-		synced, err := pricingSvc.SyncFromLiteLLM(e.Request.Context())
+		synced, backfilled, err := pricingSvc.SyncAndRecalculate(e.Request.Context())
 		if err != nil {
 			return e.InternalServerError("Failed to sync LiteLLM pricing.", err)
 		}
-		backfilled, err := pricingSvc.BackfillZeroCosts()
-		if err != nil {
-			return e.InternalServerError("Failed to backfill usage costs.", err)
-		}
+		invalidateProfileCachesApp(e.App)
 		return e.JSON(http.StatusOK, protocol.SyncPricingResponse{
 			OK:         true,
 			Synced:     synced,
@@ -523,6 +521,7 @@ func handleResetPricing(pricingSvc *pricing.Service) func(*core.RequestEvent) er
 			}
 			return e.InternalServerError("Failed to reset model price.", err)
 		}
+		invalidateProfileCachesApp(e.App)
 		return e.NoContent(http.StatusNoContent)
 	}
 }

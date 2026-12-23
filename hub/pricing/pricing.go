@@ -69,15 +69,16 @@ type Service struct {
 	syncEnabled  bool
 	maxBodyBytes int64
 
-	mu            sync.RWMutex
-	etag          string
-	rates         map[string]ModelRate
-	normIndex     map[string]ModelRate
-	strippedIndex map[string]ModelRate
-	prefixEntries []prefixEntry
-	indexGen      uint64
-	dbPrices      []protocol.ModelPriceDTO
-	dbPricesValid bool
+	mu               sync.RWMutex
+	etag             string
+	rates            map[string]ModelRate
+	normIndex        map[string]ModelRate
+	strippedIndex    map[string]ModelRate
+	prefixEntries    []prefixEntry
+	indexGen         uint64
+	dbPrices         []protocol.ModelPriceDTO
+	dbPricesValid    bool
+	onPricingChanged func()
 
 	lookupMu    sync.RWMutex
 	lookupGen   uint64
@@ -126,6 +127,22 @@ func (s *Service) invalidateDBPricesCache() {
 	s.mu.Unlock()
 }
 
+// SetOnPricingChanged registers a callback invoked whenever pricing rates or recalculated costs change.
+func (s *Service) SetOnPricingChanged(fn func()) {
+	s.mu.Lock()
+	s.onPricingChanged = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyPricingChanged() {
+	s.mu.RLock()
+	fn := s.onPricingChanged
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // SetSourceURL overrides the LiteLLM JSON URL (useful for testing).
 func (s *Service) SetSourceURL(url string) {
 	s.mu.Lock()
@@ -164,7 +181,7 @@ func FallbackRates() []ModelRate {
 		{Model: "o1", InputCostPerToken: 15.0 * perM, OutputCostPerToken: 60.0 * perM, CacheReadCostPerToken: 7.50 * perM, CacheReadPriceSet: true, Source: "litellm"},
 		// Google Gemini
 		{Model: "gemini-2.5-pro", InputCostPerToken: 1.25 * perM, OutputCostPerToken: 10.0 * perM, CacheReadCostPerToken: 0.3125 * perM, CacheReadPriceSet: true, Source: "litellm"},
-		{Model: "gemini-2.5-flash", InputCostPerToken: 0.15 * perM, OutputCostPerToken: 0.60 * perM, CacheReadCostPerToken: 0.0375 * perM, CacheReadPriceSet: true, Source: "litellm"},
+		{Model: "gemini-2.5-flash", InputCostPerToken: 0.30 * perM, OutputCostPerToken: 2.50 * perM, CacheReadCostPerToken: 0.075 * perM, CacheReadPriceSet: true, Source: "litellm"},
 		{Model: "gemini-2.0-flash", InputCostPerToken: 0.10 * perM, OutputCostPerToken: 0.40 * perM, CacheReadCostPerToken: 0.025 * perM, CacheReadPriceSet: true, Source: "litellm"},
 		// DeepSeek / Kimi / Qwen / GLM
 		{Model: "deepseek-chat", InputCostPerToken: 0.27 * perM, OutputCostPerToken: 1.10 * perM, CacheReadCostPerToken: 0.07 * perM, CacheReadPriceSet: true, Source: "litellm"},
@@ -229,6 +246,43 @@ func (s *Service) LoadFromDB() error {
 
 // SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
 func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
+	updated, _, err := s.syncFromLiteLLM(ctx)
+	return updated, err
+}
+
+// SyncAndRecalculate fetches LiteLLM pricing, recalculates retained usage_records whose model
+// pricing was added or updated in this sync, and backfills any remaining zero-cost records.
+func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
+	synced, changedModels, err := s.syncFromLiteLLM(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	recalculated := 0
+	if len(changedModels) > 0 {
+		targets, err := s.resolveRecalculateTargetsBatch(changedModels)
+		if err != nil {
+			return synced, 0, err
+		}
+		if len(targets) > 0 {
+			n, err := s.recalculateTargetModels(targets)
+			if err != nil {
+				return synced, n, err
+			}
+			recalculated += n
+		}
+	}
+	filled, err := s.BackfillZeroCosts()
+	if err != nil {
+		return synced, recalculated, err
+	}
+	recalculated += filled
+	if synced > 0 || recalculated > 0 {
+		s.notifyPricingChanged()
+	}
+	return synced, recalculated, nil
+}
+
+func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	s.mu.RLock()
 	sourceURL := s.sourceURL
 	etag := s.etag
@@ -236,7 +290,7 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
-		return 0, fmt.Errorf("build litellm request: %w", err)
+		return 0, nil, fmt.Errorf("build litellm request: %w", err)
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -244,15 +298,15 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("fetch litellm prices: %w", err)
+		return 0, nil, fmt.Errorf("fetch litellm prices: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		return 0, nil
+		return 0, nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("litellm returned status %d", resp.StatusCode)
+		return 0, nil, fmt.Errorf("litellm returned status %d", resp.StatusCode)
 	}
 	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
 
@@ -264,23 +318,23 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	var raw map[string]litellmEntry
 	if err := json.NewDecoder(lr).Decode(&raw); err != nil {
 		if lr.N == 0 {
-			return 0, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
+			return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
 		}
-		return 0, fmt.Errorf("decode litellm json: %w", err)
+		return 0, nil, fmt.Errorf("decode litellm json: %w", err)
 	}
 	if lr.N == 0 {
-		return 0, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
+		return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
 	}
 
 	col, err := s.app.FindCollectionByNameOrId("model_prices")
 	if err != nil {
-		return 0, fmt.Errorf("find model_prices collection: %w", err)
+		return 0, nil, fmt.Errorf("find model_prices collection: %w", err)
 	}
 
 	// Build a lookup of existing records and compute diffs outside the SQLite write lock.
 	existingRecords, err := s.app.FindAllRecords("model_prices")
 	if err != nil {
-		return 0, fmt.Errorf("list existing model_prices: %w", err)
+		return 0, nil, fmt.Errorf("list existing model_prices: %w", err)
 	}
 	existingByModel := make(map[string]*core.Record, len(existingRecords))
 	for _, rec := range existingRecords {
@@ -342,6 +396,7 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	}
 
 	updated := 0
+	changedModels := make([]string, 0, len(toSave))
 	for start := 0; start < len(toSave); start += syncTxBatchSize {
 		end := start + syncTxBatchSize
 		if end > len(toSave) {
@@ -359,16 +414,18 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 			return nil
 		})
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		for _, rec := range chunk {
-			syncedRates[rec.GetString("model")] = recordToRate(rec)
+			modelName := rec.GetString("model")
+			syncedRates[modelName] = recordToRate(rec)
+			changedModels = append(changedModels, modelName)
 			updated++
 		}
 		if end < len(toSave) {
 			select {
 			case <-ctx.Done():
-				return updated, ctx.Err()
+				return updated, changedModels, ctx.Err()
 			case <-time.After(5 * time.Millisecond):
 			}
 		}
@@ -387,7 +444,11 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	s.rebuildIndexLocked()
 	s.mu.Unlock()
 
-	return updated, nil
+	if updated > 0 {
+		s.notifyPricingChanged()
+	}
+
+	return updated, changedModels, nil
 }
 
 // StartSyncLoop seeds defaults, loads DB rates, and runs non-blocking backfill and LiteLLM sync on startup and every 24h.
@@ -415,15 +476,13 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 			}
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			if count, err := s.SyncFromLiteLLM(syncCtx); err != nil {
+			if count, updated, err := s.SyncAndRecalculate(syncCtx); err != nil {
 				log.Printf("[pricing] litellm sync skipped/offline: %v", err)
 				return false
 			} else {
 				log.Printf("[pricing] synced %d model prices from LiteLLM", count)
-				if filled, err := s.BackfillZeroCosts(); err != nil {
-					log.Printf("[pricing] post-sync backfill failed: %v", err)
-				} else if filled > 0 {
-					log.Printf("[pricing] post-sync backfilled cost_usd for %d usage records", filled)
+				if updated > 0 {
+					log.Printf("[pricing] post-sync recalculated cost_usd for %d usage records", updated)
 				}
 				return true
 			}
@@ -803,6 +862,28 @@ func (s *Service) CalculateCostBreakdown(model string, inputTokens, outputTokens
 	}, true
 }
 
+// ReconcileCostBreakdown scales a rate-derived breakdown to match actualCostUSD so that
+// component costs sum strictly to the authoritative cost (e.g. for archived historical rates).
+func ReconcileCostBreakdown(cb CostBreakdown, hasRate bool, actualCostUSD float64, costUnavailable bool) CostBreakdown {
+	if !hasRate || costUnavailable || actualCostUSD <= 0 || math.IsNaN(actualCostUSD) || math.IsInf(actualCostUSD, 0) {
+		return CostBreakdown{}
+	}
+	base := cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD
+	if base <= 0 {
+		return CostBreakdown{}
+	}
+	if math.Abs(base-actualCostUSD) <= 1e-12 {
+		return cb
+	}
+	scale := actualCostUSD / base
+	return CostBreakdown{
+		InputUSD:      clampNonNegativeCost(cb.InputUSD * scale),
+		OutputUSD:     clampNonNegativeCost(cb.OutputUSD * scale),
+		CacheReadUSD:  clampNonNegativeCost(cb.CacheReadUSD * scale),
+		CacheWriteUSD: clampNonNegativeCost(cb.CacheWriteUSD * scale),
+	}
+}
+
 // CalculateCost computes the USD cost for the given token counts using the model's rate.
 func (s *Service) CalculateCost(model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) float64 {
 	cost, _ := s.CalculateCostQuoted(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens)
@@ -837,7 +918,7 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 const costUpdateBatchSize = 2000
 
 func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheReadRate, cacheWriteRate float64, onlyZeroCost bool) (int, error) {
-	whereClause := "model = {:model} AND cost_reported = 0"
+	whereClause := "model = {:model}"
 	if onlyZeroCost {
 		whereClause += ` AND cost_usd <= 0 AND (
 			CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
@@ -927,7 +1008,7 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 func (s *Service) BackfillZeroCosts() (int, error) {
 	var models []string
 	if err := s.app.DB().
-		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0 AND cost_reported = 0").
+		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
 		Column(&models); err != nil {
 		return 0, fmt.Errorf("query zero-cost models: %w", err)
 	}
@@ -955,7 +1036,71 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 		}
 		updated += affected
 	}
+	if updated > 0 {
+		s.notifyPricingChanged()
+	}
 	return updated, nil
+}
+
+func (s *Service) resolveRecalculateTargetsBatch(models []string) ([]string, error) {
+	if len(models) == 0 {
+		return nil, nil
+	}
+	type modelRow struct {
+		Model string `db:"model"`
+	}
+	var distinctRows []modelRow
+	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows); err != nil {
+		return nil, fmt.Errorf("query usage models for recalculation: %w", err)
+	}
+	if len(distinctRows) == 0 {
+		return nil, nil
+	}
+
+	exactSet := make(map[string]struct{}, len(models))
+	normSet := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			continue
+		}
+		exactSet[trimmed] = struct{}{}
+		if norm := stripProviderPrefix(strings.ToLower(trimmed)); norm != "" {
+			normSet[norm] = struct{}{}
+		}
+	}
+
+	targets := make([]string, 0, len(distinctRows))
+	seen := make(map[string]struct{}, len(distinctRows))
+	for _, row := range distinctRows {
+		if _, dup := seen[row.Model]; dup {
+			continue
+		}
+		if _, ok := exactSet[row.Model]; ok {
+			seen[row.Model] = struct{}{}
+			targets = append(targets, row.Model)
+			continue
+		}
+		rowNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(row.Model)))
+		if _, ok := normSet[rowNorm]; ok {
+			seen[row.Model] = struct{}{}
+			targets = append(targets, row.Model)
+			continue
+		}
+		if rate, ok := s.LookupRate(row.Model); ok {
+			if _, ok := exactSet[rate.Model]; ok {
+				seen[row.Model] = struct{}{}
+				targets = append(targets, row.Model)
+				continue
+			}
+			rateNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(rate.Model)))
+			if _, ok := normSet[rateNorm]; ok {
+				seen[row.Model] = struct{}{}
+				targets = append(targets, row.Model)
+			}
+		}
+	}
+	return targets, nil
 }
 
 func (s *Service) resolveRecalculateTargets(model string) ([]string, error) {
@@ -1078,6 +1223,7 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 	if _, err := s.RecalculateModelCosts(model); err != nil {
 		return protocol.ModelPriceDTO{}, fmt.Errorf("recalculate costs for %s: %w", model, err)
 	}
+	s.notifyPricingChanged()
 
 	return rateToDTO(rate), nil
 }
@@ -1156,6 +1302,7 @@ func (s *Service) ResetManualOverride(model string) error {
 	if _, err := s.recalculateTargetModels(targets); err != nil {
 		return fmt.Errorf("recalculate costs after reset for %s: %w", model, err)
 	}
+	s.notifyPricingChanged()
 	return nil
 }
 

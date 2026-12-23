@@ -625,9 +625,11 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, l
 		TotalTokens:          rangeAgg.TotalTokens,
 		CostUSD:              rangeAgg.CostUSD,
 		CostUnavailable:      rangeAgg.CostUnavailable,
+		PartialCost:          rangeAgg.PartialCost,
 		TodayTokens:          todayAgg.TotalTokens,
 		TodayCostUSD:         todayAgg.CostUSD,
 		TodayCostUnavailable: todayAgg.CostUnavailable,
+		TodayPartialCost:     todayAgg.PartialCost,
 		GroupName:            d.GetString("group_name"),
 		Tags:                 decodeStringSlice(d.Get("tags")),
 		Owner:                d.GetString("owner"),
@@ -903,6 +905,7 @@ func buildOwnerSummaries(
 			TotalTokens:      usage.TotalTokens,
 			CostUSD:          usage.CostUSD,
 			CostUnavailable:  usage.CostUnavailable,
+			PartialCost:      usage.PartialCost,
 			CacheSavingsUSD:  usage.CacheSavingsUSD,
 			RecordCount:      usage.RecordCount,
 		})
@@ -930,6 +933,7 @@ func buildOwnerSummaries(
 			TotalTokens:      usage.TotalTokens,
 			CostUSD:          usage.CostUSD,
 			CostUnavailable:  usage.CostUnavailable,
+			PartialCost:      usage.PartialCost,
 			CacheSavingsUSD:  usage.CacheSavingsUSD,
 			RecordCount:      usage.RecordCount,
 		})

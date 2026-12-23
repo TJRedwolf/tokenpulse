@@ -104,7 +104,8 @@ func EnsureSchema(app core.App) error {
 	if err != nil {
 		return err
 	}
-	if err := ensureUsageRecordsCollection(app, devicesCol.Id, usersCol.Id); err != nil {
+	migrateReportedCosts, err := ensureUsageRecordsCollection(app, devicesCol.Id, usersCol.Id)
+	if err != nil {
 		return err
 	}
 	if err := ensureModelPricesCollection(app); err != nil {
@@ -112,6 +113,15 @@ func EnsureSchema(app core.App) error {
 	}
 	if err := ensureUsageHourlyRollupsTable(app); err != nil {
 		return err
+	}
+	if migrateReportedCosts {
+		if _, err := app.DB().NewQuery(`
+			UPDATE usage_records
+			SET reported_cost_usd = cost_usd, cost_usd = 0
+			WHERE cost_reported = 1
+		`).Execute(); err != nil {
+			return fmt.Errorf("migrate reported_cost_usd: %w", err)
+		}
 	}
 	channelsCol, err := ensureNotificationChannelsCollection(app, usersCol.Id)
 	if err != nil {
@@ -307,13 +317,14 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	return col, nil
 }
 
-func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string) error {
+func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string) (bool, error) {
 	col, err := app.FindCollectionByNameOrId("usage_records")
 	isNew := err != nil
 	if isNew {
 		col = core.NewBaseCollection("usage_records")
 	}
 
+	addedReportedCostField := !isNew && col.Fields.GetByName("reported_cost_usd") == nil
 	changed := isNew
 	addFieldIfMissing := func(f core.Field) {
 		if col.Fields.GetByName(f.GetName()) == nil {
@@ -349,6 +360,7 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	addFieldIfMissing(&core.TextField{Name: "project_hash"})
 	addFieldIfMissing(&core.TextField{Name: "session_hash"})
 	addFieldIfMissing(&core.NumberField{Name: "cost_usd"})
+	addFieldIfMissing(&core.NumberField{Name: "reported_cost_usd"})
 	addFieldIfMissing(&core.BoolField{Name: "cost_reported"})
 	addFieldIfMissing(&core.DateField{Name: "recorded_at", Required: true})
 
@@ -394,23 +406,27 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 	if addIndexIfMissing(col, "idx_usage_records_session_hash", false, "session_hash", "session_hash != ''") {
 		changed = true
 	}
-	if existingZero := col.GetIndex("idx_usage_records_zero_cost"); existingZero == "" || !strings.Contains(existingZero, "cost_reported") {
+	if existingZero := col.GetIndex("idx_usage_records_zero_cost"); existingZero == "" || strings.Contains(existingZero, "cost_reported") {
 		if existingZero != "" {
 			col.RemoveIndex("idx_usage_records_zero_cost")
 		}
-		col.AddIndex("idx_usage_records_zero_cost", false, "model, recorded_at", "cost_usd <= 0 AND cost_reported = 0")
+		col.AddIndex("idx_usage_records_zero_cost", false, "model, recorded_at", "cost_usd <= 0")
 		changed = true
 	}
-	if addIndexIfMissing(col, "idx_usage_records_zero_cost_recorded", false, "recorded_at, owner", "cost_usd <= 0 AND cost_reported = 0") {
+	if existingZeroRec := col.GetIndex("idx_usage_records_zero_cost_recorded"); existingZeroRec == "" || strings.Contains(existingZeroRec, "cost_reported") {
+		if existingZeroRec != "" {
+			col.RemoveIndex("idx_usage_records_zero_cost_recorded")
+		}
+		col.AddIndex("idx_usage_records_zero_cost_recorded", false, "recorded_at, owner", "cost_usd <= 0")
 		changed = true
 	}
 
 	if changed {
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("save usage_records collection: %w", err)
+			return false, fmt.Errorf("save usage_records collection: %w", err)
 		}
 	}
-	return nil
+	return addedReportedCostField, nil
 }
 
 func ensureModelPricesCollection(app core.App) error {

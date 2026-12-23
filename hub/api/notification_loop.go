@@ -353,7 +353,7 @@ func formatTokensCompact(n int64) string {
 }
 
 func formatUSD(v float64) string {
-	return fmt.Sprintf("$%.2f", v)
+	return formatUSDDisplay(v)
 }
 
 func formatMetricValue(metric string, v float64) string {
@@ -447,15 +447,7 @@ func notifyLine(locale, key, val string) string {
 }
 
 func isPeriodCostUnavailable(stats periodStats) bool {
-	if stats.kpi.TotalCostUSD > 0 || stats.kpi.TotalTokens == 0 {
-		return false
-	}
-	for _, item := range stats.byModel {
-		if item.CostUnavailable {
-			return true
-		}
-	}
-	return false
+	return stats.kpi.CostUnavailable
 }
 
 // --- Device Health Alert Evaluation ---

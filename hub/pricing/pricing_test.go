@@ -335,8 +335,9 @@ func TestPricingWithPartiallyArchivedHour(test *testing.T) {
 	userID, deviceID := seedTestUserAndDevice(test, app, "partial-hour")
 	insertUsageRecord(test, app, "archived", userID, deviceID, model, 100, 10, 0, 0, 4)
 	insertUsageRecord(test, app, "estimate", userID, deviceID, model, 1_000_000, 0, 0, 0, 0)
-	reportedID := insertUsageRecord(test, app, "reported", userID, deviceID, model, 300, 30, 0, 0, 7)
+	reportedID := insertUsageRecord(test, app, "reported", userID, deviceID, model, 300, 30, 0, 0, 0)
 	if _, err := app.DB().NewQuery(`UPDATE usage_records SET cost_reported = (dedup_key = 'reported'),
+		reported_cost_usd = CASE WHEN dedup_key = 'reported' THEN 7 ELSE 0 END,
 		recorded_at = CASE WHEN dedup_key = 'archived' THEN '2025-01-01 10:05:00.000Z' ELSE '2025-01-01 10:55:00.000Z' END`).Execute(); err != nil {
 		test.Fatal(err)
 	}
@@ -347,7 +348,7 @@ func TestPricingWithPartiallyArchivedHour(test *testing.T) {
 		test.Fatal(err)
 	}
 
-	checkHour := func(estimatedCost float64) {
+	checkHour := func(estimatedRetainedCost float64) {
 		test.Helper()
 		var count, input, output int64
 		var cost float64
@@ -355,24 +356,24 @@ func TestPricingWithPartiallyArchivedHour(test *testing.T) {
 			FROM usage_hourly_rollups WHERE bucket_hour = '2025-01-01 10:00:00Z'`).Row(&count, &input, &output, &cost); err != nil {
 			test.Fatal(err)
 		}
-		if count != 3 || input != 1_000_400 || output != 40 || math.Abs(cost-(4+7+estimatedCost)) > 1e-12 {
-			test.Fatalf("hour: count=%d input=%d output=%d cost=%g, want 3/1000400/40/%g", count, input, output, cost, 4+7+estimatedCost)
+		if count != 3 || input != 1_000_400 || output != 40 || math.Abs(cost-(4+estimatedRetainedCost)) > 1e-12 {
+			test.Fatalf("hour: count=%d input=%d output=%d cost=%g, want 3/1000400/40/%g", count, input, output, cost, 4+estimatedRetainedCost)
 		}
 		reported, err := app.FindRecordById("usage_records", reportedID)
-		if err != nil || reported.GetFloat("cost_usd") != 7 {
-			test.Fatalf("reported cost must stay at 7, err=%v", err)
+		if err != nil || reported.GetFloat("reported_cost_usd") != 7 {
+			test.Fatalf("reported_cost_usd must stay preserved at 7, got=%v err=%v", reported.GetFloat("reported_cost_usd"), err)
 		}
 	}
 	service := pricing.NewService(app)
 	checkHour(0)
-	if filled, err := service.BackfillZeroCosts(); err != nil || filled != 1 {
+	if filled, err := service.BackfillZeroCosts(); err != nil || filled != 2 {
 		test.Fatalf("backfill: filled=%d, err=%v", filled, err)
 	}
-	checkHour(service.CalculateCost(model, 1_000_000, 0, 0, 0))
+	checkHour(service.CalculateCost(model, 1_000_000, 0, 0, 0) + service.CalculateCost(model, 300, 30, 0, 0))
 	if _, err := service.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 0.000001}); err != nil {
 		test.Fatal(err)
 	}
-	checkHour(1)
+	checkHour(1.0003)
 }
 
 func TestLookupRateIndexedEquivalence(t *testing.T) {
@@ -768,6 +769,80 @@ func TestCalculateCostBreakdown(t *testing.T) {
 
 	if empty, found := svc.CalculateCostBreakdown("nonexistent-model-xyz", 1000, 500, 2000, 100); found || empty != (pricing.CostBreakdown{}) {
 		t.Fatalf("expected unpriced model to return zero breakdown and ok=false, got ok=%v cb=%+v", found, empty)
+	}
+
+	// ReconcileCostBreakdown scales breakdown proportionally to authoritative cost and zeroes unavailable/zero costs.
+	scaled := pricing.ReconcileCostBreakdown(cb, true, 21.75, false)
+	if math.Abs(scaled.InputUSD-6.0) > 1e-9 ||
+		math.Abs(scaled.OutputUSD-6.0) > 1e-9 ||
+		math.Abs(scaled.CacheReadUSD-6.0) > 1e-9 ||
+		math.Abs(scaled.CacheWriteUSD-3.75) > 1e-9 {
+		t.Fatalf("unexpected reconciled breakdown: %+v", scaled)
+	}
+	if zero := pricing.ReconcileCostBreakdown(cb, true, 10.0, true); zero != (pricing.CostBreakdown{}) {
+		t.Fatalf("expected zero breakdown when costUnavailable=true, got %+v", zero)
+	}
+}
+
+func TestResetOverrideThenSyncAndRecalculateRestoresOfficialRate(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"gpt-5": {
+				"input_cost_per_token": 0.00000125,
+				"output_cost_per_token": 0.00001,
+				"cache_read_input_token_cost": 0.000000125,
+				"mode": "chat"
+			}
+		}`))
+	}))
+	defer srv.Close()
+	svc.SetSourceURL(srv.URL)
+
+	var changeCallbacks int
+	svc.SetOnPricingChanged(func() { changeCallbacks++ })
+
+	userID, deviceID := seedTestUserAndDevice(t, app, "reset-sync-gpt5")
+	if _, _, err := svc.SyncAndRecalculate(t.Context()); err != nil {
+		t.Fatalf("initial SyncAndRecalculate: %v", err)
+	}
+	recID := insertUsageRecord(t, app, "gpt5-rec", userID, deviceID, "gpt-5", 1_000_000, 0, 0, 0, 1.25)
+
+	// Override to $99/1M -> recalculates usage_records to 99.0.
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+		Model:              "gpt-5",
+		InputCostPerToken:  0.000099,
+		OutputCostPerToken: 0.000099,
+	}); err != nil {
+		t.Fatalf("UpsertManualPrice: %v", err)
+	}
+	// Reset override -> deletes gpt-5, recalculates to family fallback (gpt-4.1 = $2.00/1M, non-zero!).
+	if err := svc.ResetManualOverride("gpt-5"); err != nil {
+		t.Fatalf("ResetManualOverride: %v", err)
+	}
+	afterReset, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterReset.GetFloat("cost_usd") <= 0 || math.Abs(afterReset.GetFloat("cost_usd")-1.25) < 1e-6 {
+		t.Fatalf("expected non-zero family fallback cost after reset, got %v", afterReset.GetFloat("cost_usd"))
+	}
+
+	// SyncAndRecalculate restores LiteLLM gpt-5 rate and MUST recalculate the non-zero fallback record back to $1.25!
+	synced, recalced, err := svc.SyncAndRecalculate(t.Context())
+	if err != nil || synced != 1 || recalced < 1 {
+		t.Fatalf("SyncAndRecalculate after reset: synced=%d recalced=%d err=%v", synced, recalced, err)
+	}
+	restored, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(restored.GetFloat("cost_usd")-1.25) > 1e-9 {
+		t.Fatalf("expected restored gpt-5 cost_usd=1.25, got %v", restored.GetFloat("cost_usd"))
+	}
+	if changeCallbacks == 0 {
+		t.Fatal("expected onPricingChanged callback to be invoked")
 	}
 }
 

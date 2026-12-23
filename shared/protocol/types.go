@@ -212,6 +212,8 @@ type KPISummary struct {
 	OutputCostUSD         float64 `json:"output_cost_usd,omitempty"`
 	CacheReadCostUSD      float64 `json:"cache_read_cost_usd,omitempty"`
 	CacheWriteCostUSD     float64 `json:"cache_write_cost_usd,omitempty"`
+	CostUnavailable       bool    `json:"cost_unavailable,omitempty"`
+	PartialCost           bool    `json:"partial_cost,omitempty"`
 	RecordCount           int64   `json:"record_count"`
 	ActiveDevices         int     `json:"active_devices"`
 	CacheHitRate          float64 `json:"cache_hit_rate"`
@@ -246,6 +248,7 @@ type BreakdownItem struct {
 	TotalTokens      int64   `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd"`
 	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
+	PartialCost      bool    `json:"partial_cost,omitempty"`
 	CacheSavingsUSD  float64 `json:"cache_savings_usd,omitempty"`
 	RecordCount      int64   `json:"record_count"`
 }
@@ -265,6 +268,7 @@ type ToolModelBreakdown struct {
 	CacheReadCostUSD  float64 `json:"cache_read_cost_usd,omitempty"`
 	CacheWriteCostUSD float64 `json:"cache_write_cost_usd,omitempty"`
 	CostUnavailable   bool    `json:"cost_unavailable,omitempty"`
+	PartialCost       bool    `json:"partial_cost,omitempty"`
 	CacheSavingsUSD   float64 `json:"cache_savings_usd,omitempty"`
 	RecordCount       int64   `json:"record_count"`
 }
@@ -299,6 +303,7 @@ type OwnerSummary struct {
 	TotalTokens      int64   `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd"`
 	CostUnavailable  bool    `json:"cost_unavailable,omitempty"`
+	PartialCost      bool    `json:"partial_cost,omitempty"`
 	CacheSavingsUSD  float64 `json:"cache_savings_usd,omitempty"`
 	RecordCount      int64   `json:"record_count"`
 }
@@ -326,9 +331,11 @@ type DeviceSummary struct {
 	TotalTokens          int64                `json:"total_tokens"`
 	CostUSD              float64              `json:"cost_usd"`
 	CostUnavailable      bool                 `json:"cost_unavailable,omitempty"`
+	PartialCost          bool                 `json:"partial_cost,omitempty"`
 	TodayTokens          int64                `json:"today_tokens"`
 	TodayCostUSD         float64              `json:"today_cost_usd"`
 	TodayCostUnavailable bool                 `json:"today_cost_unavailable,omitempty"`
+	TodayPartialCost     bool                 `json:"today_partial_cost,omitempty"`
 	GroupName            string               `json:"group_name,omitempty"`
 	Tags                 []string             `json:"tags,omitempty"`
 	Owner                string               `json:"owner,omitempty"`
@@ -659,18 +666,20 @@ type UpsertBudgetRequest struct {
 
 // BudgetStatus represents live progress of an enabled budget visible to the current user.
 type BudgetStatus struct {
-	BudgetID    string  `json:"budget_id"`
-	Name        string  `json:"name"`
-	Scope       string  `json:"scope"`
-	TeamGroup   string  `json:"team_group,omitempty"`
-	Metric      string  `json:"metric"`
-	Period      string  `json:"period"`
-	Limit       float64 `json:"limit"`
-	Used        float64 `json:"used"`
-	Ratio       float64 `json:"ratio"`
-	PeriodStart string  `json:"period_start"`
-	PeriodEnd   string  `json:"period_end"`
-	Approximate bool    `json:"approximate"`
+	BudgetID        string  `json:"budget_id"`
+	Name            string  `json:"name"`
+	Scope           string  `json:"scope"`
+	TeamGroup       string  `json:"team_group,omitempty"`
+	Metric          string  `json:"metric"`
+	Period          string  `json:"period"`
+	Limit           float64 `json:"limit"`
+	Used            float64 `json:"used"`
+	Ratio           float64 `json:"ratio"`
+	PeriodStart     string  `json:"period_start"`
+	PeriodEnd       string  `json:"period_end"`
+	Approximate     bool    `json:"approximate"`
+	CostUnavailable bool    `json:"cost_unavailable,omitempty"`
+	PartialCost     bool    `json:"partial_cost,omitempty"`
 }
 
 // ReportScheduleDTO represents a scheduled daily, weekly, or monthly usage digest configuration.

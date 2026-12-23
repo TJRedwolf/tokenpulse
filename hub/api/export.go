@@ -110,19 +110,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 				}
 				return fmt.Sprintf("%.6f", amount)
 			}
-			unknownTotal := false
-			if resp.KPI.TotalCostUSD == 0 {
-				if coverage != nil {
-					unknownTotal = coverage.UnpricedTokens > 0 || coverage.ArchivedTokens > 0
-				} else {
-					for _, item := range resp.ByModel {
-						if item.CostUnavailable {
-							unknownTotal = true
-							break
-						}
-					}
-				}
-			}
+			unknownTotal := resp.KPI.CostUnavailable
 			_ = cw.Write([]string{
 				"kpi", "total",
 				strconv.FormatInt(resp.KPI.InputTokens, 10),

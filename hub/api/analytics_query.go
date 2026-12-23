@@ -102,13 +102,14 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	}
 
 	var multi multiBreakdownResult
+	var tsModelRows []timeseriesModelRow
 	var fallbackRows []fallbackCost
 
 	if breakdowns {
 		wg.Add(1)
 		go func(p dbx.Params) {
 			defer wg.Done()
-			res, e := queryMultiBreakdown(qCtx, scope.app, scope.pricing, source, where, p, scope.rhythm)
+			res, e := queryMultiBreakdown(qCtx, scope.app, source, where, p, scope.rhythm)
 			if e != nil {
 				setErr(e)
 				return
@@ -157,12 +158,13 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		wg.Add(1)
 		go func(p dbx.Params) {
 			defer wg.Done()
-			res, e := queryTimeseries(qCtx, scope.app, scope.pricing, source, where, p, bucketExpr)
+			pts, mRows, e := queryTimeseries(qCtx, scope.app, source, where, p, bucketExpr)
 			if e != nil {
 				setErr(e)
 				return
 			}
-			stats.timeseries = res
+			stats.timeseries = pts
+			tsModelRows = mRows
 		}(cloneParams(params))
 	}
 
@@ -204,8 +206,8 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		}
 		stats.topModels, stats.hasOtherModel = selectTopSeriesKeys(modelKeys)
 		if !scope.skipTimeseries {
-			stats.timeseries, stats.toolTimeseries, stats.modelTimeseries, err = queryCombinedTimeseries(
-				ctx, scope.app, scope.pricing, source, where, params, bucketExpr,
+			stats.timeseries, tsModelRows, stats.toolTimeseries, stats.modelTimeseries, err = queryCombinedTimeseries(
+				ctx, scope.app, source, where, params, bucketExpr,
 				toolKeys, stats.topTools, stats.hasOtherTool,
 				modelKeys, stats.topModels, stats.hasOtherModel,
 			)
@@ -255,20 +257,31 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		}
 	}
 	scope.applyFallbackCostRows(fallbackRows, rhythmExpr, &stats)
+	if len(tsModelRows) > 0 && scope.pricing != nil {
+		populateTimeseriesCostBreakdown(stats.timeseries, tsModelRows, fallbackRows, scope.pricing, scope.archived)
+	}
+	if len(multi.toolModelRaw) > 0 && len(stats.byToolModel) > 0 && scope.pricing != nil {
+		populateToolModelCostBreakdown(stats.byToolModel, multi.toolModelRaw, fallbackRows, scope.pricing, scope.archived)
+	}
 	kpi := &stats.kpi
+	hasAnyMissingCost := false
 	for index := range stats.byModel {
 		model := &stats.byModel[index]
+		if model.CostUnavailable || model.PartialCost {
+			hasAnyMissingCost = true
+		}
 		if scope.pricing != nil {
-			if model.CacheReadTokens > 0 {
+			if model.CacheReadTokens > 0 && !model.CostUnavailable {
 				savings := scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
 				model.CacheSavingsUSD = savings
 				kpi.CacheSavingsUSD += savings
 			}
 			if cb, ok := scope.pricing.CalculateCostBreakdown(model.Key, model.InputTokens, model.OutputTokens, model.CacheReadTokens, model.CacheWriteTokens); ok {
-				kpi.InputCostUSD += cb.InputUSD
-				kpi.OutputCostUSD += cb.OutputUSD
-				kpi.CacheReadCostUSD += cb.CacheReadUSD
-				kpi.CacheWriteCostUSD += cb.CacheWriteUSD
+				rec := pricing.ReconcileCostBreakdown(cb, true, model.CostUSD, model.CostUnavailable)
+				kpi.InputCostUSD += rec.InputUSD
+				kpi.OutputCostUSD += rec.OutputUSD
+				kpi.CacheReadCostUSD += rec.CacheReadUSD
+				kpi.CacheWriteCostUSD += rec.CacheWriteUSD
 			}
 		}
 		kpi.InputTokens += model.InputTokens
@@ -279,6 +292,8 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		kpi.TotalCostUSD += model.CostUSD
 		kpi.RecordCount += model.RecordCount
 	}
+	kpi.CostUnavailable = kpi.TotalCostUSD == 0 && hasAnyMissingCost
+	kpi.PartialCost = kpi.TotalCostUSD > 0 && hasAnyMissingCost
 	if breakdowns && scope.pricing != nil && kpi.CacheReadTokens > 0 {
 		toolSavings, ownerSavings, toolModelSavings := computeCacheReadSavings(scope.pricing, multi.cacheReadRows)
 		for i := range stats.byTool {
@@ -305,6 +320,7 @@ type deviceAggRow struct {
 	TotalTokens     int64   `db:"total_tokens"`
 	CostUSD         float64 `db:"cost_usd"`
 	CostUnavailable bool    `db:"-"`
+	PartialCost     bool    `db:"-"`
 }
 
 func cloneParams(src dbx.Params) dbx.Params {
@@ -565,20 +581,41 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 	if !window.from.Before(window.to) {
 		return []protocol.HeatmapDay{}, nil, nil
 	}
+	heatArchived, err := scope.hasArchiveIn(ctx, window)
+	if err != nil {
+		return nil, nil, err
+	}
+	heatScope := scope
+	heatScope.archived = heatArchived
+
 	var todayByDev map[string]deviceAggRow
 	if todayStart.Before(window.to) {
 		today := window
 		today.from = todayStart
-		where, params := buildRangeWhere(scope.where, scope.params, today.from, today.to)
-		source := rawUsage
-		if today.to.Sub(today.from) > 24*time.Hour {
-			source = scope.usageSource(today, params)
-		}
-		var err error
-		todayByDev, err = queryDeviceAgg(ctx, scope.app, source, where, params)
+		todayArchived, err := scope.hasArchiveIn(ctx, today)
 		if err != nil {
 			return nil, nil, err
 		}
+		todayScope := scope
+		todayScope.archived = todayArchived
+		where, params := buildRangeWhere(todayScope.where, todayScope.params, today.from, today.to)
+		source := rawUsage
+		if todayArchived || today.to.Sub(today.from) > 24*time.Hour {
+			source = todayScope.usageSource(today, params)
+		}
+		todayByDev, err = queryDeviceAgg(ctx, todayScope.app, source, where, params)
+		if err != nil {
+			return nil, nil, err
+		}
+		todayFallback, err := todayScope.fallbackCosts(ctx, today, `''`, "", false)
+		if err != nil {
+			return nil, nil, err
+		}
+		byDevice := costAdjustments{}
+		for _, extra := range todayFallback {
+			byDevice.add(extra.DeviceID, extra)
+		}
+		byDevice.applyDevices(todayByDev, todayArchived)
 	}
 
 	type row struct {
@@ -589,9 +626,9 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 	}
 	var rows []row
 
-	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
+	where, params := buildRangeWhere(heatScope.where, heatScope.params, window.from, window.to)
 	dateExpr, wholeHours := window.bucketSQL()
-	source := scope.periodSource(window, params, rollupsReady && wholeHours)
+	source := heatScope.periodSource(window, params, rollupsReady && wholeHours)
 	q := fmt.Sprintf(`SELECT
 		%s AS date,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
@@ -601,26 +638,20 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 	WHERE %s
 	GROUP BY date
 	ORDER BY date ASC`, dateExpr, source, where)
-	if err := scope.app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
+	if err := heatScope.app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, nil, err
 	}
-	fallback, err := scope.fallbackCosts(ctx, window, dateExpr, "", false)
+	fallback, err := heatScope.fallbackCosts(ctx, window, dateExpr, "", false)
 	if err != nil {
 		return nil, nil, err
 	}
-	todayKey := todayStart.In(window.location).Format(time.DateOnly)
 	byDate := costAdjustments{}
-	byDevice := costAdjustments{}
 	for _, extra := range fallback {
 		byDate.add(extra.Bucket, extra)
-		if extra.Bucket == todayKey {
-			byDevice.add(extra.DeviceID, extra)
-		}
 	}
-	byDevice.applyDevices(todayByDev, scope.archived)
 	out := make([]protocol.HeatmapDay, 0, len(rows))
 	for _, r := range rows {
-		amount, unavailable := byDate[r.Date].apply(r.CostUSD, r.TotalTokens, scope.archived)
+		amount, unavailable, _ := byDate[r.Date].apply(r.CostUSD, r.TotalTokens, heatArchived)
 		out = append(out, protocol.HeatmapDay{
 			Date:            r.Date,
 			TotalTokens:     r.TotalTokens,
@@ -800,18 +831,19 @@ func queryActivityRhythm(ctx context.Context, app core.App, source, rangeWhere s
 	return out, nil
 }
 
-func queryTimeseries(ctx context.Context, app core.App, pricingSvc *pricing.Service, source, rangeWhere string, rangeParams dbx.Params, bucketExpr string) ([]protocol.TimeseriesPoint, error) {
-	type row struct {
-		Timestamp        string  `db:"timestamp"`
-		ModelKey         string  `db:"model_key"`
-		InputTokens      int64   `db:"input_tokens"`
-		OutputTokens     int64   `db:"output_tokens"`
-		CacheReadTokens  int64   `db:"cache_read_tokens"`
-		CacheWriteTokens int64   `db:"cache_write_tokens"`
-		TotalTokens      int64   `db:"total_tokens"`
-		CostUSD          float64 `db:"cost_usd"`
-	}
-	var rows []row
+type timeseriesModelRow struct {
+	Timestamp        string  `db:"timestamp"`
+	ModelKey         string  `db:"model_key"`
+	InputTokens      int64   `db:"input_tokens"`
+	OutputTokens     int64   `db:"output_tokens"`
+	CacheReadTokens  int64   `db:"cache_read_tokens"`
+	CacheWriteTokens int64   `db:"cache_write_tokens"`
+	TotalTokens      int64   `db:"total_tokens"`
+	CostUSD          float64 `db:"cost_usd"`
+}
+
+func queryTimeseries(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params, bucketExpr string) ([]protocol.TimeseriesPoint, []timeseriesModelRow, error) {
+	var rows []timeseriesModelRow
 	q := fmt.Sprintf(`SELECT
 		%s AS timestamp,
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model_key,
@@ -826,7 +858,7 @@ func queryTimeseries(ctx context.Context, app core.App, pricingSvc *pricing.Serv
 	GROUP BY timestamp, model_key
 	ORDER BY timestamp ASC, model_key ASC`, bucketExpr, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tsByBucket := make(map[string]*protocol.TimeseriesPoint)
 	order := make([]string, 0)
@@ -843,21 +875,73 @@ func queryTimeseries(ctx context.Context, app core.App, pricingSvc *pricing.Serv
 		pt.CacheWriteTokens += r.CacheWriteTokens
 		pt.TotalTokens += r.TotalTokens
 		pt.CostUSD += r.CostUSD
-		if pricingSvc != nil {
-			if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
-				pt.InputCostUSD += cb.InputUSD
-				pt.OutputCostUSD += cb.OutputUSD
-				pt.CacheReadCostUSD += cb.CacheReadUSD
-				pt.CacheWriteCostUSD += cb.CacheWriteUSD
-			}
-		}
 	}
 	sort.Strings(order)
 	out := make([]protocol.TimeseriesPoint, 0, len(order))
 	for _, ts := range order {
 		out = append(out, *tsByBucket[ts])
 	}
-	return out, nil
+	return out, rows, nil
+}
+
+func populateTimeseriesCostBreakdown(points []protocol.TimeseriesPoint, modelRows []timeseriesModelRow, fallbackRows []fallbackCost, pricingSvc *pricing.Service, archived bool) {
+	if pricingSvc == nil || len(points) == 0 || len(modelRows) == 0 {
+		return
+	}
+	fbAdj := costAdjustments{}
+	for _, row := range fallbackRows {
+		fbAdj.add(row.Bucket+"\x00"+row.Model, row)
+	}
+	ptByTS := make(map[string]*protocol.TimeseriesPoint, len(points))
+	for i := range points {
+		ptByTS[points[i].Timestamp] = &points[i]
+	}
+	for _, r := range modelRows {
+		pt := ptByTS[r.Timestamp]
+		if pt == nil {
+			continue
+		}
+		effectiveCost, unavailable, _ := fbAdj[r.Timestamp+"\x00"+r.ModelKey].apply(r.CostUSD, r.TotalTokens, archived)
+		if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
+			rec := pricing.ReconcileCostBreakdown(cb, true, effectiveCost, unavailable)
+			pt.InputCostUSD += rec.InputUSD
+			pt.OutputCostUSD += rec.OutputUSD
+			pt.CacheReadCostUSD += rec.CacheReadUSD
+			pt.CacheWriteCostUSD += rec.CacheWriteUSD
+		}
+	}
+}
+
+func populateToolModelCostBreakdown(items []protocol.ToolModelBreakdown, rawRows []toolModelRawRow, fallbackRows []fallbackCost, pricingSvc *pricing.Service, archived bool) {
+	if pricingSvc == nil || len(items) == 0 || len(rawRows) == 0 {
+		return
+	}
+	fbAdj := costAdjustments{}
+	for _, row := range fallbackRows {
+		fbAdj.add(row.Tool+"\x00"+row.Model, row)
+	}
+	byKey := make(map[string]*protocol.ToolModelBreakdown, len(items))
+	for i := range items {
+		byKey[items[i].Tool+"\x00"+items[i].Model] = &items[i]
+	}
+	for _, r := range rawRows {
+		canon := canonicalModelName(r.model)
+		if canon == "" {
+			canon = "unknown"
+		}
+		acc := byKey[r.tool+"\x00"+canon]
+		if acc == nil {
+			continue
+		}
+		effectiveCost, unavailable, _ := fbAdj[r.tool+"\x00"+r.model].apply(r.cost, r.total, archived)
+		if cb, ok := pricingSvc.CalculateCostBreakdown(r.model, r.in, r.out, r.cr, r.cw); ok {
+			rec := pricing.ReconcileCostBreakdown(cb, true, effectiveCost, unavailable)
+			acc.InputCostUSD += rec.InputUSD
+			acc.OutputCostUSD += rec.OutputUSD
+			acc.CacheReadCostUSD += rec.CacheReadUSD
+			acc.CacheWriteCostUSD += rec.CacheWriteUSD
+		}
+	}
 }
 
 func queryEarliestRecordedAt(ctx context.Context, app core.App, source, rangeWhere string, rangeParams dbx.Params) (time.Time, error) {
@@ -1036,7 +1120,6 @@ func buildDimensionSeriesFromMap(
 func queryCombinedTimeseries(
 	ctx context.Context,
 	app core.App,
-	pricingSvc *pricing.Service,
 	source, rangeWhere string,
 	rangeParams dbx.Params,
 	bucketExpr string,
@@ -1046,7 +1129,7 @@ func queryCombinedTimeseries(
 	modelRanked []string,
 	topModels map[string]struct{},
 	hasOtherModel bool,
-) ([]protocol.TimeseriesPoint, []protocol.DimensionSeries, []protocol.DimensionSeries, error) {
+) ([]protocol.TimeseriesPoint, []timeseriesModelRow, []protocol.DimensionSeries, []protocol.DimensionSeries, error) {
 	type row struct {
 		Timestamp        string  `db:"timestamp"`
 		ToolKey          string  `db:"tool_key"`
@@ -1074,13 +1157,14 @@ func queryCombinedTimeseries(
 	GROUP BY timestamp, tool_key, model_key
 	ORDER BY timestamp ASC, tool_key ASC, model_key ASC`, bucketExpr, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if len(rows) == 0 {
-		return []protocol.TimeseriesPoint{}, nil, nil, nil
+		return []protocol.TimeseriesPoint{}, nil, nil, nil, nil
 	}
 
 	tsByBucket := make(map[string]*protocol.TimeseriesPoint)
+	tsModelByKey := make(map[string]*timeseriesModelRow)
 	var tsOrder []string
 	var toolByKey map[string]map[string]*protocol.SeriesPoint
 	if len(toolRanked) > 0 {
@@ -1104,14 +1188,19 @@ func queryCombinedTimeseries(
 		pt.CacheWriteTokens += r.CacheWriteTokens
 		pt.TotalTokens += r.TotalTokens
 		pt.CostUSD += r.CostUSD
-		if pricingSvc != nil {
-			if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
-				pt.InputCostUSD += cb.InputUSD
-				pt.OutputCostUSD += cb.OutputUSD
-				pt.CacheReadCostUSD += cb.CacheReadUSD
-				pt.CacheWriteCostUSD += cb.CacheWriteUSD
-			}
+
+		tmKey := r.Timestamp + "\x00" + r.ModelKey
+		tmRow := tsModelByKey[tmKey]
+		if tmRow == nil {
+			tmRow = &timeseriesModelRow{Timestamp: r.Timestamp, ModelKey: r.ModelKey}
+			tsModelByKey[tmKey] = tmRow
 		}
+		tmRow.InputTokens += r.InputTokens
+		tmRow.OutputTokens += r.OutputTokens
+		tmRow.CacheReadTokens += r.CacheReadTokens
+		tmRow.CacheWriteTokens += r.CacheWriteTokens
+		tmRow.TotalTokens += r.TotalTokens
+		tmRow.CostUSD += r.CostUSD
 
 		if toolByKey != nil {
 			tKey := resolveSeriesKey(r.ToolKey, false, topTools, hasOtherTool)
@@ -1128,6 +1217,16 @@ func queryCombinedTimeseries(
 	for _, ts := range tsOrder {
 		timeseries = append(timeseries, *tsByBucket[ts])
 	}
+	tsModelRows := make([]timeseriesModelRow, 0, len(tsModelByKey))
+	for _, r := range tsModelByKey {
+		tsModelRows = append(tsModelRows, *r)
+	}
+	sort.Slice(tsModelRows, func(i, j int) bool {
+		if tsModelRows[i].Timestamp != tsModelRows[j].Timestamp {
+			return tsModelRows[i].Timestamp < tsModelRows[j].Timestamp
+		}
+		return tsModelRows[i].ModelKey < tsModelRows[j].ModelKey
+	})
 
 	var toolSeries []protocol.DimensionSeries
 	if toolByKey != nil {
@@ -1137,7 +1236,7 @@ func queryCombinedTimeseries(
 	if modelByKey != nil {
 		modelSeries = buildDimensionSeriesFromMap(modelByKey, modelRanked, topModels, hasOtherModel)
 	}
-	return timeseries, toolSeries, modelSeries, nil
+	return timeseries, tsModelRows, toolSeries, modelSeries, nil
 }
 
 type cacheReadAggKey struct {
@@ -1153,10 +1252,22 @@ type cacheReadAggRow struct {
 	cacheReadTokens int64
 }
 
+type toolModelRawRow struct {
+	tool  string
+	model string
+	in    int64
+	out   int64
+	cr    int64
+	cw    int64
+	total int64
+	cost  float64
+}
+
 type multiBreakdownResult struct {
 	byModel       []protocol.BreakdownItem
 	byTool        []protocol.BreakdownItem
 	byToolModel   []protocol.ToolModelBreakdown
+	toolModelRaw  []toolModelRawRow
 	byOwner       []protocol.BreakdownItem
 	byDevice      map[string]deviceAggRow
 	cacheReadRows []cacheReadAggRow
@@ -1194,7 +1305,6 @@ func breakdownMapToSortedSlice(m map[string]protocol.BreakdownItem) []protocol.B
 func queryMultiBreakdown(
 	ctx context.Context,
 	app core.App,
-	pricingSvc *pricing.Service,
 	source, rangeWhere string,
 	rangeParams dbx.Params,
 	includeOwner bool,
@@ -1237,9 +1347,11 @@ func queryMultiBreakdown(
 	toolMap := make(map[string]protocol.BreakdownItem)
 	var ownerMap map[string]protocol.BreakdownItem
 	var toolModelMap map[string]protocol.ToolModelBreakdown
+	var toolModelRawMap map[string]*toolModelRawRow
 	if includeOwner {
 		ownerMap = make(map[string]protocol.BreakdownItem)
 		toolModelMap = make(map[string]protocol.ToolModelBreakdown)
+		toolModelRawMap = make(map[string]*toolModelRawRow)
 	}
 	deviceMap := make(map[string]deviceAggRow)
 	cacheReadMap := make(map[cacheReadAggKey]int64)
@@ -1266,16 +1378,21 @@ func queryMultiBreakdown(
 			acc.CacheWriteTokens += r.CacheWriteTokens
 			acc.TotalTokens += r.TotalTokens
 			acc.CostUSD += r.CostUSD
-			if pricingSvc != nil {
-				if cb, ok := pricingSvc.CalculateCostBreakdown(r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens); ok {
-					acc.InputCostUSD += cb.InputUSD
-					acc.OutputCostUSD += cb.OutputUSD
-					acc.CacheReadCostUSD += cb.CacheReadUSD
-					acc.CacheWriteCostUSD += cb.CacheWriteUSD
-				}
-			}
 			acc.RecordCount += r.RecordCount
 			toolModelMap[tmKey] = acc
+
+			rawKey := r.ToolKey + "\x00" + r.ModelKey
+			rawAcc := toolModelRawMap[rawKey]
+			if rawAcc == nil {
+				rawAcc = &toolModelRawRow{tool: r.ToolKey, model: r.ModelKey}
+				toolModelRawMap[rawKey] = rawAcc
+			}
+			rawAcc.in += r.InputTokens
+			rawAcc.out += r.OutputTokens
+			rawAcc.cr += r.CacheReadTokens
+			rawAcc.cw += r.CacheWriteTokens
+			rawAcc.total += r.TotalTokens
+			rawAcc.cost += r.CostUSD
 		}
 		dev := deviceMap[r.DeviceID]
 		dev.DeviceID = r.DeviceID
@@ -1332,6 +1449,16 @@ func queryMultiBreakdown(
 			return tmList[i].Model < tmList[j].Model
 		})
 		res.byToolModel = tmList
+		res.toolModelRaw = make([]toolModelRawRow, 0, len(toolModelRawMap))
+		for _, item := range toolModelRawMap {
+			res.toolModelRaw = append(res.toolModelRaw, *item)
+		}
+		sort.Slice(res.toolModelRaw, func(i, j int) bool {
+			if res.toolModelRaw[i].tool != res.toolModelRaw[j].tool {
+				return res.toolModelRaw[i].tool < res.toolModelRaw[j].tool
+			}
+			return res.toolModelRaw[i].model < res.toolModelRaw[j].model
+		})
 	}
 	return res, nil
 }
