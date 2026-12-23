@@ -194,7 +194,7 @@ tokenpulse-agent version                                       # Print agent ver
 
 #### Usage Accounting & Retention
 
-- With retention enabled, All Time and the heatmap include hourly archives, while project rankings use only retained records. Archived entries map to local dates from the start of the UTC hour, so fractional-hour time zones may see minor midnight boundary shifts. Manual price edits recalculate only Hub-estimated costs on retained records, leaving archived and device-reported costs untouched.
+- With retention enabled, All Time and the heatmap include hourly archives, while project rankings use only retained records. Archived entries map to local dates from the start of the UTC hour, so fractional-hour time zones may see minor midnight boundary shifts. All retained usage costs are calculated uniformly from the Hub pricing table (manual overrides > LiteLLM > built-in fallback), while raw device-reported prices are preserved separately and excluded from billing; manual price edits and LiteLLM price updates recalculate affected retained records without altering archived hourly rollups.
 - When pruning records, the Hub retains per-device deduplication keys until the device is deleted. Retries never double-count and late arrivals still count; keys pruned prior to upgrading cannot be reconstructed from hourly rollups.
 - OTLP `/v1/metrics` records each sample by metric stream and token category. When input, output, or other categories arrive separately, record counts reflect samples rather than requests.
 
