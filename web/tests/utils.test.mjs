@@ -34,6 +34,7 @@ import {
   MODEL_ICON_KEYS, resolveModelIconKey, resolveToolIconKey, scopeSvgIds, TOOL_ICON_KEYS,
 } from '../.tmp-test/lib/brandIcons.js';
 import { MODEL_ICON_SVGS, TOOL_ICON_SVGS } from '../.tmp-test/lib/brandIconSvgs.js';
+import { isLoopbackHostname, resolveDockerHubUrl } from '../.tmp-test/lib/dockerHubUrl.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
 import { budgetLevel, formatBudgetValue, normalizeThresholds, parseThresholdsInput } from '../.tmp-test/lib/budget.js';
@@ -2013,5 +2014,42 @@ describe('motion helpers for smooth card expand/collapse', () => {
     assert.equal(computeAnchorScrollY(500, 540, 520), null);
     assert.equal(computeAnchorScrollY(500, 480, 520), 460);
     assert.equal(computeAnchorScrollY(20, 470, 520), 0);
+  });
+});
+
+describe('docker hub url resolution', () => {
+  it('detects loopback hostnames including the full 127/8 range', () => {
+    for (const host of ['localhost', 'LOCALHOST', 'localhost.', '[::1]', '::1', 'foo.localhost', '127.0.0.1', '127.0.0.2', '127.255.255.254']) {
+      assert.equal(isLoopbackHostname(host), true, host);
+    }
+    for (const host of ['127.999.0.1', '127.evil.example', 'localhost.localdomain', '10.0.0.1', 'example.com', '']) {
+      assert.equal(isLoopbackHostname(host), false, host);
+    }
+  });
+
+  it('rewrites loopback origins for Docker host gateway and preserves remote origins', () => {
+    assert.deepEqual(resolveDockerHubUrl('http://localhost:8090'), {
+      url: 'http://host.docker.internal:8090',
+      usesHostGateway: true,
+    });
+    assert.deepEqual(resolveDockerHubUrl('https://127.0.0.2:9443/some/path'), {
+      url: 'https://host.docker.internal:9443',
+      usesHostGateway: true,
+    });
+    assert.deepEqual(resolveDockerHubUrl('http://[::1]:8090'), {
+      url: 'http://host.docker.internal:8090',
+      usesHostGateway: true,
+    });
+    assert.deepEqual(resolveDockerHubUrl('https://hub.example.com:8443'), {
+      url: 'https://hub.example.com:8443',
+      usesHostGateway: false,
+    });
+  });
+
+  it('leaves malformed origins untouched', () => {
+    assert.deepEqual(resolveDockerHubUrl('not a url'), {
+      url: 'not a url',
+      usesHostGateway: false,
+    });
   });
 });

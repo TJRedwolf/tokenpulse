@@ -14,6 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n } from '@/contexts/I18nContext';
 import { createDevice } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { resolveDockerHubUrl } from '@/lib/dockerHubUrl';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '@/lib/shellEscape';
 import type { CreateDeviceResponse } from '@/types/api';
 
@@ -107,6 +108,8 @@ function CopyBlock({ code }: { code: string }) {
 export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModalProps) {
   const { t } = useI18n();
   const idPrefix = React.useId();
+  const hubUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8090';
+  const defaultDockerHub = resolveDockerHubUrl(hubUrl);
   const [name, setName] = React.useState('');
   const [groupName, setGroupName] = React.useState('');
   const [tagsInput, setTagsInput] = React.useState('');
@@ -116,8 +119,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
   const [tab, setTab] = React.useState('docker');
   const [includeWatchtower, setIncludeWatchtower] = React.useState(false);
   const [webhookToken, setWebhookToken] = React.useState(generateWebhookToken);
-
-  const hubUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8090';
+  const [dockerHubUrl, setDockerHubUrl] = React.useState(defaultDockerHub.url);
 
   function resetAndClose() {
     if (submitting) return;
@@ -129,6 +131,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
     setTab('docker');
     setIncludeWatchtower(false);
     setWebhookToken(generateWebhookToken());
+    setDockerHubUrl(defaultDockerHub.url);
     onOpenChange(false);
   }
 
@@ -158,16 +161,29 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
 
   const deviceName = created?.name || name || 'my-workstation';
   const deviceToken = created?.device_token || '<DEVICE_TOKEN>';
-  const yamlHubUrl = escapeYamlDoubleQuoted(hubUrl);
+  const effectiveDockerHubUrl = dockerHubUrl.trim() || defaultDockerHub.url;
+  let effectiveDockerHost = '';
+  try {
+    effectiveDockerHost = new URL(effectiveDockerHubUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    // Keep an empty host for malformed user input; YAML escaping still protects the snippet.
+  }
+  const usesHostGateway = effectiveDockerHost === 'host.docker.internal';
+  const yamlDockerHubUrl = escapeYamlDoubleQuoted(effectiveDockerHubUrl);
   const yamlDeviceToken = escapeYamlDoubleQuoted(deviceToken);
   const yamlDeviceName = escapeYamlDoubleQuoted(deviceName);
+  const hostGatewayLines = usesHostGateway
+    ? `    extra_hosts:
+      - "host.docker.internal:host-gateway"
+`
+    : '';
 
   const composeYaml = includeWatchtower
     ? `services:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
-    restart: unless-stopped
+${hostGatewayLines}    restart: unless-stopped
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -179,7 +195,7 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
       - "com.centurylinklabs.watchtower.enable=true"
       - "com.centurylinklabs.watchtower.scope=tokenpulse-agent"
     environment:
-      TOKENPULSE_URL: "${yamlHubUrl}"
+      TOKENPULSE_URL: "${yamlDockerHubUrl}"
       TOKENPULSE_TOKEN: "${yamlDeviceToken}"
       TOKENPULSE_NAME: "${yamlDeviceName}"
       AGENT_HOST_HOME: "/host-home"
@@ -190,9 +206,13 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
       - agent_state:/var/lib/tokenpulse
 
   watchtower:
-    image: containrrr/watchtower:latest
+    image: containrrr/watchtower:1.7.1
     container_name: tokenpulse-agent-watchtower
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: --http-api-update --label-enable --cleanup --no-startup-message --scope tokenpulse-agent
     environment:
       DOCKER_API_VERSION: "1.44"
@@ -206,7 +226,7 @@ volumes:
   tokenpulse-agent:
     image: ghcr.io/tjredwolf/tokenpulse-agent:latest
     container_name: tokenpulse-agent
-    restart: unless-stopped
+${hostGatewayLines}    restart: unless-stopped
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -215,7 +235,7 @@ volumes:
     cap_add:
       - DAC_READ_SEARCH
     environment:
-      TOKENPULSE_URL: "${yamlHubUrl}"
+      TOKENPULSE_URL: "${yamlDockerHubUrl}"
       TOKENPULSE_TOKEN: "${yamlDeviceToken}"
       TOKENPULSE_NAME: "${yamlDeviceName}"
       AGENT_HOST_HOME: "/host-home"
@@ -343,6 +363,30 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
                 <p className="text-xs text-muted-foreground">
                   {t('addDevice.dockerHint')}
                 </p>
+                {defaultDockerHub.usesHostGateway && effectiveDockerHubUrl === defaultDockerHub.url && (
+                  <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                    {t('addDevice.dockerLocalHint')}
+                  </p>
+                )}
+                <div className="space-y-1">
+                  <label
+                    htmlFor={`${idPrefix}-docker-hub-url`}
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    {t('addDevice.dockerHubUrl')}
+                  </label>
+                  <Input
+                    id={`${idPrefix}-docker-hub-url`}
+                    value={dockerHubUrl}
+                    onChange={(e) => setDockerHubUrl(e.target.value)}
+                    placeholder={defaultDockerHub.url}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    {t('addDevice.dockerHubUrlHint')}
+                  </p>
+                </div>
                 <label className="flex items-start gap-2 rounded-md border border-border bg-muted/30 p-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
