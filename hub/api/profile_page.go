@@ -19,6 +19,16 @@ import (
 
 var profileUsername = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{2,31}$`)
 var errProfileNameTaken = errors.New("public profile address is already in use")
+
+func isProfileNameConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "idx_profile_pages_username") ||
+		(strings.Contains(msg, "unique constraint failed") && strings.Contains(msg, "username"))
+}
+
 var canonicalBadgeMetrics = []string{"tokens", "30d", "streak", "active"}
 var defaultBadgeMetrics = []string{"tokens", "30d", "streak"}
 
@@ -272,7 +282,7 @@ func handleProfilePageSettings(event *core.RequestEvent) error {
 		page = profilePageSettings(record)
 		return nil
 	})
-	if errors.Is(err, errProfileNameTaken) {
+	if errors.Is(err, errProfileNameTaken) || isProfileNameConflict(err) {
 		return event.Error(http.StatusConflict, "Public profile address is taken.", nil)
 	}
 	if err != nil {

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -47,6 +48,18 @@ func (env *testEnv) expectProfileStats(test *testing.T, token, zone, total strin
 		}
 	}
 	return response.Body.String()
+}
+
+func TestProfileNameConflictDetection(t *testing.T) {
+	if !isProfileNameConflict(errors.New("UNIQUE constraint failed: profile_pages.username")) {
+		t.Fatal("expected SQLite username unique constraint error to be recognized")
+	}
+	if !isProfileNameConflict(errors.New("index idx_profile_pages_username failed")) {
+		t.Fatal("expected username index error to be recognized")
+	}
+	if isProfileNameConflict(nil) || isProfileNameConflict(errors.New("database is locked")) {
+		t.Fatal("unrelated errors must not be reported as username conflicts")
+	}
 }
 
 func TestProfileCardsArePrivate(test *testing.T) {
