@@ -8,7 +8,7 @@ services:
       - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:?Set TOKENPULSE_UPDATER_WEBHOOK_TOKEN in .env}
 
   watchtower:
-    image: containrrr/watchtower:latest
+    image: containrrr/watchtower:1.7.1
     container_name: tokenpulse-watchtower
     restart: unless-stopped
     security_opt:
