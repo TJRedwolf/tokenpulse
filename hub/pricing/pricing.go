@@ -3,6 +3,7 @@ package pricing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -69,16 +70,20 @@ type Service struct {
 	syncEnabled  bool
 	maxBodyBytes int64
 
-	mu               sync.RWMutex
-	etag             string
-	rates            map[string]ModelRate
-	normIndex        map[string]ModelRate
-	strippedIndex    map[string]ModelRate
-	prefixEntries    []prefixEntry
-	indexGen         uint64
-	dbPrices         []protocol.ModelPriceDTO
-	dbPricesValid    bool
-	onPricingChanged func()
+	mu                  sync.RWMutex
+	etag                string
+	rates               map[string]ModelRate
+	normIndex           map[string]ModelRate
+	strippedIndex       map[string]ModelRate
+	prefixEntries       []prefixEntry
+	indexGen            uint64
+	dbPrices            []protocol.ModelPriceDTO
+	dbPricesValid       bool
+	dbRatesStale        bool
+	modelPricesRevision uint64
+	reloadMu            sync.Mutex
+	beforeApplyRates    func()
+	onPricingChanged    func()
 
 	lookupMu    sync.RWMutex
 	lookupGen   uint64
@@ -111,7 +116,7 @@ func NewService(app core.App) *Service {
 	s.rebuildIndexLocked()
 	if app != nil {
 		invalidate := func(e *core.RecordEvent) error {
-			s.invalidateDBPricesCache()
+			s.markModelPricesChanged()
 			return e.Next()
 		}
 		app.OnRecordAfterCreateSuccess("model_prices").BindFunc(invalidate)
@@ -121,10 +126,36 @@ func NewService(app core.App) *Service {
 	return s
 }
 
-func (s *Service) invalidateDBPricesCache() {
+func (s *Service) markModelPricesChanged() {
 	s.mu.Lock()
 	s.dbPricesValid = false
+	s.dbRatesStale = true
+	s.modelPricesRevision++
 	s.mu.Unlock()
+}
+
+// ensureDBRatesFresh lazily reloads rates after direct PocketBase admin edits of model_prices.
+func (s *Service) ensureDBRatesFresh() {
+	if s.app == nil {
+		return
+	}
+	s.mu.RLock()
+	stale := s.dbRatesStale
+	s.mu.RUnlock()
+	if !stale {
+		return
+	}
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	s.mu.RLock()
+	stale = s.dbRatesStale
+	s.mu.RUnlock()
+	if !stale {
+		return
+	}
+	if err := s.loadFromDBLocked(); err != nil {
+		log.Printf("[pricing] reload model_prices failed: %v", err)
+	}
 }
 
 // SetOnPricingChanged registers a callback invoked whenever pricing rates or recalculated costs change.
@@ -226,60 +257,96 @@ func (s *Service) SeedDefaults() error {
 
 // LoadFromDB refreshes the in-memory pricing cache from the model_prices collection.
 func (s *Service) LoadFromDB() error {
-	records, err := s.app.FindAllRecords("model_prices")
-	if err != nil {
-		return fmt.Errorf("load model_prices: %w", err)
-	}
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	return s.loadFromDBLocked()
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, rec := range records {
-		model := rec.GetString("model")
-		if model == "" {
+// loadFromDBLocked reloads rates while the caller holds s.reloadMu. It retries if a
+// concurrent model_prices mutation bumps the revision during the DB query so a stale
+// snapshot can never clear a newer invalidation signal.
+func (s *Service) loadFromDBLocked() error {
+	if s.app == nil {
+		return errors.New("pricing app is not configured")
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		s.mu.RLock()
+		revision := s.modelPricesRevision
+		s.mu.RUnlock()
+
+		records, err := s.app.FindAllRecords("model_prices")
+		if err != nil {
+			return fmt.Errorf("load model_prices: %w", err)
+		}
+		rates := make(map[string]ModelRate, len(records)+len(FallbackRates()))
+		for _, r := range FallbackRates() {
+			rates[r.Model] = r
+		}
+		for _, rec := range records {
+			model := rec.GetString("model")
+			if model == "" {
+				continue
+			}
+			rates[model] = recordToRate(rec)
+		}
+
+		s.mu.RLock()
+		beforeApply := s.beforeApplyRates
+		s.mu.RUnlock()
+		if beforeApply != nil {
+			beforeApply()
+		}
+
+		s.mu.Lock()
+		if s.modelPricesRevision != revision {
+			s.mu.Unlock()
 			continue
 		}
-		s.rates[model] = recordToRate(rec)
+		s.rates = rates
+		s.rebuildIndexLocked()
+		s.dbRatesStale = false
+		s.mu.Unlock()
+		return nil
 	}
-	s.rebuildIndexLocked()
-	return nil
+	s.mu.Lock()
+	s.dbRatesStale = true
+	s.mu.Unlock()
+	return errors.New("model_prices changed concurrently during reload")
 }
 
 // SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
 func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 	updated, _, err := s.syncFromLiteLLM(ctx)
+	if updated > 0 {
+		s.notifyPricingChanged()
+	}
 	return updated, err
 }
 
 // SyncAndRecalculate fetches LiteLLM pricing, recalculates retained usage_records whose model
 // pricing was added or updated in this sync, and backfills any remaining zero-cost records.
 func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
-	synced, changedModels, err := s.syncFromLiteLLM(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
+	synced, changedModels, syncErr := s.syncFromLiteLLM(ctx)
 	recalculated := 0
+	var recalcErr error
 	if len(changedModels) > 0 {
 		targets, err := s.resolveRecalculateTargetsBatch(changedModels)
 		if err != nil {
-			return synced, 0, err
-		}
-		if len(targets) > 0 {
+			recalcErr = err
+		} else if len(targets) > 0 {
 			n, err := s.recalculateTargetModels(targets)
-			if err != nil {
-				return synced, n, err
-			}
 			recalculated += n
+			if err != nil {
+				recalcErr = err
+			}
 		}
 	}
-	filled, err := s.BackfillZeroCosts()
-	if err != nil {
-		return synced, recalculated, err
-	}
+	filled, fillErr := s.backfillZeroCosts(false)
 	recalculated += filled
 	if synced > 0 || recalculated > 0 {
 		s.notifyPricingChanged()
 	}
-	return synced, recalculated, nil
+	return synced, recalculated, errors.Join(syncErr, recalcErr, fillErr)
 }
 
 func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
@@ -395,6 +462,11 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 		toSave = append(toSave, rec)
 	}
 
+	s.mu.RLock()
+	syncStartRevision := s.modelPricesRevision
+	staleBeforeSync := s.dbRatesStale
+	s.mu.RUnlock()
+
 	updated := 0
 	changedModels := make([]string, 0, len(toSave))
 	for start := 0; start < len(toSave); start += syncTxBatchSize {
@@ -414,7 +486,7 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 			return nil
 		})
 		if err != nil {
-			return 0, nil, err
+			return updated, changedModels, err
 		}
 		for _, rec := range chunk {
 			modelName := rec.GetString("model")
@@ -442,11 +514,13 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 		s.rates[k] = v
 	}
 	s.rebuildIndexLocked()
-	s.mu.Unlock()
-
-	if updated > 0 {
-		s.notifyPricingChanged()
+	// Each successful save bumps modelPricesRevision exactly once via the model_prices hook.
+	// Clear the stale flag only when every bump came from this sync; any concurrent admin
+	// create/update/delete adds another revision and must keep lazy DB reload enabled.
+	if !staleBeforeSync && s.modelPricesRevision == syncStartRevision+uint64(len(toSave)) {
+		s.dbRatesStale = false
 	}
+	s.mu.Unlock()
 
 	return updated, changedModels, nil
 }
@@ -714,6 +788,7 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 	if raw == "" {
 		return ModelRate{}, false
 	}
+	s.ensureDBRatesFresh()
 
 	s.mu.RLock()
 	gen := s.indexGen
@@ -1006,6 +1081,10 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
 func (s *Service) BackfillZeroCosts() (int, error) {
+	return s.backfillZeroCosts(true)
+}
+
+func (s *Service) backfillZeroCosts(notify bool) (int, error) {
 	var models []string
 	if err := s.app.DB().
 		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
@@ -1036,7 +1115,7 @@ func (s *Service) BackfillZeroCosts() (int, error) {
 		}
 		updated += affected
 	}
-	if updated > 0 {
+	if updated > 0 && notify {
 		s.notifyPricingChanged()
 	}
 	return updated, nil

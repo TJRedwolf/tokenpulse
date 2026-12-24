@@ -3,6 +3,7 @@ package pricing_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -241,6 +242,194 @@ func insertUsageRecord(t *testing.T, app core.App, dedupKey, userID, deviceID, m
 		t.Fatalf("save usage_record %s: %v", dedupKey, err)
 	}
 	return r.Id
+}
+
+func TestDirectDBPriceEditRefreshesMemoryRates(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
+	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
+	if err != nil {
+		t.Fatalf("find seeded gpt-4o price: %v", err)
+	}
+	rec.Set("input_cost_per_token", 0.000123)
+	if err := app.Save(rec); err != nil {
+		t.Fatalf("direct model_prices save: %v", err)
+	}
+	rate, ok := svc.LookupRate("gpt-4o")
+	if !ok || math.Abs(rate.InputCostPerToken-0.000123) > 1e-12 {
+		t.Fatalf("LookupRate after direct DB edit = %+v ok=%v", rate, ok)
+	}
+
+	if err := app.Delete(rec); err != nil {
+		t.Fatalf("direct model_prices delete: %v", err)
+	}
+	rate, ok = svc.LookupRate("gpt-4o")
+	if !ok || math.Abs(rate.InputCostPerToken-2.5e-6) > 1e-12 {
+		t.Fatalf("deleting DB override must restore fallback rate, got %+v ok=%v", rate, ok)
+	}
+}
+
+func TestLoadFromDBDoesNotLoseInvalidationDuringReload(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
+	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
+	if err != nil {
+		t.Fatalf("find seeded gpt-4o price: %v", err)
+	}
+	var hookErr error
+	hookCalls := 0
+	svc.SetBeforeApplyRatesHookForTest(func() {
+		hookCalls++
+		if hookCalls != 1 {
+			return
+		}
+		rec.Set("input_cost_per_token", 0.000321)
+		hookErr = app.Save(rec)
+	})
+	defer svc.SetBeforeApplyRatesHookForTest(nil)
+
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatalf("LoadFromDB: %v", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("save price during reload: %v", hookErr)
+	}
+	if hookCalls == 0 {
+		t.Fatal("expected before-apply hook to run")
+	}
+	rate, ok := svc.LookupRate("gpt-4o")
+	if !ok || math.Abs(rate.InputCostPerToken-0.000321) > 1e-12 {
+		t.Fatalf("concurrent price update was lost during reload: rate=%+v ok=%v", rate, ok)
+	}
+}
+
+func TestSyncDoesNotClearStaleFlagAfterConcurrentPriceEdit(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
+	gpt4o, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
+	if err != nil {
+		t.Fatalf("find seeded gpt-4o price: %v", err)
+	}
+	hookRan := false
+	var hookErr error
+	app.OnRecordAfterCreateSuccess("model_prices").BindFunc(func(e *core.RecordEvent) error {
+		if err := e.Next(); err != nil {
+			return err
+		}
+		if hookRan || e.Record.GetString("model") != "sync-race-model" {
+			return nil
+		}
+		hookRan = true
+		gpt4o.Set("input_cost_per_token", 0.000777)
+		hookErr = e.App.Save(gpt4o)
+		return nil
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"sync-race-model": {
+				"input_cost_per_token": 0.000001,
+				"output_cost_per_token": 0.000002,
+				"mode": "chat"
+			}
+		}`))
+	}))
+	defer srv.Close()
+	svc.SetSourceURL(srv.URL)
+
+	synced, err := svc.SyncFromLiteLLM(context.Background())
+	if err != nil || synced != 1 {
+		t.Fatalf("SyncFromLiteLLM: synced=%d err=%v", synced, err)
+	}
+	if !hookRan {
+		t.Fatal("expected concurrent admin edit hook to run during sync")
+	}
+	if hookErr != nil {
+		t.Fatalf("concurrent admin edit during sync: %v", hookErr)
+	}
+	rate, ok := svc.LookupRate("gpt-4o")
+	if !ok || math.Abs(rate.InputCostPerToken-0.000777) > 1e-12 {
+		t.Fatalf("sync cleared dbRatesStale after concurrent admin edit: rate=%+v ok=%v", rate, ok)
+	}
+}
+
+func TestSyncAndRecalculateRecoversCommittedChunksAfterSyncError(t *testing.T) {
+	app, svc := newPricingTestEnv(t, false)
+
+	const (
+		totalModels   = 260
+		syncChunkSize = 250
+	)
+	userID, deviceID := seedTestUserAndDevice(t, app, "partial-sync")
+	for i := 0; i < totalModels; i++ {
+		model := fmt.Sprintf("chunk-model-%03d", i)
+		insertUsageRecord(t, app, fmt.Sprintf("partial-sync-%03d", i), userID, deviceID, model, 1_000_000, 0, 0, 0, 999)
+	}
+
+	creates := 0
+	app.OnRecordCreate("model_prices").BindFunc(func(e *core.RecordEvent) error {
+		creates++
+		if creates == syncChunkSize+1 {
+			return errors.New("simulated chunk 2 failure")
+		}
+		return e.Next()
+	})
+
+	var payload strings.Builder
+	payload.WriteString("{")
+	for i := 0; i < totalModels; i++ {
+		if i > 0 {
+			payload.WriteString(",")
+		}
+		fmt.Fprintf(&payload, `"chunk-model-%03d":{"input_cost_per_token":0.000001,"output_cost_per_token":0,"mode":"chat"}`, i)
+	}
+	payload.WriteString("}")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(payload.String()))
+	}))
+	defer srv.Close()
+	svc.SetSourceURL(srv.URL)
+
+	synced, recalculated, err := svc.SyncAndRecalculate(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "simulated chunk 2 failure") {
+		t.Fatalf("expected partial sync error, got synced=%d recalculated=%d err=%v", synced, recalculated, err)
+	}
+	if synced != syncChunkSize || recalculated != syncChunkSize {
+		t.Fatalf("committed chunk must still be recalculated: synced=%d recalculated=%d", synced, recalculated)
+	}
+	var costs []float64
+	if err := app.DB().NewQuery(`SELECT ur.cost_usd FROM usage_records ur
+		JOIN model_prices mp ON mp.model = ur.model`).Column(&costs); err != nil {
+		t.Fatal(err)
+	}
+	if len(costs) != syncChunkSize {
+		t.Fatalf("expected %d committed models with usage records, got %d", syncChunkSize, len(costs))
+	}
+	for _, cost := range costs {
+		if math.Abs(cost-1.0) > 1e-9 {
+			t.Fatalf("committed chunk usage cost not recalculated: got %v, want 1.0", cost)
+		}
+	}
+
+	synced, recalculated, err = svc.SyncAndRecalculate(t.Context())
+	if err != nil {
+		t.Fatalf("second SyncAndRecalculate: %v", err)
+	}
+	if synced != totalModels-syncChunkSize || recalculated != totalModels-syncChunkSize {
+		t.Fatalf("second sync = synced:%d recalculated:%d, want %d/%d", synced, recalculated, totalModels-syncChunkSize, totalModels-syncChunkSize)
+	}
+	costs = nil
+	if err := app.DB().NewQuery(`SELECT ur.cost_usd FROM usage_records ur
+		JOIN model_prices mp ON mp.model = ur.model`).Column(&costs); err != nil {
+		t.Fatal(err)
+	}
+	if len(costs) != totalModels {
+		t.Fatalf("expected all %d usage records linked, got %d", totalModels, len(costs))
+	}
+	for _, cost := range costs {
+		if math.Abs(cost-1.0) > 1e-9 {
+			t.Fatalf("final usage cost = %v, want 1.0", cost)
+		}
+	}
 }
 
 func TestRecalculateModelCostsSQL(t *testing.T) {
