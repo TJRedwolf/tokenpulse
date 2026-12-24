@@ -465,6 +465,66 @@ func TestReportScheduleDispatch(t *testing.T) {
 	}
 }
 
+func TestBudgetThresholdUpdateResetsAlertWatermark(t *testing.T) {
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "budget-threshold@example.com", "member", "core", false)
+	rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", tok, map[string]any{
+		"name":       "Threshold Reset",
+		"scope":      "personal",
+		"metric":     "tokens",
+		"period":     "day",
+		"limit":      1000,
+		"thresholds": []int{80, 100},
+		"tz":         "UTC",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create budget: %d %s", rec.Code, rec.Body.String())
+	}
+	var budget protocol.BudgetDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.app.DB().NewQuery("UPDATE budgets SET alert_period = 'day:2026-12-16', alert_level = 100 WHERE id = {:id}").
+		Bind(dbx.Params{"id": budget.ID}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing thresholds must clear the previously reached threshold watermark.
+	patch := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/budgets/"+budget.ID, tok, map[string]any{
+		"thresholds": []int{50, 60},
+	})
+	if patch.Code != http.StatusOK {
+		t.Fatalf("patch thresholds: %d %s", patch.Code, patch.Body.String())
+	}
+	stored, err := env.app.FindRecordById("budgets", budget.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.GetString("alert_period") != "" || stored.GetInt("alert_level") != 0 {
+		t.Fatalf("expected threshold change to reset alert watermark, got period=%q level=%d", stored.GetString("alert_period"), stored.GetInt("alert_level"))
+	}
+
+	// Re-sending the same thresholds (normalized/unsorted) must not reset the watermark.
+	if _, err := env.app.DB().NewQuery("UPDATE budgets SET alert_period = 'day:2026-12-16', alert_level = 60 WHERE id = {:id}").
+		Bind(dbx.Params{"id": budget.ID}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	patch = env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/budgets/"+budget.ID, tok, map[string]any{
+		"thresholds": []int{60, 50, 60},
+	})
+	if patch.Code != http.StatusOK {
+		t.Fatalf("patch same thresholds: %d %s", patch.Code, patch.Body.String())
+	}
+	stored, err = env.app.FindRecordById("budgets", budget.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.GetInt("alert_level") != 60 {
+		t.Fatalf("unchanged thresholds must preserve alert_level=60, got %d", stored.GetInt("alert_level"))
+	}
+}
+
 func TestNotificationHardeningRegressions(t *testing.T) {
 	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
 	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")

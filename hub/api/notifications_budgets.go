@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,12 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
+
+func normalizedThresholds(raw []int) []int {
+	out := append([]int(nil), raw...)
+	sort.Ints(out)
+	return slices.Compact(out)
+}
 
 func budgetRecordToDTO(rec *core.Record) protocol.BudgetDTO {
 	thresholds := decodeIntSlice(rec.Get("thresholds"))
@@ -209,6 +216,9 @@ func handleUpdateBudget(e *core.RequestEvent) error {
 		resetAlert = true
 	}
 	if req.Thresholds != nil {
+		if !slices.Equal(normalizedThresholds(dto.Thresholds), normalizedThresholds(req.Thresholds)) {
+			resetAlert = true
+		}
 		dto.Thresholds = req.Thresholds
 	}
 	if req.TZ != nil && strings.TrimSpace(*req.TZ) != dto.TZ {
