@@ -133,8 +133,22 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 		return nil
 	}
 
-	rows, err := db.QueryContext(ctx,
-		`SELECT rowid, COALESCE(session_id, ''), CAST(chat_message AS TEXT) FROM message_nodes WHERE rowid > ? ORDER BY rowid ASC`,
+	rows, err := db.QueryContext(ctx, `WITH nodes AS (
+			SELECT rowid, COALESCE(session_id, '') AS session_id, CAST(chat_message AS TEXT) AS raw
+			FROM message_nodes WHERE rowid > ?
+		)
+		SELECT rowid, session_id,
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.message_id') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.role') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.request_id') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.generation_model') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.created_at') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.input_tokens') AS INTEGER) END, 0),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.output_tokens') AS INTEGER) END, 0),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.cache_read_tokens') AS INTEGER) END, 0),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.cache_creation_tokens') AS INTEGER) END, 0),
+			CASE WHEN json_valid(raw) THEN CASE WHEN json_type(raw, '$.metadata.metrics') = 'object' THEN 1 ELSE 0 END ELSE 0 END
+		FROM nodes ORDER BY rowid ASC`,
 		watermark,
 	)
 	if err != nil {
@@ -145,15 +159,32 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 	var out []protocol.UsageRecordDTO
 	maxRowID := watermark
 	for rows.Next() {
-		var rowID int64
-		var sessionID, msgJSON string
-		if err := rows.Scan(&rowID, &sessionID, &msgJSON); err != nil {
+		var rowID, input, output, cacheRead, cacheWrite int64
+		var hasMetrics int
+		var sessionID, msgID, role, reqID, model, createdAt string
+		if err := rows.Scan(&rowID, &sessionID, &msgID, &role, &reqID, &model, &createdAt, &input, &output, &cacheRead, &cacheWrite, &hasMetrics); err != nil {
 			continue
 		}
 		if rowID > maxRowID {
 			maxRowID = rowID
 		}
-		if rec, ok := parseDevinChatMessage(deviceID, sessionID, fmt.Sprintf("row-%d", rowID), []byte(msgJSON), seenReq); ok {
+		if hasMetrics == 0 || (role != "" && role != "assistant") {
+			continue
+		}
+		reqID = strings.TrimSpace(reqID)
+		if reqID != "" {
+			if _, dup := seenReq[reqID]; dup {
+				continue
+			}
+			seenReq[reqID] = struct{}{}
+		}
+		dedupID := firstNonEmpty(reqID, strings.TrimSpace(msgID), fmt.Sprintf("row-%d", rowID))
+		modelName := firstNonEmpty(strings.TrimSpace(model), "devin")
+		ts := parseTimestamp(createdAt)
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		if rec, ok := buildRecord(deviceID, protocol.ToolDevin, modelName, sessionID, dedupID, "", input, output, cacheRead, cacheWrite, ts); ok {
 			out = append(out, rec)
 		}
 	}
