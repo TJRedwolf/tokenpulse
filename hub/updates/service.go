@@ -88,6 +88,7 @@ type Service struct {
 	webhookGraceWindow time.Duration
 	restartDelay       time.Duration
 
+	checkMu          sync.Mutex
 	mu               sync.RWMutex
 	releases         []protocol.ReleaseNoteDTO
 	latestRelease    *protocol.ReleaseNoteDTO
@@ -314,6 +315,9 @@ func (s *Service) StartCheckLoop(ctx context.Context) {
 
 // CheckNow queries the GitHub Releases API for new versions, honoring ETag and manual cooldown.
 func (s *Service) CheckNow(ctx context.Context, manual bool) error {
+	s.checkMu.Lock()
+	defer s.checkMu.Unlock()
+
 	s.mu.Lock()
 	if !s.checkEnabled {
 		s.mu.Unlock()
@@ -430,6 +434,7 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 func (s *Service) recordCheckError(now time.Time, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lastCheckAttempt = now
 	s.checkedAt = &now
 	s.checkError = err.Error()
 }

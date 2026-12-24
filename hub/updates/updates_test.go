@@ -416,21 +416,27 @@ func TestCheckNow_PerPage30FailedRetryAndDevVersion(t *testing.T) {
 	svc := updates.NewService("dev")
 	svc.SetAPIBaseURL(srv.URL)
 
-	// Failed manual check should NOT start cooldown.
+	// Failed manual check must still start cooldown to avoid hammering GitHub.
 	if err := svc.CheckNow(context.Background(), true); err == nil {
 		t.Fatalf("expected error on 500 response")
 	}
 	if gotPerPage != "30" {
 		t.Fatalf("expected per_page=30, got %q", gotPerPage)
 	}
-
-	// Immediate retry after failure must hit the server.
-	failNext.Store(false)
 	if err := svc.CheckNow(context.Background(), true); err != nil {
-		t.Fatalf("expected immediate retry to succeed, got %v", err)
+		t.Fatalf("expected cooldown skip to return nil, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected failed manual check to start cooldown, got %d hits", hits.Load())
+	}
+
+	// Non-manual retry (or a later manual retry) must still be able to hit the server.
+	failNext.Store(false)
+	if err := svc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("expected non-manual retry to succeed, got %v", err)
 	}
 	if hits.Load() != 2 {
-		t.Fatalf("expected 2 server hits (no cooldown after failure), got %d", hits.Load())
+		t.Fatalf("expected 2 server hits after non-manual retry, got %d", hits.Load())
 	}
 
 	// dev version must report UpdateAvailable=false while still populating LatestVersion & Changelog.
