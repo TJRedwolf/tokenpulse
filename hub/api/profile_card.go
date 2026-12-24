@@ -484,7 +484,7 @@ func serveProfileCard(event *core.RequestEvent, ownerID string, options protocol
 	if err != nil {
 		return event.BadRequestError("Invalid IANA time zone.", nil)
 	}
-	now := time.Now().In(location)
+	now := time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond).In(location)
 	headers := event.Response.Header()
 	headers.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	headers.Set("X-Content-Type-Options", "nosniff")
