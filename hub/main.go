@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -97,21 +101,51 @@ func setupApp(app core.App) error {
 		)
 
 		if fsys := webFS(); fsys != nil {
-			staticHandler := apis.Static(fsys, true)
-			se.Router.GET("/{path...}", func(e *core.RequestEvent) error {
-				if strings.HasPrefix(e.Request.URL.Path, "/assets/") {
-					e.Response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					e.Response.Header().Set("Cache-Control", "no-cache")
-				}
-				return staticHandler(e)
-			}).Bind(apis.GzipWithConfig(apis.GzipConfig{MinLength: 1024}))
+			registerSPAStaticRoutes(se.Router, fsys)
 		}
 
 		return se.Next()
 	})
 
 	return nil
+}
+
+var inlineScriptRE = regexp.MustCompile(`(?is)<script([^>]*)>(.*?)</script>`)
+
+// buildAppCSP builds a strict CSP for the embedded SPA, hashing inline scripts in index.html
+// (such as the early theme initializer) so no unsafe-inline script allowance is needed.
+func buildAppCSP(fsys fs.FS) string {
+	scriptSrc := []string{"'self'"}
+	if data, err := fs.ReadFile(fsys, "index.html"); err == nil {
+		for _, match := range inlineScriptRE.FindAllSubmatch(data, -1) {
+			if strings.Contains(strings.ToLower(string(match[1])), "src=") {
+				continue
+			}
+			sum := sha256.Sum256(match[2])
+			scriptSrc = append(scriptSrc, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+		}
+	}
+	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") +
+		"; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:" +
+		"; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'" +
+		"; form-action 'self'; frame-ancestors 'self'"
+}
+
+// registerSPAStaticRoutes serves the embedded SPA with CSP, referrer policy, and cache headers.
+func registerSPAStaticRoutes(r *router.Router[*core.RequestEvent], fsys fs.FS) {
+	staticHandler := apis.Static(fsys, true)
+	csp := buildAppCSP(fsys)
+	r.GET("/{path...}", func(e *core.RequestEvent) error {
+		headers := e.Response.Header()
+		headers.Set("Content-Security-Policy", csp)
+		headers.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		if strings.HasPrefix(e.Request.URL.Path, "/assets/") {
+			headers.Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			headers.Set("Cache-Control", "no-cache")
+		}
+		return staticHandler(e)
+	}).Bind(apis.GzipWithConfig(apis.GzipConfig{MinLength: 1024}))
 }
 
 func setNoCacheHeaders(h http.Header) {

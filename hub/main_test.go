@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -210,6 +212,100 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 		if recEsc.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 for symlink escaping downloads root, got %d body=%q", recEsc.Code, recEsc.Body.String())
 		}
+	}
+}
+
+func TestBuildAppCSPHashesInlineScripts(t *testing.T) {
+	inline := `console.log("theme")`
+	html := `<html><head><script>` + inline + `</script><script type="module" src="/assets/app.js"></script></head></html>`
+	csp := buildAppCSP(fstest.MapFS{"index.html": {Data: []byte(html)}})
+	sum := sha256.Sum256([]byte(inline))
+	hash := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	if !strings.Contains(csp, "script-src 'self' "+hash) {
+		t.Fatalf("CSP missing inline script hash %s: %q", hash, csp)
+	}
+	if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("CSP script-src must not allow unsafe-inline: %q", csp)
+	}
+	if !strings.Contains(csp, "style-src 'self' 'unsafe-inline'") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("CSP missing expected style/frame directives: %q", csp)
+	}
+	noInline := buildAppCSP(fstest.MapFS{"index.html": {Data: []byte("<html><body></body></html>")}})
+	if !strings.Contains(noInline, "script-src 'self';") {
+		t.Fatalf("CSP without inline scripts should stay script-src 'self': %q", noInline)
+	}
+}
+
+func TestSPAStaticRoutesSecurityAndCacheHeaders(t *testing.T) {
+	app, err := tests.NewTestApp(mainTemplateDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+
+	inlineOne := `console.log("one")`
+	inlineTwo := `console.log("two")`
+	html := `<html><head><script>` + inlineOne + `</script><script type="module" src="/assets/app.js"></script><script>` + inlineTwo + `</script></head><body>spa</body></html>`
+	spaFS := fstest.MapFS{
+		"index.html":    {Data: []byte(html)},
+		"assets/app.js": {Data: []byte(`console.log("app")`)},
+	}
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	registerSPAStaticRoutes(r, spaFS)
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatalf("BuildMux: %v", err)
+	}
+	csp := buildAppCSP(spaFS)
+	hashOf := func(text string) string {
+		sum := sha256.Sum256([]byte(text))
+		return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	for _, inline := range []string{inlineOne, inlineTwo} {
+		if !strings.Contains(csp, hashOf(inline)) {
+			t.Fatalf("CSP missing inline script hash %s: %q", hashOf(inline), csp)
+		}
+	}
+	if count := strings.Count(csp, "'sha256-"); count != 2 {
+		t.Fatalf("CSP must hash only the 2 inline scripts, got %d hashes: %q", count, csp)
+	}
+
+	serve := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, path := range []string{"/", "/dashboard"} {
+		rec := serve(path)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "spa") {
+			t.Fatalf("GET %s status=%d body=%q", path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != csp {
+			t.Fatalf("GET %s CSP=%q, want %q", path, got, csp)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+			t.Fatalf("GET %s Referrer-Policy=%q", path, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("GET %s Cache-Control=%q, want no-cache", path, got)
+		}
+	}
+
+	asset := serve("/assets/app.js")
+	if asset.Code != http.StatusOK || !strings.Contains(asset.Body.String(), `console.log("app")`) {
+		t.Fatalf("GET /assets/app.js status=%d body=%q", asset.Code, asset.Body.String())
+	}
+	if got := asset.Header().Get("Content-Security-Policy"); got != csp {
+		t.Fatalf("GET /assets/app.js CSP=%q, want %q", got, csp)
+	}
+	if got := asset.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET /assets/app.js Cache-Control=%q", got)
 	}
 }
 
