@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1892,6 +1893,100 @@ func TestCursorAdapterSQLiteDelta(t *testing.T) {
 	assertNoSecretLeak(t, recs)
 	if recs[0].InputTokens != 100 || recs[0].OutputTokens != 40 || recs[0].CostUSD == nil || *recs[0].CostUSD != 0.125 {
 		t.Fatalf("unexpected cursor record: %+v", recs[0])
+	}
+}
+
+func TestCursorAdapterBubbleQueryFailureDoesNotCommitState(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.vscdb")
+	composerVal := `{"createdAt":1764580000000,"modelConfig":{"modelName":"claude-sonnet-4"},"padding":"0000000000000000000000000000000000000000"}`
+	seedSQLite(t, dbPath, `
+		CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+		INSERT INTO cursorDiskKV VALUES ('composerData:comp1', ?);
+		INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', '{"type":2,"text":"SECRET_RESPONSE_DO_NOT_LEAK","tokenCount":{"inputTokens":100,"outputTokens":40}}');
+	`, composerVal)
+
+	adapter := &CursorAdapter{}
+	st := newMemStore()
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 100 || recs[0].OutputTokens != 40 {
+		t.Fatalf("first cursor collect failed: recs=%+v err=%v", recs, err)
+	}
+	initialOffset := st.GetOffset(dbPath)
+	if initialOffset == 0 {
+		t.Fatal("expected initial cursor offset to be committed")
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b2', '{"tokenCount":{"inputTokens":60,"outputTokens":20}}')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	adapter.scanBubbleRowsFn = func(_ context.Context, _ *sql.DB, fn func(cursorBubbleRow)) error {
+		// Simulate a mid-stream rows.Err(): emit a new bubble first, then fail the query.
+		fn(cursorBubbleRow{key: "bubbleId:comp1:b2", valLen: 5, cid: "comp1"})
+		return errors.New("simulated bubble query failure")
+	}
+	recs, err = adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 0 {
+		t.Fatalf("failed bubble query must not emit records: recs=%+v err=%v", recs, err)
+	}
+	if got := st.GetOffset(dbPath); got != initialOffset {
+		t.Fatalf("failed bubble query must not advance offset: got %d, want %d", got, initialOffset)
+	}
+	adapter.mu.Lock()
+	seenTotals := adapter.seen[dbPath]["comp1"]
+	adapter.mu.Unlock()
+	if seenTotals.input != 100 || seenTotals.output != 40 {
+		t.Fatalf("failed bubble query overwrote seen totals: %+v", seenTotals)
+	}
+
+	adapter.scanBubbleRowsFn = nil
+	recs, err = adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil || len(recs) != 1 || recs[0].InputTokens != 60 || recs[0].OutputTokens != 20 {
+		t.Fatalf("recovery collect must emit only the new bubble delta (60/20), got %+v err=%v", recs, err)
+	}
+}
+
+func TestCursorBubbleCacheLimit(t *testing.T) {
+	if got := cursorBubbleCacheLimit(0); got != maxCursorBubbleCachePerDB {
+		t.Fatalf("empty other caches: limit=%d, want %d", got, maxCursorBubbleCachePerDB)
+	}
+	if got := cursorBubbleCacheLimit(120000); got != maxCursorBubbleCacheEntries-120000 {
+		t.Fatalf("other caches 120k: limit=%d, want %d", got, maxCursorBubbleCacheEntries-120000)
+	}
+	if got := cursorBubbleCacheLimit(maxCursorBubbleCacheEntries + 1); got != 0 {
+		t.Fatalf("oversubscribed other caches: limit=%d, want 0", got)
+	}
+}
+
+func TestFetchCursorBubbleEntriesRequiresCoverage(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.vscdb")
+	seedSQLite(t, dbPath, `
+		CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+		INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', '{"tokenCount":{"inputTokens":100,"outputTokens":40}}');
+	`)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	entries, err := fetchCursorBubbleEntries(context.Background(), db, []string{"bubbleId:comp1:b1"})
+	if err != nil || entries["bubbleId:comp1:b1"].input != 100 || entries["bubbleId:comp1:b1"].output != 40 {
+		t.Fatalf("unexpected fetched bubble entries: entries=%+v err=%v", entries, err)
+	}
+	if entries, err := fetchCursorBubbleEntries(context.Background(), db, []string{"bubbleId:comp1:b1", "bubbleId:comp1:missing"}); err == nil || entries != nil {
+		t.Fatalf("missing key must fail coverage check: entries=%+v err=%v", entries, err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if entries, err := fetchCursorBubbleEntries(cancelled, db, []string{"bubbleId:comp1:b1"}); err == nil || entries != nil {
+		t.Fatalf("canceled context must return an error: entries=%+v err=%v", entries, err)
 	}
 }
 

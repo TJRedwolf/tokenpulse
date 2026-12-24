@@ -2,7 +2,7 @@ package adapters
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"fmt"
 	"io/fs"
 	"math"
@@ -21,12 +21,38 @@ type cursorBubbleCacheEntry struct {
 	ts     time.Time
 }
 
+type cursorBubbleRow struct {
+	key    string
+	valLen int
+	cid    string
+}
+
+const (
+	// maxCursorBubbleCacheEntries caps the total cached bubbles across all Cursor DBs.
+	maxCursorBubbleCacheEntries = 200000
+	// maxCursorBubbleCachePerDB keeps one large DB from starving smaller DB caches.
+	maxCursorBubbleCachePerDB = 100000
+)
+
+func cursorBubbleCacheLimit(otherEntries int) int {
+	limit := maxCursorBubbleCacheEntries - otherEntries
+	if limit > maxCursorBubbleCachePerDB {
+		limit = maxCursorBubbleCachePerDB
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	return limit
+}
+
 // CursorAdapter is a read-only adapter for Cursor's state.vscdb (cursorDiskKV) token counters.
 // It strictly reads only tokenCount/usageData metadata and never reads conversation text.
 type CursorAdapter struct {
 	mu          sync.Mutex
 	seen        map[string]map[string]sessionTokenWatermark
 	bubbleCache map[string]map[string]cursorBubbleCacheEntry
+	// scanBubbleRowsFn is an optional single-goroutine test seam for simulating query failures.
+	scanBubbleRowsFn func(context.Context, *sql.DB, func(cursorBubbleRow)) error
 }
 
 func (a *CursorAdapter) Name() string {
@@ -99,39 +125,39 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 		return nil
 	}
 
-	rows, err := db.QueryContext(ctx, `SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 100`)
+	rows, err := db.QueryContext(ctx, `WITH composers AS (
+			SELECT key, CAST(value AS TEXT) AS raw
+			FROM cursorDiskKV
+			WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 100
+		)
+		SELECT key,
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.createdAt') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.lastUpdatedAt') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.updatedAt') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.modelConfig.modelName') AS TEXT) END, ''),
+			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.usageData.default.costInCents') AS REAL) END, 0),
+			CASE WHEN json_valid(raw) THEN 1 ELSE 0 END
+		FROM composers`)
 	if err != nil {
 		return nil
 	}
 
 	type composerEntry struct {
 		id            string
-		createdAt     any
-		lastUpdatedAt any
+		createdAt     string
+		lastUpdatedAt string
 		model         string
 		costUSD       float64
 	}
 	var composers []composerEntry
 	for rows.Next() {
-		var key string
-		var val []byte
-		if err := rows.Scan(&key, &val); err != nil {
+		var key, createdAt, lastUpdatedAt, updatedAt, modelName string
+		var costInCents float64
+		var valid int
+		if err := rows.Scan(&key, &createdAt, &lastUpdatedAt, &updatedAt, &modelName, &costInCents, &valid); err != nil {
 			continue
 		}
-		var meta struct {
-			CreatedAt     any `json:"createdAt"`
-			LastUpdatedAt any `json:"lastUpdatedAt"`
-			UpdatedAt     any `json:"updatedAt"`
-			ModelConfig   *struct {
-				ModelName string `json:"modelName"`
-			} `json:"modelConfig"`
-			UsageData *struct {
-				Default *struct {
-					CostInCents float64 `json:"costInCents"`
-				} `json:"default"`
-			} `json:"usageData"`
-		}
-		if json.Unmarshal(val, &meta) != nil {
+		if valid == 0 {
 			continue
 		}
 		composerID := strings.TrimPrefix(key, "composerData:")
@@ -139,23 +165,23 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			continue
 		}
 		model := "cursor-auto"
-		if meta.ModelConfig != nil && strings.TrimSpace(meta.ModelConfig.ModelName) != "" {
-			model = strings.TrimSpace(meta.ModelConfig.ModelName)
+		if trimmed := strings.TrimSpace(modelName); trimmed != "" {
+			model = trimmed
 		}
 		var costUSD float64
-		if meta.UsageData != nil && meta.UsageData.Default != nil && meta.UsageData.Default.CostInCents > 0 {
-			c := meta.UsageData.Default.CostInCents / 100.0
+		if costInCents > 0 {
+			c := costInCents / 100.0
 			if !math.IsNaN(c) && !math.IsInf(c, 0) {
 				costUSD = c
 			}
 		}
-		lastUpdated := meta.LastUpdatedAt
-		if lastUpdated == nil {
-			lastUpdated = meta.UpdatedAt
+		lastUpdated := strings.TrimSpace(lastUpdatedAt)
+		if lastUpdated == "" {
+			lastUpdated = updatedAt
 		}
 		composers = append(composers, composerEntry{
 			id:            composerID,
-			createdAt:     meta.CreatedAt,
+			createdAt:     createdAt,
 			lastUpdatedAt: lastUpdated,
 			model:         model,
 			costUSD:       costUSD,
@@ -168,93 +194,75 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 	}
 
 	a.mu.Lock()
-	prevDBSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
-	for k, v := range a.seen[dbPath] {
-		prevDBSeen[k] = v
-	}
-	prevBubbles := make(map[string]cursorBubbleCacheEntry, len(a.bubbleCache[dbPath]))
-	for k, v := range a.bubbleCache[dbPath] {
-		prevBubbles[k] = v
+	prevDBSeen := a.seen[dbPath]
+	prevBubbles := a.bubbleCache[dbPath]
+	otherCachedEntries := 0
+	for path, cache := range a.bubbleCache {
+		if path != dbPath {
+			otherCachedEntries += len(cache)
+		}
 	}
 	a.mu.Unlock()
 
+	// Cached maps are replaced (never mutated) on commit, so reading these snapshots
+	// outside the lock is safe and avoids copying the whole cache on every scan.
 	nextSeen := make(map[string]sessionTokenWatermark, len(composers))
-	nextBubbles := make(map[string]cursorBubbleCacheEntry, len(prevBubbles))
+	nextBubbles := make(map[string]cursorBubbleCacheEntry)
+	bubbleBudget := cursorBubbleCacheLimit(otherCachedEntries)
 	var out []protocol.UsageRecordDTO
 
-	// Single sequential scan filtered in SQL for bubbleId rows containing tokenCount,
-	// reusing cached parsed counts when a historical bubble's byte length is unchanged.
 	bubbleTotals := make(map[string]sessionTokenWatermark, len(composers))
 	bubbleLatestTS := make(map[string]time.Time, len(composers))
-	if bRows, bErr := db.QueryContext(ctx, `SELECT key, value FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND instr(CAST(value AS TEXT), '"tokenCount"') > 0`); bErr == nil {
-		for bRows.Next() {
-			var bKey string
-			var bVal []byte
-			if err := bRows.Scan(&bKey, &bVal); err != nil {
-				continue
-			}
-			rest := strings.TrimPrefix(bKey, "bubbleId:")
-			sep := strings.IndexByte(rest, ':')
-			if sep <= 0 {
-				continue
-			}
-			cid := rest[:sep]
-
-			if cached, ok := prevBubbles[bKey]; ok && cached.valLen == len(bVal) {
-				nextBubbles[bKey] = cached
-				if cached.input > 0 || cached.output > 0 {
-					cur := bubbleTotals[cid]
-					cur.input += cached.input
-					cur.output += cached.output
-					bubbleTotals[cid] = cur
-					if !cached.ts.IsZero() && cached.ts.After(bubbleLatestTS[cid]) {
-						bubbleLatestTS[cid] = cached.ts
-					}
-				}
-				continue
-			}
-
-			var bubble struct {
-				CreatedAt  any `json:"createdAt"`
-				Timestamp  any `json:"timestamp"`
-				TimingInfo *struct {
-					ClientEndTime     any `json:"clientEndTime"`
-					ClientRpcSendTime any `json:"clientRpcSendTime"`
-				} `json:"timingInfo"`
-				TokenCount *struct {
-					InputTokens  int64 `json:"inputTokens"`
-					OutputTokens int64 `json:"outputTokens"`
-				} `json:"tokenCount"`
-			}
-			entry := cursorBubbleCacheEntry{valLen: len(bVal)}
-			if json.Unmarshal(bVal, &bubble) == nil && bubble.TokenCount != nil {
-				if bubble.TokenCount.InputTokens > 0 {
-					entry.input = bubble.TokenCount.InputTokens
-				}
-				if bubble.TokenCount.OutputTokens > 0 {
-					entry.output = bubble.TokenCount.OutputTokens
-				}
-				if entry.input > 0 || entry.output > 0 {
-					var bTS time.Time
-					if bubble.TimingInfo != nil {
-						bTS = firstValidTime(bubble.TimingInfo.ClientEndTime, bubble.TimingInfo.ClientRpcSendTime)
-					}
-					if bTS.IsZero() {
-						bTS = firstValidTime(bubble.CreatedAt, bubble.Timestamp)
-					}
-					entry.ts = bTS
-					cur := bubbleTotals[cid]
-					cur.input += entry.input
-					cur.output += entry.output
-					bubbleTotals[cid] = cur
-					if !bTS.IsZero() && bTS.After(bubbleLatestTS[cid]) {
-						bubbleLatestTS[cid] = bTS
-					}
-				}
-			}
-			nextBubbles[bKey] = entry
+	addBubbleTotals := func(cid string, entry cursorBubbleCacheEntry) {
+		if entry.input <= 0 && entry.output <= 0 {
+			return
 		}
-		_ = bRows.Close()
+		cur := bubbleTotals[cid]
+		cur.input += entry.input
+		cur.output += entry.output
+		bubbleTotals[cid] = cur
+		if !entry.ts.IsZero() && entry.ts.After(bubbleLatestTS[cid]) {
+			bubbleLatestTS[cid] = entry.ts
+		}
+	}
+
+	// Stream bubble keys + blob lengths; cached hits contribute directly to totals, and
+	// only misses keep row metadata until the chunked JSON extraction finishes.
+	var missingRows []cursorBubbleRow
+	err = a.scanCursorBubbleRows(ctx, db, func(row cursorBubbleRow) {
+		if cached, ok := prevBubbles[row.key]; ok && cached.valLen == row.valLen {
+			if len(nextBubbles) < bubbleBudget {
+				nextBubbles[row.key] = cached
+			}
+			addBubbleTotals(row.cid, cached)
+			return
+		}
+		missingRows = append(missingRows, row)
+	})
+	if err != nil {
+		return nil
+	}
+	if len(missingRows) > 0 {
+		missingKeys := make([]string, len(missingRows))
+		for i, row := range missingRows {
+			missingKeys[i] = row.key
+		}
+		parsedBubbles, err := fetchCursorBubbleEntries(ctx, db, missingKeys)
+		if err != nil {
+			return nil
+		}
+		for _, row := range missingRows {
+			parsed, found := parsedBubbles[row.key]
+			if !found {
+				// Never cache a zero-value placeholder for a key that was not actually parsed.
+				continue
+			}
+			parsed.valLen = row.valLen
+			if len(nextBubbles) < bubbleBudget {
+				nextBubbles[row.key] = parsed
+			}
+			addBubbleTotals(row.cid, parsed)
+		}
 	}
 
 	for _, c := range composers {
@@ -316,4 +324,113 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 		}
 	}
 	return out
+}
+
+func (a *CursorAdapter) scanCursorBubbleRows(ctx context.Context, db *sql.DB, fn func(cursorBubbleRow)) error {
+	if a != nil && a.scanBubbleRowsFn != nil {
+		return a.scanBubbleRowsFn(ctx, db, fn)
+	}
+	return scanCursorBubbleRows(ctx, db, fn)
+}
+
+func scanCursorBubbleRows(ctx context.Context, db *sql.DB, fn func(cursorBubbleRow)) error {
+	rows, err := db.QueryContext(ctx, `SELECT key, length(CAST(value AS BLOB)) AS val_len
+		FROM cursorDiskKV
+		WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND instr(CAST(value AS TEXT), '"tokenCount"') > 0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var bKey string
+		var valLen int
+		if err := rows.Scan(&bKey, &valLen); err != nil {
+			return err
+		}
+		rest := strings.TrimPrefix(bKey, "bubbleId:")
+		sep := strings.IndexByte(rest, ':')
+		if sep <= 0 {
+			continue
+		}
+		fn(cursorBubbleRow{key: bKey, valLen: valLen, cid: rest[:sep]})
+	}
+	return rows.Err()
+}
+
+// fetchCursorBubbleEntries extracts token/timestamp metadata only for uncached bubbles,
+// chunking the IN query to stay well below SQLite's bound parameter limit.
+func fetchCursorBubbleEntries(ctx context.Context, db *sql.DB, keys []string) (map[string]cursorBubbleCacheEntry, error) {
+	out := make(map[string]cursorBubbleCacheEntry, len(keys))
+	const chunkSize = 200
+	for start := 0; start < len(keys); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, key := range chunk {
+			args[i] = key
+		}
+		rows, err := db.QueryContext(ctx, `WITH bubbles AS (
+				SELECT key, CAST(value AS TEXT) AS raw
+				FROM cursorDiskKV WHERE key IN (`+placeholders+`)
+			)
+			SELECT key,
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.createdAt') AS TEXT) END, ''),
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.timestamp') AS TEXT) END, ''),
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.timingInfo.clientEndTime') AS TEXT) END, ''),
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.timingInfo.clientRpcSendTime') AS TEXT) END, ''),
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.tokenCount.inputTokens') AS INTEGER) END, 0),
+				COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.tokenCount.outputTokens') AS INTEGER) END, 0),
+				CASE WHEN json_valid(raw) THEN CASE WHEN json_type(raw, '$.tokenCount') = 'object' THEN 1 ELSE 0 END ELSE 0 END
+			FROM bubbles`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var bKey, createdAt, timestamp, clientEndTime, clientRpc string
+			var input, output int64
+			var hasTokenCount int
+			if err := rows.Scan(&bKey, &createdAt, &timestamp, &clientEndTime, &clientRpc, &input, &output, &hasTokenCount); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			entry := cursorBubbleCacheEntry{}
+			if hasTokenCount != 0 {
+				if input > 0 {
+					entry.input = input
+				}
+				if output > 0 {
+					entry.output = output
+				}
+				if entry.input > 0 || entry.output > 0 {
+					bTS := firstValidTime(clientEndTime, clientRpc)
+					if bTS.IsZero() {
+						bTS = firstValidTime(createdAt, timestamp)
+					}
+					entry.ts = bTS
+				}
+			}
+			out[bKey] = entry
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	for _, key := range keys {
+		if _, ok := out[key]; !ok {
+			return nil, fmt.Errorf("cursor bubble metadata missing for %q", key)
+		}
+	}
+	return out, nil
 }
