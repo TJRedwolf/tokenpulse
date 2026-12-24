@@ -330,18 +330,19 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	scope.rhythm = includeExportJSON
 	if drilldown.active() {
 		scope = drilldown.retainedScope(scope)
-		rollupsReady = false
 		scope.rollupsReady = false
 	}
-	guestDetailsOnly := isGuest && (!current.from.IsZero() || q.Get("to") != "")
+	// Explicit date-range queries from guests are restricted to retained raw records across
+	// every response section (KPI, period, heatmap); normal rolling presets still use hourly
+	// rollups so public stats stay complete with retention enabled.
+	guestRetainedOnly := isGuest && (strings.TrimSpace(q.Get("from")) != "" || strings.TrimSpace(q.Get("to")) != "")
 	today := calendarDay(now.In(current.location))
 	todayStart := localTimeOn(today, today, current.location)
 	heatStart := today.AddDate(0, 0, -364)
 	heatWindow := analyticsWindow{location: current.location, from: localTimeOn(heatStart, heatStart, current.location), to: now}
 	if export {
-		if guestDetailsOnly {
+		if guestRetainedOnly {
 			scope.archived = false
-			rollupsReady = false
 			scope.rollupsReady = false
 		}
 		if current.from.After(heatWindow.from) {
@@ -354,9 +355,8 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			todayStart = current.from
 		}
 	}
-
 	periodScope := scope
-	if guestDetailsOnly {
+	if guestRetainedOnly {
 		periodScope.archived = false
 		periodScope.rollupsReady = false
 	}
@@ -392,14 +392,14 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		qWG.Add(1)
 		go func(s analyticsScope) {
 			defer qWG.Done()
-			hm, tbd, e := s.queryActivity(qCtx, heatWindow, todayStart, rollupsReady)
+			hm, tbd, e := s.queryActivity(qCtx, heatWindow, todayStart)
 			if e != nil {
 				setQueryErr("Failed to query activity.", e)
 				return
 			}
 			heatmap = hm
 			todayByDev = tbd
-		}(scope)
+		}(periodScope)
 	} else {
 		heatmap = []protocol.HeatmapDay{}
 	}

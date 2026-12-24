@@ -570,6 +570,63 @@ func TestAnalyticsMixedPricingExports(test *testing.T) {
 	}
 }
 
+func TestGuestAnalyticsIncludesArchivedRollups(test *testing.T) {
+	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(test)
+	_, token := env.createUser(test, "guest-archive@example.invalid", "member", "", false)
+	now := time.Now().UTC()
+	env.addDeviceUsage(test, token,
+		protocol.UsageRecordDTO{DedupKey: "guest-old", Tool: "codex", Model: "gpt-4o", InputTokens: 100, RecordedAt: now.AddDate(0, 0, -10)},
+		protocol.UsageRecordDTO{DedupKey: "guest-new", Tool: "codex", Model: "gpt-4o", InputTokens: 40, RecordedAt: now.Add(-time.Hour)},
+	)
+	if count, err := migrations.PruneExpiredUsageRecords(test.Context(), env.app, 7); err != nil || count != 1 {
+		test.Fatalf("prune: deleted=%d err=%v", count, err)
+	}
+	if err := migrations.EnsureSchema(env.app); err != nil {
+		test.Fatal(err)
+	}
+	heatmapTokens := func(days []protocol.HeatmapDay) int64 {
+		var total int64
+		for _, day := range days {
+			total += day.TotalTokens
+		}
+		return total
+	}
+	for _, path := range []string{
+		"/api/tokenpulse/analytics?range=30d&tz=UTC",
+		"/api/tokenpulse/analytics/export?format=json&range=30d&tz=UTC",
+	} {
+		resp := env.doJSON(test, http.MethodGet, path, "", nil)
+		var data protocol.AnalyticsResponse
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil {
+			test.Fatalf("guest %s: HTTP %d body=%s", path, resp.Code, resp.Body.String())
+		}
+		if data.KPI.TotalTokens != 140 || data.KPI.RecordCount != 2 || heatmapTokens(data.Heatmap) != 140 {
+			test.Fatalf("guest %s must include archived rollups in KPI and heatmap, got kpi=%+v heatmap=%+v", path, data.KPI, data.Heatmap)
+		}
+	}
+
+	fromDate := now.AddDate(0, 0, -10).Format("2006-01-02")
+	toDate := now.Format("2006-01-02")
+	for _, path := range []string{
+		"/api/tokenpulse/analytics?from=" + fromDate + "&to=" + toDate + "&tz=UTC",
+		"/api/tokenpulse/analytics/export?format=json&from=" + fromDate + "&to=" + toDate + "&tz=UTC",
+	} {
+		resp := env.doJSON(test, http.MethodGet, path, "", nil)
+		var data protocol.AnalyticsResponse
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil {
+			test.Fatalf("guest explicit range %s: HTTP %d body=%s", path, resp.Code, resp.Body.String())
+		}
+		if data.KPI.TotalTokens != 40 || data.KPI.RecordCount != 1 || heatmapTokens(data.Heatmap) != 40 {
+			test.Fatalf("guest explicit range %s must restrict KPI and heatmap to retained raw records, got kpi=%+v heatmap=%+v", path, data.KPI, data.Heatmap)
+		}
+		if data.Period.Approximate || data.Previous != nil {
+			test.Fatalf("guest explicit range %s must not advertise archived/previous data: period=%+v previous=%+v", path, data.Period, data.Previous)
+		}
+	}
+}
+
 func TestAnalyticsUsageDetails(test *testing.T) {
 	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
 	env := newTestEnv(test)

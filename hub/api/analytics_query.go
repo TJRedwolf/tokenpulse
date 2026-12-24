@@ -577,7 +577,7 @@ func rollupCoverage(ctx context.Context, app core.App) (ready, archived bool, er
 	return countDelta > 0 || (countDelta == 0 && math.Abs(costDelta) < 1e-6), countDelta > 0, nil
 }
 
-func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsWindow, todayStart time.Time, rollupsReady bool) ([]protocol.HeatmapDay, map[string]deviceAggRow, error) {
+func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsWindow, todayStart time.Time) ([]protocol.HeatmapDay, map[string]deviceAggRow, error) {
 	if !window.from.Before(window.to) {
 		return []protocol.HeatmapDay{}, nil, nil
 	}
@@ -628,7 +628,7 @@ func (scope analyticsScope) queryActivity(ctx context.Context, window analyticsW
 
 	where, params := buildRangeWhere(heatScope.where, heatScope.params, window.from, window.to)
 	dateExpr, wholeHours := window.bucketSQL()
-	source := heatScope.periodSource(window, params, rollupsReady && wholeHours)
+	source := heatScope.periodSource(window, params, heatScope.rollupsReady && wholeHours)
 	q := fmt.Sprintf(`SELECT
 		%s AS date,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
