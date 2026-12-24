@@ -35,6 +35,24 @@ require_arg() {
   fi
 }
 
+is_loopback_host() {
+  local host="$1"
+  case "$host" in
+    localhost|::1|'[::1]') return 0 ;;
+    *.localhost) return 0 ;;
+  esac
+  if [[ "$host" =~ ^127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local octet
+    for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; do
+      if (( 10#$octet > 255 )); then
+        return 1
+      fi
+    done
+    return 0
+  fi
+  return 1
+}
+
 yaml_escape() {
   local val="$1"
   if [[ "$val" =~ [[:cntrl:]] ]]; then
@@ -205,6 +223,21 @@ if [[ -z "$DEVICE_NAME" ]]; then
 fi
 
 HUB_URL="${HUB_URL%/}"
+HUB_URL_LOWER="$(printf '%s' "$HUB_URL" | tr '[:upper:]' '[:lower:]')"
+if [[ "$HUB_URL_LOWER" == http://* ]]; then
+  hostport="${HUB_URL_LOWER#http://}"
+  hostport="${hostport%%/*}"
+  hostport="${hostport##*@}"
+  if [[ "$hostport" == \[* ]]; then
+    host="${hostport#[}"
+    host="${host%%]*}"
+  else
+    host="${hostport%%:*}"
+  fi
+  if ! is_loopback_host "$host"; then
+    echo "Warning: Hub URL uses plain HTTP; the device token and usage metadata will be sent unencrypted. Prefer HTTPS or a loopback address." >&2
+  fi
+fi
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 ARCHIVE="${BINARY_NAME}_${OS}_${ARCH}.tar.gz"

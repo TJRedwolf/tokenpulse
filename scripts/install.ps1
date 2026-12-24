@@ -100,6 +100,24 @@ function Install-TokenPulseAgent {
     $Arch = Get-TokenPulseArch
     $Archive = "${BinaryName}_windows_${Arch}.zip"
     $HubUrl = $Url.TrimEnd("/")
+    try {
+        $parsedHub = [System.Uri]$HubUrl
+        if ($parsedHub.Scheme -eq "http") {
+            $hubHost = ($parsedHub.Host -replace '^\[|\]$', '').ToLowerInvariant()
+            $hubIsLoopback = $hubHost -eq "localhost" -or $hubHost.EndsWith(".localhost") -or $hubHost -eq "::1"
+            if (-not $hubIsLoopback) {
+                [System.Net.IPAddress]$parsedHubAddr = $null
+                if ([System.Net.IPAddress]::TryParse($hubHost, [ref]$parsedHubAddr) -and [System.Net.IPAddress]::IsLoopback($parsedHubAddr)) {
+                    $hubIsLoopback = $true
+                }
+            }
+            if (-not $hubIsLoopback) {
+                Write-Warning "Hub URL uses plain HTTP; the device token and usage metadata will be sent unencrypted. Prefer HTTPS or a loopback address."
+            }
+        }
+    } catch {
+        # URL validation is handled by the download calls below.
+    }
 
     if ([string]::IsNullOrWhiteSpace($Name)) {
         $Name = $env:COMPUTERNAME
