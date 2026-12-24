@@ -16,9 +16,12 @@ const (
 	MaxToolLen     = 32
 	MaxModelLen    = 128
 	MaxHashLen     = 64
-	// MaxTokenCount bounds per-record token fields to avoid SQLite 64-bit integer overflow in SUM(...),
-	// while still accommodating > 2^53 values for 64-bit precision tests.
-	MaxTokenCount int64 = math.MaxInt64 / 64
+	// MaxTokenCount bounds per-record token fields while still accommodating > 2^53 values
+	// for 64-bit precision tests. Keep the value far below SQLite's 64-bit SUM ceiling.
+	MaxTokenCount int64 = (1 << 53) + 1
+	// MaxBatchTokenTotal bounds the combined token count of one ingest batch so a single
+	// request cannot overflow SQLite integer aggregation (1000 max-value records previously did).
+	MaxBatchTokenTotal int64 = 1 << 56
 
 	// Bounds for user-defined project hash display aliases.
 	MaxProjectAliases   = 128
@@ -90,8 +93,14 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 	if len(r.ProjectHash) > MaxHashLen {
 		return fmt.Errorf("project_hash exceeds max length %d", MaxHashLen)
 	}
+	if r.ProjectHash != "" && !IsValidProjectHash(r.ProjectHash) {
+		return errors.New("project_hash must be 16 lowercase hex characters")
+	}
 	if len(r.SessionHash) > MaxHashLen {
 		return fmt.Errorf("session_hash exceeds max length %d", MaxHashLen)
+	}
+	if r.SessionHash != "" && !IsValidProjectHash(r.SessionHash) {
+		return errors.New("session_hash must be 16 lowercase hex characters")
 	}
 
 	if r.InputTokens < 0 || r.OutputTokens < 0 || r.CacheReadTokens < 0 || r.CacheWriteTokens < 0 {
@@ -109,6 +118,9 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 
 	if r.RecordedAt.IsZero() {
 		return errors.New("recorded_at must not be zero")
+	}
+	if year := r.RecordedAt.UTC().Year(); year < 1970 || year > 2200 {
+		return errors.New("recorded_at is out of range")
 	}
 
 	return nil

@@ -3,6 +3,7 @@ package api
 import (
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,12 @@ const (
 	maxHeartbeatErrorLen       = 512
 	maxHeartbeatActiveTools    = 64
 )
+
+var errDeviceDeleted = errors.New("device deleted")
+
+// maxFutureUsageSkew tolerates modest device clock drift while rejecting implausible
+// future timestamps that would distort time-based reporting and rollups.
+const maxFutureUsageSkew = 7 * 24 * time.Hour
 
 func clampUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || s == "" {
@@ -402,6 +409,8 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		ownerID := device.GetString("owner")
+		now := time.Now().UTC()
+		var batchTokenTotal int64
 
 		type preparedRecord struct {
 			id              string
@@ -423,6 +432,18 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 				}
 				continue
 			}
+			if item.RecordedAt.After(now.Add(maxFutureUsageSkew)) {
+				resp.Rejected++
+				if len(resp.Errors) < 20 {
+					resp.Errors = append(resp.Errors, fmt.Sprintf("record[%d]: recorded_at is more than 7 days in the future", i))
+				}
+				continue
+			}
+			recordTokens := item.InputTokens + item.OutputTokens + item.CacheReadTokens + item.CacheWriteTokens
+			if recordTokens > protocol.MaxBatchTokenTotal-batchTokenTotal {
+				return e.BadRequestError(fmt.Sprintf("Batch token total exceeds maximum of %d.", protocol.MaxBatchTokenTotal), nil)
+			}
+			batchTokenTotal += recordTokens
 
 			// Always calculate billing cost from Hub's unified pricing table (manual override > LiteLLM > fallback).
 			// Preserve any device/tool-reported price separately in reported_cost_usd without affecting cost_usd.
@@ -487,6 +508,17 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		}
 
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
+			var deviceExists int
+			if err := txApp.DB().
+				NewQuery("SELECT COUNT(*) FROM devices WHERE id = {:id}").
+				Bind(dbx.Params{"id": device.Id}).
+				Row(&deviceExists); err != nil {
+				return fmt.Errorf("check device exists: %w", err)
+			}
+			if deviceExists == 0 {
+				return errDeviceDeleted
+			}
+
 			insertQ := txApp.DB().NewQuery(insertSQL).Prepare()
 			defer insertQ.Close()
 
@@ -574,6 +606,9 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			}
 			return nil
 		}); err != nil {
+			if errors.Is(err, errDeviceDeleted) {
+				return e.UnauthorizedError("Device no longer exists.", nil)
+			}
 			return e.InternalServerError("Failed to ingest usage records.", err)
 		}
 

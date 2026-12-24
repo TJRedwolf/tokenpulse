@@ -123,7 +123,9 @@ func TestValidateUsageRecord(t *testing.T) {
 		{"empty model", func(r *UsageRecordDTO) { r.Model = "" }},
 		{"oversized model", func(r *UsageRecordDTO) { r.Model = strings.Repeat("m", MaxModelLen+1) }},
 		{"oversized project_hash", func(r *UsageRecordDTO) { r.ProjectHash = strings.Repeat("p", MaxHashLen+1) }},
+		{"malformed project_hash", func(r *UsageRecordDTO) { r.ProjectHash = "not-a-hash" }},
 		{"oversized session_hash", func(r *UsageRecordDTO) { r.SessionHash = strings.Repeat("s", MaxHashLen+1) }},
+		{"malformed session_hash", func(r *UsageRecordDTO) { r.SessionHash = "NOT-LOWER-HEX" }},
 		{"negative input_tokens", func(r *UsageRecordDTO) { r.InputTokens = -1 }},
 		{"negative output_tokens", func(r *UsageRecordDTO) { r.OutputTokens = -1 }},
 		{"negative cache_read_tokens", func(r *UsageRecordDTO) { r.CacheReadTokens = -1 }},
@@ -134,6 +136,8 @@ func TestValidateUsageRecord(t *testing.T) {
 		{"+Inf cost_usd", func(r *UsageRecordDTO) { v := math.Inf(1); r.CostUSD = &v }},
 		{"-Inf cost_usd", func(r *UsageRecordDTO) { v := math.Inf(-1); r.CostUSD = &v }},
 		{"zero recorded_at", func(r *UsageRecordDTO) { r.RecordedAt = time.Time{} }},
+		{"recorded_at before 1970", func(r *UsageRecordDTO) { r.RecordedAt = time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC) }},
+		{"recorded_at far future", func(r *UsageRecordDTO) { r.RecordedAt = time.Date(2201, 1, 1, 0, 0, 0, 0, time.UTC) }},
 	}
 
 	for _, tc := range tests {

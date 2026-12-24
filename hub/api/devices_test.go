@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1080,6 +1081,126 @@ func TestIngestDedupScopedPerDeviceAndAnalyticsFromAfterTo(t *testing.T) {
 	badRange := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?from=2026-12-10&to=2026-12-01", aliceTok, nil)
 	if badRange.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for from > to, got %d (%s)", badRange.Code, badRange.Body.String())
+	}
+}
+
+type deleteDeviceOnFirstReadBody struct {
+	env      *testEnv
+	deviceID string
+	data     []byte
+	deleted  bool
+}
+
+func (b *deleteDeviceOnFirstReadBody) Read(p []byte) (int, error) {
+	if !b.deleted {
+		b.deleted = true
+		if _, err := b.env.app.DB().
+			NewQuery("DELETE FROM devices WHERE id = {:id}").
+			Bind(dbx.Params{"id": b.deviceID}).
+			Execute(); err != nil {
+			return 0, err
+		}
+	}
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func TestIngestRejectsDeviceDeletedAfterAuth(t *testing.T) {
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "ingest-delete-race@example.com", "member", "", false)
+	rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: "race-dev"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %s", rec.Code, rec.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dev); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{{
+		DedupKey:    "race-record",
+		Tool:        protocol.ToolCodex,
+		Model:       "gpt-4o",
+		InputTokens: 10,
+		RecordedAt:  time.Now().UTC(),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/ingest", &deleteDeviceOnFirstReadBody{
+		env: env, deviceID: dev.DeviceID, data: payload,
+	})
+	req.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+	req.Header.Set("Content-Type", "application/json")
+	out := httptest.NewRecorder()
+	env.handler.ServeHTTP(out, req)
+	if out.Code != http.StatusUnauthorized {
+		t.Fatalf("ingest after concurrent device deletion: HTTP %d body=%s, want 401", out.Code, out.Body.String())
+	}
+	var count int
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&count); err != nil || count != 0 {
+		t.Fatalf("deleted device must not receive orphan usage records: count=%d err=%v", count, err)
+	}
+}
+
+func TestIngestBoundsForBatchTokensAndTimestamps(t *testing.T) {
+	env := newTestEnv(t)
+	_, tok := env.createUser(t, "ingest-bounds@example.com", "member", "", false)
+	rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", tok, protocol.CreateDeviceRequest{Name: "bounds-dev"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create device: %d %s", rec.Code, rec.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dev); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	oversized := make([]protocol.UsageRecordDTO, 10)
+	for i := range oversized {
+		oversized[i] = protocol.UsageRecordDTO{
+			DedupKey:    "oversized-" + string(rune('a'+i)),
+			Tool:        protocol.ToolCodex,
+			Model:       "gpt-4o",
+			InputTokens: protocol.MaxTokenCount,
+			RecordedAt:  now,
+		}
+	}
+	response := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{Records: oversized})
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("oversized batch token total: HTTP %d body=%s", response.Code, response.Body.String())
+	}
+
+	future := protocol.UsageRecordDTO{
+		DedupKey:    "future-record",
+		Tool:        protocol.ToolCodex,
+		Model:       "gpt-4o",
+		InputTokens: 10,
+		RecordedAt:  now.Add(8 * 24 * time.Hour),
+	}
+	response = env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{future}})
+	var ack protocol.IngestBatchResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != 0 || ack.Rejected != 1 {
+		t.Fatalf("future timestamp should be rejected: HTTP %d ack=%+v body=%s", response.Code, ack, response.Body.String())
+	}
+	var count int
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&count); err != nil || count != 0 {
+		t.Fatalf("rejected records must not be stored: count=%d err=%v", count, err)
+	}
+
+	nearFuture := future
+	nearFuture.DedupKey = "near-future-record"
+	nearFuture.RecordedAt = now.Add(6 * 24 * time.Hour)
+	response = env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{nearFuture}})
+	ack = protocol.IngestBatchResponse{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &ack) != nil || ack.Accepted != 1 || ack.Rejected != 0 {
+		t.Fatalf("timestamp within skew should be accepted: HTTP %d ack=%+v body=%s", response.Code, ack, response.Body.String())
+	}
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_records").Row(&count); err != nil || count != 1 {
+		t.Fatalf("accepted near-future record missing: count=%d err=%v", count, err)
 	}
 }
 
