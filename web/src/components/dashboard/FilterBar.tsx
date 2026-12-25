@@ -349,9 +349,11 @@ export function FilterBar({
   const [popoverOpen, setPopoverOpen] = React.useState(false);
   const [exportMenuOpen, setExportMenuOpen] = React.useState(false);
   const [rangeCanScrollRight, setRangeCanScrollRight] = React.useState(false);
+  const [chipsCanScrollRight, setChipsCanScrollRight] = React.useState(false);
   const popoverRef = React.useRef<HTMLDivElement | null>(null);
   const exportRef = React.useRef<HTMLDivElement | null>(null);
   const rangeStripRef = React.useRef<HTMLDivElement | null>(null);
+  const chipsStripRef = React.useRef<HTMLDivElement | null>(null);
   const drawerRef = React.useRef<HTMLDivElement | null>(null);
   const drawerTitleId = React.useId();
 
@@ -359,6 +361,15 @@ export function FilterBar({
     const el = rangeStripRef.current;
     if (!el) return;
     setRangeCanScrollRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
+  }, []);
+
+  const updateChipsScrollCue = React.useCallback(() => {
+    const el = chipsStripRef.current;
+    if (!el) {
+      setChipsCanScrollRight(false);
+      return;
+    }
+    setChipsCanScrollRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
   }, []);
 
   React.useEffect(() => {
@@ -546,6 +557,23 @@ export function FilterBar({
 
   const activeSubFilterCount = activeChips.length;
   const hasActiveSubFilters = activeSubFilterCount > 0;
+  const activeChipSignature = activeChips.map((chip) => chip.id).join('|');
+
+  React.useEffect(() => {
+    updateChipsScrollCue();
+    const el = chipsStripRef.current;
+    if (!el) return;
+    window.addEventListener('resize', updateChipsScrollCue);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateChipsScrollCue);
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', updateChipsScrollCue);
+      observer?.disconnect();
+    };
+  }, [updateChipsScrollCue, activeChipSignature, t]);
   const resetFilters = () => onChange(clearDimensions(selection));
   const compareDisabled = query.range === 'all';
   const compareActive = query.compare === 'previous' && !compareDisabled;
@@ -848,7 +876,8 @@ export function FilterBar({
   const hasMeta = Boolean(period?.from || previous || query.tz);
 
   return (
-    <div className="sticky top-12 z-20 -mx-4 border-b border-border bg-background/88 px-4 py-3 backdrop-blur-md md:top-0 sm:-mx-7 sm:px-7">
+    <>
+    <div className="relative z-20 -mx-4 border-b border-border bg-background/88 px-4 py-2.5 backdrop-blur-md sm:-mx-7 sm:px-7 md:sticky md:top-0 md:py-3">
       {/* Row 1: Page Title & Period Meta + Unified Command Controls */}
       <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between xl:gap-4">
         {/* Left: Page Title & Compact Period / Timezone Meta */}
@@ -898,7 +927,7 @@ export function FilterBar({
 
         {/* Right: Time Presets + Compare + Unified Filters + Currency + Export + Refresh/Primary */}
         <div className="flex flex-wrap items-center gap-2 xl:ml-auto xl:justify-end">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 max-w-full items-center gap-1.5">
             {renderRangePills()}
             {allowCalendar && <DatePicker query={query} onChange={onChange} />}
           </div>
@@ -1086,28 +1115,44 @@ export function FilterBar({
         </div>
       </div>
 
-      {/* Row 2: Active Filter Chips */}
+      {/* Row 2: Active Filter Chips (single-row horizontal scroll on narrow mobile screens, wrapping on desktop) */}
       {hasActiveSubFilters && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {activeChips.map((chip) => (
-            <button
-              key={chip.id}
-              type="button"
-              aria-label={t('filter.remove', { label: chip.ariaLabel })}
-              onClick={chip.onRemove}
-              className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-brand-border bg-brand-muted px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-brand-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+        <div className="mt-2 flex items-center gap-1.5 md:mt-2.5 md:flex-wrap">
+          <div className="relative min-w-0 flex-1 md:contents">
+            <div
+              ref={chipsStripRef}
+              onScroll={updateChipsScrollCue}
+              className="flex flex-nowrap items-center gap-1.5 overflow-x-auto py-0.5 no-scrollbar md:contents"
             >
-              {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}</span>}
-              {chip.icon}
-              <span className="max-w-[180px] truncate">{chip.valueLabel}</span>
-              <X className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
-            </button>
-          ))}
+              {activeChips.map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  aria-label={t('filter.remove', { label: chip.ariaLabel })}
+                  onClick={chip.onRemove}
+                  className="inline-flex max-w-full shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-brand-border bg-brand-muted px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-brand-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+                >
+                  {chip.prefix && <span className="shrink-0 text-muted-foreground">{chip.prefix}</span>}
+                  {chip.icon}
+                  <span className="max-w-[160px] truncate sm:max-w-[180px]">{chip.valueLabel}</span>
+                  <X className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+                </button>
+              ))}
+            </div>
+            {chipsCanScrollRight && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 right-0 flex w-7 items-center justify-end bg-gradient-to-l from-background via-background/90 to-transparent pr-0.5 text-muted-foreground/80 md:hidden"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </span>
+            )}
+          </div>
 
           <button
             type="button"
             onClick={resetFilters}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
           >
             <RotateCcw className="h-3 w-3" aria-hidden />
             <span>{t('filter.clearAll')}</span>
@@ -1131,127 +1176,128 @@ export function FilterBar({
       {(period?.approximate || previous?.period.approximate) && (
         <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-400">{t('filter.approximate')}</p>
       )}
+    </div>
 
-      {/* Mobile Bottom Sheet Drawer */}
-      {drawerOpen && (
+    {/* Mobile Bottom Sheet Drawer (rendered outside the z-20 bar so z-50 stacks above MobileTopHeader/MobileBottomNav) */}
+    {drawerOpen && (
+      <div
+        className="fixed inset-0 z-50 md:hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={drawerTitleId}
+      >
         <div
-          className="fixed inset-0 z-50 md:hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={drawerTitleId}
+          className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          onClick={() => setDrawerOpen(false)}
+        />
+        <div
+          ref={drawerRef}
+          tabIndex={-1}
+          className="fixed inset-x-0 bottom-0 z-10 flex max-h-[85dvh] flex-col rounded-t-2xl border-t border-border bg-card text-card-foreground shadow-xl outline-none"
         >
-          <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
-            onClick={() => setDrawerOpen(false)}
-          />
-          <div
-            ref={drawerRef}
-            tabIndex={-1}
-            className="fixed inset-x-0 bottom-0 z-10 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-4 pb-6 text-card-foreground shadow-xl outline-none"
-          >
-            <div className="mb-4 flex items-center justify-between">
-              <h2 id={drawerTitleId} className="text-sm font-semibold">{t('filter.drawerTitle')}</h2>
-              <button
-                type="button"
-                onClick={() => setDrawerOpen(false)}
-                aria-label={t('common.close')}
-                className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
-              >
-                <X className="h-4 w-4" aria-hidden />
-              </button>
-            </div>
+          <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-4 py-3.5">
+            <h2 id={drawerTitleId} className="text-sm font-semibold">{t('filter.drawerTitle')}</h2>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(false)}
+              aria-label={t('common.close')}
+              className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+            >
+              <X className="h-4 w-4" aria-hidden />
+            </button>
+          </div>
 
-            <div className="space-y-2.5">
-              {showGroup && (
-                <MobileDimensionSection
-                  title={t('filter.chip.group')}
-                  options={groupOptions}
-                  values={splitDimensionValues(drawerDraft.group)}
-                  onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'group', vals))}
-                  {...multiCommonProps}
-                />
-              )}
-              {showTag && (
-                <MobileDimensionSection
-                  title={t('filter.chip.tag')}
-                  options={tagOptions}
-                  values={splitDimensionValues(drawerDraft.tag)}
-                  onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'tag', vals))}
-                  {...multiCommonProps}
-                />
-              )}
-              {showOwner && (
-                <MobileDimensionSection
-                  title={t('filter.chip.owner')}
-                  options={memberOptions}
-                  values={splitDimensionValues(drawerDraft.owner)}
-                  onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'owner', vals))}
-                  {...multiCommonProps}
-                />
-              )}
+          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-4 py-3">
+            {showGroup && (
               <MobileDimensionSection
-                title={t('filter.chip.device')}
-                options={deviceOptions}
-                values={splitDimensionValues(drawerDraft.device)}
-                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'device', vals))}
-                defaultExpanded
+                title={t('filter.chip.group')}
+                options={groupOptions}
+                values={splitDimensionValues(drawerDraft.group)}
+                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'group', vals))}
                 {...multiCommonProps}
               />
+            )}
+            {showTag && (
               <MobileDimensionSection
-                title={t('filter.chip.tool')}
-                options={toolOptions}
-                values={splitDimensionValues(drawerDraft.tool)}
-                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'tool', vals))}
-                defaultExpanded
+                title={t('filter.chip.tag')}
+                options={tagOptions}
+                values={splitDimensionValues(drawerDraft.tag)}
+                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'tag', vals))}
                 {...multiCommonProps}
               />
+            )}
+            {showOwner && (
               <MobileDimensionSection
-                title={t('filter.chip.model')}
-                options={modelOptions}
-                values={splitDimensionValues(drawerDraft.model)}
-                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'model', vals))}
-                defaultExpanded
+                title={t('filter.chip.owner')}
+                options={memberOptions}
+                values={splitDimensionValues(drawerDraft.owner)}
+                onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'owner', vals))}
                 {...multiCommonProps}
               />
-            </div>
+            )}
+            <MobileDimensionSection
+              title={t('filter.chip.device')}
+              options={deviceOptions}
+              values={splitDimensionValues(drawerDraft.device)}
+              onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'device', vals))}
+              defaultExpanded
+              {...multiCommonProps}
+            />
+            <MobileDimensionSection
+              title={t('filter.chip.tool')}
+              options={toolOptions}
+              values={splitDimensionValues(drawerDraft.tool)}
+              onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'tool', vals))}
+              defaultExpanded
+              {...multiCommonProps}
+            />
+            <MobileDimensionSection
+              title={t('filter.chip.model')}
+              options={modelOptions}
+              values={splitDimensionValues(drawerDraft.model)}
+              onValuesChange={(vals) => setDrawerDraft((prev) => setDimensionValues(prev, 'model', vals))}
+              defaultExpanded
+              {...multiCommonProps}
+            />
+          </div>
 
-            <div className="mt-5 flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setDrawerDraft((prev) => clearDimensions(prev))}
-                disabled={
-                  !(
-                    drawerDraft.group ||
-                    drawerDraft.tag ||
-                    drawerDraft.owner ||
-                    drawerDraft.device ||
-                    drawerDraft.tool ||
-                    drawerDraft.model ||
-                    drawerDraft.project ||
-                    drawerDraft.session
-                  )
-                }
-                className="flex-1"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-                {t('filter.reset')}
-              </Button>
-              <Button
-                variant="default"
-                size="sm"
-                onClick={() => {
-                  onChange(drawerDraft);
-                  setDrawerOpen(false);
-                }}
-                className="flex-1"
-              >
-                {t('filter.apply')}
-              </Button>
-            </div>
+          <div className="flex shrink-0 items-center gap-2 border-t border-border/60 bg-card px-4 py-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setDrawerDraft((prev) => clearDimensions(prev))}
+              disabled={
+                !(
+                  drawerDraft.group ||
+                  drawerDraft.tag ||
+                  drawerDraft.owner ||
+                  drawerDraft.device ||
+                  drawerDraft.tool ||
+                  drawerDraft.model ||
+                  drawerDraft.project ||
+                  drawerDraft.session
+                )
+              }
+              className="flex-1"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+              {t('filter.reset')}
+            </Button>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => {
+                onChange(drawerDraft);
+                setDrawerOpen(false);
+              }}
+              className="flex-1"
+            >
+              {t('filter.apply')}
+            </Button>
           </div>
         </div>
-      )}
-    </div>
+      </div>
+    )}
+    </>
   );
 }
