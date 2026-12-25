@@ -88,6 +88,8 @@ type Service struct {
 	lookupMu    sync.RWMutex
 	lookupGen   uint64
 	lookupCache map[string]lookupCacheEntry
+
+	loopWG sync.WaitGroup
 }
 
 // NewService constructs a pricing Service pre-populated with built-in fallback rates.
@@ -327,13 +329,16 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 // pricing was added or updated in this sync, and backfills any remaining zero-cost records.
 func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
 	synced, changedModels, syncErr := s.syncFromLiteLLM(ctx)
+	if ctx.Err() != nil {
+		return synced, 0, errors.Join(syncErr, ctx.Err())
+	}
 	recalculated := 0
 	var recalcErr error
 	if len(changedModels) > 0 {
 		targets, err := s.resolveRecalculateTargetsBatch(changedModels)
 		if err != nil {
 			recalcErr = err
-		} else if len(targets) > 0 {
+		} else if len(targets) > 0 && ctx.Err() == nil {
 			n, err := s.recalculateTargetModels(targets)
 			recalculated += n
 			if err != nil {
@@ -341,12 +346,16 @@ func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
 			}
 		}
 	}
-	filled, fillErr := s.backfillZeroCosts(false)
-	recalculated += filled
+	var fillErr error
+	if ctx.Err() == nil {
+		filled, err := s.backfillZeroCosts(ctx, false)
+		recalculated += filled
+		fillErr = err
+	}
 	if synced > 0 || recalculated > 0 {
 		s.notifyPricingChanged()
 	}
-	return synced, recalculated, errors.Join(syncErr, recalcErr, fillErr)
+	return synced, recalculated, errors.Join(syncErr, recalcErr, fillErr, ctx.Err())
 }
 
 func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
@@ -525,6 +534,11 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	return updated, changedModels, nil
 }
 
+// WaitSyncLoop blocks until any background goroutine started by StartSyncLoop exits.
+func (s *Service) WaitSyncLoop() {
+	s.loopWG.Wait()
+}
+
 // StartSyncLoop seeds defaults, loads DB rates, and runs non-blocking backfill and LiteLLM sync on startup and every 24h.
 func (s *Service) StartSyncLoop(ctx context.Context) {
 	if err := s.SeedDefaults(); err != nil {
@@ -534,12 +548,16 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 		log.Printf("[pricing] load from db failed: %v", err)
 	}
 
+	s.loopWG.Add(1)
 	go func() {
+		defer s.loopWG.Done()
 		if ctx.Err() != nil {
 			return
 		}
-		if filled, err := s.BackfillZeroCosts(); err != nil {
-			log.Printf("[pricing] initial backfill failed: %v", err)
+		if filled, err := s.backfillZeroCosts(ctx, true); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[pricing] initial backfill failed: %v", err)
+			}
 		} else if filled > 0 {
 			log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
 		}
@@ -551,7 +569,9 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			if count, updated, err := s.SyncAndRecalculate(syncCtx); err != nil {
-				log.Printf("[pricing] litellm sync skipped/offline: %v", err)
+				if ctx.Err() == nil {
+					log.Printf("[pricing] litellm sync skipped/offline: %v", err)
+				}
 				return false
 			} else {
 				log.Printf("[pricing] synced %d model prices from LiteLLM", count)
@@ -1081,10 +1101,13 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
 func (s *Service) BackfillZeroCosts() (int, error) {
-	return s.backfillZeroCosts(true)
+	return s.backfillZeroCosts(context.Background(), true)
 }
 
-func (s *Service) backfillZeroCosts(notify bool) (int, error) {
+func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, error) {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	var models []string
 	if err := s.app.DB().
 		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
@@ -1097,6 +1120,9 @@ func (s *Service) backfillZeroCosts(notify bool) (int, error) {
 
 	updated := 0
 	for _, model := range models {
+		if ctx.Err() != nil {
+			return updated, ctx.Err()
+		}
 		rate, ok := s.LookupRate(model)
 		if !ok {
 			continue

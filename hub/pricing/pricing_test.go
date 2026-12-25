@@ -734,7 +734,10 @@ func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
 	svc.SetSourceURL(srv.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer func() {
+		cancel()
+		svc.WaitSyncLoop()
+	}()
 
 	svc.StartSyncLoop(ctx)
 

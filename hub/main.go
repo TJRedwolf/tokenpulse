@@ -78,6 +78,7 @@ func setupApp(app core.App) error {
 
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
 		cancel()
+		pricingSvc.WaitSyncLoop()
 		return e.Next()
 	})
 
