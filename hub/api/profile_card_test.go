@@ -867,16 +867,21 @@ func TestProfileBrandIconsRenderingAndSafety(test *testing.T) {
 		}
 	}
 	for tool, want := range map[string]string{
-		"claude-code": "claude-code",
-		"codex":       "codex",
-		"gemini-cli":  "gemini-cli",
-		"workbuddy":   "workbuddy",
-		"roocode":     "roo-code",
-		"unknown-cli": "",
+		"claude-code":      "claude-code",
+		"codex":            "codex",
+		"gemini-cli":       "gemini-cli",
+		"workbuddy":        "workbuddy",
+		"deepseek-harness": "deepseek-harness",
+		"deepseek_harness": "deepseek-harness",
+		"roocode":          "roo-code",
+		"unknown-cli":      "",
 	} {
 		if got := resolveProfileToolIconKey(tool); got != want {
 			test.Fatalf("resolveProfileToolIconKey(%q) = %q, want %q", tool, got, want)
 		}
+	}
+	if dsh := profileToolIcons["deepseek-harness"]; dsh.fill != "currentColor" || dsh == profileModelIcons["deepseek"] {
+		test.Fatalf("expected deepseek-harness to use dedicated currentColor monochrome icon, got %+v", dsh)
 	}
 
 	// Render overview.svg, tools.svg, and models.svg with duplicate gradient brands and verify valid XML + unique IDs + auto theme CSS.

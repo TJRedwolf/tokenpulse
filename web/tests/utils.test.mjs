@@ -1921,6 +1921,11 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
         );
       }
     }
+
+    assert.equal(resolveToolIconKey('deepseek-harness'), 'deepseek-harness');
+    assert.equal(resolveToolIconKey('deepseek_harness'), 'deepseek-harness');
+    assert.equal(TOOL_ICON_SVGS['deepseek-harness'].fill, 'currentColor');
+    assert.notEqual(TOOL_ICON_SVGS['deepseek-harness'], MODEL_ICON_SVGS.deepseek);
   });
 });
 
