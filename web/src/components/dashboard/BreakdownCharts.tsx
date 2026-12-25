@@ -40,6 +40,7 @@ function knownCost(item: BreakdownItem): number {
 
 const OTHER_KEY = '__other__';
 const DEFAULT_VISIBLE_MODELS = 6;
+const DEFAULT_MODEL_LIST_MAX_HEIGHT = 372;
 
 function MetricToggle({
   metric,
@@ -117,6 +118,10 @@ export function BreakdownCharts({
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
   const [canScrollModelsDown, setCanScrollModelsDown] = React.useState(false);
+  const [modelListMaxHeight, setModelListMaxHeight] = React.useState(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+  const toolCardRef = React.useRef<HTMLDivElement | null>(null);
+  const modelCardRef = React.useRef<HTMLDivElement | null>(null);
+  const [toolNaturalContentEl, setToolNaturalContentEl] = React.useState<HTMLDivElement | null>(null);
   const modelListScrollRef = React.useRef<HTMLDivElement | null>(null);
   const toggleModelsBtnRef = React.useRef<HTMLButtonElement | null>(null);
   const [modelListScrollEl, setModelListScrollEl] = React.useState<HTMLDivElement | null>(null);
@@ -136,6 +141,50 @@ export function BreakdownCharts({
     setCanScrollModelsDown(remaining > 6);
   }, []);
 
+  const updateModelListMaxHeight = React.useCallback(() => {
+    const toolCard = toolCardRef.current;
+    const modelCard = modelCardRef.current;
+    const listEl = modelListScrollRef.current;
+    if (!toolCard || !modelCard || !toolNaturalContentEl || !listEl) {
+      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      return;
+    }
+    const toolCardRect = toolCard.getBoundingClientRect();
+    const modelCardRect = modelCard.getBoundingClientRect();
+    if (Math.abs(toolCardRect.top - modelCardRect.top) > 8) {
+      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      return;
+    }
+    const toolBottom = toolNaturalContentEl.getBoundingClientRect().bottom;
+    const listTop = listEl.getBoundingClientRect().top;
+    const toggleReserve = toggleModelsBtnRef.current
+      ? toggleModelsBtnRef.current.getBoundingClientRect().height + 8
+      : 0;
+    const available = Math.floor(toolBottom - listTop - toggleReserve);
+    const next = Math.max(DEFAULT_MODEL_LIST_MAX_HEIGHT, available);
+    setModelListMaxHeight((prev) => (Math.abs(prev - next) <= 1 ? prev : next));
+  }, [toolNaturalContentEl]);
+
+  React.useEffect(() => {
+    if (!toolNaturalContentEl || !modelListScrollEl) {
+      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      return;
+    }
+    updateModelListMaxHeight();
+    window.addEventListener('resize', updateModelListMaxHeight);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateModelListMaxHeight);
+      ro.observe(toolNaturalContentEl);
+      if (toolCardRef.current) ro.observe(toolCardRef.current);
+      if (modelCardRef.current) ro.observe(modelCardRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', updateModelListMaxHeight);
+      ro?.disconnect();
+    };
+  }, [toolNaturalContentEl, modelListScrollEl, modelView, showOtherDetails, updateModelListMaxHeight]);
+
   React.useEffect(() => {
     if (!modelListScrollEl) {
       setCanScrollModelsDown(false);
@@ -148,7 +197,7 @@ export function BreakdownCharts({
       ro.observe(child);
     }
     return () => ro.disconnect();
-  }, [modelListScrollEl, modelView, showAllModels, updateModelListScrollHint]);
+  }, [modelListScrollEl, modelView, showAllModels, modelListMaxHeight, updateModelListScrollHint]);
 
   const handleToggleAllModels = React.useCallback(() => {
     setShowAllModels((prev) => !prev);
@@ -354,7 +403,7 @@ export function BreakdownCharts({
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 xl:items-stretch">
-      <Card className="flex min-w-0 flex-col xl:col-span-5">
+      <Card ref={toolCardRef} className="flex min-w-0 flex-col xl:col-span-5">
         <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-3">
           <CardTitle>{t('chart.toolTitle')}</CardTitle>
           <MetricToggle
@@ -370,7 +419,7 @@ export function BreakdownCharts({
               {t('chart.toolEmpty')}
             </div>
           ) : (
-            <div className="space-y-0">
+            <div ref={setToolNaturalContentEl} className="space-y-0">
               <div className="flex flex-col items-center gap-4 @[560px]:flex-row @[560px]:items-center @[560px]:gap-5">
                 <div className="relative h-[156px] w-[156px] shrink-0 @[560px]:h-[168px] @[560px]:w-[168px]">
                   <EChartBox
@@ -501,7 +550,7 @@ export function BreakdownCharts({
         </CardContent>
       </Card>
 
-      <Card className="flex min-w-0 flex-col xl:col-span-7">
+      <Card ref={modelCardRef} className="flex min-w-0 flex-col xl:col-span-7">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
           <CardTitle>{t('chart.modelTitle')}</CardTitle>
           <div className="flex items-center gap-1.5">
@@ -551,8 +600,9 @@ export function BreakdownCharts({
                     <div
                       ref={attachModelListScrollRef}
                       onScroll={updateModelListScrollHint}
+                      style={{ maxHeight: `${modelListMaxHeight}px` }}
                       className={cn(
-                        'max-h-[372px] overflow-y-auto',
+                        'overflow-y-auto',
                         overflowFamilies.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
                       )}
                     >
@@ -733,7 +783,7 @@ export function BreakdownCharts({
                         type="button"
                         aria-expanded={showAllModels}
                         onClick={handleToggleAllModels}
-                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+                        className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                       >
                         <ChevronDown
                           aria-hidden="true"
@@ -756,8 +806,9 @@ export function BreakdownCharts({
                     <div
                       ref={attachModelListScrollRef}
                       onScroll={updateModelListScrollHint}
+                      style={{ maxHeight: `${modelListMaxHeight}px` }}
                       className={cn(
-                        'max-h-[372px] overflow-y-auto',
+                        'overflow-y-auto',
                         overflowModels.length > 0 && 'pr-1 [scrollbar-gutter:stable]'
                       )}
                     >
@@ -910,7 +961,7 @@ export function BreakdownCharts({
                         type="button"
                         aria-expanded={showAllModels}
                         onClick={handleToggleAllModels}
-                        className="mt-auto inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
+                        className="mt-2 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-transparent pt-2 pb-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                       >
                         <ChevronDown
                           aria-hidden="true"
