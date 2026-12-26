@@ -1,0 +1,322 @@
+package pricing
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/pocketbase/pocketbase/core"
+)
+
+type litellmEntry struct {
+	InputCostPerToken           float64  `json:"input_cost_per_token"`
+	OutputCostPerToken          float64  `json:"output_cost_per_token"`
+	CacheReadInputTokenCost     *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost float64  `json:"cache_creation_input_token_cost"`
+	Mode                        string   `json:"mode"`
+}
+
+const syncTxBatchSize = 250
+
+func isValidCost(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+// SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
+func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
+	updated, _, err := s.syncFromLiteLLM(ctx)
+	if updated > 0 {
+		s.notifyPricingChanged()
+	}
+	return updated, err
+}
+
+// SyncAndRecalculate fetches LiteLLM pricing, recalculates retained usage_records whose model
+// pricing was added or updated in this sync, and backfills any remaining zero-cost records.
+func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
+	synced, changedModels, syncErr := s.syncFromLiteLLM(ctx)
+	if ctx.Err() != nil {
+		return synced, 0, errors.Join(syncErr, ctx.Err())
+	}
+	recalculated := 0
+	var recalcErr error
+	if len(changedModels) > 0 {
+		targets, err := s.resolveRecalculateTargetsBatch(changedModels)
+		if err != nil {
+			recalcErr = err
+		} else if len(targets) > 0 && ctx.Err() == nil {
+			n, err := s.recalculateTargetModels(targets)
+			recalculated += n
+			if err != nil {
+				recalcErr = err
+			}
+		}
+	}
+	var fillErr error
+	if ctx.Err() == nil {
+		filled, err := s.backfillZeroCosts(ctx, false)
+		recalculated += filled
+		fillErr = err
+	}
+	if synced > 0 || recalculated > 0 {
+		s.notifyPricingChanged()
+	}
+	return synced, recalculated, errors.Join(syncErr, recalcErr, fillErr, ctx.Err())
+}
+
+func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
+	s.mu.RLock()
+	sourceURL := s.sourceURL
+	etag := s.etag
+	s.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("build litellm request: %w", err)
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("fetch litellm prices: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return 0, nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, nil, fmt.Errorf("litellm returned status %d", resp.StatusCode)
+	}
+	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+
+	limit := s.maxBodyBytes
+	if limit <= 0 {
+		limit = maxLiteLLMBodyBytes
+	}
+	lr := &io.LimitedReader{R: resp.Body, N: limit + 1}
+	var raw map[string]litellmEntry
+	if err := json.NewDecoder(lr).Decode(&raw); err != nil {
+		if lr.N == 0 {
+			return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
+		}
+		return 0, nil, fmt.Errorf("decode litellm json: %w", err)
+	}
+	if lr.N == 0 {
+		return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
+	}
+
+	col, err := s.app.FindCollectionByNameOrId("model_prices")
+	if err != nil {
+		return 0, nil, fmt.Errorf("find model_prices collection: %w", err)
+	}
+
+	// Build a lookup of existing records and compute diffs outside the SQLite write lock.
+	existingRecords, err := s.app.FindAllRecords("model_prices")
+	if err != nil {
+		return 0, nil, fmt.Errorf("list existing model_prices: %w", err)
+	}
+	existingByModel := make(map[string]*core.Record, len(existingRecords))
+	for _, rec := range existingRecords {
+		existingByModel[rec.GetString("model")] = rec
+	}
+
+	now := time.Now().UTC()
+	syncedRates := make(map[string]ModelRate, len(raw))
+	toSave := make([]*core.Record, 0)
+	for modelName, entry := range raw {
+		if modelName == "" || modelName == "sample_spec" {
+			continue
+		}
+		if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {
+			continue
+		}
+		var cacheRead float64
+		if entry.CacheReadInputTokenCost != nil {
+			cacheRead = *entry.CacheReadInputTokenCost
+		}
+		if !isValidCost(entry.InputCostPerToken) ||
+			!isValidCost(entry.OutputCostPerToken) ||
+			!isValidCost(cacheRead) ||
+			!isValidCost(entry.CacheCreationInputTokenCost) {
+			continue
+		}
+		if entry.InputCostPerToken <= 0 && entry.OutputCostPerToken <= 0 {
+			continue
+		}
+
+		rec, exists := existingByModel[modelName]
+		if exists && rec.GetBool("is_override") {
+			continue
+		}
+		if exists &&
+			rec.GetString("source") == "litellm" &&
+			rec.GetFloat("input_cost_per_token") == entry.InputCostPerToken &&
+			rec.GetFloat("output_cost_per_token") == entry.OutputCostPerToken &&
+			rec.GetFloat("cache_read_cost_per_token") == cacheRead &&
+			rec.GetBool("cache_read_price_set") == (entry.CacheReadInputTokenCost != nil) &&
+			rec.GetFloat("cache_write_cost_per_token") == entry.CacheCreationInputTokenCost {
+			syncedRates[modelName] = recordToRate(rec)
+			continue
+		}
+		if !exists {
+			rec = core.NewRecord(col)
+			rec.Set("model", modelName)
+		}
+
+		rec.Set("input_cost_per_token", entry.InputCostPerToken)
+		rec.Set("output_cost_per_token", entry.OutputCostPerToken)
+		rec.Set("cache_read_cost_per_token", cacheRead)
+		rec.Set("cache_read_price_set", entry.CacheReadInputTokenCost != nil)
+		rec.Set("cache_write_cost_per_token", entry.CacheCreationInputTokenCost)
+		rec.Set("source", "litellm")
+		rec.Set("is_override", false)
+		rec.Set("updated_at", now)
+		toSave = append(toSave, rec)
+	}
+
+	s.mu.RLock()
+	syncStartRevision := s.modelPricesRevision
+	staleBeforeSync := s.dbRatesStale
+	s.mu.RUnlock()
+
+	updated := 0
+	changedModels := make([]string, 0, len(toSave))
+	for start := 0; start < len(toSave); start += syncTxBatchSize {
+		end := start + syncTxBatchSize
+		if end > len(toSave) {
+			end = len(toSave)
+		}
+		chunk := toSave[start:end]
+		err = s.app.RunInTransaction(func(txApp core.App) error {
+			for _, rec := range chunk {
+				if err := txApp.Save(rec); err != nil {
+					modelName := rec.GetString("model")
+					log.Printf("[pricing] save synced price for %s failed: %v", modelName, err)
+					return fmt.Errorf("save synced price for %s: %w", modelName, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return updated, changedModels, err
+		}
+		for _, rec := range chunk {
+			modelName := rec.GetString("model")
+			syncedRates[modelName] = recordToRate(rec)
+			changedModels = append(changedModels, modelName)
+			updated++
+		}
+		if end < len(toSave) {
+			select {
+			case <-ctx.Done():
+				return updated, changedModels, ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if respETag != "" {
+		s.etag = respETag
+	}
+	for k, v := range syncedRates {
+		if cur, ok := s.rates[k]; ok && cur.IsOverride {
+			continue
+		}
+		s.rates[k] = v
+	}
+	s.rebuildIndexLocked()
+	// Each successful save bumps modelPricesRevision exactly once via the model_prices hook.
+	// Clear the stale flag only when every bump came from this sync; any concurrent admin
+	// create/update/delete adds another revision and must keep lazy DB reload enabled.
+	if !staleBeforeSync && s.modelPricesRevision == syncStartRevision+uint64(len(toSave)) {
+		s.dbRatesStale = false
+	}
+	s.mu.Unlock()
+
+	return updated, changedModels, nil
+}
+
+// WaitSyncLoop blocks until any background goroutine started by StartSyncLoop exits.
+func (s *Service) WaitSyncLoop() {
+	s.loopWG.Wait()
+}
+
+// StartSyncLoop seeds defaults, loads DB rates, and runs non-blocking backfill and LiteLLM sync on startup and every 24h.
+func (s *Service) StartSyncLoop(ctx context.Context) {
+	if err := s.SeedDefaults(); err != nil {
+		log.Printf("[pricing] seed defaults failed: %v", err)
+	}
+	if err := s.LoadFromDB(); err != nil {
+		log.Printf("[pricing] load from db failed: %v", err)
+	}
+
+	s.loopWG.Add(1)
+	go func() {
+		defer s.loopWG.Done()
+		if ctx.Err() != nil {
+			return
+		}
+		if filled, err := s.backfillZeroCosts(ctx, true); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[pricing] initial backfill failed: %v", err)
+			}
+		} else if filled > 0 {
+			log.Printf("[pricing] backfilled cost_usd for %d usage records", filled)
+		}
+
+		syncOnce := func() bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			if count, updated, err := s.SyncAndRecalculate(syncCtx); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("[pricing] litellm sync skipped/offline: %v", err)
+				}
+				return false
+			} else {
+				log.Printf("[pricing] synced %d model prices from LiteLLM", count)
+				if updated > 0 {
+					log.Printf("[pricing] post-sync recalculated cost_usd for %d usage records", updated)
+				}
+				return true
+			}
+		}
+
+		if !s.syncEnabled {
+			return
+		}
+
+		nextInterval := 24 * time.Hour
+		if !syncOnce() {
+			nextInterval = 30 * time.Minute
+		}
+
+		timer := time.NewTimer(nextInterval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if syncOnce() {
+					timer.Reset(24 * time.Hour)
+				} else {
+					timer.Reset(30 * time.Minute)
+				}
+			}
+		}
+	}()
+}
