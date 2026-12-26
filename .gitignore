@@ -17,6 +17,7 @@ web/dist/
 web/dist-demo/
 hub/dist/
 web/.vite/
+web/.tmp-test/
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
