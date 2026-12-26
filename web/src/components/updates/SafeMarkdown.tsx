@@ -1,7 +1,19 @@
 import * as React from 'react';
 
 export function isSafeHttpUrl(url: string): boolean {
-  return url.startsWith('https://') || url.startsWith('http://');
+  if (!url || /[\u0000-\u001f\u007f-\u009f]/.test(url)) {
+    return false;
+  }
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -15,7 +27,7 @@ function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[
   let idx = 0;
 
   // Match inline code `...`, bold **...**, or markdown link [text](url)
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/;
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\[\]]+\]\([^()\s]+\))/;
 
   while (remaining.length > 0) {
     const match = tokenRegex.exec(remaining);

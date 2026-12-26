@@ -215,6 +215,18 @@ describe('shellEscape security helpers', () => {
   it('quotes PowerShell single-quoted strings including smart quotes and control chars', () => {
     assert.equal(quotePowerShellSingle("bob's\u2019pc\x07\nnext"), "'bob''s\u2019\u2019pc next'");
   });
+
+  it('strips C0/DEL/ESC, C1, BiDi overrides and normalizes Unicode line breaks across all helpers', () => {
+    const hostile = 'a\x1b[31mb\x07\x7fc\u009bd\u202ee\u2066f\u2069g';
+    assert.equal(quoteBashSingle(hostile), "'a[31mbcdefg'");
+    assert.equal(quotePowerShellSingle(hostile), "'a[31mbcdefg'");
+    assert.equal(escapeYamlDoubleQuoted(hostile), 'a[31mbcdefg');
+
+    const unicodeBreaks = 'line1\u0085line2\u2028line3\u2029line4';
+    assert.equal(quoteBashSingle(unicodeBreaks), "'line1 line2 line3 line4'");
+    assert.equal(quotePowerShellSingle(unicodeBreaks), "'line1 line2 line3 line4'");
+    assert.equal(escapeYamlDoubleQuoted(unicodeBreaks), 'line1line2line3line4');
+  });
 });
 
 describe('device diagnostics', () => {
@@ -1083,6 +1095,10 @@ describe('model family classification and aggregation', () => {
       assert.equal(dark.color, getFamilyColor(expected, true));
       assert.equal(light.color, getFamilyColor(expected, false));
     }
+    for (const protoKey of ['constructor', '__proto__', 'toString', 'valueOf']) {
+      assert.equal(getFamilyColor(protoKey, true), getFamilyColor('Other', true));
+      assert.equal(getFamilyColor(protoKey, false), getFamilyColor('Other', false));
+    }
   });
 
   it('aggregates model breakdown items by family preserving models list and partial cost semantics', () => {
@@ -1877,6 +1893,9 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
     assert.equal(resolveToolIconKey('slock'), 'raft');
     assert.equal(resolveToolIconKey('__other__'), null);
     assert.equal(resolveToolIconKey('unregistered-cli'), null);
+    for (const protoKey of ['constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty']) {
+      assert.equal(resolveToolIconKey(protoKey), null);
+    }
   });
 
   it('scopes SVG gradient and clipPath IDs safely per React useId instance', () => {

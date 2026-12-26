@@ -21,7 +21,9 @@ export class SvgBuilder {
   transparentBg: boolean;
 
   constructor(opts: DemoCardOptions) {
-    const skin = PROFILE_SKINS[opts.skin] ?? PROFILE_SKINS.default;
+    const skin = Object.prototype.hasOwnProperty.call(PROFILE_SKINS, opts.skin)
+      ? PROFILE_SKINS[opts.skin]
+      : PROFILE_SKINS.default;
     this.lightPal = applyAccent(skin.light, opts.accent, false);
     this.darkPal = applyAccent(skin.dark, opts.accent, true);
     this.pal = opts.theme === 'dark' ? this.darkPal : this.lightPal;
@@ -135,12 +137,16 @@ export class SvgBuilder {
 
   renderToolIcon(x: number, y: number, size: number, tool: string, scope: string): void {
     const key = resolveToolIconKey(tool);
-    if (key) this.renderBrandIcon(x, y, size, TOOL_ICON_SVGS[key], scope);
+    if (key && Object.prototype.hasOwnProperty.call(TOOL_ICON_SVGS, key)) {
+      this.renderBrandIcon(x, y, size, TOOL_ICON_SVGS[key], scope);
+    }
   }
 
   renderModelIcon(x: number, y: number, size: number, model: string, scope: string): void {
     const key = resolveModelIconKey(model);
-    if (key) this.renderBrandIcon(x, y, size, MODEL_ICON_SVGS[key], scope);
+    if (key && Object.prototype.hasOwnProperty.call(MODEL_ICON_SVGS, key)) {
+      this.renderBrandIcon(x, y, size, MODEL_ICON_SVGS[key], scope);
+    }
   }
 
   renderCompositionBar(clipId: string, x: number, y: number, w: number, h: number, act: DemoCardActivity): void {

@@ -6,6 +6,7 @@ import {
   loginWithPassword,
   refreshAuth,
 } from '@/lib/api';
+import { projectAliasKey } from '@/lib/projectAliases';
 import type { UserRecord } from '@/types/api';
 
 const TOKEN_KEY = 'tokenpulse_auth_token';
@@ -49,6 +50,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [fxUpdatedAt, setFxUpdatedAt] = React.useState<string | undefined>(undefined);
   const [fxSyncEnabled, setFxSyncEnabled] = React.useState<boolean | undefined>(undefined);
   const sessionGeneration = React.useRef(0);
+  const userIdRef = React.useRef<string | null>(user?.id ?? null);
+
+  React.useEffect(() => {
+    userIdRef.current = user?.id ?? null;
+  }, [user]);
 
   const login = React.useCallback(async (identity: string, password: string) => {
     const generation = ++sessionGeneration.current;
@@ -57,6 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     clearAnalyticsEtagCache();
     localStorage.setItem(TOKEN_KEY, res.token);
     localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+    userIdRef.current = res.record.id;
     setToken(res.token);
     setUser(res.record);
   }, []);
@@ -64,8 +71,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = React.useCallback(() => {
     sessionGeneration.current++;
     clearAnalyticsEtagCache();
+    const userIds = new Set<string>();
+    if (userIdRef.current) {
+      userIds.add(userIdRef.current);
+    }
+    const rawUser = localStorage.getItem(USER_KEY);
+    if (rawUser) {
+      try {
+        const parsed = JSON.parse(rawUser) as { id?: unknown };
+        if (typeof parsed?.id === 'string' && parsed.id) {
+          userIds.add(parsed.id);
+        }
+      } catch {
+        // Ignore malformed cached user payload during logout cleanup.
+      }
+    }
+    for (const id of userIds) {
+      localStorage.removeItem(projectAliasKey(id));
+    }
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
+    userIdRef.current = null;
     setToken(null);
     setUser(null);
   }, []);
@@ -120,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         localStorage.setItem(TOKEN_KEY, res.token);
         localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+        userIdRef.current = res.record.id;
         setToken(res.token);
         setUser(res.record);
       })
@@ -145,7 +172,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser(null);
         }
       } else if (e.key === null) {
+        sessionGeneration.current++;
         clearAnalyticsEtagCache();
+        userIdRef.current = null;
+        setToken(null);
+        setUser(null);
       } else if (e.key === USER_KEY) {
         if (!e.newValue) {
           setUser(null);

@@ -349,7 +349,9 @@ export function resolveToolIconKey(tool?: string | null): ToolIconKey | null {
   if (TOOL_ICON_SET.has(lower)) {
     return lower as ToolIconKey;
   }
-  return TOOL_ALIASES[lower] ?? null;
+  return Object.prototype.hasOwnProperty.call(TOOL_ALIASES, lower)
+    ? TOOL_ALIASES[lower]
+    : null;
 }
 
 /**

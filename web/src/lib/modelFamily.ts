@@ -52,7 +52,9 @@ const FAMILY_COLORS: Record<ModelFamilyName, { dark: string; light: string }> = 
 };
 
 export function getFamilyColor(family: string, isDark: boolean): string {
-  const entry = FAMILY_COLORS[family as ModelFamilyName] ?? FAMILY_COLORS.Other;
+  const entry = Object.prototype.hasOwnProperty.call(FAMILY_COLORS, family)
+    ? FAMILY_COLORS[family as ModelFamilyName]
+    : FAMILY_COLORS.Other;
   return isDark ? entry.dark : entry.light;
 }
 

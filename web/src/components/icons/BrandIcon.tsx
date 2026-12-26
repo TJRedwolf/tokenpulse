@@ -46,7 +46,11 @@ export function ModelIcon({
   showFallback = true,
 }: ModelIconProps) {
   const key = resolveModelIconKey(model) ?? resolveModelIconKey(family);
-  if (!key) {
+  const def =
+    key && Object.prototype.hasOwnProperty.call(MODEL_ICON_SVGS, key)
+      ? MODEL_ICON_SVGS[key]
+      : null;
+  if (!def) {
     if (!showFallback) return null;
     return (
       <Cpu
@@ -55,7 +59,7 @@ export function ModelIcon({
       />
     );
   }
-  return <InlineSvgGlyph def={MODEL_ICON_SVGS[key]} className={className} />;
+  return <InlineSvgGlyph def={def} className={className} />;
 }
 
 export interface ToolIconProps {
@@ -70,7 +74,11 @@ export function ToolIcon({
   showFallback = true,
 }: ToolIconProps) {
   const key = resolveToolIconKey(tool);
-  if (!key) {
+  const def =
+    key && Object.prototype.hasOwnProperty.call(TOOL_ICON_SVGS, key)
+      ? TOOL_ICON_SVGS[key]
+      : null;
+  if (!def) {
     if (!showFallback) return null;
     return (
       <Terminal
@@ -79,5 +87,5 @@ export function ToolIcon({
       />
     );
   }
-  return <InlineSvgGlyph def={TOOL_ICON_SVGS[key]} className={className} />;
+  return <InlineSvgGlyph def={def} className={className} />;
 }

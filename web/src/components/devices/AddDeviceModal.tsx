@@ -25,12 +25,12 @@ interface AddDeviceModalProps {
 }
 
 function generateWebhookToken(): string {
-  const bytes = new Uint8Array(16);
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  if (typeof window === 'undefined' || !window.crypto?.getRandomValues) {
+    return '';
   }
-  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
+  const bytes = new Uint8Array(32);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function CopyBlock({ code }: { code: string }) {
