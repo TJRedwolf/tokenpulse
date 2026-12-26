@@ -123,6 +123,18 @@ func TestEnsureSchemaAndUserDefaults(t *testing.T) {
 			t.Fatalf("expected users field %q to exist", field)
 		}
 	}
+	if usersCol.DeleteRule != nil {
+		t.Fatalf("expected users.DeleteRule to be nil, got %q", *usersCol.DeleteRule)
+	}
+	if nameField, ok := usersCol.Fields.GetByName("name").(*core.TextField); !ok || nameField.Max != 128 {
+		t.Fatalf("expected users.name to have Max=128, got %+v", usersCol.Fields.GetByName("name"))
+	}
+	if usersCol.Fields.GetByName("avatar") != nil {
+		t.Fatalf("expected unused users.avatar field to be removed")
+	}
+	if usersCol.OAuth2.MappedFields.AvatarURL != "" {
+		t.Fatalf("expected users.OAuth2.MappedFields.AvatarURL to be empty, got %q", usersCol.OAuth2.MappedFields.AvatarURL)
+	}
 	aliasField, ok := usersCol.Fields.GetByName("project_aliases").(*core.JSONField)
 	if !ok || !aliasField.Hidden || aliasField.MaxSize != 16384 {
 		t.Fatalf("expected users.project_aliases to be hidden JSONField with MaxSize=16384, got %+v", usersCol.Fields.GetByName("project_aliases"))
@@ -736,4 +748,73 @@ func TestEnsureSchemaMigratesLegacyReportedCostToReportedCostUSD(t *testing.T) {
 	if rollupCost != 2.5 {
 		t.Fatalf("rollup cost after migration = %v, want 2.5", rollupCost)
 	}
+}
+
+func TestEnsureSchemaPocketBaseRateLimits(t *testing.T) {
+	// 1. Disabled when TOKENPULSE_RATE_LIMIT=false.
+	t.Run("disabled_by_env", func(t *testing.T) {
+		t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+		app, err := tests.NewTestApp(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewTestApp: %v", err)
+		}
+		defer app.Cleanup()
+		if err := migrations.EnsureSchema(app); err != nil {
+			t.Fatalf("EnsureSchema: %v", err)
+		}
+		if app.Settings().RateLimits.Enabled {
+			t.Fatal("expected PocketBase RateLimits to stay disabled when TOKENPULSE_RATE_LIMIT=false")
+		}
+	})
+
+	// 2. Enabled by default with auth/signup/batch rules (and without broad /api/ rule).
+	t.Run("enabled_by_default", func(t *testing.T) {
+		t.Setenv("TOKENPULSE_RATE_LIMIT", "")
+		app, err := tests.NewTestApp(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewTestApp: %v", err)
+		}
+		defer app.Cleanup()
+		if err := migrations.EnsureSchema(app); err != nil {
+			t.Fatalf("EnsureSchema: %v", err)
+		}
+		rl := app.Settings().RateLimits
+		if !rl.Enabled {
+			t.Fatal("expected PocketBase RateLimits to be enabled by default")
+		}
+		hasAuth := false
+		for _, rule := range rl.Rules {
+			if rule.Label == "*:auth" {
+				hasAuth = true
+			}
+			if rule.Label == "/api/" {
+				t.Fatalf("unexpected broad /api/ rule in PocketBase RateLimits: %+v", rl.Rules)
+			}
+		}
+		if !hasAuth {
+			t.Fatalf("expected *:auth rule in PocketBase RateLimits, got %+v", rl.Rules)
+		}
+	})
+
+	// 3. Respects admin-customized disabled rate limits.
+	t.Run("preserves_custom_disabled", func(t *testing.T) {
+		t.Setenv("TOKENPULSE_RATE_LIMIT", "")
+		app, err := tests.NewTestApp(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewTestApp: %v", err)
+		}
+		defer app.Cleanup()
+		settings := app.Settings()
+		settings.RateLimits.Enabled = false
+		settings.RateLimits.Rules = []core.RateLimitRule{{Label: "*:auth", MaxRequests: 99, Duration: 60}}
+		if err := app.Save(settings); err != nil {
+			t.Fatalf("save custom settings: %v", err)
+		}
+		if err := migrations.EnsureSchema(app); err != nil {
+			t.Fatalf("EnsureSchema: %v", err)
+		}
+		if app.Settings().RateLimits.Enabled {
+			t.Fatal("expected EnsureSchema not to re-enable admin-customized disabled RateLimits")
+		}
+	})
 }

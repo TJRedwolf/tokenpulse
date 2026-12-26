@@ -136,6 +136,48 @@ func EnsureSchema(app core.App) error {
 	if err := ensureDeviceAlertsCollection(app, usersCol.Id, channelsCol.Id); err != nil {
 		return err
 	}
+	if err := ensureRateLimits(app); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isRateLimitEnabled() bool {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("TOKENPULSE_RATE_LIMIT")))
+	return raw != "false" && raw != "0" && raw != "no"
+}
+
+func isDefaultPBRateLimitRules(rules []core.RateLimitRule) bool {
+	defaultRules := []core.RateLimitRule{
+		{Label: "*:auth", MaxRequests: 2, Duration: 3},
+		{Label: "*:create", MaxRequests: 20, Duration: 5},
+		{Label: "/api/batch", MaxRequests: 3, Duration: 1},
+		{Label: "/api/", MaxRequests: 300, Duration: 10},
+	}
+	return slices.Equal(rules, defaultRules)
+}
+
+func ensureRateLimits(app core.App) error {
+	if !isRateLimitEnabled() {
+		return nil
+	}
+	settings := app.Settings()
+	if settings == nil || settings.RateLimits.Enabled {
+		return nil
+	}
+	if len(settings.RateLimits.Rules) != 0 && !isDefaultPBRateLimitRules(settings.RateLimits.Rules) {
+		return nil
+	}
+	settings.RateLimits.Rules = []core.RateLimitRule{
+		{Label: "*:auth", MaxRequests: 10, Duration: 60},
+		{Label: "*:requestPasswordReset", MaxRequests: 5, Duration: 60},
+		{Label: "*:create", MaxRequests: 20, Duration: 60},
+		{Label: "/api/batch", MaxRequests: 3, Duration: 1},
+	}
+	settings.RateLimits.Enabled = true
+	if err := app.Save(settings); err != nil {
+		return fmt.Errorf("enable PocketBase rate limits: %w", err)
+	}
 	return nil
 }
 
@@ -189,6 +231,25 @@ func ensureUsersFields(app core.App) (*core.Collection, error) {
 		}
 	} else if col.CreateRule != nil {
 		col.CreateRule = nil
+		changed = true
+	}
+
+	// Disallow self-service account deletion via PocketBase records API.
+	if col.DeleteRule != nil {
+		col.DeleteRule = nil
+		changed = true
+	}
+	// Tighten name field length and remove unused avatar upload field.
+	if f, ok := col.Fields.GetByName("name").(*core.TextField); ok && f.Max != 128 {
+		f.Max = 128
+		changed = true
+	}
+	if col.Fields.GetByName("avatar") != nil {
+		col.Fields.RemoveByName("avatar")
+		changed = true
+	}
+	if col.OAuth2.MappedFields.AvatarURL == "avatar" {
+		col.OAuth2.MappedFields.AvatarURL = ""
 		changed = true
 	}
 

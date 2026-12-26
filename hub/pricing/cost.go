@@ -57,7 +57,7 @@ func ReconcileCostBreakdown(cb CostBreakdown, hasRate bool, actualCostUSD float6
 		return CostBreakdown{}
 	}
 	base := cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD
-	if base <= 0 {
+	if base <= 0 || math.IsNaN(base) || math.IsInf(base, 0) {
 		return CostBreakdown{}
 	}
 	if math.Abs(base-actualCostUSD) <= 1e-12 {
@@ -84,7 +84,7 @@ func (s *Service) CalculateCostQuoted(model string, inputTokens, outputTokens, c
 	if !ok {
 		return 0, false
 	}
-	return cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD, true
+	return clampNonNegativeCost(cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD), true
 }
 
 // CalculateCacheSavings estimates the USD saved by reading cacheReadTokens at cache-read rate vs full input rate.
@@ -100,7 +100,7 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 	if diff <= 0 {
 		return 0
 	}
-	return float64(cacheReadTokens) * diff
+	return clampNonNegativeCost(float64(cacheReadTokens) * diff)
 }
 
 const costUpdateBatchSize = 2000

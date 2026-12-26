@@ -16,12 +16,12 @@ const (
 	MaxToolLen     = 32
 	MaxModelLen    = 128
 	MaxHashLen     = 64
-	// MaxTokenCount bounds per-record token fields while still accommodating > 2^53 values
-	// for 64-bit precision tests. Keep the value far below SQLite's 64-bit SUM ceiling.
-	MaxTokenCount int64 = (1 << 53) + 1
-	// MaxBatchTokenTotal bounds the combined token count of one ingest batch so a single
-	// request cannot overflow SQLite integer aggregation (1000 max-value records previously did).
-	MaxBatchTokenTotal int64 = 1 << 56
+	// MaxTokenCount bounds per-record token fields to a realistic upper ceiling
+	// (1 billion tokens per single record) far below SQLite's 64-bit integer limit.
+	MaxTokenCount int64 = 1_000_000_000
+	// MaxBatchTokenTotal bounds the combined token count of one ingest batch
+	// (10 billion tokens per batch) to prevent overflow across batch aggregation.
+	MaxBatchTokenTotal int64 = 10_000_000_000
 
 	// Bounds for user-defined project hash display aliases.
 	MaxProjectAliases   = 128
@@ -82,12 +82,18 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 	if len(r.Tool) > MaxToolLen {
 		return fmt.Errorf("tool exceeds max length %d", MaxToolLen)
 	}
+	if hasControlOrInvalidUTF8(r.Tool) {
+		return errors.New("tool must be valid UTF-8 without control characters")
+	}
 
 	if strings.TrimSpace(r.Model) == "" {
 		return errors.New("model must not be empty")
 	}
 	if len(r.Model) > MaxModelLen {
 		return fmt.Errorf("model exceeds max length %d", MaxModelLen)
+	}
+	if hasControlOrInvalidUTF8(r.Model) {
+		return errors.New("model must be valid UTF-8 without control characters")
 	}
 
 	if len(r.ProjectHash) > MaxHashLen {
@@ -124,6 +130,18 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 	}
 
 	return nil
+}
+
+func hasControlOrInvalidUTF8(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // IsValidProjectHash reports whether s is a 16-character lowercase hexadecimal project hash.

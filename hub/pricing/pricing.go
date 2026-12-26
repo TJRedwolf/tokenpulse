@@ -19,7 +19,10 @@ import (
 // DefaultLiteLLMURL is the upstream LiteLLM model pricing manifest.
 const DefaultLiteLLMURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
-const maxLiteLLMBodyBytes = 32 << 20 // 32 MiB
+const (
+	maxLiteLLMBodyBytes = 32 << 20 // 32 MiB
+	maxPricingRedirects = 3
+)
 
 // ModelRate holds per-token USD pricing for a single model.
 type ModelRate struct {
@@ -88,8 +91,11 @@ func NewService(app core.App) *Service {
 	}
 
 	s := &Service{
-		app:          app,
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		app: app,
+		httpClient: &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: checkPricingRedirect,
+		},
 		sourceURL:    srcURL,
 		syncEnabled:  syncEnabled,
 		maxBodyBytes: maxLiteLLMBodyBytes,
@@ -300,11 +306,39 @@ func (s *Service) loadFromDBLocked() error {
 	return errors.New("model_prices changed concurrently during reload")
 }
 
+func checkPricingRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > maxPricingRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxPricingRedirects)
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("invalid redirect URL")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("redirect to non-HTTP URL blocked")
+	}
+	if len(via) > 0 && via[len(via)-1].URL != nil {
+		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
+			return errors.New("HTTPS downgrade redirect blocked")
+		}
+		if via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+	}
+	return nil
+}
+
 // UpsertManualPrice creates or updates a manual model price override.
 func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (protocol.ModelPriceDTO, error) {
 	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		return protocol.ModelPriceDTO{}, fmt.Errorf("model must not be empty")
+	if !isValidModelName(model) {
+		return protocol.ModelPriceDTO{}, fmt.Errorf("invalid model name")
+	}
+	if !isValidCost(req.InputCostPerToken) ||
+		!isValidCost(req.OutputCostPerToken) ||
+		!isValidCost(req.CacheReadCostPerToken) ||
+		!isValidCost(req.CacheWriteCostPerToken) {
+		return protocol.ModelPriceDTO{}, fmt.Errorf("cost per token must be finite and between 0 and %.2f USD", maxCostPerTokenUSD)
 	}
 
 	col, err := s.app.FindCollectionByNameOrId("model_prices")

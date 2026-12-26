@@ -120,8 +120,16 @@ func TestValidateUsageRecord(t *testing.T) {
 		{"oversized dedup_key", func(r *UsageRecordDTO) { r.DedupKey = strings.Repeat("a", MaxDedupKeyLen+1) }},
 		{"empty tool", func(r *UsageRecordDTO) { r.Tool = "   " }},
 		{"oversized tool", func(r *UsageRecordDTO) { r.Tool = strings.Repeat("t", MaxToolLen+1) }},
+		{"tool control char newline", func(r *UsageRecordDTO) { r.Tool = "claude\ncode" }},
+		{"tool control char nul", func(r *UsageRecordDTO) { r.Tool = "claude\x00code" }},
+		{"tool control char del", func(r *UsageRecordDTO) { r.Tool = "claude\x7fcode" }},
+		{"tool invalid utf8", func(r *UsageRecordDTO) { r.Tool = "claude-\xff" }},
 		{"empty model", func(r *UsageRecordDTO) { r.Model = "" }},
 		{"oversized model", func(r *UsageRecordDTO) { r.Model = strings.Repeat("m", MaxModelLen+1) }},
+		{"model control char cr", func(r *UsageRecordDTO) { r.Model = "gpt-4o\rbad" }},
+		{"model control char tab", func(r *UsageRecordDTO) { r.Model = "gpt-4o\tbad" }},
+		{"model control char del", func(r *UsageRecordDTO) { r.Model = "gpt-4o\x7f" }},
+		{"model invalid utf8", func(r *UsageRecordDTO) { r.Model = "gpt-4o-\xfe" }},
 		{"oversized project_hash", func(r *UsageRecordDTO) { r.ProjectHash = strings.Repeat("p", MaxHashLen+1) }},
 		{"malformed project_hash", func(r *UsageRecordDTO) { r.ProjectHash = "not-a-hash" }},
 		{"oversized session_hash", func(r *UsageRecordDTO) { r.SessionHash = strings.Repeat("s", MaxHashLen+1) }},
@@ -148,6 +156,18 @@ func TestValidateUsageRecord(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+
+	if MaxTokenCount != 1_000_000_000 {
+		t.Fatalf("MaxTokenCount = %d, want 1000000000", MaxTokenCount)
+	}
+	if MaxBatchTokenTotal != 10_000_000_000 {
+		t.Fatalf("MaxBatchTokenTotal = %d, want 10000000000", MaxBatchTokenTotal)
+	}
+	atMax := valid()
+	atMax.InputTokens = MaxTokenCount
+	if err := ValidateUsageRecord(atMax); err != nil {
+		t.Fatalf("expected InputTokens == MaxTokenCount to pass, got %v", err)
 	}
 }
 

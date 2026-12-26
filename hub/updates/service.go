@@ -691,6 +691,9 @@ func (s *Service) checkRedirect(req *http.Request, via []*http.Request) error {
 		}
 		return fmt.Errorf("redirect to untrusted URL %q blocked", target)
 	}
+	if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		req.Header.Del("Authorization")
+	}
 	return nil
 }
 

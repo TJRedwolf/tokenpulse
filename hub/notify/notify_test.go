@@ -4,16 +4,20 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -693,5 +697,114 @@ func TestSanitizeDashboardLinkAndTelegramOmission(t *testing.T) {
 	})
 	if !strings.Contains(included, `<a href="https://pulse.example.com">打开 TokenPulse 看板 →</a>`) {
 		t.Fatalf("expected valid dashboard link in Telegram HTML, got: %s", included)
+	}
+}
+
+func TestSanitizeErrorRedactsDNSResolverAndNetDetails(t *testing.T) {
+	dnsErr := &url.Error{
+		Op:  "Post",
+		URL: "https://internal-db.corp.local/hook",
+		Err: &net.OpError{
+			Op:  "dial",
+			Net: "tcp",
+			Err: &net.DNSError{
+				Err:    "no such host",
+				Name:   "internal-db.corp.local",
+				Server: "10.96.0.10:53",
+			},
+		},
+	}
+	gotDNS := SanitizeError(dnsErr)
+	if gotDNS != "target host lookup failed" {
+		t.Fatalf("SanitizeError(dnsErr) = %q, want %q", gotDNS, "target host lookup failed")
+	}
+	for _, leaked := range []string{"10.96.0.10", "internal-db.corp.local", "53"} {
+		if strings.Contains(gotDNS, leaked) {
+			t.Fatalf("SanitizeError leaked %q in %q", leaked, gotDNS)
+		}
+	}
+
+	opErr := &url.Error{
+		Op:  "Post",
+		URL: "https://10.0.0.5/hook",
+		Err: &net.OpError{
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 443},
+			Err:  syscall.ECONNREFUSED,
+		},
+	}
+	if got := SanitizeError(opErr); got != "connection failed" || strings.Contains(got, "10.0.0.5") {
+		t.Fatalf("SanitizeError(opErr) = %q, want %q", got, "connection failed")
+	}
+
+	tlsErr := &url.Error{
+		Op:  "Post",
+		URL: "https://selfsigned.internal/hook",
+		Err: x509.UnknownAuthorityError{},
+	}
+	if got := SanitizeError(tlsErr); got != "tls handshake failed" {
+		t.Fatalf("SanitizeError(tlsErr) = %q, want %q", got, "tls handshake failed")
+	}
+
+	tlsRecordErr := &url.Error{
+		Op:  "Post",
+		URL: "https://plain.internal/hook",
+		Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+	}
+	if got := SanitizeError(tlsRecordErr); got != "tls handshake failed" {
+		t.Fatalf("SanitizeError(tlsRecordErr) = %q, want %q", got, "tls handshake failed")
+	}
+
+	blockedErr := &url.Error{
+		Op:  "Post",
+		URL: "https://metadata.internal/hook",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: ErrBlockedDestination},
+	}
+	if got := SanitizeError(blockedErr); got != ErrBlockedDestination.Error() {
+		t.Fatalf("SanitizeError(blockedErr) = %q, want %q", got, ErrBlockedDestination.Error())
+	}
+
+	timeoutErr := &url.Error{
+		Op:  "Post",
+		URL: "https://slow.example.com/hook",
+		Err: context.DeadlineExceeded,
+	}
+	if got := SanitizeError(timeoutErr); got != "request timed out" {
+		t.Fatalf("SanitizeError(timeoutErr) = %q, want %q", got, "request timed out")
+	}
+
+	if !IsTransportError(dnsErr) || !IsTransportError(opErr) || !IsTransportError(tlsErr) || !IsTransportError(timeoutErr) || !IsTransportError(blockedErr) {
+		t.Fatal("expected IsTransportError=true for transport/DNS/TLS/timeout/blocked errors")
+	}
+	if IsTransportError(errors.New("webhook returned HTTP 400")) {
+		t.Fatal("expected IsTransportError=false for HTTP 400 error")
+	}
+}
+
+func TestSSRFBlocksRFC6890PrefixesAndZones(t *testing.T) {
+	blockedAddrs := []string{
+		"fec0::1",                              // site-local IPv6 (fec0::/10)
+		"::1.2.3.4",                            // IPv4-compatible IPv6 (::/96)
+		"::ffff:0:1.2.3.4",                     // IPv4-translated IPv6 (::ffff:0:0:0/96)
+		"2002:c000:0201::1",                    // 6to4 (2002::/16)
+		"192.88.99.1",                          // 6to4 relay anycast (192.88.99.0/24)
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo (2001::/23)
+		"2001:1ff::1",                          // IETF protocol assignments upper bound (2001::/23)
+		"2606:4700:4700::1111%eth0",            // zoned IPv6
+		"fe80::1%eth0",                         // zoned link-local IPv6
+	}
+	for _, raw := range blockedAddrs {
+		addr := netip.MustParseAddr(raw)
+		if !isBlockedAddr(addr) {
+			t.Errorf("expected isBlockedAddr(%q) = true", raw)
+		}
+	}
+
+	for _, raw := range []string{"1.1.1.1", "2606:4700:4700::1111", "2001:4860:4860::8888"} {
+		addr := netip.MustParseAddr(raw)
+		if isBlockedAddr(addr) {
+			t.Errorf("expected isBlockedAddr(%q) = false", raw)
+		}
 	}
 }

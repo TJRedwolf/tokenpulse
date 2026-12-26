@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -20,9 +21,11 @@ import (
 )
 
 const (
-	defaultNotifyInterval = 5 * time.Minute
-	minNotifyInterval     = 1 * time.Minute
-	maxNotifyInterval     = 60 * time.Minute
+	defaultNotifyInterval          = 5 * time.Minute
+	minNotifyInterval              = 1 * time.Minute
+	maxNotifyInterval              = 60 * time.Minute
+	maxConcurrentChannelDispatches = 4
+	maxConcurrentRuleEvaluations   = 4
 )
 
 func notificationInterval() time.Duration {
@@ -78,6 +81,15 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 	}()
 }
 
+type channelTickState struct {
+	mu       sync.Mutex
+	probing  bool
+	probeCh  chan struct{}
+	verified bool
+	degraded bool
+	errMsg   string
+}
+
 type notifier struct {
 	app         core.App
 	pricing     *pricing.Service
@@ -85,6 +97,9 @@ type notifier struct {
 	now         func() time.Time
 	mu          sync.Mutex
 	runChannels map[string]*core.Record
+
+	tickMu        sync.Mutex
+	channelStates map[string]*channelTickState
 }
 
 func newNotifier(app core.App, pricingSvc *pricing.Service) *notifier {
@@ -134,7 +149,7 @@ func (n *notifier) runOnce(ctx context.Context) {
 		return
 	}
 
-	// Preload enabled channels once per tick to avoid N+1 FindRecordById calls during dispatch.
+	// Preload enabled channels and initialize per-tick channel health tracking.
 	if channels, err := n.app.FindRecordsByFilter("notification_channels", "enabled = true", "", 0, 0); err == nil {
 		n.runChannels = make(map[string]*core.Record, len(channels))
 		for _, ch := range channels {
@@ -144,47 +159,182 @@ func (n *notifier) runOnce(ctx context.Context) {
 			n.runChannels = nil
 		}()
 	}
+	n.tickMu.Lock()
+	n.channelStates = make(map[string]*channelTickState)
+	n.tickMu.Unlock()
+	defer func() {
+		n.tickMu.Lock()
+		n.channelStates = nil
+		n.tickMu.Unlock()
+	}()
+
 	budgets, err := n.app.FindRecordsByFilter("budgets", "enabled = true", "", 0, 0)
 	if err != nil {
 		n.app.Logger().Warn("load enabled budgets failed", "error", err)
 	} else {
-		for _, rec := range budgets {
-			if ctx.Err() != nil {
-				return
-			}
+		n.runRuleBatch(ctx, budgets, func(rec *core.Record) {
 			if err := n.evaluateBudget(ctx, rec); err != nil {
 				n.app.Logger().Warn("evaluate budget failed", "budget_id", rec.Id, "error", err)
 			}
-		}
+		})
 	}
 
 	reports, err := n.app.FindRecordsByFilter("report_schedules", "enabled = true", "", 0, 0)
 	if err != nil {
 		n.app.Logger().Warn("load enabled report schedules failed", "error", err)
 	} else {
-		for _, rec := range reports {
-			if ctx.Err() != nil {
-				return
-			}
+		n.runRuleBatch(ctx, reports, func(rec *core.Record) {
 			if err := n.evaluateReport(ctx, rec); err != nil {
 				n.app.Logger().Warn("evaluate report schedule failed", "report_id", rec.Id, "error", err)
 			}
-		}
+		})
 	}
 
 	alerts, err := n.app.FindRecordsByFilter("device_alerts", "enabled = true", "", 0, 0)
 	if err != nil {
 		n.app.Logger().Warn("load enabled device alerts failed", "error", err)
 	} else {
-		for _, rec := range alerts {
-			if ctx.Err() != nil {
-				return
-			}
+		n.runRuleBatch(ctx, alerts, func(rec *core.Record) {
 			if err := n.evaluateDeviceAlert(ctx, rec); err != nil {
 				n.app.Logger().Warn("evaluate device alert failed", "alert_id", rec.Id, "error", err)
 			}
+		})
+	}
+}
+
+func (n *notifier) runRuleBatch(ctx context.Context, records []*core.Record, eval func(*core.Record)) {
+	if len(records) == 0 || ctx.Err() != nil {
+		return
+	}
+	if len(records) == 1 {
+		eval(records[0])
+		return
+	}
+	workers := maxConcurrentRuleEvaluations
+	if len(records) < workers {
+		workers = len(records)
+	}
+	jobs := make(chan *core.Record)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for rec := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				eval(rec)
+			}
+		}()
+	}
+	for _, rec := range records {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case jobs <- rec:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
 		}
 	}
+	close(jobs)
+	wg.Wait()
+}
+
+func (n *notifier) getChannelTickState(id string) *channelTickState {
+	n.tickMu.Lock()
+	defer n.tickMu.Unlock()
+	if n.channelStates == nil {
+		return nil
+	}
+	st, ok := n.channelStates[id]
+	if !ok {
+		st = &channelTickState{}
+		n.channelStates[id] = st
+	}
+	return st
+}
+
+// acquireChannelSend checks per-tick degradation for channel id.
+// If the channel is already degraded in this tick, degraded=true and cachedErr is returned immediately.
+// If this is the first send to an unverified channel in this tick, isProber=true and the caller must
+// call finish(sendErr, errMsg) when done so concurrent rules sharing the same dead channel short-circuit.
+func (n *notifier) acquireChannelSend(ctx context.Context, id string) (degraded bool, cachedErr string, finish func(sendErr error, errMsg string), ctxErr error) {
+	st := n.getChannelTickState(id)
+	if st == nil {
+		return false, "", nil, nil
+	}
+	for {
+		st.mu.Lock()
+		if st.degraded {
+			msg := st.errMsg
+			st.mu.Unlock()
+			return true, msg, nil, nil
+		}
+		if st.verified {
+			st.mu.Unlock()
+			return false, "", func(sendErr error, errMsg string) {
+				if sendErr != nil && isDegradingChannelError(sendErr) {
+					st.mu.Lock()
+					st.degraded = true
+					st.errMsg = errMsg
+					st.mu.Unlock()
+				}
+			}, nil
+		}
+		if st.probing {
+			ch := st.probeCh
+			st.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return false, "", nil, ctx.Err()
+			}
+		}
+		st.probing = true
+		probeCh := make(chan struct{})
+		st.probeCh = probeCh
+		st.mu.Unlock()
+
+		var doneOnce sync.Once
+		finishFn := func(sendErr error, errMsg string) {
+			doneOnce.Do(func() {
+				st.mu.Lock()
+				if sendErr != nil && isDegradingChannelError(sendErr) {
+					st.degraded = true
+					st.errMsg = errMsg
+				} else if sendErr == nil || !errors.Is(sendErr, context.Canceled) {
+					st.verified = true
+				}
+				st.probing = false
+				close(probeCh)
+				st.mu.Unlock()
+			})
+		}
+		return false, "", finishFn, nil
+	}
+}
+
+func isDegradingChannelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if notify.IsTransportError(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := err.Error()
+	return msg == "request timed out" ||
+		msg == "connection failed" ||
+		msg == "target host lookup failed" ||
+		msg == "tls handshake failed" ||
+		msg == notify.ErrBlockedDestination.Error()
 }
 
 func (n *notifier) scopeOwners(ownerID, scope, teamGroup string) ([]string, bool, error) {
@@ -237,6 +387,11 @@ func (n *notifier) scopeOwners(ownerID, scope, teamGroup string) ([]string, bool
 func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, channelIDs []string, msg notify.Message) (attempted, succeeded int, firstErr string) {
 	now := n.now().UTC()
 	seen := make(map[string]struct{}, len(channelIDs))
+	type dispatchTarget struct {
+		id string
+		ch notify.Channel
+	}
+	targets := make([]dispatchTarget, 0, len(channelIDs))
 	for _, id := range channelIDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -257,19 +412,93 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 		if err != nil || chRec == nil || chRec.GetString("owner") != ownerID || !chRec.GetBool("enabled") {
 			continue
 		}
-		attempted++
-		ch := channelRecordToNotify(chRec)
-		sendErr := n.sender.Send(ctx, ch, msg)
-		if sendErr != nil {
-			errMsg := notify.SanitizeError(sendErr, ch.Secret, ch.URL)
-			if firstErr == "" {
-				firstErr = errMsg
+		targets = append(targets, dispatchTarget{
+			id: chRec.Id,
+			ch: channelRecordToNotify(chRec),
+		})
+	}
+	if len(targets) == 0 {
+		return 0, 0, ""
+	}
+
+	type dispatchResult struct {
+		id      string
+		ok      bool
+		skipped bool
+		errMsg  string
+	}
+	results := make([]dispatchResult, len(targets))
+
+	deliver := func(idx int, t dispatchTarget) {
+		degraded, cachedErr, finish, ctxErr := n.acquireChannelSend(ctx, t.id)
+		if ctxErr != nil {
+			results[idx] = dispatchResult{
+				id:      t.id,
+				skipped: true,
+				errMsg:  notify.SanitizeError(ctxErr, t.ch.Secret, t.ch.URL),
 			}
-			_ = updateChannelDeliveryStatus(n.app, chRec.Id, false, errMsg, now)
+			return
+		}
+		if degraded {
+			results[idx] = dispatchResult{
+				id:      t.id,
+				skipped: true,
+				errMsg:  cachedErr,
+			}
+			return
+		}
+		var sendErr error
+		var errMsg string
+		if finish != nil {
+			defer func() {
+				finish(sendErr, errMsg)
+			}()
+		}
+		sendErr = n.sender.Send(ctx, t.ch, msg)
+		if sendErr != nil {
+			errMsg = notify.SanitizeError(sendErr, t.ch.Secret, t.ch.URL)
+			results[idx] = dispatchResult{
+				id:     t.id,
+				errMsg: errMsg,
+			}
+			return
+		}
+		results[idx] = dispatchResult{
+			id: t.id,
+			ok: true,
+		}
+	}
+
+	if len(targets) == 1 {
+		deliver(0, targets[0])
+	} else {
+		sem := make(chan struct{}, maxConcurrentChannelDispatches)
+		var wg sync.WaitGroup
+		for idx, t := range targets {
+			wg.Add(1)
+			go func(idx int, t dispatchTarget) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				deliver(idx, t)
+			}(idx, t)
+		}
+		wg.Wait()
+	}
+
+	attempted = len(targets)
+	for _, res := range results {
+		if res.ok {
+			succeeded++
+			_ = updateChannelDeliveryStatus(n.app, res.id, true, "", now)
 			continue
 		}
-		succeeded++
-		_ = updateChannelDeliveryStatus(n.app, chRec.Id, true, "", now)
+		if firstErr == "" {
+			firstErr = res.errMsg
+		}
+		if !res.skipped {
+			_ = updateChannelDeliveryStatus(n.app, res.id, false, res.errMsg, now)
+		}
 	}
 	return attempted, succeeded, firstErr
 }

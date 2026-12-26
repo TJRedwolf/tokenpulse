@@ -202,14 +202,22 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 	}
 }
 
-// sanitizeCSVCell prefixes spreadsheet formula triggers (=, +, -, @, tab, CR) with a single quote.
+// sanitizeCSVCell prefixes spreadsheet formula triggers (=, +, -, @, tab, CR, LF,
+// or leading whitespace followed by a formula trigger) with a single quote.
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return ""
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
 	}
 	return s
 }

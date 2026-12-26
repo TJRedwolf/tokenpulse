@@ -2,8 +2,11 @@ package notify
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -42,8 +45,95 @@ var (
 	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
 	discardIPv6Prefix    = netip.MustParsePrefix("100::/64")
 	docIPv6Prefix        = netip.MustParsePrefix("2001:db8::/32")
+	siteLocalIPv6Prefix  = netip.MustParsePrefix("fec0::/10")
+	ipv4CompatIPv6Prefix = netip.MustParsePrefix("::/96")
+	ipv4TransIPv6Prefix  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+	sixToFourRelayPrefix = netip.MustParsePrefix("192.88.99.0/24")
+	ietfProtoIPv6Prefix  = netip.MustParsePrefix("2001::/23")
 	urlRedactionRE       = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
+
+type deliveryError struct {
+	msg       string
+	transport bool
+}
+
+func (e *deliveryError) Error() string { return e.msg }
+
+// IsTransportError reports whether err represents a transport, timeout, DNS, TLS,
+// or blocked-destination failure (as opposed to a clean HTTP 4xx/5xx or config error).
+func IsTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var de *deliveryError
+	if errors.As(err, &de) {
+		return de.transport
+	}
+	return isTransportErr(err)
+}
+
+func isTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrBlockedDestination) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if isTLSError(err) {
+		return true
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func isTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		certInvalid   x509.CertificateInvalidError
+		unknownAuth   x509.UnknownAuthorityError
+		hostErr       x509.HostnameError
+		sysRootsErr   x509.SystemRootsError
+		recordHdrErr  tls.RecordHeaderError
+		certVerifyErr *tls.CertificateVerificationError
+		alertErr      tls.AlertError
+	)
+	if errors.As(err, &certInvalid) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &recordHdrErr) ||
+		errors.As(err, &certVerifyErr) ||
+		errors.As(err, &alertErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "tls:") ||
+		strings.Contains(lower, "x509:") ||
+		strings.Contains(lower, "http: server gave http response to https client")
+}
 
 // Channel holds the credentials and destination for a notification channel.
 type Channel struct {
@@ -153,7 +243,7 @@ func safeDialControl(allowPrivate bool) func(network, address string, c syscall.
 }
 
 func isBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -171,10 +261,16 @@ func isBlockedAddr(addr netip.Addr) bool {
 		docIPv4Prefix2.Contains(addr) ||
 		docIPv4Prefix3.Contains(addr) ||
 		reservedIPv4Prefix.Contains(addr) ||
+		sixToFourRelayPrefix.Contains(addr) ||
 		nat64WellKnownPrefix.Contains(addr) ||
 		nat64LocalPrefix.Contains(addr) ||
 		discardIPv6Prefix.Contains(addr) ||
-		docIPv6Prefix.Contains(addr) {
+		docIPv6Prefix.Contains(addr) ||
+		siteLocalIPv6Prefix.Contains(addr) ||
+		ipv4CompatIPv6Prefix.Contains(addr) ||
+		ipv4TransIPv6Prefix.Contains(addr) ||
+		sixToFourPrefix.Contains(addr) ||
+		ietfProtoIPv6Prefix.Contains(addr) {
 		return true
 	}
 	return false
@@ -275,7 +371,10 @@ func MaskURL(raw string) string {
 // Send formats and dispatches msg to ch. Any returned error is already sanitized.
 func (s *Sender) Send(ctx context.Context, ch Channel, msg Message) error {
 	if err := ValidateChannel(ch, s.allowPrivate); err != nil {
-		return errors.New(SanitizeError(err, ch.Secret, ch.URL))
+		return &deliveryError{
+			msg:       SanitizeError(err, ch.Secret, ch.URL),
+			transport: isTransportErr(err),
+		}
 	}
 	var err error
 	switch ch.Type {
@@ -295,7 +394,10 @@ func (s *Sender) Send(ctx context.Context, ch Channel, msg Message) error {
 		err = fmt.Errorf("unsupported channel type %q", ch.Type)
 	}
 	if err != nil {
-		return errors.New(SanitizeError(err, ch.Secret, ch.URL))
+		return &deliveryError{
+			msg:       SanitizeError(err, ch.Secret, ch.URL),
+			transport: isTransportErr(err),
+		}
 	}
 	return nil
 }
@@ -363,7 +465,7 @@ func messageHeading(msg Message) string {
 	return strings.TrimSpace(msg.Title)
 }
 
-// SanitizeError removes URLs, secrets, and excessive length from errors before persisting or returning to UI.
+// SanitizeError removes URLs, secrets, resolver IPs, and excessive length from errors before persisting or returning to UI.
 func SanitizeError(err error, secrets ...string) string {
 	if err == nil {
 		return ""
@@ -371,17 +473,42 @@ func SanitizeError(err error, secrets ...string) string {
 	if errors.Is(err, ErrBlockedDestination) {
 		return ErrBlockedDestination.Error()
 	}
-	var msg string
 	var ue *url.Error
-	if errors.As(err, &ue) {
-		if errors.Is(ue.Err, ErrBlockedDestination) {
-			return ErrBlockedDestination.Error()
-		}
-		if ue.Timeout() {
-			msg = "request timed out"
-		} else {
-			msg = fmt.Sprintf("%s: %s", strings.ToLower(ue.Op), ue.Err.Error())
-		}
+	if errors.As(err, &ue) && errors.Is(ue.Err, ErrBlockedDestination) {
+		return ErrBlockedDestination.Error()
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "target host lookup failed"
+	}
+	if isTLSError(err) {
+		return "tls handshake failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "request timed out"
+	}
+	if ue != nil && ue.Timeout() {
+		return "request timed out"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "request timed out"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return "connection failed"
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return "connection failed"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "connection failed"
+	}
+
+	var msg string
+	if ue != nil {
+		msg = fmt.Sprintf("%s: %s", strings.ToLower(ue.Op), ue.Err.Error())
 	} else {
 		msg = err.Error()
 	}

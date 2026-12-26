@@ -3,11 +3,14 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -149,4 +152,159 @@ func (env *testEnv) addDeviceUsage(test *testing.T, token string, records ...pro
 		test.Fatalf("fixture ingest: HTTP %d, %+v", response.Code, ack)
 	}
 	return device
+}
+
+func TestRateLimiterLRUEvictionAndTTL(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. LRU eviction: with cap=10, touching k0 moves it to MRU so k1 (oldest untouched) is evicted first.
+	rl := newRateLimiterWithCap(0.01, 1, 10)
+	for i := 0; i < 10; i++ {
+		if ok, _ := rl.allow(fmt.Sprintf("k%d", i), base.Add(time.Duration(i)*time.Second)); !ok {
+			t.Fatalf("initial k%d should be allowed", i)
+		}
+	}
+	// Access k0 again -> denied (burst=1 exhausted), but promoted to MRU front.
+	if ok, _ := rl.allow("k0", base.Add(11*time.Second)); ok {
+		t.Fatal("expected k0 second hit to be denied")
+	}
+	// Insert k10 -> triggers eviction of targetEvict = 10/10 = 1 entry from tail (k1, NOT k0).
+	if ok, _ := rl.allow("k10", base.Add(12*time.Second)); !ok {
+		t.Fatal("expected k10 to be allowed")
+	}
+	if _, exists := rl.buckets["k1"]; exists {
+		t.Fatal("expected LRU tail k1 to be evicted")
+	}
+	if _, exists := rl.buckets["k0"]; !exists {
+		t.Fatal("expected recently accessed k0 to remain in LRU")
+	}
+
+	// 2. Expired TTL sweep removes entries older than 10 minutes before LRU eviction.
+	later := base.Add(15 * time.Minute)
+	if ok, _ := rl.allow("fresh", later); !ok {
+		t.Fatal("expected fresh key after TTL expiry to be allowed")
+	}
+	// Insert another key at cap to force evictExpiredLocked at later+1s.
+	rl2 := newRateLimiterWithCap(1, 1, 3)
+	for i := 0; i < 3; i++ {
+		rl2.allow(fmt.Sprintf("old%d", i), base)
+	}
+	rl2.allow("new0", base.Add(11*time.Minute))
+	if len(rl2.buckets) != 1 || rl2.lru.Len() != 1 {
+		t.Fatalf("expected expired buckets swept leaving only new0, got map=%d list=%d", len(rl2.buckets), rl2.lru.Len())
+	}
+
+	// 3. Stress at full maxRateLimitBuckets cap completes quickly and keeps map/list synchronized.
+	full := newRateLimiter(1, 1)
+	for i := 0; i < maxRateLimitBuckets+2000; i++ {
+		full.allow(fmt.Sprintf("ip-%d", i), base.Add(time.Duration(i)*time.Millisecond))
+	}
+	if len(full.buckets) > maxRateLimitBuckets || len(full.buckets) != full.lru.Len() {
+		t.Fatalf("buckets/lru invariant broken: map=%d list=%d cap=%d", len(full.buckets), full.lru.Len(), maxRateLimitBuckets)
+	}
+}
+
+func TestRouteRateLimitsAndNoStoreVaryHeaders(t *testing.T) {
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "true")
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "rl-admin@example.com", "admin", "", false)
+	_, memberTok := env.createUser(t, "rl-member@example.com", "member", "", false)
+
+	// 1. L-9: Cache-Control: no-store and Vary: Authorization on readGroup & webGroup.
+	for _, tc := range []struct {
+		path  string
+		token string
+	}{
+		{"/api/tokenpulse/analytics?range=7d", memberTok},
+		{"/api/tokenpulse/analytics/export?range=7d&format=json", memberTok},
+		{"/api/tokenpulse/pricing", memberTok},
+		{"/api/tokenpulse/updates", memberTok},
+		{"/api/tokenpulse/devices", memberTok},
+		{"/api/tokenpulse/me", memberTok},
+	} {
+		rec := env.doJSON(t, http.MethodGet, tc.path, tc.token, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", tc.path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Errorf("GET %s missing no-store Cache-Control: %q", tc.path, got)
+		}
+		if got := rec.Header().Get("Vary"); !strings.Contains(got, "Authorization") {
+			t.Errorf("GET %s missing Vary: Authorization: %q", tc.path, got)
+		}
+	}
+
+	// 2. M-2: Per-user rate limits on /analytics (burst 30), /analytics/export (burst 5),
+	// POST /devices (burst 10), and L-14 GET /notify/budgets/status (burst 10).
+	assertRateLimited := func(label, method, path, tok string, body any, maxCalls int) {
+		t.Helper()
+		hit429 := false
+		for i := 0; i < maxCalls; i++ {
+			rec := env.doJSON(t, method, path, tok, body)
+			if rec.Code == http.StatusTooManyRequests {
+				if rec.Header().Get("Retry-After") == "" {
+					t.Fatalf("%s 429 missing Retry-After header", label)
+				}
+				hit429 = true
+				break
+			}
+		}
+		if !hit429 {
+			t.Fatalf("expected %s to hit 429 within %d requests", label, maxCalls)
+		}
+	}
+
+	assertRateLimited("GET /analytics", http.MethodGet, "/api/tokenpulse/analytics?range=24h", adminTok, nil, 40)
+	assertRateLimited("GET /analytics/export", http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=csv", adminTok, nil, 10)
+	assertRateLimited("POST /devices", http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "rl-dev"}, 15)
+	assertRateLimited("GET /notify/budgets/status", http.MethodGet, "/api/tokenpulse/notify/budgets/status", memberTok, nil, 15)
+
+	// 3. M-2: agentGroup IP rate limit triggers 429 BEFORE device auth lookup (burst 120).
+	hitAgent429 := false
+	for i := 0; i < 135; i++ {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", "tp_dev_invalid_token", protocol.HeartbeatRequest{})
+		if rec.Code == http.StatusTooManyRequests {
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("agent IP 429 missing Retry-After header")
+			}
+			hitAgent429 = true
+			break
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 before agent IP rate limit, got %d", rec.Code)
+		}
+	}
+	if !hitAgent429 {
+		t.Fatal("expected agentGroup IP rate limit to block invalid-token flood with 429")
+	}
+}
+
+func TestSanitizeCSVCell(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"claude-sonnet-4", "claude-sonnet-4"},
+		{"  normal text", "  normal text"},
+		{"=SUM(A1:A2)", "'=SUM(A1:A2)"},
+		{"+cmd|'/C calc'!A0", "'+cmd|'/C calc'!A0"},
+		{"-2+3", "'-2+3"},
+		{"@SUM(1,2)", "'@SUM(1,2)"},
+		{"\t=1+1", "'\t=1+1"},
+		{"\r=1+1", "'\r=1+1"},
+		{"\n=1+1", "'\n=1+1"},
+		{"\nnormal", "'\nnormal"},
+		{"   =1+1", "'   =1+1"},
+		{"  +1+1", "'  +1+1"},
+		{"  -1+1", "'  -1+1"},
+		{"  @SUM(1,2)", "'  @SUM(1,2)"},
+		{" \t\r\n=1+1", "' \t\r\n=1+1"},
+	}
+	for _, tc := range tests {
+		if got := sanitizeCSVCell(tc.in); got != tc.want {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"container/list"
 	"math"
 	"net/http"
 	"os"
@@ -17,30 +18,55 @@ import (
 const maxRateLimitBuckets = 16384
 
 type tokenBucket struct {
+	key      string
 	tokens   float64
 	lastTime time.Time
 }
 
 type rateLimiter struct {
 	mu          sync.Mutex
-	buckets     map[string]*tokenBucket
+	buckets     map[string]*list.Element
+	lru         *list.List // front = most recently used, back = least recently used
+	maxBuckets  int
 	ratePerSec  float64
 	burst       float64
 	lastCleanup time.Time
 }
 
 func newRateLimiter(ratePerSec float64, burst int) *rateLimiter {
+	return newRateLimiterWithCap(ratePerSec, burst, maxRateLimitBuckets)
+}
+
+func newRateLimiterWithCap(ratePerSec float64, burst, maxBuckets int) *rateLimiter {
 	if ratePerSec <= 0 {
 		ratePerSec = 1
 	}
 	if burst < 1 {
 		burst = 1
 	}
+	if maxBuckets < 1 {
+		maxBuckets = maxRateLimitBuckets
+	}
 	return &rateLimiter{
-		buckets:     make(map[string]*tokenBucket),
+		buckets:     make(map[string]*list.Element),
+		lru:         list.New(),
+		maxBuckets:  maxBuckets,
 		ratePerSec:  ratePerSec,
 		burst:       float64(burst),
 		lastCleanup: time.Now(),
+	}
+}
+
+func (rl *rateLimiter) evictExpiredLocked(cutoff time.Time) {
+	for elem := rl.lru.Back(); elem != nil; {
+		prev := elem.Prev()
+		b := elem.Value.(*tokenBucket)
+		if !b.lastTime.Before(cutoff) {
+			break
+		}
+		rl.lru.Remove(elem)
+		delete(rl.buckets, b.key)
+		elem = prev
 	}
 }
 
@@ -49,52 +75,39 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 	defer rl.mu.Unlock()
 
 	if now.Sub(rl.lastCleanup) > 5*time.Minute && len(rl.buckets) > 256 {
-		cutoff := now.Add(-10 * time.Minute)
-		for k, b := range rl.buckets {
-			if b.lastTime.Before(cutoff) {
-				delete(rl.buckets, k)
-			}
-		}
+		rl.evictExpiredLocked(now.Add(-10 * time.Minute))
 		rl.lastCleanup = now
 	}
 
-	b, ok := rl.buckets[key]
-	if !ok {
-		if len(rl.buckets) >= maxRateLimitBuckets {
-			cutoff := now.Add(-10 * time.Minute)
-			for k, existing := range rl.buckets {
-				if existing.lastTime.Before(cutoff) {
-					delete(rl.buckets, k)
-				}
-			}
+	var b *tokenBucket
+	if elem, ok := rl.buckets[key]; !ok {
+		if len(rl.buckets) >= rl.maxBuckets {
+			rl.evictExpiredLocked(now.Add(-10 * time.Minute))
 			rl.lastCleanup = now
-			// Still at cap: evict oldest ~10% to bound memory under distributed IP floods.
-			if len(rl.buckets) >= maxRateLimitBuckets {
-				targetEvict := maxRateLimitBuckets / 10
-				for i := 0; i < targetEvict && len(rl.buckets) > 0; i++ {
-					var oldestKey string
-					var oldestAt time.Time
-					first := true
-					for k, existing := range rl.buckets {
-						if first || existing.lastTime.Before(oldestAt) {
-							oldestKey = k
-							oldestAt = existing.lastTime
-							first = false
-						}
-					}
-					if oldestKey == "" {
+			// Still at cap: pop oldest ~10% from LRU tail in O(targetEvict) time.
+			if len(rl.buckets) >= rl.maxBuckets {
+				targetEvict := rl.maxBuckets / 10
+				if targetEvict < 1 {
+					targetEvict = 1
+				}
+				for i := 0; i < targetEvict; i++ {
+					back := rl.lru.Back()
+					if back == nil {
 						break
 					}
-					delete(rl.buckets, oldestKey)
+					rl.lru.Remove(back)
+					delete(rl.buckets, back.Value.(*tokenBucket).key)
 				}
 			}
 		}
 		b = &tokenBucket{
+			key:      key,
 			tokens:   rl.burst,
 			lastTime: now,
 		}
-		rl.buckets[key] = b
+		rl.buckets[key] = rl.lru.PushFront(b)
 	} else {
+		b = elem.Value.(*tokenBucket)
 		elapsed := now.Sub(b.lastTime).Seconds()
 		if elapsed > 0 {
 			b.tokens += elapsed * rl.ratePerSec
@@ -103,6 +116,7 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 			}
 		}
 		b.lastTime = now
+		rl.lru.MoveToFront(elem)
 	}
 
 	if b.tokens >= 1 {
@@ -176,5 +190,14 @@ func rateLimitGuestByIP(id string, ratePerSec float64, burst int) *hook.Handler[
 			return "", false
 		}
 		return "guest:" + e.RealIP(), true
+	})
+}
+
+func rateLimitByUser(id string, ratePerSec float64, burst int) *hook.Handler[*core.RequestEvent] {
+	return rateLimitMiddleware(id, ratePerSec, burst, func(e *core.RequestEvent) (string, bool) {
+		if e.Auth == nil || e.Auth.Id == "" {
+			return "", false
+		}
+		return "user:" + e.Auth.Id, true
 	})
 }

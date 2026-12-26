@@ -1159,7 +1159,7 @@ func TestIngestBoundsForBatchTokensAndTimestamps(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	oversized := make([]protocol.UsageRecordDTO, 10)
+	oversized := make([]protocol.UsageRecordDTO, 11)
 	for i := range oversized {
 		oversized[i] = protocol.UsageRecordDTO{
 			DedupKey:    "oversized-" + string(rune('a'+i)),
@@ -1475,5 +1475,194 @@ func TestPhase3RotateTokenDisableTagExportResetPricingAndProfile(t *testing.T) {
 	_ = json.Unmarshal(profRec.Body.Bytes(), &prof)
 	if !prof.ShareTeamView || prof.TeamGroup != "core" {
 		t.Fatalf("unexpected profile after update: %+v", prof)
+	}
+}
+
+type disableDeviceOnFirstReadBody struct {
+	env      *testEnv
+	deviceID string
+	data     []byte
+	disabled bool
+}
+
+func (b *disableDeviceOnFirstReadBody) Read(p []byte) (int, error) {
+	if !b.disabled {
+		b.disabled = true
+		if _, err := b.env.app.DB().
+			NewQuery("UPDATE devices SET disabled = 1 WHERE id = {:id}").
+			Bind(dbx.Params{"id": b.deviceID}).
+			Execute(); err != nil {
+			return 0, err
+		}
+	}
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func TestSecurityHardeningRollupSaturationDecompressCapDisabledRaceAndControlChars(t *testing.T) {
+	env := newTestEnv(t)
+	user, memberTok := env.createUser(t, "sec-member@example.com", "member", "", false)
+	_, adminTok := env.createUser(t, "sec-admin@example.com", "admin", "", false)
+
+	// 1. L-13: Device create/update rejects ASCII control chars in name, group_name, and tags.
+	for name, req := range map[string]protocol.CreateDeviceRequest{
+		"name newline": {Name: "box\nevil"},
+		"name nul":     {Name: "box\x00evil"},
+		"name del":     {Name: "box\x7f"},
+		"group tab":    {Name: "ok-box", GroupName: "grp\tbad"},
+		"group cr":     {Name: "ok-box", GroupName: "grp\rbad"},
+		"tag newline":  {Name: "ok-box", Tags: []string{"prod", "bad\ntag"}},
+		"tag control":  {Name: "ok-box", Tags: []string{"bad\x01tag"}},
+	} {
+		if resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, req); resp.Code != http.StatusBadRequest {
+			t.Errorf("create device %s: got %d, want 400 (body=%s)", name, resp.Code, resp.Body.String())
+		}
+	}
+
+	cResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{Name: "sec-dev"})
+	if cResp.Code != http.StatusCreated {
+		t.Fatalf("create sec-dev: %d %s", cResp.Code, cResp.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	_ = json.Unmarshal(cResp.Body.Bytes(), &dev)
+
+	badName := "bad\nname"
+	badGroup := "bad\rgroup"
+	for name, req := range map[string]protocol.UpdateDeviceRequest{
+		"patch name":  {Name: &badName},
+		"patch group": {GroupName: &badGroup},
+		"patch tag":   {Tags: []string{"ok", "bad\x7f"}},
+	} {
+		if resp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev.DeviceID, memberTok, req); resp.Code != http.StatusBadRequest {
+			t.Errorf("update device %s: got %d, want 400 (body=%s)", name, resp.Code, resp.Body.String())
+		}
+	}
+
+	// 2. L-13: Pricing update rejects > $1.0/token and ASCII control chars in model name.
+	for name, req := range map[string]protocol.UpdateModelPriceRequest{
+		"input > 1.0":       {Model: "m1", InputCostPerToken: 1.01},
+		"output > 1.0":      {Model: "m1", OutputCostPerToken: 2.0},
+		"cache_read > 1.0":  {Model: "m1", CacheReadCostPerToken: 1.5},
+		"cache_write > 1.0": {Model: "m1", CacheWriteCostPerToken: 10.0},
+		"model newline":     {Model: "m1\nbad", InputCostPerToken: 0.001},
+		"model del":         {Model: "m1\x7f", InputCostPerToken: 0.001},
+	} {
+		if resp := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", adminTok, req); resp.Code != http.StatusBadRequest {
+			t.Errorf("update pricing %s: got %d, want 400 (body=%s)", name, resp.Code, resp.Body.String())
+		}
+	}
+	if resp := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", adminTok, protocol.UpdateModelPriceRequest{
+		Model: "m-max-ok", InputCostPerToken: 1.0, OutputCostPerToken: 1.0,
+	}); resp.Code != http.StatusOK {
+		t.Fatalf("pricing at $1.0/token boundary should pass, got %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	// 3. H-1: Cross-batch rollup addition saturates at math.MaxInt64 as INTEGER (never promotes to REAL).
+	now := time.Now().UTC().Truncate(time.Hour).Add(5 * time.Minute)
+	bucketHour := now.Format("2006-01-02 15") + ":00:00Z"
+	nearMax := int64(math.MaxInt64) - 50
+	if _, err := env.app.DB().NewQuery(`
+		INSERT INTO usage_hourly_rollups
+			(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
+		VALUES ({:bh}, {:dev}, {:own}, 'codex', 'gpt-4o', {:v}, {:v}, {:v}, {:v}, 0, 1)
+	`).Bind(dbx.Params{"bh": bucketHour, "dev": dev.DeviceID, "own": user.Id, "v": nearMax}).Execute(); err != nil {
+		t.Fatalf("seed near-max rollup: %v", err)
+	}
+	satResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{
+		Records: []protocol.UsageRecordDTO{{
+			DedupKey:         "sat-1",
+			Tool:             "codex",
+			Model:            "gpt-4o",
+			InputTokens:      100,
+			OutputTokens:     100,
+			CacheReadTokens:  100,
+			CacheWriteTokens: 100,
+			RecordedAt:       now,
+		}},
+	})
+	if satResp.Code != http.StatusOK {
+		t.Fatalf("saturating ingest failed: %d %s", satResp.Code, satResp.Body.String())
+	}
+	var inTok, outTok, crTok, cwTok int64
+	var inType, outType, crType, cwType string
+	if err := env.app.DB().NewQuery(`
+		SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+		       typeof(input_tokens), typeof(output_tokens), typeof(cache_read_tokens), typeof(cache_write_tokens)
+		FROM usage_hourly_rollups
+		WHERE bucket_hour = {:bh} AND device = {:dev} AND tool = 'codex' AND model = 'gpt-4o'
+	`).Bind(dbx.Params{"bh": bucketHour, "dev": dev.DeviceID}).
+		Row(&inTok, &outTok, &crTok, &cwTok, &inType, &outType, &crType, &cwType); err != nil {
+		t.Fatalf("query saturated rollup: %v", err)
+	}
+	if inTok != math.MaxInt64 || outTok != math.MaxInt64 || crTok != math.MaxInt64 || cwTok != math.MaxInt64 {
+		t.Fatalf("expected all rollup token columns saturated at MaxInt64, got (%d, %d, %d, %d)", inTok, outTok, crTok, cwTok)
+	}
+	if inType != "integer" || outType != "integer" || crType != "integer" || cwType != "integer" {
+		t.Fatalf("expected sqlite integer storage types, got (%s, %s, %s, %s)", inType, outType, crType, cwType)
+	}
+
+	// 4. L-11: Gzip payload decompressing beyond 8 MiB is rejected with 400.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(`{"records":[` + strings.Repeat(" ", (8<<20)+1024) + `]}`))
+	_ = gw.Close()
+	gzReq := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/ingest", bytes.NewReader(gzBuf.Bytes()))
+	gzReq.Header.Set("Content-Type", "application/json")
+	gzReq.Header.Set("Content-Encoding", "gzip")
+	gzReq.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+	gzRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >8 MiB decompressed gzip ingest, got %d body=%s", gzRec.Code, gzRec.Body.String())
+	}
+
+	// 5. L-11: Concurrent disable between RequireDeviceToken and ingest/heartbeat is rejected.
+	cRace1 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{Name: "race-disable-ingest"})
+	var devRace1 protocol.CreateDeviceResponse
+	_ = json.Unmarshal(cRace1.Body.Bytes(), &devRace1)
+	ingPayload, _ := json.Marshal(protocol.IngestBatchRequest{Records: []protocol.UsageRecordDTO{{
+		DedupKey:    "race-disable-rec",
+		Tool:        "codex",
+		Model:       "gpt-4o",
+		InputTokens: 10,
+		RecordedAt:  now,
+	}}})
+	ingReq := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/ingest", &disableDeviceOnFirstReadBody{
+		env: env, deviceID: devRace1.DeviceID, data: ingPayload,
+	})
+	ingReq.Header.Set("Authorization", "Bearer "+devRace1.DeviceToken)
+	ingReq.Header.Set("Content-Type", "application/json")
+	ingRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(ingRec, ingReq)
+	if ingRec.Code != http.StatusUnauthorized {
+		t.Fatalf("ingest after concurrent disable: got %d body=%s, want 401", ingRec.Code, ingRec.Body.String())
+	}
+	var raceRecCnt int
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_records WHERE device = {:d}").Bind(dbx.Params{"d": devRace1.DeviceID}).Row(&raceRecCnt); err != nil || raceRecCnt != 0 {
+		t.Fatalf("disabled device must not store records: count=%d err=%v", raceRecCnt, err)
+	}
+
+	cRace2 := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", memberTok, protocol.CreateDeviceRequest{Name: "race-disable-hb"})
+	var devRace2 protocol.CreateDeviceResponse
+	_ = json.Unmarshal(cRace2.Body.Bytes(), &devRace2)
+	hbPayload, _ := json.Marshal(protocol.HeartbeatRequest{OS: "linux", Timestamp: now})
+	hbReq := httptest.NewRequest(http.MethodPost, "/api/tokenpulse/heartbeat", &disableDeviceOnFirstReadBody{
+		env: env, deviceID: devRace2.DeviceID, data: hbPayload,
+	})
+	hbReq.Header.Set("Authorization", "Bearer "+devRace2.DeviceToken)
+	hbReq.Header.Set("Content-Type", "application/json")
+	hbRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(hbRec, hbReq)
+	if hbRec.Code != http.StatusForbidden {
+		t.Fatalf("heartbeat after concurrent disable: got %d body=%s, want 403", hbRec.Code, hbRec.Body.String())
+	}
+	race2After, _ := env.app.FindRecordById("devices", devRace2.DeviceID)
+	if race2After.GetString("os") != "" || !race2After.GetDateTime("last_seen").Time().IsZero() {
+		t.Fatalf("concurrently disabled device must not be updated by heartbeat: os=%q last_seen=%v",
+			race2After.GetString("os"), race2After.GetDateTime("last_seen"))
 	}
 }

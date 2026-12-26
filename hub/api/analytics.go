@@ -114,7 +114,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	latestVer := latestReleaseVersion(updatesSvc)
 	q := e.Request.URL.Query()
 	isGuest := auth.IsGuest(e)
-	if isGuest && (calendarRange(strings.TrimSpace(q.Get("range"))) || q.Get("compare") != "" || q.Has("project") || q.Has("session")) {
+	if isGuest && (calendarRange(strings.TrimSpace(q.Get("range"))) || q.Get("compare") != "" || q.Has("project") || q.Has("session") || q.Has("owner")) {
 		return protocol.AnalyticsResponse{}, http.StatusUnauthorized, "Authentication required.", fmt.Errorf("login required for these analytics filters")
 	}
 	drilldown, err := parseDetailFilter(q)
@@ -250,9 +250,13 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 
 	// Pre-decode device tags once to avoid repeated JSON decoding across filter loops.
 	deviceTags := make(map[string][]string, len(devices))
+	deviceOwnerSet := make(map[string]struct{}, len(devices))
 	groupSet := make(map[string]struct{})
 	tagSet := make(map[string]struct{})
 	for _, d := range devices {
+		if oid := d.GetString("owner"); oid != "" {
+			deviceOwnerSet[oid] = struct{}{}
+		}
 		if g := strings.TrimSpace(d.GetString("group_name")); g != "" {
 			groupSet[g] = struct{}{}
 		}
@@ -285,7 +289,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			Devices: allFilterDevices,
 			Groups:  sortedKeys(groupSet),
 			Tags:    sortedKeys(tagSet),
-			Owners:  buildOwnerFilterOptions(users, isGuest),
+			Owners:  buildOwnerFilterOptions(users, isGuest, deviceOwnerSet),
 		}
 		return resp
 	}
@@ -507,7 +511,16 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		return allFilterDevices[i].DeviceName < allFilterDevices[j].DeviceName
 	})
 
-	ownerOptions := buildOwnerFilterOptions(users, isGuest)
+	activeOwnerSet := make(map[string]struct{}, len(deviceOwnerSet)+len(selected.byOwner))
+	for oid := range deviceOwnerSet {
+		activeOwnerSet[oid] = struct{}{}
+	}
+	for _, item := range selected.byOwner {
+		if item.TotalTokens > 0 || item.RecordCount > 0 {
+			activeOwnerSet[item.Key] = struct{}{}
+		}
+	}
+	ownerOptions := buildOwnerFilterOptions(users, isGuest, activeOwnerSet)
 
 	activityRhythm := selected.activityRhythm
 	if activityRhythm == nil {
@@ -602,7 +615,11 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, l
 	ownerName := ""
 	if ownerRec != nil {
 		ownerName = ownerRec.GetString("name")
-		if ownerName == "" && !isGuest {
+		if isGuest {
+			if strings.Contains(ownerName, "@") {
+				ownerName = ""
+			}
+		} else if ownerName == "" {
 			ownerName = ownerRec.GetString("email")
 		}
 	}
@@ -655,13 +672,23 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, l
 	return summary
 }
 
-func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.OwnerFilterOption {
+func buildOwnerFilterOptions(users []*core.Record, isGuest bool, activeOwnerIDs map[string]struct{}) []protocol.OwnerFilterOption {
 	ownerOptions := make([]protocol.OwnerFilterOption, 0, len(users))
 	for _, u := range users {
+		if isGuest {
+			if _, ok := activeOwnerIDs[u.Id]; !ok {
+				continue
+			}
+		}
 		email := u.GetString("email")
 		name := u.GetString("name")
+		teamGroup := u.GetString("team_group")
 		if isGuest {
 			email = ""
+			teamGroup = ""
+			if strings.Contains(name, "@") {
+				name = ""
+			}
 			if name == "" {
 				if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
 					name = uname
@@ -672,7 +699,7 @@ func buildOwnerFilterOptions(users []*core.Record, isGuest bool) []protocol.Owne
 			ID:        u.Id,
 			Name:      name,
 			Email:     email,
-			TeamGroup: u.GetString("team_group"),
+			TeamGroup: teamGroup,
 		})
 	}
 	sort.Slice(ownerOptions, func(i, j int) bool {
@@ -874,8 +901,13 @@ func buildOwnerSummaries(
 
 		email := u.GetString("email")
 		name := strings.TrimSpace(u.GetString("name"))
+		teamGroup := u.GetString("team_group")
 		if isGuest {
 			email = ""
+			teamGroup = ""
+			if strings.Contains(name, "@") {
+				name = ""
+			}
 			if name == "" {
 				if uname := strings.TrimSpace(u.GetString("username")); uname != "" && !strings.Contains(uname, "@") {
 					name = uname
@@ -895,7 +927,7 @@ func buildOwnerSummaries(
 			OwnerID:          u.Id,
 			OwnerName:        name,
 			Email:            email,
-			TeamGroup:        u.GetString("team_group"),
+			TeamGroup:        teamGroup,
 			DeviceCount:      dc.total,
 			OnlineDevices:    dc.online,
 			InputTokens:      usage.InputTokens,

@@ -34,14 +34,16 @@ func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) erro
 		}
 
 		resp := updatesSvc.GetUpdates(outdated)
-		if isGuest {
+		if isGuest || !auth.IsAdmin(e) {
 			resp.Hub.DeployMode = ""
 			resp.Hub.CanSelfUpdate = false
-			resp.Hub.UpdateStatus = ""
-			resp.Hub.UpdateError = ""
 			resp.Hub.WebhookEnabled = false
-			resp.OutdatedDevices = 0
+			resp.Hub.UpdateError = ""
 			resp.CheckError = ""
+		}
+		if isGuest {
+			resp.Hub.UpdateStatus = ""
+			resp.OutdatedDevices = 0
 		}
 		return e.JSON(http.StatusOK, resp)
 	}
@@ -125,7 +127,7 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		if normTarget == "" {
 			return e.BadRequestError("Target version is required.", nil)
 		}
-		if !updates.IsValidSemVer(normTarget) {
+		if !updates.IsValidSemVer(normTarget) || strings.Contains(normTarget, "-") {
 			return e.BadRequestError("Invalid target version.", nil)
 		}
 
@@ -224,7 +226,7 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		if normTarget == "" {
 			return e.BadRequestError("Target version is required.", nil)
 		}
-		if !updates.IsValidSemVer(normTarget) {
+		if !updates.IsValidSemVer(normTarget) || strings.Contains(normTarget, "-") {
 			return e.BadRequestError("Invalid target version.", nil)
 		}
 

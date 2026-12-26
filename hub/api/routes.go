@@ -11,6 +11,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/hook"
 	"github.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -70,8 +71,23 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	r.GET("/u/{username}", publicProfileHandler).Bind(pageLimit, gzipResp)
 	r.GET("/u/{username}/{card...}", publicProfileHandler).Bind(pageLimit, gzipResp)
 
+	noStoreHeaders := func(id string) *hook.Handler[*core.RequestEvent] {
+		return &hook.Handler[*core.RequestEvent]{
+			Id: id,
+			Func: func(e *core.RequestEvent) error {
+				h := e.Response.Header()
+				if h.Get("Cache-Control") == "" {
+					h.Set("Cache-Control", "no-store")
+				}
+				ensureVaryHeader(h, "Authorization")
+				return e.Next()
+			},
+		}
+	}
+
 	// Agent endpoints authenticated via per-device Bearer token.
 	agentGroup := r.Group("/api/tokenpulse")
+	agentGroup.Bind(RateLimitByIP("tp_rl_agent_ip", 30, 120))
 	agentGroup.Bind(auth.RequireDeviceToken())
 	agentGroup.POST("/heartbeat", handleHeartbeat(updatesSvc)).
 		Bind(apis.BodyLimit(bodyLimitSmall)).
@@ -82,16 +98,20 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 
 	// Read-only dashboard endpoints (authenticated users, or guests when TOKENPULSE_PUBLIC_READONLY=true).
 	readGroup := r.Group("/api/tokenpulse")
+	readGroup.Bind(noStoreHeaders("tp_headers_read"))
 	readGroup.Bind(auth.RequireAuthOrPublicReadOnly())
 	readGroup.Bind(rateLimitGuestByIP("tp_rl_guest_read", 2, 20))
 	readGroup.Bind(gzipResp)
-	readGroup.GET("/analytics", handleAnalytics(pricingSvc, updatesSvc))
-	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc, updatesSvc))
+	readGroup.GET("/analytics", handleAnalytics(pricingSvc, updatesSvc)).
+		Bind(rateLimitByUser("tp_rl_analytics_user", 10, 30))
+	readGroup.GET("/analytics/export", handleAnalyticsExport(pricingSvc, updatesSvc)).
+		Bind(rateLimitByUser("tp_rl_analytics_export_user", 1, 5))
 	readGroup.GET("/pricing", handleListPricing(pricingSvc))
 	readGroup.GET("/updates", handleGetUpdates(updatesSvc))
 
 	// Authenticated management endpoints (always require PocketBase user auth).
 	webGroup := r.Group("/api/tokenpulse")
+	webGroup.Bind(noStoreHeaders("tp_headers_web"))
 	webGroup.Bind(apis.RequireAuth())
 	webGroup.Bind(apis.BodyLimit(bodyLimitSmall))
 	webGroup.GET("/me", handleGetProfile)
@@ -113,7 +133,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 		}))
 	webGroup.GET("/devices", handleListDevices(updatesSvc))
 	webGroup.GET("/devices/{id}/health", handleDeviceHealth)
-	webGroup.POST("/devices", handleCreateDevice)
+	webGroup.POST("/devices", handleCreateDevice).
+		Bind(rateLimitByUser("tp_rl_devices_create", 2, 10))
 	webGroup.PATCH("/devices/{id}", handleUpdateDevice(updatesSvc))
 	webGroup.DELETE("/devices/{id}", handleDeleteDevice).
 		BindFunc(invalidateProfileCacheAfterDeviceDelete).
@@ -151,7 +172,8 @@ func Register(r *router.Router[*core.RequestEvent], pricingSvc *pricing.Service,
 	notifyGroup.POST("/channels/{id}/test", handleTestNotificationChannel(notifySender)).Bind(notifySendLimit)
 	notifyGroup.GET("/budgets", handleListBudgets)
 	notifyGroup.POST("/budgets", handleCreateBudget)
-	notifyGroup.GET("/budgets/status", handleBudgetStatus(pricingSvc))
+	notifyGroup.GET("/budgets/status", handleBudgetStatus(pricingSvc)).
+		Bind(rateLimitByUser("tp_rl_budgets_status", 2, 10))
 	notifyGroup.PATCH("/budgets/{id}", handleUpdateBudget)
 	notifyGroup.DELETE("/budgets/{id}", handleDeleteBudget)
 	notifyGroup.GET("/reports", handleListReportSchedules)

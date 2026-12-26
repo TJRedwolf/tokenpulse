@@ -710,3 +710,68 @@ func TestStaleSucceededStatusClearedWhenOutdated(t *testing.T) {
 		t.Fatalf("expected succeeded once device reaches latest 0.4.0, got %+v", devList)
 	}
 }
+
+func TestUpdatesNonAdminRedactionAndTargetVersionGuards(t *testing.T) {
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "upd-red-admin@example.com", "admin", "core", true)
+	_, memberTok := env.createUser(t, "upd-red-member@example.com", "member", "core", false)
+
+	// Populate LatestVersion first, then populate CheckError and Hub.UpdateError.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"tag_name":"v0.3.0","name":"v0.3.0","body":"notes","html_url":"https://example.com/v0.3.0","published_at":"2026-04-01T00:00:00Z"}]`))
+	}))
+	defer okSrv.Close()
+	env.updatesSvc.SetAPIBaseURL(okSrv.URL)
+	env.updatesSvc.SetCheckEnabled(true)
+	if err := env.updatesSvc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("initial CheckNow: %v", err)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "internal github failure", http.StatusBadGateway)
+	}))
+	defer failSrv.Close()
+	env.updatesSvc.SetAPIBaseURL(failSrv.URL)
+	_ = env.updatesSvc.CheckNow(context.Background(), false)
+
+	env.updatesSvc.SetDeployInfo(protocol.DeployModeDocker, false)
+	env.updatesSvc.SetWebhook(failSrv.URL+"/hook", "secret")
+	_, _ = env.updatesSvc.TriggerHubUpdate(context.Background(), "0.3.0")
+
+	// Admin sees operational fields and errors.
+	adminRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", adminTok, nil)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin GET /updates status=%d", adminRec.Code)
+	}
+	var adminUpd protocol.UpdatesResponse
+	_ = json.Unmarshal(adminRec.Body.Bytes(), &adminUpd)
+	if adminUpd.Hub.DeployMode != protocol.DeployModeDocker || !adminUpd.Hub.WebhookEnabled || adminUpd.CheckError == "" || adminUpd.Hub.UpdateError == "" {
+		t.Fatalf("expected admin to see ops fields and errors, got %+v", adminUpd)
+	}
+
+	// Non-admin member sees version/release info, but NOT DeployMode, CanSelfUpdate, WebhookEnabled, UpdateError, or CheckError.
+	memberRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", memberTok, nil)
+	if memberRec.Code != http.StatusOK {
+		t.Fatalf("member GET /updates status=%d", memberRec.Code)
+	}
+	var memberUpd protocol.UpdatesResponse
+	_ = json.Unmarshal(memberRec.Body.Bytes(), &memberUpd)
+	if memberUpd.Hub.CurrentVersion != "0.2.0" || memberUpd.Hub.LatestVersion != "0.3.0" || !memberUpd.Hub.UpdateAvailable {
+		t.Fatalf("expected member to keep version availability fields, got %+v", memberUpd.Hub)
+	}
+	if memberUpd.Hub.DeployMode != "" || memberUpd.Hub.CanSelfUpdate || memberUpd.Hub.WebhookEnabled || memberUpd.Hub.UpdateError != "" || memberUpd.CheckError != "" {
+		t.Fatalf("expected non-admin /updates to redact operational/error fields, got hub=%+v check_error=%q", memberUpd.Hub, memberUpd.CheckError)
+	}
+
+	// Admin Hub update trigger rejects downgrade, same-version, and prerelease with 400.
+	for _, bad := range []string{"0.1.0", "0.2.0", "0.3.0-rc.1"} {
+		if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/hub", adminTok, protocol.TriggerUpdateRequest{TargetVersion: bad}); r.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for hub update target %q, got %d body=%s", bad, r.Code, r.Body.String())
+		}
+	}
+	// Agent update triggers also reject prerelease targets with 400.
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0-rc.1"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for agents prerelease target, got %d body=%s", r.Code, r.Body.String())
+	}
+}

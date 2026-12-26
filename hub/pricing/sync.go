@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -23,10 +24,25 @@ type litellmEntry struct {
 	Mode                        string   `json:"mode"`
 }
 
-const syncTxBatchSize = 250
+const (
+	syncTxBatchSize    = 250
+	maxCostPerTokenUSD = 1.0
+)
 
 func isValidCost(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxCostPerTokenUSD
+}
+
+func isValidModelName(name string) bool {
+	if name == "" || len(name) > protocol.MaxModelLen {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
@@ -134,7 +150,7 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	syncedRates := make(map[string]ModelRate, len(raw))
 	toSave := make([]*core.Record, 0)
 	for modelName, entry := range raw {
-		if modelName == "" || modelName == "sample_spec" {
+		if !isValidModelName(modelName) || modelName == "sample_spec" {
 			continue
 		}
 		if entry.Mode != "" && entry.Mode != "chat" && entry.Mode != "completion" && entry.Mode != "responses" {

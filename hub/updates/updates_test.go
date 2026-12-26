@@ -703,3 +703,114 @@ func TestWebhookClientAllowsNonGitHubRedirectsAndStripsCrossOriginAuth(t *testin
 		t.Fatalf("expected cross-origin redirect to strip Authorization, got %q", targetAuth)
 	}
 }
+
+func TestTriggerHubUpdate_RejectsDowngradeSameVersionAndPrerelease(t *testing.T) {
+	svc := updates.NewService("0.3.0")
+	svc.SetDeployInfo(protocol.DeployModeBinary, true)
+
+	for _, bad := range []string{"0.2.0", "0.3.0", "v0.3.0", "0.4.0-rc.1", "0.4.0-alpha.2"} {
+		if _, err := svc.TriggerHubUpdate(context.Background(), bad); !errors.Is(err, updates.ErrInvalidTargetVer) {
+			t.Errorf("TriggerHubUpdate(%q) = %v, want ErrInvalidTargetVer", bad, err)
+		}
+		if err := svc.TriggerHubSelfUpdate(context.Background(), bad); !errors.Is(err, updates.ErrInvalidTargetVer) {
+			t.Errorf("TriggerHubSelfUpdate(%q) = %v, want ErrInvalidTargetVer", bad, err)
+		}
+	}
+
+	// Dev builds must still reject prerelease targets.
+	devSvc := updates.NewService("dev")
+	devSvc.SetDeployInfo(protocol.DeployModeBinary, true)
+	if _, err := devSvc.TriggerHubUpdate(context.Background(), "0.4.0-beta.1"); !errors.Is(err, updates.ErrInvalidTargetVer) {
+		t.Fatalf("dev TriggerHubUpdate(prerelease) = %v, want ErrInvalidTargetVer", err)
+	}
+}
+
+func TestExtractBinaryToTempFile_ZipRejectsSymlinkAndAcceptsRegular(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build a zip containing only a symlink entry named tokenpulse-hub.exe.
+	symlinkZipPath := filepath.Join(dir, "symlink.zip")
+	var symBuf bytes.Buffer
+	zw := zip.NewWriter(&symBuf)
+	fh := &zip.FileHeader{Name: "tokenpulse-hub.exe", Method: zip.Deflate}
+	fh.SetMode(os.ModeSymlink | 0o777)
+	fw, err := zw.CreateHeader(fh)
+	if err != nil {
+		t.Fatalf("CreateHeader: %v", err)
+	}
+	_, _ = fw.Write([]byte("/etc/passwd"))
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	if err := os.WriteFile(symlinkZipPath, symBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write symlink zip: %v", err)
+	}
+
+	if _, err := updates.ExtractBinaryToTempFile("tokenpulse-hub_windows_amd64.zip", symlinkZipPath, dir, "tokenpulse-hub.exe"); err == nil {
+		t.Fatal("expected symlink entry in zip archive to be rejected")
+	}
+
+	// Regular zip entry created via zip.Writer.Create must still extract cleanly.
+	regZipPath := filepath.Join(dir, "regular.zip")
+	regBytes := buildTestArchive(t, "tokenpulse-hub_windows_amd64.zip", "tokenpulse-hub.exe", []byte("valid-binary"))
+	if err := os.WriteFile(regZipPath, regBytes, 0o600); err != nil {
+		t.Fatalf("write regular zip: %v", err)
+	}
+	outPath, err := updates.ExtractBinaryToTempFile("tokenpulse-hub_windows_amd64.zip", regZipPath, dir, "tokenpulse-hub.exe")
+	if err != nil {
+		t.Fatalf("expected regular zip entry to extract: %v", err)
+	}
+	defer os.Remove(outPath)
+	got, _ := os.ReadFile(outPath)
+	if string(got) != "valid-binary" {
+		t.Fatalf("extracted content = %q, want valid-binary", got)
+	}
+}
+
+func TestCheckRedirectStripsAuthAcrossHostsAndSanitizesUpdateError(t *testing.T) {
+	var targetAuth string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"tag_name":"v0.4.0","name":"v0.4.0","published_at":"2026-04-01T00:00:00Z"}]`))
+	}))
+	defer targetSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/releases", http.StatusFound)
+	}))
+	defer apiSrv.Close()
+
+	t.Setenv("TOKENPULSE_GITHUB_TOKEN", "ghp_super_secret")
+	svc := updates.NewService("0.2.0")
+	svc.SetAPIBaseURL(apiSrv.URL)
+	// Allow targetSrv host in redirect allowlist via releaseDownloadBaseURL.
+	svc.SetReleaseDownloadBaseURL(targetSrv.URL)
+
+	if err := svc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("CheckNow cross-host redirect failed: %v", err)
+	}
+	if targetAuth != "" {
+		t.Fatalf("expected Authorization header stripped on cross-host redirect, got %q", targetAuth)
+	}
+
+	// Verify updateError redacts URLs, secrets, and filesystem paths.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL + "/internal-updater?key=top-secret-token"
+	closedSrv.Close()
+
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+	svc.SetWebhook(closedURL, "wh-bearer-secret")
+	if _, err := svc.TriggerHubUpdate(context.Background(), "0.3.0"); err == nil {
+		t.Fatal("expected closed webhook to fail")
+	}
+	updErr := svc.GetUpdates(0).Hub.UpdateError
+	if updErr == "" {
+		t.Fatal("expected non-empty sanitized UpdateError")
+	}
+	for _, leaked := range []string{"internal-updater", "top-secret-token", "wh-bearer-secret", "http://"} {
+		if strings.Contains(updErr, leaked) {
+			t.Fatalf("UpdateError leaked %q: %q", leaked, updErr)
+		}
+	}
+}

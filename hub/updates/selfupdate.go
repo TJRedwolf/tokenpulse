@@ -9,12 +9,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -28,14 +30,66 @@ const (
 	webhookUpdateTimeout       = 3 * time.Minute
 	webhookGraceWindow         = 2 * time.Second
 	defaultRestartDelay        = 500 * time.Millisecond
+	maxUpdateErrRunes          = 256
 )
+
+var (
+	updateURLRedactionRE      = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	updateWinPathRedactionRE  = regexp.MustCompile(`[A-Za-z]:\\[^\s"'<>]+`)
+	updateUnixPathRedactionRE = regexp.MustCompile(`(^|[\s"'(:])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)`)
+)
+
+func (s *Service) validateTargetVersion(normTarget string) error {
+	if !isSafeVersionString(normTarget) {
+		return ErrInvalidTargetVer
+	}
+	if strings.Contains(normTarget, "-") {
+		return ErrInvalidTargetVer
+	}
+	if !strings.EqualFold(s.currentVersion, "dev") && !protocol.IsNewerVersion(normTarget, s.currentVersion) {
+		return ErrInvalidTargetVer
+	}
+	return nil
+}
+
+func (s *Service) sanitizeUpdateError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var msg string
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		msg = fmt.Sprintf("%s: %s", strings.ToLower(ue.Op), ue.Err.Error())
+	} else {
+		msg = err.Error()
+	}
+
+	s.mu.RLock()
+	secrets := []string{s.webhookToken, s.githubToken, s.webhookURL}
+	s.mu.RUnlock()
+	for _, secret := range secrets {
+		if trimmed := strings.TrimSpace(secret); trimmed != "" {
+			msg = strings.ReplaceAll(msg, trimmed, "***")
+		}
+	}
+
+	msg = updateURLRedactionRE.ReplaceAllString(msg, "***")
+	msg = updateWinPathRedactionRE.ReplaceAllString(msg, "***")
+	msg = updateUnixPathRedactionRE.ReplaceAllString(msg, "${1}***")
+	msg = strings.Join(strings.Fields(msg), " ")
+	runes := []rune(msg)
+	if len(runes) > maxUpdateErrRunes {
+		msg = string(runes[:maxUpdateErrRunes])
+	}
+	return msg
+}
 
 // TriggerHubUpdate initiates a Hub update via Docker webhook or binary self-update
 // depending on the detected deployment mode.
 func (s *Service) TriggerHubUpdate(ctx context.Context, targetVersion string) (protocol.TriggerUpdateResponse, error) {
 	normTarget := protocol.NormalizeVersion(targetVersion)
-	if !isSafeVersionString(normTarget) {
-		return protocol.TriggerUpdateResponse{}, ErrInvalidTargetVer
+	if err := s.validateTargetVersion(normTarget); err != nil {
+		return protocol.TriggerUpdateResponse{}, err
 	}
 
 	mode := s.DeployMode()
@@ -64,7 +118,7 @@ func (s *Service) TriggerHubUpdate(ctx context.Context, targetVersion string) (p
 			s.updating = false
 			if err != nil {
 				s.updateStatus = protocol.UpdateStatusFailed
-				s.updateError = err.Error()
+				s.updateError = s.sanitizeUpdateError(err)
 			} else {
 				s.updateStatus = UpdateStatusRestarting
 				s.updateError = ""
@@ -171,8 +225,8 @@ func (s *Service) triggerWebhookUpdate(ctx context.Context, targetVersion string
 // TriggerHubSelfUpdate starts an asynchronous in-place binary self-update for the Hub.
 func (s *Service) TriggerHubSelfUpdate(_ context.Context, targetVersion string) error {
 	normTarget := protocol.NormalizeVersion(targetVersion)
-	if !isSafeVersionString(normTarget) {
-		return ErrInvalidTargetVer
+	if err := s.validateTargetVersion(normTarget); err != nil {
+		return err
 	}
 
 	s.selfMu.Lock()
@@ -190,11 +244,12 @@ func (s *Service) TriggerHubSelfUpdate(_ context.Context, targetVersion string) 
 }
 
 func (s *Service) setSelfUpdateFailed(err error) {
+	sanitized := s.sanitizeUpdateError(err)
 	s.selfMu.Lock()
 	defer s.selfMu.Unlock()
 	s.updating = false
 	s.updateStatus = protocol.UpdateStatusFailed
-	s.updateError = err.Error()
+	s.updateError = sanitized
 }
 
 func (s *Service) setSelfUpdateStatus(status string) {
@@ -296,7 +351,7 @@ func (s *Service) downloadToTempFile(ctx context.Context, rawURL string, limit i
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+		return "", "", fmt.Errorf("download returned HTTP %d", resp.StatusCode)
 	}
 
 	tmpFile, err := os.CreateTemp("", "tokenpulse-hub-archive-*")
@@ -340,7 +395,7 @@ func (s *Service) downloadBytes(ctx context.Context, rawURL string, limit int64)
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+		return nil, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -351,6 +406,12 @@ func (s *Service) downloadBytes(ctx context.Context, rawURL string, limit int64)
 		return nil, fmt.Errorf("response exceeded size limit of %d bytes", limit)
 	}
 	return data, nil
+}
+
+// ExtractBinaryToTempFile extracts binName from a .zip or .tar.gz archive into a temporary file in destDir.
+// Only regular file entries are accepted (directories, symlinks, and special files are ignored).
+func ExtractBinaryToTempFile(archiveName, archivePath, destDir, binName string) (string, error) {
+	return extractBinaryToTempFile(archiveName, archivePath, destDir, binName)
 }
 
 func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) (string, error) {
@@ -374,7 +435,7 @@ func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) 
 		}
 		var found *zip.File
 		for _, zf := range zr.File {
-			if !zf.FileInfo().IsDir() && filepath.Base(zf.Name) == binName {
+			if zf.Mode().IsRegular() && filepath.Base(zf.Name) == binName {
 				found = zf
 				break
 			}

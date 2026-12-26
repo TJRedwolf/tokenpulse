@@ -24,7 +24,7 @@ import (
 
 const (
 	maxIngestBatchSize         = 1000
-	maxDecompressedIngestBytes = 16 << 20 // 16 MiB decompressed cap
+	maxDecompressedIngestBytes = 8 << 20 // 8 MiB decompressed cap
 	maxHeartbeatShortLen       = 32
 	maxHeartbeatVersionLen     = 64
 	maxHeartbeatErrorLen       = 512
@@ -246,9 +246,13 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			}
 		}
 
-		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
-		if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
+		query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id} AND disabled = 0"
+		res, err := e.App.DB().NewQuery(query).Bind(params).Execute()
+		if err != nil {
 			return e.InternalServerError("Failed to update device heartbeat.", err)
+		}
+		if rows, rowsErr := res.RowsAffected(); rowsErr == nil && rows == 0 {
+			return e.ForbiddenError("Device is disabled or no longer exists.", nil)
 		}
 
 		resp := protocol.HeartbeatResponse{
@@ -267,7 +271,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 						resp.UpdateCommand = cmd
 					} else {
 						_, _ = e.App.DB().
-							NewQuery("UPDATE devices SET desired_version = '', update_status = {:status}, update_error = {:err}, update_started_at = '' WHERE id = {:id}").
+							NewQuery("UPDATE devices SET desired_version = '', update_status = {:status}, update_error = {:err}, update_started_at = '' WHERE id = {:id} AND disabled = 0").
 							Bind(dbx.Params{
 								"status": protocol.UpdateStatusFailed,
 								"err":    clampUTF8Bytes(err.Error(), maxHeartbeatErrorLen),
@@ -489,10 +493,10 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			(bucket_hour, device, owner, tool, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, record_count)
 			VALUES ({:bucket_hour}, {:device}, {:owner}, {:tool}, {:model}, {:input_tokens}, {:output_tokens}, {:cache_read_tokens}, {:cache_write_tokens}, {:cost_usd}, {:record_count})
 			ON CONFLICT(bucket_hour, device, owner, tool, model) DO UPDATE SET
-				input_tokens = input_tokens + excluded.input_tokens,
-				output_tokens = output_tokens + excluded.output_tokens,
-				cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-				cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+				input_tokens = CASE WHEN input_tokens > 9223372036854775807 - excluded.input_tokens THEN 9223372036854775807 ELSE input_tokens + excluded.input_tokens END,
+				output_tokens = CASE WHEN output_tokens > 9223372036854775807 - excluded.output_tokens THEN 9223372036854775807 ELSE output_tokens + excluded.output_tokens END,
+				cache_read_tokens = CASE WHEN cache_read_tokens > 9223372036854775807 - excluded.cache_read_tokens THEN 9223372036854775807 ELSE cache_read_tokens + excluded.cache_read_tokens END,
+				cache_write_tokens = CASE WHEN cache_write_tokens > 9223372036854775807 - excluded.cache_write_tokens THEN 9223372036854775807 ELSE cache_write_tokens + excluded.cache_write_tokens END,
 				cost_usd = cost_usd + excluded.cost_usd,
 				record_count = record_count + excluded.record_count`
 
@@ -510,7 +514,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			var deviceExists int
 			if err := txApp.DB().
-				NewQuery("SELECT COUNT(*) FROM devices WHERE id = {:id}").
+				NewQuery("SELECT COUNT(*) FROM devices WHERE id = {:id} AND disabled = 0").
 				Bind(dbx.Params{"id": device.Id}).
 				Row(&deviceExists); err != nil {
 				return fmt.Errorf("check device exists: %w", err)
@@ -594,7 +598,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			// Touch device last_seen within the same transaction to avoid a second SQLite commit.
 			if resp.Accepted > 0 {
 				if _, err := txApp.DB().
-					NewQuery("UPDATE devices SET last_seen = {:last_seen}, offline = {:offline} WHERE id = {:id}").
+					NewQuery("UPDATE devices SET last_seen = {:last_seen}, offline = {:offline} WHERE id = {:id} AND disabled = 0").
 					Bind(dbx.Params{
 						"last_seen": time.Now().UTC().Format(sqliteTimeLayout),
 						"offline":   false,

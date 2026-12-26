@@ -1416,9 +1416,86 @@ func TestAnalyticsByOwnerAndGuestRedaction(t *testing.T) {
 		t.Fatalf("guest by_owner device counts missing: %+v", guest.ByOwner)
 	}
 	for _, o := range guest.ByOwner {
-		if o.Email != "" || strings.Contains(o.OwnerName, "@") {
-			t.Fatalf("guest by_owner leaked email: %+v", o)
+		if o.Email != "" || strings.Contains(o.OwnerName, "@") || o.TeamGroup != "" {
+			t.Fatalf("guest by_owner leaked email or team_group: %+v", o)
 		}
+	}
+	for _, fo := range guest.Filters.Owners {
+		if fo.Email != "" || fo.TeamGroup != "" || strings.Contains(fo.Name, "@") {
+			t.Fatalf("guest filters.owners leaked email or team_group: %+v", fo)
+		}
+	}
+}
+
+func TestGuestRedactionHardening(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+
+	// Active user whose display name looks like an email address and belongs to a team_group.
+	activeUser, activeTok := env.createUser(t, "active@example.com", "member", "secret-team", true)
+	activeUser.Set("name", "ops@company.example")
+	if err := env.app.Save(activeUser); err != nil {
+		t.Fatal(err)
+	}
+	// Inactive admin with zero devices and zero usage must not be enumerated in guest Filters.Owners.
+	inactiveAdmin, adminTok := env.createUser(t, "hidden-admin@example.com", "admin", "admin-team", false)
+	inactiveAdmin.Set("name", "Hidden Admin")
+	if err := env.app.Save(inactiveAdmin); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Add(-5 * time.Minute)
+	env.addDeviceUsage(t, activeTok, protocol.UsageRecordDTO{
+		Tool: "codex", Model: "gpt-4o", InputTokens: 500, RecordedAt: now,
+	})
+
+	guestRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC", "", nil)
+	if guestRec.Code != http.StatusOK {
+		t.Fatalf("guest analytics status=%d body=%s", guestRec.Code, guestRec.Body.String())
+	}
+	body := guestRec.Body.String()
+	for _, secret := range []string{"ops@company.example", "active@example.com", "hidden-admin@example.com", "Hidden Admin", inactiveAdmin.Id} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("guest analytics leaked %q in body: %s", secret, body)
+		}
+	}
+
+	var guest protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestRec.Body.Bytes(), &guest); err != nil {
+		t.Fatal(err)
+	}
+	if len(guest.Filters.Owners) != 1 || guest.Filters.Owners[0].ID != activeUser.Id {
+		t.Fatalf("guest filters.owners should exclude zero-device/zero-usage accounts, got %+v", guest.Filters.Owners)
+	}
+	if guest.Filters.Owners[0].TeamGroup != "" || guest.Filters.Owners[0].Email != "" || strings.Contains(guest.Filters.Owners[0].Name, "@") {
+		t.Fatalf("guest filters.owners not redacted: %+v", guest.Filters.Owners[0])
+	}
+	if len(guest.ByOwner) != 1 || guest.ByOwner[0].TeamGroup != "" || guest.ByOwner[0].Email != "" || strings.Contains(guest.ByOwner[0].OwnerName, "@") {
+		t.Fatalf("guest by_owner not redacted: %+v", guest.ByOwner)
+	}
+	if len(guest.ByDevice) != 1 || guest.ByDevice[0].Owner != "" || guest.ByDevice[0].OwnerName != "" {
+		t.Fatalf("guest by_device leaked owner or email-like owner_name: %+v", guest.ByDevice)
+	}
+
+	// Guests must be rejected with 401 when probing ?owner= on both analytics and export.
+	for _, path := range []string{
+		"/api/tokenpulse/analytics?range=7d&owner=" + activeUser.Id,
+		"/api/tokenpulse/analytics/export?range=7d&format=json&owner=" + activeUser.Id,
+	} {
+		if r := env.doJSON(t, http.MethodGet, path, "", nil); r.Code != http.StatusUnauthorized {
+			t.Fatalf("guest %s: got %d, want 401", path, r.Code)
+		}
+	}
+
+	// Authenticated admin still sees full owner metadata, inactive admin in Filters.Owners, and can filter by ?owner=.
+	adminRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC&owner="+activeUser.Id, adminTok, nil)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin owner filter status=%d body=%s", adminRec.Code, adminRec.Body.String())
+	}
+	var adminData protocol.AnalyticsResponse
+	_ = json.Unmarshal(adminRec.Body.Bytes(), &adminData)
+	if len(adminData.Filters.Owners) != 2 || len(adminData.ByOwner) != 1 || adminData.ByOwner[0].TeamGroup != "secret-team" {
+		t.Fatalf("admin analytics owner data mismatch: filters=%+v byOwner=%+v", adminData.Filters.Owners, adminData.ByOwner)
 	}
 }
 

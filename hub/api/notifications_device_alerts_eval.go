@@ -286,6 +286,9 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 	}
 
 	for _, d := range monitored {
+		if ctx.Err() != nil {
+			break
+		}
 		st := states[d.Id]
 		prev := st
 		lastSeen := d.GetDateTime("last_seen").Time().UTC()

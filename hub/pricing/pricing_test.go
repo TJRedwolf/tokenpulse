@@ -1038,6 +1038,84 @@ func TestResetOverrideThenSyncAndRecalculateRestoresOfficialRate(t *testing.T) {
 	}
 }
 
+func TestPricingValidationBoundsRedirectsAndOverflow(t *testing.T) {
+	_, svc := newPricingTestEnv(t, false)
+
+	// 1. UpsertManualPrice rejects out-of-range costs (> $1/token, negative, NaN, Inf) and bad model names.
+	for _, bad := range []protocol.UpdateModelPriceRequest{
+		{Model: "too-expensive", InputCostPerToken: 1.01},
+		{Model: "too-expensive-out", OutputCostPerToken: 2.5},
+		{Model: "neg-cost", InputCostPerToken: -0.001},
+		{Model: "nan-cost", InputCostPerToken: math.NaN()},
+		{Model: "inf-cost", InputCostPerToken: math.Inf(1)},
+		{Model: strings.Repeat("a", protocol.MaxModelLen+1), InputCostPerToken: 0.0001},
+		{Model: "ctrl\x00model", InputCostPerToken: 0.0001},
+		{Model: "newline\nmodel", InputCostPerToken: 0.0001},
+		{Model: "del\x7fmodel", InputCostPerToken: 0.0001},
+	} {
+		if _, err := svc.UpsertManualPrice(bad); err == nil {
+			t.Errorf("expected UpsertManualPrice to reject %+v", bad)
+		}
+	}
+
+	// 2. SyncFromLiteLLM skips invalid model names and out-of-bounds costs while syncing valid entries.
+	longModel := strings.Repeat("m", protocol.MaxModelLen+5)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			%q: {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002, "mode": "chat"},
+			"bad\nctrl": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002, "mode": "chat"},
+			"absurd-cost-model": {"input_cost_per_token": 5.0, "output_cost_per_token": 0.000002, "mode": "chat"},
+			"valid-bounded-model": {"input_cost_per_token": 0.5, "output_cost_per_token": 1.0, "mode": "chat"}
+		}`, longModel)
+	}))
+	defer srv.Close()
+	svc.SetSourceURL(srv.URL)
+
+	synced, err := svc.SyncFromLiteLLM(context.Background())
+	if err != nil {
+		t.Fatalf("SyncFromLiteLLM: %v", err)
+	}
+	if synced != 1 {
+		t.Fatalf("expected only 1 valid model synced, got %d", synced)
+	}
+	if _, ok := svc.LookupRate(longModel); ok {
+		t.Fatal("oversized model name must not be synced")
+	}
+	if _, ok := svc.LookupRate("bad\nctrl"); ok {
+		t.Fatal("control-char model name must not be synced")
+	}
+	if _, ok := svc.LookupRate("absurd-cost-model"); ok {
+		t.Fatal("cost > $1/token model must not be synced")
+	}
+	if _, ok := svc.LookupRate("valid-bounded-model"); !ok {
+		t.Fatal("valid-bounded-model should have been synced")
+	}
+
+	// 3. Redirect cap (> 3 redirects) is enforced on LiteLLM sync client.
+	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/again", http.StatusFound)
+	}))
+	defer loopSrv.Close()
+	svc.SetSourceURL(loopSrv.URL)
+	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil || !strings.Contains(err.Error(), "stopped after 3 redirects") {
+		t.Fatalf("expected redirect cap error, got %v", err)
+	}
+
+	// 4. Overflow guard in ReconcileCostBreakdown and CalculateCostQuoted.
+	huge := pricing.CostBreakdown{
+		InputUSD:  math.MaxFloat64,
+		OutputUSD: math.MaxFloat64,
+	}
+	if rec := pricing.ReconcileCostBreakdown(huge, true, 10.0, false); rec != (pricing.CostBreakdown{}) {
+		t.Fatalf("expected zero breakdown on +Inf component sum, got %+v", rec)
+	}
+	cost, quoted := svc.CalculateCostQuoted("valid-bounded-model", 1_000_000, 1_000_000, 0, 0)
+	if !quoted || math.IsInf(cost, 0) || math.IsNaN(cost) || cost <= 0 {
+		t.Fatalf("expected finite positive cost, got cost=%v quoted=%v", cost, quoted)
+	}
+}
+
 func BenchmarkLookupRate(b *testing.B) {
 	svc := pricing.NewService(nil)
 	models := []string{

@@ -23,8 +23,10 @@ const (
 	DefaultFallbackURL = "https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY,EUR,JPY,GBP,HKD"
 
 	defaultSyncInterval = 12 * time.Hour
+	defaultSyncCooldown = 5 * time.Minute
 	maxBodyBytes        = 1 << 20 // 1 MiB
 	maxValidRate        = 1_000_000
+	maxRedirects        = 3
 )
 
 // SupportedCodes lists all non-USD display currencies accepted by TokenPulse.
@@ -45,6 +47,11 @@ type Snapshot struct {
 	SyncEnabled bool               `json:"fx_sync_enabled"`
 }
 
+type fxSyncCall struct {
+	done chan struct{}
+	err  error
+}
+
 // Service manages periodic synchronization of USD-based display exchange rates.
 type Service struct {
 	httpClient   *http.Client
@@ -52,10 +59,14 @@ type Service struct {
 	fallbackURL  string
 	syncEnabled  bool
 	syncInterval time.Duration
+	syncCooldown time.Duration
 
 	mu        sync.RWMutex
 	liveRates map[string]float64
 	updatedAt time.Time
+
+	syncMu       sync.Mutex
+	inFlightSync *fxSyncCall
 }
 
 // NewService constructs an FX Service configured from environment variables:
@@ -76,13 +87,49 @@ func NewService() *Service {
 	}
 
 	return &Service{
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: checkRedirect,
+		},
 		primaryURL:   primaryURL,
 		fallbackURL:  fallbackURL,
 		syncEnabled:  syncEnabled,
 		syncInterval: defaultSyncInterval,
+		syncCooldown: defaultSyncCooldown,
 		liveRates:    make(map[string]float64),
 	}
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("invalid redirect URL")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("redirect to non-HTTP URL blocked")
+	}
+	if len(via) > 0 && via[len(via)-1].URL != nil {
+		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
+			return errors.New("HTTPS downgrade redirect blocked")
+		}
+		if via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+	}
+	return nil
+}
+
+// SetSyncCooldown overrides the minimum interval between successful outbound FX syncs (useful for unit tests).
+func (s *Service) SetSyncCooldown(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.mu.Lock()
+	s.syncCooldown = d
+	s.mu.Unlock()
 }
 
 // SetURLs overrides the upstream FX URLs (useful for unit tests).
@@ -137,12 +184,16 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 }
 
 // SyncNow immediately fetches fresh FX rates from the configured upstream endpoint(s).
-func (s *Service) SyncNow(ctx context.Context) error {
+// Concurrent callers coalesce into a single in-flight request, and calls within the
+// cooldown window after a recent successful sync return nil using cached rates.
+func (s *Service) SyncNow(ctx context.Context) (err error) {
 	s.mu.RLock()
 	enabled := s.syncEnabled
 	primary := s.primaryURL
 	fallback := s.fallbackURL
 	client := s.httpClient
+	cooldown := s.syncCooldown
+	updatedAt := s.updatedAt
 	s.mu.RUnlock()
 
 	if !enabled {
@@ -151,16 +202,49 @@ func (s *Service) SyncNow(ctx context.Context) error {
 	if primary == "" {
 		return errors.New("fx source url is not configured")
 	}
+	if cooldown > 0 && !updatedAt.IsZero() && time.Since(updatedAt) < cooldown {
+		return nil
+	}
 
-	rates, err := fetchRatesFromURL(ctx, client, primary)
-	if err != nil && fallback != "" {
-		if fbRates, fbErr := fetchRatesFromURL(ctx, client, fallback); fbErr == nil && len(fbRates) > 0 {
-			rates = fbRates
-			err = nil
+	s.syncMu.Lock()
+	s.mu.RLock()
+	cooldown = s.syncCooldown
+	updatedAt = s.updatedAt
+	s.mu.RUnlock()
+	if cooldown > 0 && !updatedAt.IsZero() && time.Since(updatedAt) < cooldown {
+		s.syncMu.Unlock()
+		return nil
+	}
+	if call := s.inFlightSync; call != nil {
+		s.syncMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	if err != nil {
-		return err
+	call := &fxSyncCall{done: make(chan struct{})}
+	s.inFlightSync = call
+	s.syncMu.Unlock()
+
+	defer func() {
+		call.err = err
+		s.syncMu.Lock()
+		s.inFlightSync = nil
+		s.syncMu.Unlock()
+		close(call.done)
+	}()
+
+	rates, fetchErr := fetchRatesFromURL(ctx, client, primary)
+	if fetchErr != nil && fallback != "" {
+		if fbRates, fbErr := fetchRatesFromURL(ctx, client, fallback); fbErr == nil && len(fbRates) > 0 {
+			rates = fbRates
+			fetchErr = nil
+		}
+	}
+	if fetchErr != nil {
+		return fetchErr
 	}
 	if len(rates) == 0 {
 		return errors.New("upstream returned no supported currency rates")

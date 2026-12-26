@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1127,5 +1128,104 @@ func TestUnifiedUSDFormattingAndBudgetCostUnavailable(t *testing.T) {
 	}
 	if !statuses[0].CostUnavailable || statuses[0].PartialCost || statuses[0].Used != 0 {
 		t.Fatalf("expected CostUnavailable=true Used=0 for unpriced cost budget, got %+v", statuses[0])
+	}
+}
+
+func TestDegradedChannelShortCircuitAndConcurrentDispatch(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-hol@example.com", "member", "core", false)
+
+	// Dead channel server: sleeps briefly, then abruptly closes the TCP connection (transport error).
+	var deadHits atomic.Int32
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadHits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer deadSrv.Close()
+
+	// Healthy channel server.
+	var healthyHits atomic.Int32
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer healthySrv.Close()
+
+	createChan := func(name, url string) protocol.NotificationChannelDTO {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+			"name": name,
+			"type": "webhook",
+			"url":  url,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create channel %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var dto protocol.NotificationChannelDTO
+		_ = json.Unmarshal(rec.Body.Bytes(), &dto)
+		return dto
+	}
+	deadCh := createChan("Dead Hook", deadSrv.URL+"/dead")
+	healthyCh := createChan("Healthy Hook", healthySrv.URL+"/ok")
+
+	// Create 3 budgets referencing the same dead channel (budget 1 also references healthyCh).
+	for i, chans := range [][]string{
+		{deadCh.ID, healthyCh.ID},
+		{deadCh.ID},
+		{deadCh.ID},
+	} {
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+			"name":        "HOL Budget " + string(rune('A'+i)),
+			"scope":       "personal",
+			"metric":      "tokens",
+			"period":      "day",
+			"limit":       100,
+			"thresholds":  []int{80},
+			"tz":          "UTC",
+			"channel_ids": chans,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create budget %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	day := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	env.addDeviceUsage(t, aliceTok, protocol.UsageRecordDTO{
+		Tool:        "claude-code",
+		Model:       "claude-sonnet-4-5-20250929",
+		InputTokens: 200,
+		RecordedAt:  day.Add(-5 * time.Minute),
+	})
+
+	n := &notifier{
+		app:     env.app,
+		pricing: env.pricingSvc,
+		sender:  notify.NewSender(true),
+		now:     func() time.Time { return day },
+	}
+
+	// Single tick: dead channel must be dialed only ONCE despite 3 triggered budgets,
+	// while the healthy channel still receives its delivery.
+	n.runOnce(context.Background())
+	if got := deadHits.Load(); got != 1 {
+		t.Fatalf("expected dead channel to be short-circuited after 1 attempt in same tick, got %d hits", got)
+	}
+	if got := healthyHits.Load(); got != 1 {
+		t.Fatalf("expected healthy channel to receive 1 delivery, got %d", got)
+	}
+
+	// On the next tick, per-tick degradation resets so budgets 2 & 3 retry deadCh once.
+	n.runOnce(context.Background())
+	if got := deadHits.Load(); got != 2 {
+		t.Fatalf("expected dead channel to be retried once on next tick (total 2 hits), got %d", got)
 	}
 }

@@ -157,7 +157,17 @@ const (
 	maxDeviceTags           = 32
 	maxDeviceTagLen         = 64
 	defaultMaxDevicesPerUsr = 100
+	maxCostPerTokenUSD      = 1.0
 )
+
+func hasASCIIControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 func maxDevicesPerUser() int {
 	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_MAX_DEVICES_PER_USER"))
@@ -176,6 +186,9 @@ func sanitizeDeviceTags(tags []string) ([]string, error) {
 	}
 	out := make([]string, 0, len(tags))
 	for _, raw := range tags {
+		if hasASCIIControlChars(raw) {
+			return nil, fmt.Errorf("tag must not contain control characters")
+		}
 		t := strings.TrimSpace(raw)
 		if t == "" {
 			continue
@@ -201,12 +214,18 @@ func handleCreateDevice(e *core.RequestEvent) error {
 		return e.BadRequestError("Invalid device payload.", err)
 	}
 
+	if hasASCIIControlChars(req.Name) {
+		return e.BadRequestError("Device name must not contain control characters.", nil)
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return e.BadRequestError("Device name is required.", nil)
 	}
 	if len(name) > maxDeviceNameLen {
 		return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+	}
+	if hasASCIIControlChars(req.GroupName) {
+		return e.BadRequestError("Group name must not contain control characters.", nil)
 	}
 	groupName := strings.TrimSpace(req.GroupName)
 	if len(groupName) > maxDeviceGroupLen {
@@ -283,6 +302,9 @@ func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) er
 		params := dbx.Params{"id": device.Id}
 
 		if req.Name != nil {
+			if hasASCIIControlChars(*req.Name) {
+				return e.BadRequestError("Device name must not contain control characters.", nil)
+			}
 			trimmed := strings.TrimSpace(*req.Name)
 			if trimmed == "" {
 				return e.BadRequestError("Device name must not be empty.", nil)
@@ -294,6 +316,9 @@ func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) er
 			params["name"] = trimmed
 		}
 		if req.GroupName != nil {
+			if hasASCIIControlChars(*req.GroupName) {
+				return e.BadRequestError("Group name must not contain control characters.", nil)
+			}
 			groupName := strings.TrimSpace(*req.GroupName)
 			if len(groupName) > maxDeviceGroupLen {
 				return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
@@ -458,6 +483,9 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 		if err := e.BindBody(&req); err != nil {
 			return e.BadRequestError("Invalid pricing payload.", err)
 		}
+		if hasASCIIControlChars(req.Model) {
+			return e.BadRequestError("Model name must not contain control characters.", nil)
+		}
 		model := strings.TrimSpace(req.Model)
 		if model == "" {
 			return e.BadRequestError("Model name is required.", nil)
@@ -471,8 +499,8 @@ func handleUpdatePricing(pricingSvc *pricing.Service) func(*core.RequestEvent) e
 			req.CacheReadCostPerToken,
 			req.CacheWriteCostPerToken,
 		} {
-			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-				return e.BadRequestError("Token costs must be finite and non-negative.", nil)
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxCostPerTokenUSD {
+				return e.BadRequestError("Token costs must be finite and between 0 and 1.0 USD per token.", nil)
 			}
 		}
 

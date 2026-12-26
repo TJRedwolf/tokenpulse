@@ -72,11 +72,21 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 	}
 
 	zipBytes := []byte("PK-fake-zip-payload")
+	tgzBytes := []byte("GZIP-fake-tar-payload")
 	if err := os.WriteFile(filepath.Join(downloadsDir, "tokenpulse-agent_windows_amd64.zip"), zipBytes, 0o644); err != nil {
 		t.Fatalf("write zip: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(downloadsDir, "tokenpulse-agent_linux_amd64.tar.gz"), tgzBytes, 0o644); err != nil {
+		t.Fatalf("write tar.gz: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(downloadsDir, "checksums.txt"), []byte("deadbeef  tokenpulse-agent_windows_amd64.zip\n"), 0o644); err != nil {
 		t.Fatalf("write checksums: %v", err)
+	}
+	// Disallowed files placed in downloadsDir must be rejected by the allowlist.
+	for _, disallowed := range []string{"evil.html", "notes.txt", "tokenpulse-agent.exe", "tokenpulse-UPPER.zip", "other-agent.tar.gz"} {
+		if err := os.WriteFile(filepath.Join(downloadsDir, disallowed), []byte("<html>xss</html>"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", disallowed, err)
+		}
 	}
 
 	r, err := apis.NewRouter(app)
@@ -126,11 +136,47 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 	if got := rec.Header().Get("Content-Type"); got != "application/zip" {
 		t.Fatalf("Content-Type = %q, want application/zip", got)
 	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Fatalf("CSP = %q, want %q", got, "default-src 'none'; sandbox")
+	}
+	if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
+		t.Fatalf("Content-Disposition = %q, want attachment", got)
+	}
 	if got := rec.Header().Get("Last-Modified"); got != "" {
 		t.Fatalf("expected empty Last-Modified header, got %q", got)
 	}
 	if !bytes.Equal(rec.Body.Bytes(), zipBytes) {
 		t.Fatalf("body mismatch: got %q, want %q", rec.Body.Bytes(), zipBytes)
+	}
+
+	// Unversioned .tar.gz and checksums.txt downloads carry sandbox CSP (and attachment for tar.gz).
+	reqTgz := httptest.NewRequest(http.MethodGet, "/downloads/tokenpulse-agent_linux_amd64.tar.gz", nil)
+	recTgz := httptest.NewRecorder()
+	mux.ServeHTTP(recTgz, reqTgz)
+	if recTgz.Code != http.StatusOK || recTgz.Header().Get("Content-Type") != "application/gzip" ||
+		recTgz.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" ||
+		!strings.HasPrefix(recTgz.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("tar.gz response headers unexpected: status=%d headers=%v", recTgz.Code, recTgz.Header())
+	}
+	reqSum := httptest.NewRequest(http.MethodGet, "/downloads/checksums.txt", nil)
+	recSum := httptest.NewRecorder()
+	mux.ServeHTTP(recSum, reqSum)
+	if recSum.Code != http.StatusOK || recSum.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
+		recSum.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("checksums.txt response headers unexpected: status=%d headers=%v", recSum.Code, recSum.Header())
+	}
+
+	// Disallowed filenames must return 404 with sandbox CSP.
+	for _, disallowed := range []string{"evil.html", "notes.txt", "tokenpulse-agent.exe", "tokenpulse-UPPER.zip", "other-agent.tar.gz"} {
+		reqDis := httptest.NewRequest(http.MethodGet, "/downloads/"+disallowed, nil)
+		recDis := httptest.NewRecorder()
+		mux.ServeHTTP(recDis, reqDis)
+		if recDis.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for disallowed download %q, got %d", disallowed, recDis.Code)
+		}
+		if got := recDis.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+			t.Fatalf("disallowed %q missing sandbox CSP: %q", disallowed, got)
+		}
 	}
 
 	// Matching versioned archive download (with and without 'v' prefix).
@@ -199,18 +245,23 @@ func TestDownloadAndScriptRoutes_NoCacheAndVersioning(t *testing.T) {
 		assertNoCacheHeaders(t, recScript.Header())
 	}
 
-	// Symlinks escaping the downloads root must be rejected (404).
+	// Symlinks escaping the downloads root must be rejected (404), even with an allowlisted archive name.
 	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	linkPath := filepath.Join(downloadsDir, "escape.txt")
-	if err := os.Symlink(outsideFile, linkPath); err == nil {
-		reqEsc := httptest.NewRequest(http.MethodGet, "/downloads/escape.txt", nil)
-		recEsc := httptest.NewRecorder()
-		mux.ServeHTTP(recEsc, reqEsc)
-		if recEsc.Code != http.StatusNotFound {
-			t.Fatalf("expected 404 for symlink escaping downloads root, got %d body=%q", recEsc.Code, recEsc.Body.String())
+	for _, linkName := range []string{"escape.txt", "tokenpulse-agent_escape.zip"} {
+		linkPath := filepath.Join(downloadsDir, linkName)
+		if err := os.Symlink(outsideFile, linkPath); err == nil {
+			reqEsc := httptest.NewRequest(http.MethodGet, "/downloads/"+linkName, nil)
+			recEsc := httptest.NewRecorder()
+			mux.ServeHTTP(recEsc, reqEsc)
+			if recEsc.Code != http.StatusNotFound {
+				t.Fatalf("expected 404 for symlink %q escaping downloads root, got %d body=%q", linkName, recEsc.Code, recEsc.Body.String())
+			}
+			if got := recEsc.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+				t.Fatalf("symlink %q missing sandbox CSP: %q", linkName, got)
+			}
 		}
 	}
 }

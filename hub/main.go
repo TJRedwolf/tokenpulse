@@ -196,6 +196,7 @@ func registerDownloadAndScriptRoutes(
 
 	r.GET("/downloads/{version}/{file}", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
+		e.Response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		reqVer := protocol.NormalizeVersion(e.Request.PathValue("version"))
 		curVer := ""
 		if currentVersionFn != nil {
@@ -209,13 +210,22 @@ func registerDownloadAndScriptRoutes(
 
 	r.GET("/downloads/{path...}", func(e *core.RequestEvent) error {
 		setNoCacheHeaders(e.Response.Header())
+		e.Response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		return e.NotFoundError("file not found.", nil)
 	})
 }
 
+var downloadArchiveRE = regexp.MustCompile(`^tokenpulse-[a-z0-9._-]+\.(tar\.gz|zip)$`)
+
+func isAllowedDownloadFile(name string) bool {
+	return name == "checksums.txt" || downloadArchiveRE.MatchString(name)
+}
+
 func serveDownloadFile(e *core.RequestEvent, name string, dirs []string) error {
-	setNoCacheHeaders(e.Response.Header())
-	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+	h := e.Response.Header()
+	setNoCacheHeaders(h)
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) || !isAllowedDownloadFile(name) {
 		return e.NotFoundError("file not found.", nil)
 	}
 	f, err := openFirstFileInRoots(name, dirs)
@@ -231,11 +241,13 @@ func serveDownloadFile(e *core.RequestEvent, name string, dirs []string) error {
 
 	switch {
 	case name == "checksums.txt":
-		e.Response.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
 	case strings.HasSuffix(name, ".tar.gz"):
-		e.Response.Header().Set("Content-Type", "application/gzip")
+		h.Set("Content-Type", "application/gzip")
+		h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	case strings.HasSuffix(name, ".zip"):
-		e.Response.Header().Set("Content-Type", "application/zip")
+		h.Set("Content-Type", "application/zip")
+		h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	}
 	// Pass a zero modtime so http.ServeContent omits Last-Modified and prevents heuristic proxy caching or stale 304s.
 	http.ServeContent(e.Response, e.Request, name, time.Time{}, f)
