@@ -11,13 +11,107 @@ on:
     - cron: "0 2 * * 1"
   workflow_dispatch:
 
+concurrency:
+  group: security-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - name: Checkout
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed scopes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          set_all() {
+            local val="$1"
+            echo "go=${val}" >> "$GITHUB_OUTPUT"
+            echo "web=${val}" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Scheduled or manual run (${EVENT_NAME}): scanning all scopes."
+            set_all true
+            exit 0
+          fi
+
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ] && \
+              git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && \
+              git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              if ! changed=$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}"); then
+                echo "Failed to diff PR commits; scanning all scopes."
+                set_all true
+                exit 0
+              fi
+            else
+              echo "PR base/head commit unavailable; scanning all scopes."
+              set_all true
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$PUSH_BEFORE" ] || \
+              [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ] || \
+              ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              echo "Initial push, force-push, or missing base commit; scanning all scopes."
+              set_all true
+              exit 0
+            fi
+            if ! changed=$(git -c core.quotepath=false diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}"); then
+              echo "Failed to diff push commits; scanning all scopes."
+              set_all true
+              exit 0
+            fi
+          else
+            echo "Unhandled event (${EVENT_NAME}); scanning all scopes."
+            set_all true
+            exit 0
+          fi
+
+          echo "Changed files:"
+          echo "$changed"
+
+          match() {
+            local pattern="$1"
+            if printf '%s\n' "$changed" | grep -Eq "$pattern"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          echo "go=$(match '^(go\.mod$|go\.sum$|shared/|hub/|agent/|\.github/workflows/security\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "web=$(match '^(web/|\.github/workflows/security\.yml$)')" >> "$GITHUB_OUTPUT"
+
   go-vuln:
     name: Go Vulnerability Check
+    needs: [changes]
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -35,7 +129,10 @@ jobs:
 
   npm-audit:
     name: Web Dependency Audit
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web

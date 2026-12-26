@@ -10,16 +10,116 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      agent: ${{ steps.filter.outputs.agent }}
+      web: ${{ steps.filter.outputs.web }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+      ps1: ${{ steps.filter.outputs.ps1 }}
+      docker_hub: ${{ steps.filter.outputs.docker_hub }}
+      docker_agent: ${{ steps.filter.outputs.docker_agent }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed scopes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          set_all() {
+            local val="$1"
+            for key in go agent web scripts ps1 docker_hub docker_agent; do
+              echo "${key}=${val}" >> "$GITHUB_OUTPUT"
+            done
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual workflow_dispatch: running all scopes."
+            set_all true
+            exit 0
+          fi
+
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ] && \
+              git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && \
+              git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              if ! changed=$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}"); then
+                echo "Failed to diff PR commits; running all scopes."
+                set_all true
+                exit 0
+              fi
+            else
+              echo "PR base/head commit unavailable; running all scopes."
+              set_all true
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$PUSH_BEFORE" ] || \
+              [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ] || \
+              ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              echo "Initial push, force-push, or missing base commit; running all scopes."
+              set_all true
+              exit 0
+            fi
+            if ! changed=$(git -c core.quotepath=false diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}"); then
+              echo "Failed to diff push commits; running all scopes."
+              set_all true
+              exit 0
+            fi
+          else
+            echo "Unhandled event (${EVENT_NAME}); running all scopes."
+            set_all true
+            exit 0
+          fi
+
+          echo "Changed files:"
+          echo "$changed"
+
+          match() {
+            local pattern="$1"
+            if printf '%s\n' "$changed" | grep -Eq "$pattern"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          echo "go=$(match '^(go\.mod$|go\.sum$|shared/|hub/|agent/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "agent=$(match '^(go\.mod$|go\.sum$|shared/|agent/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "web=$(match '^(web/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "scripts=$(match '^(scripts/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "ps1=$(match '^(scripts/install\.ps1$|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "docker_hub=$(match '^(go\.mod$|go\.sum$|shared/|hub/|agent/|web/|scripts/|docker/Dockerfile\.hub$|\.dockerignore$|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "docker_agent=$(match '^(go\.mod$|go\.sum$|shared/|agent/|docker/Dockerfile\.agent$|\.dockerignore$|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+
   go:
     name: Go Lint & Test
+    needs: [changes]
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -45,11 +145,14 @@ jobs:
         run: go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
       - name: Build Hub & Agent binaries
-        run: go build -o bin/ ./hub ./agent
+        run: go build -trimpath -o bin/ ./hub ./agent
 
   go-cross-platform:
     name: Go Cross-Platform Tests (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.agent == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -66,9 +169,33 @@ jobs:
       - name: Run agent tests
         run: go test -count=1 ./agent/...
 
+  ps1-check:
+    name: PowerShell Script Check (PS 5.1)
+    needs: [changes]
+    if: needs.changes.outputs.ps1 == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate install.ps1 syntax (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/install.ps1').Path, [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
+            exit 1
+          }
+          Write-Host "scripts/install.ps1 syntax OK"
+
   web:
     name: Web Typecheck & Build
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -95,6 +222,9 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Build demo bundle
+        run: npm run build:demo
+
       - name: Upload web dist
         uses: actions/upload-artifact@v7
         with:
@@ -104,22 +234,13 @@ jobs:
 
   embed-and-scripts:
     name: Embedded Hub & Script Check
-    needs: [go, web]
+    needs: [changes, go, web]
+    if: always() && !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.scripts == 'true') && (needs.go.result == 'success' || needs.go.result == 'skipped') && (needs.web.result == 'success' || needs.web.result == 'skipped')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-
-      - name: Download web dist
-        uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: hub/dist
 
       - name: Validate install.sh syntax and shellcheck
         run: |
@@ -128,22 +249,37 @@ jobs:
             shellcheck -S warning scripts/install.sh
           fi
 
+      - name: Set up Go
+        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Download web dist
+        if: needs.changes.outputs.web == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: hub/dist
+
+      - name: Prepare placeholder web dist
+        if: needs.changes.outputs.go == 'true' && needs.changes.outputs.web != 'true'
+        run: |
+          mkdir -p hub/dist
+          printf '<!doctype html><title>ci</title>\n' > hub/dist/index.html
+
       - name: Build embedded Hub binary
+        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true'
         run: |
           go build -trimpath -tags embed_web -o bin/tokenpulse-hub ./hub
           ls -lh bin/tokenpulse-hub
 
-  docker-build:
-    name: Docker Build Check
-    needs: [go, web]
+  docker-agent:
+    name: Docker Build Check (Agent)
+    needs: [changes, go]
+    if: always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docker_agent == 'true' && (needs.go.result == 'success' || needs.go.result == 'skipped')
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - name: tokenpulse-hub
-            dockerfile: docker/Dockerfile.hub
-          - name: tokenpulse-agent
-            dockerfile: docker/Dockerfile.agent
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -155,8 +291,72 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: docker/Dockerfile.agent
           platforms: linux/amd64
           push: false
-          cache-from: type=gha,scope=ci-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=ci-${{ matrix.name }}
+          cache-from: type=gha,scope=ci-tokenpulse-agent
+          cache-to: type=gha,mode=max,scope=ci-tokenpulse-agent
+
+  docker-hub:
+    name: Docker Build Check (Hub)
+    needs: [changes, go, web]
+    if: always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docker_hub == 'true' && (needs.go.result == 'success' || needs.go.result == 'skipped') && (needs.web.result == 'success' || needs.web.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile.hub
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=ci-tokenpulse-hub
+          cache-to: type=gha,mode=max,scope=ci-tokenpulse-hub
+
+  ci-summary:
+    name: CI Summary
+    needs: [changes, go, go-cross-platform, ps1-check, web, embed-and-scripts, docker-agent, docker-hub]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all CI jobs succeeded or were skipped
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_GO: ${{ needs.go.result }}
+          RES_GO_CROSS: ${{ needs.go-cross-platform.result }}
+          RES_PS1: ${{ needs.ps1-check.result }}
+          RES_WEB: ${{ needs.web.result }}
+          RES_EMBED: ${{ needs.embed-and-scripts.result }}
+          RES_DOCKER_AGENT: ${{ needs.docker-agent.result }}
+          RES_DOCKER_HUB: ${{ needs.docker-hub.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "changes:${RES_CHANGES}" \
+            "go:${RES_GO}" \
+            "go-cross-platform:${RES_GO_CROSS}" \
+            "ps1-check:${RES_PS1}" \
+            "web:${RES_WEB}" \
+            "embed-and-scripts:${RES_EMBED}" \
+            "docker-agent:${RES_DOCKER_AGENT}" \
+            "docker-hub:${RES_DOCKER_HUB}"; do
+            name="${entry%%:*}"
+            result="${entry#*:}"
+            echo "${name}: ${result}"
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more CI jobs failed or were cancelled."
+            exit 1
+          fi
