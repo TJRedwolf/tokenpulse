@@ -244,7 +244,7 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, msgDir string, files []string, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
 	var dirSig int64 = 17
 	for _, f := range files {
-		if info, err := os.Stat(f); err == nil {
+		if info, err := statRegularFile(f); err == nil {
 			dirSig = dirSig*31 ^ info.Size() ^ info.ModTime().UnixNano()
 		}
 	}

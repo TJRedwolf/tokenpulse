@@ -67,6 +67,7 @@ type clineFileState struct {
 }
 
 type clineUIMessage struct {
+	Index int
 	TS    any
 	Usage *clineAPIReqPayload
 }
@@ -93,34 +94,44 @@ func (m *clineUIMessage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func readClineUIMessages(ctx context.Context, state OffsetStore, path string) ([]clineUIMessage, int64, error) {
-	f, err := os.Open(path)
+func readClineUIMessages(ctx context.Context, state OffsetStore, path string) ([]clineUIMessage, int, int64, error) {
+	f, _, err := openRegularReadOnly(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	defer f.Close()
 	r := &io.LimitedReader{R: f, N: maxReadFileBytes + 1}
 	d := json.NewDecoder(r)
 	open, err := d.Token()
 	if err != nil || open != json.Delim('[') {
-		return nil, 0, fmt.Errorf("invalid Cline message array")
+		return nil, 0, 0, fmt.Errorf("invalid Cline message array")
 	}
 	var msgs []clineUIMessage
+	totalCount := 0
 	for d.More() {
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, 0, 0, cerr
+			}
+		}
 		var m clineUIMessage
 		if err := d.Decode(&m); err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
-		msgs = append(msgs, m)
+		if m.Usage != nil {
+			m.Index = totalCount
+			msgs = append(msgs, m)
+		}
+		totalCount++
 	}
 	if _, err := d.Token(); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if _, err := d.Token(); err != io.EOF || r.N == 0 {
-		return nil, 0, fmt.Errorf("invalid or oversized Cline message array")
+		return nil, 0, 0, fmt.Errorf("invalid or oversized Cline message array")
 	}
-	return msgs, maxReadFileBytes + 1 - r.N, nil
+	return msgs, totalCount, maxReadFileBytes + 1 - r.N, nil
 }
 
 type clineAPIReqPayload struct {
@@ -230,7 +241,7 @@ func collectClineTaskFiles(
 
 		if tf.uiMessages != "" {
 			activeUI[tf.uiMessages] = struct{}{}
-			uiInfo, uiStatErr := os.Stat(tf.uiMessages)
+			uiInfo, uiStatErr := statRegularFile(tf.uiMessages)
 			if uiStatErr != nil {
 				noteReadFailure(ctx, state, tf.uiMessages, uiStatErr)
 				continue
@@ -239,7 +250,7 @@ func collectClineTaskFiles(
 				continue
 			}
 
-			msgs, size, err := readClineUIMessages(ctx, state, tf.uiMessages)
+			msgs, totalCount, size, err := readClineUIMessages(ctx, state, tf.uiMessages)
 			if err != nil {
 				continue
 			}
@@ -269,7 +280,7 @@ func collectClineTaskFiles(
 				prev = (*uiStates)[tf.uiMessages]
 			}
 			var emitted map[int]struct{}
-			if prev != nil && len(msgs) >= prev.lastLen {
+			if prev != nil && totalCount >= prev.lastLen {
 				emitted = make(map[int]struct{}, len(prev.emitted))
 				for idx := range prev.emitted {
 					emitted[idx] = struct{}{}
@@ -279,8 +290,8 @@ func collectClineTaskFiles(
 			}
 			mu.Unlock()
 
-			for i, m := range msgs {
-				if _, already := emitted[i]; already {
+			for _, m := range msgs {
+				if _, already := emitted[m.Index]; already {
 					continue
 				}
 				payload := m.Usage
@@ -299,7 +310,7 @@ func collectClineTaskFiles(
 					tool,
 					model,
 					taskID,
-					fmt.Sprintf("ui-%d", i),
+					fmt.Sprintf("ui-%d", m.Index),
 					"",
 					payload.TokensIn,
 					payload.TokensOut,
@@ -309,7 +320,7 @@ func collectClineTaskFiles(
 				)
 				if ok {
 					records = append(records, rec)
-					emitted[i] = struct{}{}
+					emitted[m.Index] = struct{}{}
 				}
 			}
 
@@ -318,7 +329,7 @@ func collectClineTaskFiles(
 				*uiStates = make(map[string]*clineFileState)
 			}
 			(*uiStates)[tf.uiMessages] = &clineFileState{
-				lastLen: len(msgs),
+				lastLen: totalCount,
 				emitted: emitted,
 			}
 			mu.Unlock()
@@ -326,7 +337,7 @@ func collectClineTaskFiles(
 				state.SetOffset(tf.uiMessages, size)
 			}
 		} else if tf.taskMetadata != "" {
-			metaInfo, metaStatErr := os.Stat(tf.taskMetadata)
+			metaInfo, metaStatErr := statRegularFile(tf.taskMetadata)
 			if metaStatErr != nil {
 				noteReadFailure(ctx, state, tf.taskMetadata, metaStatErr)
 				continue
@@ -354,10 +365,10 @@ func collectClineTaskFiles(
 				if !seen {
 					models = append(models, model)
 				}
-				cur.input += maxInt64Zero(usage.TotalTokensIn)
-				cur.output += maxInt64Zero(usage.TotalTokensOut)
-				cur.cacheRead += maxInt64Zero(usage.TotalCacheReads)
-				cur.cacheWrite += maxInt64Zero(usage.TotalCacheWrites)
+				cur.input = satAddTokens(cur.input, usage.TotalTokensIn)
+				cur.output = satAddTokens(cur.output, usage.TotalTokensOut)
+				cur.cacheRead = satAddTokens(cur.cacheRead, usage.TotalCacheReads)
+				cur.cacheWrite = satAddTokens(cur.cacheWrite, usage.TotalCacheWrites)
 				totals[model] = cur
 			}
 			legacyIDs := previous == nil && (state == nil || state.GetOffset("cline-totals\x00"+tf.taskMetadata) == 0)
@@ -425,7 +436,7 @@ func collectClineCLI3MessagesFile(
 	uiStates *map[string]*clineFileState,
 	forcedTool string,
 ) []protocol.UsageRecordDTO {
-	info, err := os.Stat(path)
+	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return nil

@@ -85,7 +85,7 @@ func (a *OpenMausBotAdapter) Collect(ctx context.Context, roots []string, state 
 					return nil
 				}
 			}
-			inTok := subtractCacheRead(entry.Input, entry.CachedInput+entry.CacheWrite)
+			inTok := subtractCacheRead(entry.Input, satAddTokens(entry.CachedInput, entry.CacheWrite))
 			model := firstNonEmpty(entry.Model, "openmausbot")
 			sessionID := firstNonEmpty(entry.ThreadID, fileSession)
 			msgID := fmt.Sprintf("off-%d", lineOffset)

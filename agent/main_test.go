@@ -592,3 +592,65 @@ func TestCollectionMonitorScannedIgnoresUnknownTool(t *testing.T) {
 		t.Fatalf("unexpected snapshot after unknown tool scan: %+v", snap)
 	}
 }
+
+func TestRedactSchemaValueRedactsSensitiveKeysAndMergesCollisions(t *testing.T) {
+	raw := map[string]any{
+		"safe_key.v1-ok": "hello",
+		"/Users/alice/secret-project": map[string]any{
+			"input_tokens": float64(10),
+		},
+		`C:\Users\bob\repo`: map[string]any{
+			"output_tokens": float64(20),
+		},
+		"alice@example.com":     "secret-email",
+		"key with spaces":       "secret-space",
+		strings.Repeat("a", 49): "too-long-key",
+		"nested":                map[string]any{"user/path": "val"},
+	}
+	redacted := redactSchemaValue(raw, 0).(map[string]any)
+	encoded, _ := json.Marshal(redacted)
+	s := string(encoded)
+	for _, leaked := range []string{"alice", "bob", "secret-project", "example.com", "key with spaces", strings.Repeat("a", 49), "user/path"} {
+		if strings.Contains(s, leaked) {
+			t.Fatalf("redacted schema leaked sensitive key %q: %s", leaked, s)
+		}
+	}
+	if redacted["safe_key.v1-ok"] != "<string:len=5>" {
+		t.Fatalf("expected safe key preserved, got %v", redacted["safe_key.v1-ok"])
+	}
+	merged, ok := redacted["<redacted-key>"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected merged redacted map at <redacted-key>, got %T: %#v", redacted["<redacted-key>"], redacted["<redacted-key>"])
+	}
+	if merged["input_tokens"] != "<number>" || merged["output_tokens"] != "<number>" {
+		t.Fatalf("expected collided redacted schemas to merge cleanly, got %#v", merged)
+	}
+}
+
+func TestPrintRedactedSampleRejectsNonRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := printRedactedSample(dir, 5); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error for directory, got %v", err)
+	}
+}
+
+func TestRedactURLAndTokenFileFlag(t *testing.T) {
+	if got := redactURL("https://alice:supersecret@hub.example.com:8090/path"); strings.Contains(got, "supersecret") || !strings.Contains(got, "hub.example.com:8090") {
+		t.Fatalf("redactURL failed to redact password: %q", got)
+	}
+	if got := redactURL(""); got != "" {
+		t.Fatalf("redactURL('') = %q, want empty", got)
+	}
+
+	tokFile := filepath.Join(t.TempDir(), "tok")
+	if err := os.WriteFile(tokFile, []byte("tp_dev_from_file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseCommonFlags("test", []string{"--token-file", tokFile})
+	if err != nil {
+		t.Fatalf("parseCommonFlags(--token-file): %v", err)
+	}
+	if opts.TokenFile != tokFile {
+		t.Fatalf("opts.TokenFile = %q, want %q", opts.TokenFile, tokFile)
+	}
+}

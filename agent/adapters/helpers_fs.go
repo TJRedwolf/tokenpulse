@@ -217,6 +217,19 @@ func readDirCached(dir string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
+var errNotRegularFile = errors.New("not a regular file")
+
+func statRegularFile(path string) (fs.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	return info, nil
+}
+
 func walkDirCached(root string, fn func(path string, d fs.DirEntry)) {
 	entries, err := readDirCached(root)
 	if err != nil {
@@ -229,6 +242,9 @@ func walkDirCached(root string, fn func(path string, d fs.DirEntry)) {
 				continue
 			}
 			walkDirCached(filepath.Join(root, name), fn)
+			continue
+		}
+		if !d.Type().IsRegular() {
 			continue
 		}
 		fn(filepath.Join(root, name), d)
@@ -246,7 +262,7 @@ func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry)
 			continue
 		}
 		if !info.IsDir() {
-			if f, err := os.Open(root); err == nil {
+			if f, _, err := openRegularReadOnly(root); err == nil {
 				_ = f.Close()
 				readableAny = true
 				if _, ok := seen[root]; !ok {
@@ -262,7 +278,7 @@ func collectMatchingFiles(roots []string, match func(path string, d fs.DirEntry)
 				return
 			}
 			if !readableAny {
-				if f, err := os.Open(path); err == nil {
+				if f, _, err := openRegularReadOnly(path); err == nil {
 					_ = f.Close()
 					readableAny = true
 				}
@@ -298,14 +314,17 @@ func detectWithRoots(tool string, roots []string, defaults []string, match func(
 			}
 			continue
 		}
-		res.Paths = append(res.Paths, r)
 		if info.IsDir() {
+			res.Paths = append(res.Paths, r)
 			if _, readErr := readDirCached(r); readErr != nil && res.Error == "" {
 				res.Error = readErr.Error()
 			}
-		} else if !slices.Contains(files, r) {
-			res.Detected = true
-			res.Error = "cannot open log file"
+		} else if linfo, lerr := os.Lstat(r); lerr == nil && linfo.Mode().IsRegular() {
+			res.Paths = append(res.Paths, r)
+			if !slices.Contains(files, r) {
+				res.Detected = true
+				res.Error = "cannot open log file"
+			}
 		}
 	}
 	return res

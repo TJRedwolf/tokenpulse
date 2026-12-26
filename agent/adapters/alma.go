@@ -150,7 +150,7 @@ func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, db *sql.DB, tableNam
 		if rowID > maxRowID {
 			maxRowID = rowID
 		}
-		inTok := subtractCacheRead(rawIn, crTok+cwTok)
+		inTok := subtractCacheRead(rawIn, satAddTokens(crTok, cwTok))
 		model = firstNonEmpty(model, "alma")
 		sessionID := firstNonEmpty(threadID, tableName)
 		msgID := fmt.Sprintf("%s-%d", tableName, rowID)

@@ -5,6 +5,7 @@ package updater
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -31,12 +32,19 @@ func scheduledTaskName() string {
 	return name
 }
 
+func resolvePowerShellPath() string {
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		return filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	}
+	return "powershell.exe"
+}
+
 func buildRestartCommand(exePath string) *exec.Cmd {
 	if taskName := scheduledTaskName(); taskName != "" {
 		// Re-launch via Windows Task Scheduler after a brief delay so the current task exits cleanly
 		// and remains managed by Task Scheduler (avoiding orphaned processes and KeepAlive lock contention).
 		cmd := exec.Command(
-			"powershell.exe",
+			resolvePowerShellPath(),
 			"-NoProfile",
 			"-NonInteractive",
 			"-WindowStyle", "Hidden",

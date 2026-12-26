@@ -216,20 +216,23 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 	wmWhere := ""
 	wmOrder := "COALESCE(m.gmt_create, 0) ASC, m.id ASC"
 	var args []any
+	args = append(args, maxSQLiteRowTextBytes)
 	if watermark > 0 {
 		wmWhere = " AND m.gmt_create >= ?"
 		wmOrder = "m.gmt_create ASC, m.id ASC"
-		args = []any{watermark}
+		args = append(args, watermark)
 	}
 	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), ''
 		FROM chat_message m
-		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2` + wmWhere + `
+		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?` + wmWhere + `
 		ORDER BY ` + wmOrder
 	if hasChatRecord {
-		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), COALESCE(r.extra, '')
+		args = append([]any{maxSQLiteRowTextBytes}, args...)
+		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''),
+			CASE WHEN length(COALESCE(r.extra, '')) <= ? THEN COALESCE(r.extra, '') ELSE '' END
 			FROM chat_message m
 			LEFT JOIN chat_record r ON m.request_id = r.request_id
-			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2` + wmWhere + `
+			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?` + wmWhere + `
 			ORDER BY ` + wmOrder
 	}
 
@@ -257,6 +260,9 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 	maxCreated := watermark
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var id, sessionID, tokenInfoRaw, extraRaw string
 		var gmtCreate int64
 		if err := rows.Scan(&id, &sessionID, &gmtCreate, &tokenInfoRaw, &extraRaw); err != nil {
@@ -271,7 +277,7 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 			maxCreated = gmtCreate
 			atMaxIDs = make(map[string]struct{})
 		}
-		if gmtCreate == maxCreated {
+		if gmtCreate == maxCreated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
 			atMaxIDs[id] = struct{}{}
 		}
 

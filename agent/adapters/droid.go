@@ -107,7 +107,7 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 }
 
 func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
-	info, err := os.Stat(path)
+	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return protocol.UsageRecordDTO{}, false

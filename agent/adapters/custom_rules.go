@@ -17,6 +17,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	maxCustomRules         = 64
+	maxCustomRuleWalkDepth = 32
+	maxCustomRuleFiles     = 10000
+)
+
 // CustomRulesAdapter executes user-defined YAML/JSON log parsing rules in read-only mode.
 type CustomRulesAdapter struct {
 	Rules []config.CustomRule
@@ -75,11 +81,15 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 		}
 	}
 
-	for _, rule := range a.Rules {
+	rules := a.Rules
+	if len(rules) > maxCustomRules {
+		rules = rules[:maxCustomRules]
+	}
+	for _, rule := range rules {
 		for _, p := range expandRulePatterns(rule.Glob, roots) {
 			addPath(globBaseDir(p))
 		}
-		files := matchRuleGlob(rule.Glob, roots)
+		files := matchRuleGlob(context.Background(), rule.Glob, roots)
 		for _, f := range files {
 			addPath(filepath.Dir(f))
 			if _, ok := seen[f]; ok {
@@ -88,7 +98,7 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 			seen[f] = struct{}{}
 			res.FileCount++
 			res.Detected = true
-			if fh, err := os.Open(f); err == nil {
+			if fh, _, err := openRegularReadOnly(f); err == nil {
 				_ = fh.Close()
 				res.Readable = true
 			}
@@ -103,21 +113,26 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		return nil, nil
 	}
 
+	rules := a.Rules
+	if len(rules) > maxCustomRules {
+		rules = rules[:maxCustomRules]
+	}
+
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
-	filesByRule := make([][]string, len(a.Rules))
+	filesByRule := make([][]string, len(rules))
 	readers := make(map[string]int)
-	for i, rule := range a.Rules {
+	for i, rule := range rules {
 		if ctx.Err() != nil {
 			return nil, nil
 		}
-		filesByRule[i] = matchRuleGlob(rule.Glob, roots)
+		filesByRule[i] = matchRuleGlob(ctx, rule.Glob, roots)
 		for _, path := range filesByRule[i] {
 			readers[path]++
 		}
 	}
 
-	for i, rule := range a.Rules {
+	for i, rule := range rules {
 		if ctx.Err() != nil {
 			break
 		}
@@ -146,7 +161,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 			}
 			switch format {
 			case "json":
-				info, err := os.Stat(path)
+				info, err := statRegularFile(path)
 				if err != nil {
 					noteReadFailure(ctx, state, path, err)
 					continue
@@ -302,34 +317,124 @@ func lookupInt64Parts(obj map[string]any, parts []string) int64 {
 	v := lookupAnyParts(obj, parts)
 	switch n := v.(type) {
 	case float64:
-		return int64(n)
+		return safeFloatToTokens(n)
 	case int64:
-		return n
+		return clampTokens(n)
 	case int:
-		return int64(n)
+		return clampTokens(int64(n))
 	case json.Number:
 		if val, err := n.Int64(); err == nil {
-			return val
+			return clampTokens(val)
 		}
 	case string:
 		if val, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
-			return val
+			return clampTokens(val)
 		}
 	}
 	return 0
 }
 
-func expandRulePatterns(pattern string, roots []string) []string {
-	pattern = expandHome(strings.TrimSpace(pattern))
-	if pattern == "" {
+func hasParentTraversal(pattern string) bool {
+	for _, seg := range strings.FieldsFunc(pattern, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isBareRecursiveBase(prefix string) bool {
+	if strings.TrimSpace(prefix) == "" {
+		return true
+	}
+	baseDir := filepath.Clean(prefix)
+	if baseDir == "." || baseDir == string(filepath.Separator) {
+		return true
+	}
+	vol := filepath.VolumeName(baseDir)
+	return vol != "" && baseDir == vol+string(filepath.Separator)
+}
+
+func canonicalPathOrAbs(p string) string {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return eval
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				eval = filepath.Join(eval, tail[i])
+			}
+			return eval
+		}
+	}
+}
+
+func canonicalCustomRoots(roots []string) []string {
+	resolved := resolveRoots(roots, nil)
+	if len(resolved) == 0 {
 		return nil
 	}
-	if filepath.IsAbs(pattern) || len(roots) == 0 {
-		return []string{pattern}
+	out := make([]string, 0, len(resolved))
+	for _, r := range resolved {
+		out = append(out, canonicalPathOrAbs(r))
 	}
-	patterns := make([]string, 0, len(roots))
-	for _, r := range roots {
-		patterns = append(patterns, filepath.Join(expandHome(r), pattern))
+	return out
+}
+
+func isPathWithinRoots(path string, canonicalRoots []string) bool {
+	target := canonicalPathOrAbs(path)
+	for _, root := range canonicalRoots {
+		rel, err := filepath.Rel(root, target)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func expandRulePatterns(pattern string, roots []string) []string {
+	raw := strings.TrimSpace(pattern)
+	if raw == "" || hasParentTraversal(raw) {
+		return nil
+	}
+	expanded := expandHome(raw)
+	if expanded == "" || hasParentTraversal(expanded) {
+		return nil
+	}
+
+	resolvedRoots := resolveRoots(roots, nil)
+	if len(resolvedRoots) == 0 {
+		if prefix, _, hasRec := strings.Cut(expanded, "**"); hasRec && isBareRecursiveBase(prefix) {
+			return nil
+		}
+		return []string{expanded}
+	}
+
+	canonRoots := canonicalCustomRoots(resolvedRoots)
+	if filepath.IsAbs(expanded) || strings.HasPrefix(raw, "~") {
+		if !isPathWithinRoots(globBaseDir(expanded), canonRoots) {
+			return nil
+		}
+		return []string{expanded}
+	}
+	patterns := make([]string, 0, len(resolvedRoots))
+	for _, r := range resolvedRoots {
+		joined := filepath.Join(r, expanded)
+		if isPathWithinRoots(globBaseDir(joined), canonRoots) {
+			patterns = append(patterns, joined)
+		}
 	}
 	return patterns
 }
@@ -353,48 +458,80 @@ func globBaseDir(pattern string) string {
 	return filepath.Clean(dir)
 }
 
-func matchGlobSegments(relParts, patParts []string) bool {
-	if len(patParts) == 0 {
-		return len(relParts) == 0
-	}
-	if patParts[0] == "**" {
-		for i := 0; i <= len(relParts); i++ {
-			if matchGlobSegments(relParts[i:], patParts[1:]) {
-				return true
-			}
+func collapseGlobStars(parts []string) []string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "**" && len(out) > 0 && out[len(out)-1] == "**" {
+			continue
 		}
-		return false
+		out = append(out, p)
 	}
-	if len(relParts) == 0 {
-		return false
-	}
-	ok, err := filepath.Match(patParts[0], relParts[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchGlobSegments(relParts[1:], patParts[1:])
+	return out
 }
 
-func matchRuleGlob(pattern string, roots []string) []string {
+func matchGlobSegments(relParts, patParts []string) bool {
+	patParts = collapseGlobStars(patParts)
+	n := len(relParts)
+	m := len(patParts)
+	prev := make([]bool, m+1)
+	curr := make([]bool, m+1)
+	prev[m] = true
+	for j := m - 1; j >= 0; j-- {
+		if patParts[j] == "**" {
+			prev[j] = prev[j+1]
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		clear(curr)
+		for j := m - 1; j >= 0; j-- {
+			if patParts[j] == "**" {
+				curr[j] = curr[j+1] || prev[j]
+			} else if ok, err := filepath.Match(patParts[j], relParts[i]); err == nil && ok {
+				curr[j] = prev[j+1]
+			}
+		}
+		prev, curr = curr, prev
+	}
+	return prev[0]
+}
+
+func matchRuleGlob(ctx context.Context, pattern string, roots []string) []string {
 	patterns := expandRulePatterns(pattern, roots)
 	if len(patterns) == 0 {
 		return nil
 	}
+	canonRoots := canonicalCustomRoots(roots)
 
 	seen := make(map[string]struct{})
 	var out []string
 	for _, p := range patterns {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if len(out) >= maxCustomRuleFiles {
+			break
+		}
 		if !strings.Contains(p, "**") {
 			matches, err := filepath.Glob(p)
 			if err != nil {
 				continue
 			}
 			for _, m := range matches {
-				if info, err := os.Stat(m); err == nil && !info.IsDir() {
-					if _, ok := seen[m]; !ok {
-						seen[m] = struct{}{}
-						out = append(out, m)
-					}
+				if ctx != nil && ctx.Err() != nil {
+					break
+				}
+				if len(out) >= maxCustomRuleFiles {
+					break
+				}
+				if _, err := statRegularFile(m); err != nil {
+					continue
+				}
+				if len(canonRoots) > 0 && !isPathWithinRoots(m, canonRoots) {
+					continue
+				}
+				if _, ok := seen[m]; !ok {
+					seen[m] = struct{}{}
+					out = append(out, m)
 				}
 			}
 			continue
@@ -402,17 +539,46 @@ func matchRuleGlob(pattern string, roots []string) []string {
 
 		// Handle recursive "**" glob by walking from the prefix before "**".
 		prefix, suffix, _ := strings.Cut(p, "**")
+		if len(canonRoots) == 0 && isBareRecursiveBase(prefix) {
+			continue
+		}
 		baseDir := filepath.Clean(prefix)
-		if baseDir == "." || baseDir == "" {
+		if baseDir == "" {
 			baseDir = "."
+		}
+		if len(canonRoots) > 0 && !isPathWithinRoots(baseDir, canonRoots) {
+			continue
 		}
 		filePattern := strings.TrimLeft(suffix, string(filepath.Separator)+"/")
 		var patParts []string
 		if filePattern != "" {
-			patParts = append([]string{"**"}, strings.Split(filepath.ToSlash(filePattern), "/")...)
+			patParts = collapseGlobStars(append([]string{"**"}, strings.Split(filepath.ToSlash(filePattern), "/")...))
 		}
 		_ = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if ctx != nil && ctx.Err() != nil {
+				return filepath.SkipAll
+			}
+			if len(out) >= maxCustomRuleFiles {
+				return filepath.SkipAll
+			}
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path != baseDir {
+					if _, skip := skipWalkDirs[d.Name()]; skip {
+						return filepath.SkipDir
+					}
+					if rel, relErr := filepath.Rel(baseDir, path); relErr == nil {
+						depth := strings.Count(filepath.ToSlash(rel), "/") + 1
+						if depth > maxCustomRuleWalkDepth {
+							return filepath.SkipDir
+						}
+					}
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
 				return nil
 			}
 			if len(patParts) > 0 {
@@ -424,6 +590,9 @@ func matchRuleGlob(pattern string, roots []string) []string {
 				if !matchGlobSegments(relParts, patParts) {
 					return nil
 				}
+			}
+			if len(canonRoots) > 0 && !isPathWithinRoots(path, canonRoots) {
+				return nil
 			}
 			if _, ok := seen[path]; !ok {
 				seen[path] = struct{}{}

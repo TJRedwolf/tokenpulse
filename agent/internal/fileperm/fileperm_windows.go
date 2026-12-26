@@ -58,6 +58,18 @@ func buildOwnerOnlySDDL(userSID string) string {
 	return b.String()
 }
 
+func buildOwnerOnlyDirSDDL(userSID string) string {
+	var b strings.Builder
+	b.WriteString("D:P")
+	if userSID != "S-1-5-18" && userSID != "S-1-5-32-544" {
+		b.WriteString("(A;OICI;FA;;;")
+		b.WriteString(userSID)
+		b.WriteByte(')')
+	}
+	b.WriteString("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	return b.String()
+}
+
 // RestrictOwnerOnly sets a protected NTFS DACL on f's file path disabling inheritance and
 // granting full access exclusively to the current process user, SYSTEM, and Administrators.
 // On non-NTFS filesystems (e.g. FAT32/exFAT) where DACLs are unsupported, it degrades gracefully.
@@ -65,15 +77,35 @@ func RestrictOwnerOnly(f *os.File) error {
 	if f == nil {
 		return fmt.Errorf("nil file")
 	}
-	return restrictOwnerOnlyPath(f.Name())
-}
-
-func restrictOwnerOnlyPath(path string) error {
 	userSID, err := currentUserSIDString()
 	if err != nil {
 		return err
 	}
-	sddl := buildOwnerOnlySDDL(userSID)
+	return restrictPathWithSDDL(f.Name(), buildOwnerOnlySDDL(userSID))
+}
+
+// RestrictDirOwnerOnly sets a protected NTFS DACL on dir disabling inheritance and granting
+// full access exclusively to the current process user, SYSTEM, and Administrators, without
+// following symlinks. On non-NTFS filesystems it degrades gracefully.
+func RestrictDirOwnerOnly(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	userSID, err := currentUserSIDString()
+	if err != nil {
+		return err
+	}
+	return restrictPathWithSDDL(dir, buildOwnerOnlyDirSDDL(userSID))
+}
+
+func restrictPathWithSDDL(path, sddl string) error {
 	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
 	if err != nil {
 		return err

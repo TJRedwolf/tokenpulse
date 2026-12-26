@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,7 +15,14 @@ import (
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
-const maxCodexZstdDecompressedBytes = 512 * 1024 * 1024 // 512 MiB
+const (
+	maxCodexZstdPassBytes   = 64 * 1024 * 1024  // 64 MiB per pass
+	maxCodexZstdTotalBytes  = 512 * 1024 * 1024 // 512 MiB hard ceiling per archive
+	minCodexZstdRatioFloor  = 16 * 1024 * 1024  // 16 MiB floor before ratio cap applies
+	maxCodexZstdDecompRatio = 100
+)
+
+var errCodexZstdLimitExceeded = errors.New("codex zstd archive exceeds decompression limit")
 
 type codexUsageKey struct {
 	input      int64
@@ -309,7 +316,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
 
-			uncachedInput := subtractCacheRead(usage.InputTokens, cacheRead+cacheWrite)
+			uncachedInput := subtractCacheRead(usage.InputTokens, satAddTokens(cacheRead, cacheWrite))
 
 			rec, ok := buildRecord(
 				deviceID,
@@ -332,7 +339,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 
 		if strings.HasSuffix(strings.ToLower(path), ".zst") {
 			_ = scanTrackedFile(ctx, path, state, &records, func() error {
-				return scanCodexZstd(ctx, path, state, maxCodexZstdDecompressedBytes, func(line []byte, offset int64, emit bool) error {
+				return scanCodexZstd(ctx, path, state, maxCodexZstdPassBytes, func(line []byte, offset int64, emit bool) error {
 					if len(line) == 0 || !codexLineMatches(line) {
 						return nil
 					}
@@ -342,7 +349,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			continue
 		}
 
-		info, statErr := os.Stat(path)
+		info, statErr := statRegularFile(path)
 		if statErr != nil {
 			noteReadFailure(ctx, state, path, statErr)
 			continue
@@ -377,7 +384,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				meta.hasPendingTUR = cached.hasPendingTUR
 				meta.pendingTUR = cached.pendingTUR
 			} else {
-				peeked := peekCodexSessionMeta(path, startOffset)
+				peeked := peekCodexSessionMeta(ctx, path, startOffset)
 				if peeked.sessionID != "" {
 					meta.sessionID = peeked.sessionID
 				}
@@ -437,12 +444,37 @@ func codexLineMatches(line []byte) bool {
 		bytes.Contains(line, []byte(`"model"`))
 }
 
+func codexZstdMaxAllowed(compressedSize int64) int64 {
+	maxAllowed := int64(minCodexZstdRatioFloor)
+	if compressedSize > 0 {
+		if compressedSize >= maxCodexZstdTotalBytes/maxCodexZstdDecompRatio {
+			maxAllowed = maxCodexZstdTotalBytes
+		} else if byRatio := compressedSize * maxCodexZstdDecompRatio; byRatio > maxAllowed {
+			maxAllowed = byRatio
+		}
+	}
+	if maxAllowed > maxCodexZstdTotalBytes {
+		maxAllowed = maxCodexZstdTotalBytes
+	}
+	return maxAllowed
+}
+
 func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
-	info, err := os.Stat(path)
+	info, err := statRegularFile(path)
 	if err != nil {
 		return err
 	}
-	// A zero resume position marks true EOF for this version of the archive.
+	return scanCodexZstdWithCeiling(ctx, path, info, state, budget, codexZstdMaxAllowed(info.Size()), handleLine)
+}
+
+func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo, state OffsetStore, budget, maxAllowed int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
+	if budget <= 0 {
+		budget = maxCodexZstdPassBytes
+	}
+	if maxAllowed <= 0 {
+		maxAllowed = maxCodexZstdTotalBytes
+	}
+	// A zero resume position marks true EOF (or ceiling reached) for this version of the archive.
 	mtimeKey, progressKey := "zstd-mtime\x00"+path, "zstd-progress\x00"+path
 	var resume int64
 	if state != nil && state.GetOffset(path) == info.Size() && state.GetOffset(mtimeKey) == info.ModTime().UnixNano() {
@@ -451,12 +483,21 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 			return nil
 		}
 	}
+	if resume >= maxAllowed {
+		if state != nil {
+			state.SetOffset(path, info.Size())
+			state.SetOffset(mtimeKey, info.ModTime().UnixNano())
+			state.SetOffset(progressKey, 0)
+		}
+		return errCodexZstdLimitExceeded
+	}
 
-	f, err := os.Open(path)
+	f, finfo, err := openRegularReadOnly(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	info = finfo
 
 	zr, err := acquireZstdDecoder()
 	if err != nil {
@@ -468,17 +509,25 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 	}
 	defer releaseZstdDecoder(zr)
 
+	windowLimit := resume + budget
+	atCeiling := false
+	if windowLimit < resume || windowLimit >= maxAllowed {
+		windowLimit = maxAllowed
+		atCeiling = true
+	}
+
 	// Zstd streams are not seekable. Replay the prefix for session/model context,
 	// emitting only complete records that end beyond the previous checkpoint.
-	window := &io.LimitedReader{R: zr, N: resume + budget}
+	window := &io.LimitedReader{R: zr, N: windowLimit}
 	reader := acquireJSONLReader(window)
 	defer releaseJSONLReader(reader)
 	var offset, next int64
+	var hitCeiling bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, n, oversized, newline, readErr := readLineBounded(reader, maxJSONLLineBytes)
+		line, n, oversized, newline, readErr := readLineBoundedCtx(ctx, reader, maxJSONLLineBytes, maxOversizedLineDrainBytes)
 		if readErr != nil && readErr != io.EOF {
 			return readErr
 		}
@@ -486,12 +535,16 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 			var probe [1]byte
 			pn, perr := zr.Read(probe[:])
 			if pn > 0 {
-				next = offset + n
+				if atCeiling {
+					hitCeiling = true
+				} else {
+					next = offset + n
+				}
 			} else if perr != nil && perr != io.EOF {
 				return perr
 			}
 		}
-		if !oversized && len(line) > 0 && (newline || next == 0) {
+		if !oversized && len(line) > 0 && (newline || (next == 0 && !hitCeiling)) {
 			trimmed := bytes.TrimSpace(line)
 			if !newline && bytes.HasPrefix(trimmed, []byte("{")) && !json.Valid(trimmed) {
 				break
@@ -510,15 +563,18 @@ func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget i
 		state.SetOffset(mtimeKey, info.ModTime().UnixNano())
 		state.SetOffset(progressKey, next)
 	}
+	if hitCeiling {
+		return errCodexZstdLimitExceeded
+	}
 	return nil
 }
 
-func peekCodexSessionMeta(path string, maxOffset int64) codexFileMeta {
+func peekCodexSessionMeta(ctx context.Context, path string, maxOffset int64) codexFileMeta {
 	var meta codexFileMeta
 	if maxOffset <= 0 {
 		return meta
 	}
-	f, err := os.Open(path)
+	f, _, err := openRegularReadOnly(path)
 	if err != nil {
 		return meta
 	}
@@ -527,7 +583,7 @@ func peekCodexSessionMeta(path string, maxOffset int64) codexFileMeta {
 	r := acquireJSONLReader(io.LimitReader(f, maxOffset))
 	defer releaseJSONLReader(r)
 	for {
-		line, n, oversized, _, readErr := readLineBounded(r, maxJSONLLineBytes)
+		line, n, oversized, _, readErr := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)
 		if n > 0 && !oversized {
 			if bytes.Contains(line, []byte(`"session_meta"`)) ||
 				bytes.Contains(line, []byte(`"turn_context"`)) ||

@@ -100,9 +100,9 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 	rows, err := db.QueryContext(ctx,
 		`SELECT rowid, COALESCE(branch_id, ''), CAST(body AS TEXT)
 		FROM timeline_events
-		WHERE kind = 'model/usage' AND rowid > ?
+		WHERE kind = 'model/usage' AND rowid > ? AND length(body) <= ?
 		ORDER BY rowid ASC`,
-		watermark,
+		watermark, maxSQLiteRowTextBytes,
 	)
 	if err != nil {
 		return nil
@@ -113,6 +113,9 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 	maxRowID := watermark
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var rowID int64
 		var branchID, bodyRaw string
 		if err := rows.Scan(&rowID, &branchID, &bodyRaw); err != nil {
@@ -151,7 +154,7 @@ func (a *DimAdapter) collectDimDB(ctx context.Context, dbPath, deviceID string, 
 			u := ev.Data.Usage
 			crTok := firstPositiveInt64(u.CacheReadTokens, u.CachedTokens)
 			cwTok := u.CacheWriteTokens
-			inTok := subtractCacheRead(firstPositiveInt64(u.PromptTokens, u.InputTokens), crTok+cwTok)
+			inTok := subtractCacheRead(firstPositiveInt64(u.PromptTokens, u.InputTokens), satAddTokens(crTok, cwTok))
 			outTok := firstPositiveInt64(u.CompletionTokens, u.OutputTokens)
 			model := firstNonEmpty(ev.Data.Model, "dim")
 			sessionID := firstNonEmpty(branchID, "dim")

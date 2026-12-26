@@ -1,11 +1,13 @@
 package client
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -274,5 +276,60 @@ func TestClientGzipIngestAndUserAgent(t *testing.T) {
 	}
 	if !sawGzip || sawUA != "tokenpulse-agent/test" || decodedCount != 25 || resp.Accepted != 25 {
 		t.Fatalf("unexpected gzip ingest outcome: gzip=%v ua=%q count=%d resp=%+v", sawGzip, sawUA, decodedCount, resp)
+	}
+}
+
+func TestClientSecurityHardening(t *testing.T) {
+	// 1. Invalid proxy_url must not leak embedded credentials in error text.
+	_, err := NewWithOptions("https://hub.example.com", "tok", Options{
+		ProxyURL: "://user:supersecretpass@proxy.local",
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid proxy_url")
+	}
+	if strings.Contains(err.Error(), "supersecretpass") || strings.Contains(err.Error(), "proxy.local") {
+		t.Fatalf("proxy_url error leaked sensitive value: %v", err)
+	}
+
+	// 2. Invalid baseURL scheme rejected.
+	for _, badURL := range []string{"ftp://hub.example.com", "file:///etc/passwd", "not-a-url"} {
+		if _, err := NewWithOptions(badURL, "tok", Options{}); err == nil {
+			t.Fatalf("expected error for invalid baseURL %q", badURL)
+		}
+	}
+
+	// 3. Plaintext HTTP to non-loopback host emits a warning.
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	if _, err := NewWithOptions("http://hub.example.com:8090", "tok", Options{}); err != nil {
+		t.Fatalf("unexpected error for http non-loopback: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "WARNING") {
+		t.Fatalf("expected security warning for non-loopback http hub url, got %q", logBuf.String())
+	}
+
+	// 4. HTTPStatusError strips control chars and truncates body to <= 512 bytes.
+	rawBody := "hello\x00world\r\n\x1b[31mred\x7f" + strings.Repeat("x", 1000)
+	httpErr := &HTTPStatusError{
+		Path:       "/api/tokenpulse/ingest",
+		StatusCode: http.StatusBadRequest,
+		Body:       rawBody,
+	}
+	msg := httpErr.Error()
+	const prefix = "hub /api/tokenpulse/ingest returned status 400: "
+	if !strings.HasPrefix(msg, prefix) {
+		t.Fatalf("unexpected error format: %q", msg)
+	}
+	bodyPart := strings.TrimPrefix(msg, prefix)
+	if len(bodyPart) > maxErrorBodyBytes {
+		t.Fatalf("sanitized error body length %d exceeds %d", len(bodyPart), maxErrorBodyBytes)
+	}
+	for _, r := range bodyPart {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("control char %q remained in sanitized error body", r)
+		}
 	}
 }

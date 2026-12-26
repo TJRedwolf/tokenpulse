@@ -88,7 +88,14 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if !r.checkRequestSecurity(w, req) {
+		return
+	}
 	if !r.authorize(w, req) {
+		return
+	}
+	mediaType, ok := checkContentType(w, req, "application/json", "application/x-protobuf", "application/protobuf")
+	if !ok {
 		return
 	}
 	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
@@ -101,10 +108,13 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var payload otlpExportRequest
-	ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-	if strings.Contains(ct, "application/x-protobuf") || strings.Contains(ct, "application/protobuf") {
+	if mediaType == "application/x-protobuf" || mediaType == "application/protobuf" {
 		payload, err = decodeOTLPMetricsProto(body)
 		if err != nil {
+			if errors.Is(err, errOTLPLimitExceeded) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, "invalid otlp protobuf")
 			return
 		}
@@ -133,7 +143,12 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		tsNano      int64
 	}
 	var prepared []preparedMetricPoint
+	totalElements := 0
 	for _, resource := range payload.ResourceMetrics {
+		if len(resource.Resource.Attributes) > maxOTLPAttrsPerEntity {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+			return
+		}
 		resAttrs := attrsToMap(resource.Resource.Attributes)
 		for _, scope := range resource.ScopeMetrics {
 			for _, metric := range scope.Metrics {
@@ -147,8 +162,17 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 					cumulative := series == metric.Sum && series.AggregationTemporality == otlpTempCumulative
 					isGauge := series == metric.Gauge
 					for _, point := range series.DataPoints {
+						totalElements++
+						if totalElements > maxOTLPElementsPerRequest {
+							writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+							return
+						}
+						if len(point.Attributes) > maxOTLPAttrsPerEntity {
+							writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+							return
+						}
 						value := extractDataPointInt64(point)
-						if value < 0 || (value == 0 && !cumulative) {
+						if value < 0 || value > protocol.MaxTokenCount || (value == 0 && !cumulative) {
 							continue
 						}
 						attrs := attrsToMap(point.Attributes)
@@ -186,6 +210,10 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 							streamKey:   "otlp:" + protocol.HashOneWay(string(stream)),
 							tsNano:      parseNano(point.TimeUnixNano),
 						})
+						if len(prepared) > maxOTLPRecordsPerRequest {
+							writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+							return
+						}
 					}
 				}
 			}
@@ -197,6 +225,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	var records []protocol.UsageRecordDTO
 	if len(prepared) > 0 {
 		records = make([]protocol.UsageRecordDTO, 0, len(prepared))
+		now := time.Now().UTC()
 		func() {
 			r.cumMu.Lock()
 			defer r.cumMu.Unlock()
@@ -206,17 +235,28 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			}
 
 			for _, p := range prepared {
+				if p.value < 0 || p.value > protocol.MaxTokenCount {
+					continue
+				}
+				if !isValidOTLPTimestamp(p.tsNano, now) {
+					continue
+				}
 				value := p.value
+				var pendingWM store.TokenWatermark
+				var hasPendingWM bool
 				if p.cumulative {
-					value = r.applyCumulativeDelta(checkpoint, p.streamKey, value, p.tsNano)
-					if value <= 0 {
+					delta, wm, shouldUpdate := r.computeCumulativeDelta(checkpoint, p.streamKey, value, p.tsNano)
+					if !shouldUpdate {
 						continue
 					}
+					value = delta
+					pendingWM = wm
+					hasPendingWM = true
 				}
 				tsNano := p.tsNano
 				messageID := fmt.Sprintf("%s|%t|%d|%d", p.streamKey, p.isGauge, p.temporality, tsNano)
 				if tsNano <= 0 {
-					tsNano = time.Now().UnixNano()
+					tsNano = now.UnixNano()
 					messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, r.seq.Add(1))
 				}
 				record := protocol.UsageRecordDTO{
@@ -237,7 +277,13 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 				default:
 					record.InputTokens = value
 				}
-				if protocol.ValidateUsageRecord(record) == nil {
+				if protocol.ValidateUsageRecord(record) != nil {
+					continue
+				}
+				if hasPendingWM {
+					r.commitCumulativeWatermark(checkpoint, p.streamKey, pendingWM)
+				}
+				if value > 0 {
 					records = append(records, record)
 				}
 			}
@@ -248,30 +294,48 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	r.persistAndAck(w, len(records))
 }
 
-func (r *Receiver) applyCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) int64 {
+func isValidOTLPTimestamp(tsNano int64, now time.Time) bool {
+	if tsNano == 0 {
+		return true
+	}
+	if tsNano < 0 {
+		return false
+	}
+	ts := time.Unix(0, tsNano).UTC()
+	year := ts.Year()
+	if year < 1970 || year > 2200 {
+		return false
+	}
+	return !ts.After(now.Add(24 * time.Hour))
+}
+
+func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) (int64, store.TokenWatermark, bool) {
 	prev, exists := r.cumState[key]
 	if checkpoint != nil {
 		prev, exists = checkpoint.GetWatermark(key)
 	}
 	if exists && ts > 0 && ts <= prev.SampleUnixNano {
-		return 0
+		return 0, store.TokenWatermark{}, false
 	}
 	wm := store.TokenWatermark{Total: val, SampleUnixNano: ts}
+	if !exists || val < prev.Total {
+		return val, wm, true
+	}
+	return val - prev.Total, wm, true
+}
+
+func (r *Receiver) commitCumulativeWatermark(checkpoint *store.Checkpoint, key string, wm store.TokenWatermark) {
 	if checkpoint != nil {
 		checkpoint.SetWatermark(key, wm)
-	} else {
-		if !exists && len(r.cumState) >= maxCumulativeEntries {
-			for k := range r.cumState {
-				delete(r.cumState, k)
-				break
-			}
+		return
+	}
+	if _, exists := r.cumState[key]; !exists && len(r.cumState) >= maxCumulativeEntries {
+		for k := range r.cumState {
+			delete(r.cumState, k)
+			break
 		}
-		r.cumState[key] = wm
 	}
-	if !exists || val < prev.Total {
-		return val
-	}
-	return val - prev.Total
+	r.cumState[key] = wm
 }
 
 func normalizeTokenBucket(tokenType string) string {
@@ -321,8 +385,12 @@ func (r *Receiver) recordFromOTLPAttributes(resAttrs, itemAttrs map[string]strin
 
 	sessionID := firstNonEmpty(itemAttrs["session.id"], itemAttrs["session_id"], itemAttrs["gen_ai.conversation.id"], itemAttrs["conversation_id"])
 	project := firstNonEmpty(itemAttrs["project.path"], itemAttrs["cwd"], resAttrs["project.path"], resAttrs["working_directory"], resAttrs["cwd"])
+	now := time.Now().UTC()
+	if !isValidOTLPTimestamp(tsNano, now) {
+		return protocol.UsageRecordDTO{}, false
+	}
 	if tsNano <= 0 {
-		tsNano = time.Now().UTC().UnixNano()
+		tsNano = now.UnixNano()
 	}
 	msgID := firstNonEmpty(itemAttrs["gen_ai.response.id"], itemAttrs["request.id"], fallbackID)
 	if msgID == "" {
@@ -385,7 +453,13 @@ func (r *Receiver) handleOTLPTraces(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if !r.checkRequestSecurity(w, req) {
+		return
+	}
 	if !r.authorize(w, req) {
+		return
+	}
+	if _, ok := checkContentType(w, req, "application/json"); !ok {
 		return
 	}
 	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
@@ -406,16 +480,34 @@ func (r *Receiver) handleOTLPTraces(w http.ResponseWriter, req *http.Request) {
 	}
 
 	var records []protocol.UsageRecordDTO
+	totalElements := 0
 	for _, rs := range payload.ResourceSpans {
+		if len(rs.Resource.Attributes) > maxOTLPAttrsPerEntity {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+			return
+		}
 		resAttrs := attrsToMap(rs.Resource.Attributes)
 		for _, ss := range rs.ScopeSpans {
 			for _, sp := range ss.Spans {
+				totalElements++
+				if totalElements > maxOTLPElementsPerRequest {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+					return
+				}
+				if len(sp.Attributes) > maxOTLPAttrsPerEntity {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+					return
+				}
 				tsNano := parseNano(sp.EndTimeUnixNano)
 				if tsNano <= 0 {
 					tsNano = parseNano(sp.StartTimeUnixNano)
 				}
 				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(sp.Attributes), sp.SpanID, tsNano); ok {
 					records = append(records, rec)
+					if len(records) > maxOTLPRecordsPerRequest {
+						writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+						return
+					}
 				}
 			}
 		}
@@ -443,7 +535,13 @@ func (r *Receiver) handleOTLPLogs(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if !r.checkRequestSecurity(w, req) {
+		return
+	}
 	if !r.authorize(w, req) {
+		return
+	}
+	if _, ok := checkContentType(w, req, "application/json"); !ok {
 		return
 	}
 	body, tooLarge, err := readRequestBody(req, maxBodyBytes)
@@ -464,16 +562,34 @@ func (r *Receiver) handleOTLPLogs(w http.ResponseWriter, req *http.Request) {
 	}
 
 	var records []protocol.UsageRecordDTO
+	totalElements := 0
 	for _, rl := range payload.ResourceLogs {
+		if len(rl.Resource.Attributes) > maxOTLPAttrsPerEntity {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+			return
+		}
 		resAttrs := attrsToMap(rl.Resource.Attributes)
 		for _, sl := range rl.ScopeLogs {
 			for _, lr := range sl.LogRecords {
+				totalElements++
+				if totalElements > maxOTLPElementsPerRequest {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+					return
+				}
+				if len(lr.Attributes) > maxOTLPAttrsPerEntity {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+					return
+				}
 				tsNano := parseNano(lr.TimeUnixNano)
 				if tsNano <= 0 {
 					tsNano = parseNano(lr.ObservedTimeUnixNano)
 				}
 				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(lr.Attributes), "", tsNano); ok {
 					records = append(records, rec)
+					if len(records) > maxOTLPRecordsPerRequest {
+						writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+						return
+					}
 				}
 			}
 		}
@@ -502,9 +618,15 @@ func extractDataPointInt64(dp otlpDataPoint) int64 {
 			return n
 		}
 		if f, err := v.Float64(); err == nil {
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(protocol.MaxTokenCount) {
+				return -1
+			}
 			return int64(f)
 		}
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(protocol.MaxTokenCount) {
+			return -1
+		}
 		return int64(v)
 	case int64:
 		return v
@@ -514,7 +636,11 @@ func extractDataPointInt64(dp otlpDataPoint) int64 {
 		}
 	}
 	if dp.AsDouble != nil {
-		return int64(*dp.AsDouble)
+		f := *dp.AsDouble
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(protocol.MaxTokenCount) {
+			return -1
+		}
+		return int64(f)
 	}
 	return 0
 }

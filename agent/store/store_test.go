@@ -548,6 +548,72 @@ func TestStoreSaveGroupCommitConcurrent(t *testing.T) {
 	}
 }
 
+func TestStoreOTLPWatermarkPartitionIsolationAndOffsetCap(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "nested", "state.json")
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	st.nowFn = func() time.Time { return now }
+
+	// Seed local adapter watermarks that must never be evicted by OTLP traffic.
+	st.SetWatermark("cursor:/tmp/db:sess-1", TokenWatermark{Total: 111})
+	st.SetWatermark("zed:/tmp/db:sess-2", TokenWatermark{Total: 222})
+
+	// Flood OTLP watermarks beyond maxPersistedOTLPWatermarks.
+	for i := 0; i < maxPersistedOTLPWatermarks+200; i++ {
+		now = now.Add(time.Second)
+		st.SetWatermark(fmt.Sprintf("otlp:stream-%d", i), TokenWatermark{Total: int64(i)})
+	}
+
+	st.mu.Lock()
+	otlpCount := 0
+	for k := range st.state.Watermarks {
+		if strings.HasPrefix(k, "otlp:") {
+			otlpCount++
+		}
+	}
+	st.mu.Unlock()
+	if otlpCount > maxPersistedOTLPWatermarks {
+		t.Fatalf("otlp watermark count %d exceeds cap %d", otlpCount, maxPersistedOTLPWatermarks)
+	}
+	if wm, ok := st.GetWatermark("cursor:/tmp/db:sess-1"); !ok || wm.Total != 111 {
+		t.Fatalf("local adapter watermark evicted by OTLP flood: ok=%v wm=%+v", ok, wm)
+	}
+	if wm, ok := st.GetWatermark("zed:/tmp/db:sess-2"); !ok || wm.Total != 222 {
+		t.Fatalf("local adapter watermark evicted by OTLP flood: ok=%v wm=%+v", ok, wm)
+	}
+
+	// Verify offset map cap prunes oldest entries when exceeding maxPersistedOffsets.
+	st.mu.Lock()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < maxPersistedOffsets; i++ {
+		st.state.Offsets[fmt.Sprintf("/tmp/old-%d.jsonl", i)] = FileOffset{
+			Offset:    int64(i),
+			UpdatedAt: base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	st.mu.Unlock()
+
+	now = base.Add(time.Duration(maxPersistedOffsets+10) * time.Second)
+	st.SetOffset("/tmp/newest.jsonl", 999)
+
+	st.mu.Lock()
+	offCount := len(st.state.Offsets)
+	st.mu.Unlock()
+	if offCount > maxPersistedOffsets {
+		t.Fatalf("offsets count %d exceeds cap %d", offCount, maxPersistedOffsets)
+	}
+	if got := st.GetOffset("/tmp/newest.jsonl"); got != 999 {
+		t.Fatalf("newest offset lost during cap prune: got %d", got)
+	}
+	if got := st.GetOffset("/tmp/old-0.jsonl"); got != 0 {
+		t.Fatalf("oldest offset should have been evicted, got %d", got)
+	}
+}
+
 func BenchmarkStoreSaveConcurrent(b *testing.B) {
 	statePath := filepath.Join(b.TempDir(), "state.json")
 	st, err := Open(statePath)

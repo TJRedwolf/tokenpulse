@@ -8,15 +8,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
+
+const maxAntigravityStepCacheEntries = 50000
 
 type agStepCache struct {
 	maxStepIdx int
@@ -238,7 +240,7 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 		return nil, false
 	}
 
-	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx ASC", nextIdx)
+	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx >= ? AND length(data) <= ? ORDER BY idx ASC", nextIdx, maxSQLiteRowTextBytes)
 	if err != nil {
 		return nil, false
 	}
@@ -248,6 +250,9 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 	}
 	var genRows []genRow
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var idx int64
 		var data []byte
 		if err := rows.Scan(&idx, &data); err != nil {
@@ -315,12 +320,15 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 			sErr  error
 		)
 		if sc.hasMax {
-			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL", sc.maxStepIdx)
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL AND length(metadata) <= ?", sc.maxStepIdx, maxSQLiteRowTextBytes)
 		} else {
-			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL")
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL AND length(metadata) <= ?", maxSQLiteRowTextBytes)
 		}
 		if sErr == nil {
 			for sRows.Next() {
+				if ctx.Err() != nil {
+					break
+				}
 				var sIdx int
 				var metaBytes []byte
 				if sRows.Scan(&sIdx, &metaBytes) != nil {
@@ -331,13 +339,13 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 					sc.hasMax = true
 				}
 				tsSec, r35, r9 := parseAntigravityStepMeta(metaBytes)
-				if tsSec > 0 {
+				if tsSec > 0 && len(sc.stepTS) < maxAntigravityStepCacheEntries {
 					sc.stepTS[sIdx] = tsSec
 				}
-				if r35 != "" {
+				if r35 != "" && len(sc.m35) < maxAntigravityStepCacheEntries {
 					sc.m35[r35] = agStepRef{idx: sIdx, tsSec: tsSec}
 				}
-				if r9 != "" {
+				if r9 != "" && len(sc.m9) < maxAntigravityStepCacheEntries {
 					sc.m9[r9] = agStepRef{idx: sIdx, tsSec: tsSec}
 				}
 			}
@@ -353,7 +361,7 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 	m35, m9, stepTS := sc.m35, sc.m9, sc.stepTS
 
 	fallbackTS := time.Now().UTC()
-	if info, statErr := os.Stat(dbPath); statErr == nil {
+	if info, statErr := statRegularFile(dbPath); statErr == nil {
 		fallbackTS = info.ModTime().UTC()
 	}
 
@@ -363,11 +371,14 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 	newNextIdx := nextIdx
 
 	for _, row := range genRows {
+		if ctx.Err() != nil {
+			break
+		}
 		if row.idx+1 > newNextIdx {
 			newNextIdx = row.idx + 1
 		}
 		gm := parseAntigravityGenMeta(row.data)
-		if gm.input+gm.output+gm.cacheRead+gm.cacheWrite == 0 || gm.model == "" {
+		if (gm.input == 0 && gm.output == 0 && gm.cacheRead == 0 && gm.cacheWrite == 0) || gm.model == "" {
 			continue
 		}
 
@@ -500,13 +511,13 @@ func parseAntigravityUsageMsg(b []byte) (in, out, cr, cw int64, respID string) {
 			i += m
 			switch fn {
 			case 2:
-				in = int64(v)
+				in = clampUint64ToTokens(v)
 			case 3:
-				out = int64(v)
+				out = clampUint64ToTokens(v)
 			case 4:
-				cw = int64(v)
+				cw = clampUint64ToTokens(v)
 			case 5:
-				cr = int64(v)
+				cr = clampUint64ToTokens(v)
 			}
 		case 2:
 			sub, next, ok := readProtoBytes(b, i)
@@ -639,9 +650,13 @@ func parseAntigravityGenMeta(b []byte) agGenMeta {
 			case 4:
 				gm.input, gm.output, gm.cacheRead, gm.cacheWrite, gm.respID = parseAntigravityUsageMsg(s2)
 			case 19:
-				gm.model = strings.TrimSpace(string(s2))
+				if utf8.Valid(s2) {
+					gm.model = strings.TrimSpace(string(s2))
+				}
 			case 21:
-				displayModel = strings.TrimSpace(string(s2))
+				if utf8.Valid(s2) {
+					displayModel = strings.TrimSpace(string(s2))
+				}
 			case 20:
 				var mk, mv string
 				k := 0

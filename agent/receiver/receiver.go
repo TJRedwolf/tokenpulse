@@ -6,10 +6,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,12 +24,17 @@ import (
 )
 
 const (
-	maxBodyBytes         = 4 << 20 // 4 MiB
-	maxCumulativeEntries = 10000
-	otlpTempUnspecified  = 0
-	otlpTempDelta        = 1
-	otlpTempCumulative   = 2
+	maxBodyBytes              = 4 << 20 // 4 MiB
+	maxCumulativeEntries      = 10000
+	maxOTLPRecordsPerRequest  = 2000
+	maxOTLPElementsPerRequest = 10000
+	maxOTLPAttrsPerEntity     = 256
+	otlpTempUnspecified       = 0
+	otlpTempDelta             = 1
+	otlpTempCumulative        = 2
 )
+
+var errOTLPLimitExceeded = errors.New("otlp request exceeds cardinality limits")
 
 // Receiver is an optional local passive HTTP server for OTLP metrics/traces/logs and webhook hooks.
 type Receiver struct {
@@ -65,6 +73,57 @@ func NewPersistent(listenAddr string, st *store.Store, onQueued func()) *Receive
 // SetAuthToken configures an optional shared Bearer/header token required for /hook and /v1/* endpoints.
 func (r *Receiver) SetAuthToken(token string) {
 	r.authToken = strings.TrimSpace(token)
+}
+
+func (r *Receiver) checkRequestSecurity(w http.ResponseWriter, req *http.Request) bool {
+	if req.Header.Get("Origin") != "" {
+		writeJSONError(w, http.StatusForbidden, "origin header not allowed")
+		return false
+	}
+	if sfs := req.Header.Get("Sec-Fetch-Site"); sfs != "" && !strings.EqualFold(strings.TrimSpace(sfs), "none") {
+		writeJSONError(w, http.StatusForbidden, "cross-site request forbidden")
+		return false
+	}
+	if isLoopbackListenAddr(r.listenAddr) && !isAllowedLoopbackHost(req.Host) {
+		writeJSONError(w, http.StatusForbidden, "invalid host header")
+		return false
+	}
+	return true
+}
+
+func isAllowedLoopbackHost(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimSpace(host)
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+func checkContentType(w http.ResponseWriter, req *http.Request, allowed ...string) (string, bool) {
+	raw := strings.TrimSpace(req.Header.Get("Content-Type"))
+	if raw == "" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported content type")
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "invalid content type")
+		return "", false
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	for _, a := range allowed {
+		if mediaType == a {
+			return mediaType, true
+		}
+	}
+	writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported content type")
+	return "", false
 }
 
 func (r *Receiver) authorize(w http.ResponseWriter, req *http.Request) bool {
@@ -136,12 +195,16 @@ func (r *Receiver) Handler() http.Handler {
 // Start runs the HTTP server until ctx is cancelled.
 func (r *Receiver) Start(ctx context.Context) error {
 	if !isLoopbackListenAddr(r.listenAddr) && r.authToken == "" {
-		log.Printf("WARNING: passive receiver binding to non-loopback address %q without receiver token; configure TOKENPULSE_RECEIVER_TOKEN to require authentication", r.listenAddr)
+		if !strings.EqualFold(strings.TrimSpace(os.Getenv("TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED")), "true") {
+			return fmt.Errorf("refusing to start passive receiver on non-loopback address %q without receiver token; configure TOKENPULSE_RECEIVER_TOKEN or set TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED=true", r.listenAddr)
+		}
+		log.Printf("WARNING: passive receiver binding to non-loopback address %q without receiver token (TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED=true)", r.listenAddr)
 	}
 
 	srv := &http.Server{
 		Addr:              r.listenAddr,
 		Handler:           r.Handler(),
+		MaxHeaderBytes:    64 << 10,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -180,29 +243,40 @@ func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 var receiverGzipReaderPool sync.Pool
 
 func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
-	var reader io.Reader = req.Body
 	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "gzip") {
+		limitedCompressed := &io.LimitedReader{R: req.Body, N: maxBytes + 1}
 		var gr *gzip.Reader
 		if pooled := receiverGzipReaderPool.Get(); pooled != nil {
 			gr = pooled.(*gzip.Reader)
-			if err := gr.Reset(req.Body); err != nil {
+			if err := gr.Reset(limitedCompressed); err != nil {
 				receiverGzipReaderPool.Put(gr)
+				if limitedCompressed.N == 0 {
+					return nil, true, nil
+				}
 				return nil, false, err
 			}
 		} else {
 			var err error
-			gr, err = gzip.NewReader(req.Body)
+			gr, err = gzip.NewReader(limitedCompressed)
 			if err != nil {
+				if limitedCompressed.N == 0 {
+					return nil, true, nil
+				}
 				return nil, false, err
 			}
 		}
+		gr.Multistream(false)
 		defer func() {
 			_ = gr.Close()
 			receiverGzipReaderPool.Put(gr)
 		}()
-		reader = gr
+		body, tooLarge, err := readLimitedBody(gr, maxBytes)
+		if limitedCompressed.N == 0 {
+			return nil, true, nil
+		}
+		return body, tooLarge, err
 	}
-	return readLimitedBody(reader, maxBytes)
+	return readLimitedBody(req.Body, maxBytes)
 }
 
 func firstNonEmpty(vals ...string) string {

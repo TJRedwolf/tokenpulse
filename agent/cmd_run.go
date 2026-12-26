@@ -127,6 +127,8 @@ func runAgent(parent context.Context, args []string) error {
 		}
 	}
 
+	const maxDebouncedPaths = 4096
+
 	var pendingMu sync.Mutex
 	var pendingFull bool
 	pendingPaths := make(map[string]struct{})
@@ -135,9 +137,15 @@ func runAgent(parent context.Context, args []string) error {
 		pendingMu.Lock()
 		if full {
 			pendingFull = true
-		} else {
+			clear(pendingPaths)
+		} else if !pendingFull {
 			for _, p := range paths {
 				if p != "" {
+					if len(pendingPaths) >= maxDebouncedPaths {
+						pendingFull = true
+						clear(pendingPaths)
+						break
+					}
 					pendingPaths[p] = struct{}{}
 				}
 			}
@@ -387,6 +395,7 @@ func runAgent(parent context.Context, args []string) error {
 	var maxWaitTimer *time.Timer
 	var maxWaitCh <-chan time.Time
 	debouncedPaths := make(map[string]struct{})
+	debouncedOverflow := false
 
 	stopDebounceTimers := func() {
 		if debounceTimer != nil {
@@ -403,6 +412,12 @@ func runAgent(parent context.Context, args []string) error {
 
 	flushDebounced := func() {
 		stopDebounceTimers()
+		if debouncedOverflow {
+			debouncedOverflow = false
+			clear(debouncedPaths)
+			scheduleScan(true, nil)
+			return
+		}
 		if len(debouncedPaths) > 0 {
 			paths := make([]string, 0, len(debouncedPaths))
 			for p := range debouncedPaths {
@@ -447,11 +462,18 @@ func runAgent(parent context.Context, args []string) error {
 				continue
 			}
 			if ev.Has(fsnotify.Create) && dw != nil {
-				if info, statErr := os.Stat(ev.Name); statErr == nil && info.IsDir() {
+				if info, statErr := os.Lstat(ev.Name); statErr == nil && info.IsDir() {
 					dw.watchTree(ev.Name)
 				}
 			}
-			debouncedPaths[ev.Name] = struct{}{}
+			if !debouncedOverflow {
+				if len(debouncedPaths) >= maxDebouncedPaths {
+					clear(debouncedPaths)
+					debouncedOverflow = true
+				} else {
+					debouncedPaths[ev.Name] = struct{}{}
+				}
+			}
 			if debounceTimer == nil {
 				debounceTimer = time.NewTimer(watchDebounceDelay)
 				debounceCh = debounceTimer.C

@@ -536,9 +536,37 @@ func writeTempBinary(destDir string, r io.Reader) (string, error) {
 	return tmpPath, nil
 }
 
+func newWebhookHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       webhookTimeout,
+		CheckRedirect: webhookCheckRedirect,
+	}
+}
+
+func webhookCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 5 {
+		return errors.New("too many redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("redirect to disallowed scheme %q rejected", req.URL.Scheme)
+	}
+	if len(via) > 0 {
+		orig := via[0].URL
+		prev := via[len(via)-1].URL
+		if (strings.EqualFold(orig.Scheme, "https") || strings.EqualFold(prev.Scheme, "https")) && scheme != "https" {
+			return errors.New("redirect HTTPS to HTTP downgrade rejected")
+		}
+		if !strings.EqualFold(req.URL.Host, orig.Host) {
+			req.Header.Del("Authorization")
+		}
+	}
+	return nil
+}
+
 // TriggerWebhookUpdate sends an HTTP POST notification to the configured Docker updater webhook.
 func TriggerWebhookUpdate(ctx context.Context, currentVersion, targetVersion string) error {
-	return triggerWebhookUpdateWithClient(ctx, &http.Client{Timeout: webhookTimeout}, currentVersion, targetVersion)
+	return triggerWebhookUpdateWithClient(ctx, newWebhookHTTPClient(), currentVersion, targetVersion)
 }
 
 func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client, currentVersion, targetVersion string) error {

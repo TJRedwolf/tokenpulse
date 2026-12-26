@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,11 +15,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
+
+func newJSONPostRequest(path string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318"+path, body)
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
 
 func TestHookEndpointAndPrivacy(t *testing.T) {
 	var got []protocol.UsageRecordDTO
@@ -38,7 +46,7 @@ func TestHookEndpointAndPrivacy(t *testing.T) {
 		"project_path": "/Users/alice/secret-repo",
 		"recorded_at": "2026-12-01T12:00:00Z"
 	}`
-	req := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(body))
+	req := newJSONPostRequest("/hook", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	recv.Handler().ServeHTTP(w, req)
 
@@ -68,7 +76,7 @@ func TestCumulativeWatermarkSurvivesRestartAndExporterReset(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"fixture.token.usage","sum":{"aggregationTemporality":2,"dataPoints":[{"startTimeUnixNano":"%d","timeUnixNano":"%d","asInt":"%d","attributes":[{"key":"session.id","value":{"stringValue":"private-session-fixture"}},{"key":"model","value":{"stringValue":"fixture"}}]}]}}]}]}]}`, sample.start, sample.end, sample.count)
-		r := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(body))
+		r := newJSONPostRequest("/v1/metrics", strings.NewReader(body))
 		w := httptest.NewRecorder()
 		NewPersistent("", st, nil).Handler().ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
@@ -137,7 +145,7 @@ func TestOTLPMetricsEndpoint(t *testing.T) {
 		}]
 	}`
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewBufferString(otlp))
+	req := newJSONPostRequest("/v1/metrics", bytes.NewBufferString(otlp))
 	w := httptest.NewRecorder()
 	recv.Handler().ServeHTTP(w, req)
 
@@ -173,7 +181,7 @@ func TestOTLPMetricRetryAcrossBatchBoundaries(test *testing.T) {
 				test.Helper()
 				payload := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.instance.id","value":{"stringValue":%q}}]},"scopeMetrics":[{"metrics":[{"name":%q,"sum":{"aggregationTemporality":%q,"dataPoints":[%s]}}]}]}]}`, instance, metric, temporality, strings.Join(points, ","))
 				response := httptest.NewRecorder()
-				handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(payload)))
+				handler.ServeHTTP(response, newJSONPostRequest("/v1/metrics", strings.NewReader(payload)))
 				if response.Code != http.StatusOK {
 					test.Fatal(response.Code)
 				}
@@ -260,7 +268,7 @@ func TestHookRejectsZeroTokens(t *testing.T) {
 	})
 
 	body := `{"tool":"claude-code","model":"claude-sonnet-4","input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0}`
-	req := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(body))
+	req := newJSONPostRequest("/hook", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	recv.Handler().ServeHTTP(w, req)
 
@@ -317,7 +325,7 @@ func TestClampUTF8Bytes(t *testing.T) {
 		"model":        longModel,
 		"input_tokens": 10,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(payload))
+	req := newJSONPostRequest("/hook", bytes.NewReader(payload))
 	w := httptest.NewRecorder()
 	recv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -339,7 +347,7 @@ func TestRequestEntityTooLarge(t *testing.T) {
 	oversized := bytes.Repeat([]byte("a"), maxBodyBytes+1)
 
 	for _, path := range []string{"/hook", "/v1/metrics"} {
-		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(oversized))
+		req := newJSONPostRequest(path, bytes.NewReader(oversized))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusRequestEntityTooLarge {
@@ -349,13 +357,27 @@ func TestRequestEntityTooLarge(t *testing.T) {
 }
 
 func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
+	// Verify 64-bit integer precision (> 2^53) directly through json.Number decoding.
+	var dp otlpDataPoint
+	dec := json.NewDecoder(strings.NewReader(`{"timeUnixNano": 1733054400123456789, "asInt": 9007199254740993}`))
+	dec.UseNumber()
+	if err := dec.Decode(&dp); err != nil {
+		t.Fatalf("decode datapoint: %v", err)
+	}
+	if gotVal := extractDataPointInt64(dp); gotVal != 9007199254740993 {
+		t.Fatalf("extractDataPointInt64 = %d, want 9007199254740993", gotVal)
+	}
+	if gotTS := parseNano(dp.TimeUnixNano); gotTS != 1733054400123456789 {
+		t.Fatalf("parseNano = %d, want 1733054400123456789", gotTS)
+	}
+
 	var got []protocol.UsageRecordDTO
 	recv := New("127.0.0.1:0", "dev-1", func(recs []protocol.UsageRecordDTO) {
 		got = append(got, recs...)
 	})
 
-	// 1733054400123456789 and 9007199254740993 (2^53 + 1) cannot be represented
-	// exactly in float64; json.Decoder.UseNumber() preserves full int64 precision.
+	// 1733054400123456789 cannot be represented exactly in float64; json.Decoder.UseNumber()
+	// preserves full int64 precision for timestamps while token counts stay within MaxTokenCount.
 	otlp := `{
 		"resourceMetrics": [{
 			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "codex"}}]},
@@ -366,7 +388,7 @@ func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
 						"aggregationTemporality": 1,
 						"dataPoints": [{
 							"timeUnixNano": 1733054400123456789,
-							"asInt": 9007199254740993,
+							"asInt": 123456789,
 							"attributes": [
 								{"key": "gen_ai.request.model", "value": {"stringValue": "o3"}},
 								{"key": "gen_ai.token.type", "value": {"stringValue": "input"}},
@@ -380,7 +402,7 @@ func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
 	}`
 
 	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(otlp))
+		req := newJSONPostRequest("/v1/metrics", strings.NewReader(otlp))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -391,8 +413,8 @@ func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(got))
 	}
-	if got[0].InputTokens != 9007199254740993 {
-		t.Fatalf("expected exact 64-bit token count 9007199254740993, got %d", got[0].InputTokens)
+	if got[0].InputTokens != 123456789 {
+		t.Fatalf("expected exact token count 123456789, got %d", got[0].InputTokens)
 	}
 	if got[0].RecordedAt.UnixNano() != 1733054400123456789 {
 		t.Fatalf("expected exact nano timestamp 1733054400123456789, got %d", got[0].RecordedAt.UnixNano())
@@ -424,7 +446,7 @@ func TestOTLP64BitPrecisionAndDeterministicDedup(t *testing.T) {
 		}]
 	}`
 	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(otlpNoTS))
+		req := newJSONPostRequest("/v1/metrics", strings.NewReader(otlpNoTS))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -484,7 +506,7 @@ func TestOTLPCumulativeTemporalityAndReset(t *testing.T) {
 				map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-cum"}},
 			},
 		})
-		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(raw))
+		req := newJSONPostRequest("/v1/metrics", bytes.NewReader(raw))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -538,7 +560,7 @@ func TestOTLPDedupKeyDistinctAcrossModelsAndProjects(t *testing.T) {
 				map[string]any{"key": "project.path", "value": map[string]any{"stringValue": project}},
 			},
 		})
-		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(raw))
+		req := newJSONPostRequest("/v1/metrics", bytes.NewReader(raw))
 		w := httptest.NewRecorder()
 		recv.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -629,7 +651,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 
 	// 2. Missing auth returns 401.
 	unauth := httptest.NewRecorder()
-	h.ServeHTTP(unauth, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(`{"model":"gpt-4o","input_tokens":10}`)))
+	h.ServeHTTP(unauth, newJSONPostRequest("/hook", strings.NewReader(`{"model":"gpt-4o","input_tokens":10}`)))
 	if unauth.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", unauth.Code)
 	}
@@ -639,7 +661,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 	gw := gzip.NewWriter(&gzBuf)
 	_, _ = gw.Write([]byte(`[{"tool":"custom","model":"gpt-4o","input_tokens":100,"output_tokens":50,"cost_usd":0.12,"recorded_at":1765000000},{"model":"gpt-4o","input_tokens":20,"output_tokens":10}]`))
 	_ = gw.Close()
-	hookReq := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(gzBuf.Bytes()))
+	hookReq := newJSONPostRequest("/hook", bytes.NewReader(gzBuf.Bytes()))
 	hookReq.Header.Set("Authorization", "Bearer secret-recv-tok")
 	hookReq.Header.Set("Content-Encoding", "gzip")
 	hookRec := httptest.NewRecorder()
@@ -650,7 +672,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 
 	// 4. OTLP JSON with Proto3 string enum aggregationTemporality.
 	strEnumJSON := `{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeMetrics":[{"metrics":[{"name":"gen_ai.client.token.usage","sum":{"aggregationTemporality":"AGGREGATION_TEMPORALITY_DELTA","dataPoints":[{"asInt":"250","timeUnixNano":"1765000001000000000","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"claude-sonnet-4"}},{"key":"gen_ai.token.type","value":{"stringValue":"input"}}]}]}}]}]}]}`
-	enumReq := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(strEnumJSON))
+	enumReq := newJSONPostRequest("/v1/metrics", strings.NewReader(strEnumJSON))
 	enumReq.Header.Set("X-TokenPulse-Token", "secret-recv-tok")
 	enumRec := httptest.NewRecorder()
 	h.ServeHTTP(enumRec, enumReq)
@@ -674,7 +696,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 	rmMsg = appendProtoBytes(rmMsg, 2, smMsg)
 	pbPayload := appendProtoBytes(nil, 1, rmMsg)
 
-	pbReq := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(pbPayload))
+	pbReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/v1/metrics", bytes.NewReader(pbPayload))
 	pbReq.Header.Set("Authorization", "Bearer secret-recv-tok")
 	pbReq.Header.Set("Content-Type", "application/x-protobuf")
 	pbRec := httptest.NewRecorder()
@@ -685,7 +707,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 
 	// 6. /v1/traces and /v1/logs with GenAI semantic attributes.
 	tracesJSON := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"copilot"}}]},"scopeSpans":[{"spans":[{"spanId":"sp-1","endTimeUnixNano":"1765000003000000000","attributes":[{"key":"gen_ai.response.model","value":{"stringValue":"gpt-4.1"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":400}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":80}}]}]}]}]}`
-	trReq := httptest.NewRequest(http.MethodPost, "/v1/traces", strings.NewReader(tracesJSON))
+	trReq := newJSONPostRequest("/v1/traces", strings.NewReader(tracesJSON))
 	trReq.Header.Set("Authorization", "Bearer secret-recv-tok")
 	trRec := httptest.NewRecorder()
 	h.ServeHTTP(trRec, trReq)
@@ -694,7 +716,7 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 	}
 
 	logsJSON := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1765000004000000000","attributes":[{"key":"model","value":{"stringValue":"claude-sonnet-4"}},{"key":"input_tokens","value":{"intValue":500}},{"key":"output_tokens","value":{"intValue":100}},{"key":"cache_read_tokens","value":{"intValue":200}}]}]}]}]}`
-	lgReq := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader(logsJSON))
+	lgReq := newJSONPostRequest("/v1/logs", strings.NewReader(logsJSON))
 	lgReq.Header.Set("Authorization", "Bearer secret-recv-tok")
 	lgRec := httptest.NewRecorder()
 	h.ServeHTTP(lgRec, lgReq)
@@ -769,7 +791,7 @@ func TestOTLPDistinctTokenTypesDoNotCollide(t *testing.T) {
 			send := func(points ...string) {
 				t.Helper()
 				payload := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeMetrics":[{"metrics":[{"name":"claude_code.token.usage","sum":{"aggregationTemporality":%q,"dataPoints":[%s]}}]}]}]}`, temporality, strings.Join(points, ","))
-				req := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(payload))
+				req := newJSONPostRequest("/v1/metrics", strings.NewReader(payload))
 				w := httptest.NewRecorder()
 				recv.Handler().ServeHTTP(w, req)
 				if w.Code != http.StatusOK {
@@ -826,5 +848,265 @@ func TestOTLPDistinctTokenTypesDoNotCollide(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReceiverCSRFHostAndContentTypeHardening(t *testing.T) {
+	recv := New("127.0.0.1:4318", "dev-1", nil)
+	h := recv.Handler()
+	validHook := `{"model":"gpt-4o","input_tokens":10}`
+
+	// Origin header rejected on all mutating endpoints.
+	for _, path := range []string{"/hook", "/v1/metrics", "/v1/traces", "/v1/logs"} {
+		req := newJSONPostRequest(path, strings.NewReader(validHook))
+		req.Header.Set("Origin", "https://evil.example")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s with Origin: expected 403, got %d", path, w.Code)
+		}
+	}
+
+	// Sec-Fetch-Site rejected unless empty or "none".
+	for _, sfs := range []string{"cross-site", "same-site", "same-origin", " "} {
+		req := newJSONPostRequest("/hook", strings.NewReader(validHook))
+		req.Header.Set("Sec-Fetch-Site", sfs)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site=%q: expected 403, got %d", sfs, w.Code)
+		}
+	}
+	reqNone := newJSONPostRequest("/hook", strings.NewReader(validHook))
+	reqNone.Header.Set("Sec-Fetch-Site", "none")
+	wNone := httptest.NewRecorder()
+	h.ServeHTTP(wNone, reqNone)
+	if wNone.Code != http.StatusOK {
+		t.Fatalf("Sec-Fetch-Site=none: expected 200, got %d", wNone.Code)
+	}
+
+	// DNS rebinding Host validation on loopback listener.
+	for _, badHost := range []string{"evil.example.com:4318", "evil.example.com", "192.168.1.5:4318", "127.0.0.2:4318"} {
+		req := newJSONPostRequest("/hook", strings.NewReader(validHook))
+		req.Host = badHost
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("Host=%q: expected 403, got %d", badHost, w.Code)
+		}
+	}
+	for _, goodHost := range []string{"localhost:4318", "LOCALHOST", "127.0.0.1:4318", "127.0.0.1", "[::1]:4318", "[::1]", "::1"} {
+		req := newJSONPostRequest("/hook", strings.NewReader(validHook))
+		req.Host = goodHost
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Host=%q: expected 200, got %d: %s", goodHost, w.Code, w.Body.String())
+		}
+	}
+
+	// Content-Type allowlist enforcement.
+	for _, tc := range []struct {
+		path string
+		ct   string
+		want int
+	}{
+		{"/hook", "", http.StatusUnsupportedMediaType},
+		{"/hook", "text/plain", http.StatusUnsupportedMediaType},
+		{"/hook", "application/x-protobuf", http.StatusUnsupportedMediaType},
+		{"/hook", "application/json; charset=utf-8", http.StatusOK},
+		{"/v1/traces", "application/x-protobuf", http.StatusUnsupportedMediaType},
+		{"/v1/logs", "text/plain", http.StatusUnsupportedMediaType},
+		{"/v1/metrics", "text/plain", http.StatusUnsupportedMediaType},
+		{"/v1/metrics", "", http.StatusUnsupportedMediaType},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318"+tc.path, strings.NewReader(validHook))
+		if tc.ct != "" {
+			req.Header.Set("Content-Type", tc.ct)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Fatalf("%s Content-Type=%q: got %d, want %d", tc.path, tc.ct, w.Code, tc.want)
+		}
+	}
+}
+
+func TestStartNonLoopbackFailClosed(t *testing.T) {
+	t.Setenv("TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED", "")
+
+	// Non-loopback without token must refuse to start.
+	recv := New("0.0.0.0:0", "dev-1", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := recv.Start(ctx); err == nil {
+		t.Fatal("expected error when starting unauthenticated on non-loopback address")
+	}
+
+	// Non-loopback WITH token starts cleanly (and exits immediately on cancelled ctx).
+	recv.SetAuthToken("strong-secret")
+	if err := recv.Start(ctx); err != nil {
+		t.Fatalf("expected non-loopback with token to start, got error: %v", err)
+	}
+
+	// Explicit opt-in override allows unauthenticated non-loopback.
+	t.Setenv("TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED", "true")
+	recvOverride := New("0.0.0.0:0", "dev-1", nil)
+	if err := recvOverride.Start(ctx); err != nil {
+		t.Fatalf("expected non-loopback with explicit override to start, got error: %v", err)
+	}
+}
+
+func TestReadRequestBodyGzipLimitsAndMultistream(t *testing.T) {
+	// 1. Compressed body exceeding maxBytes rejected before decompression finishes.
+	var hugeCompressed bytes.Buffer
+	gw := gzip.NewWriter(&hugeCompressed)
+	// Write incompressible pseudo-random bytes so compressed size exceeds 256 bytes.
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte((i*31 + 17) ^ (i >> 3))
+	}
+	_, _ = gw.Write(raw)
+	_ = gw.Close()
+	if hugeCompressed.Len() <= 128 {
+		t.Fatalf("expected compressed len > 128, got %d", hugeCompressed.Len())
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/hook", bytes.NewReader(hugeCompressed.Bytes()))
+	req.Header.Set("Content-Encoding", "gzip")
+	if _, tooLarge, err := readRequestBody(req, 128); err != nil || !tooLarge {
+		t.Fatalf("expected tooLarge=true for oversized compressed body, got tooLarge=%v err=%v", tooLarge, err)
+	}
+
+	// 2. Gzip bomb: small compressed payload expanding past maxBytes rejected.
+	var bomb bytes.Buffer
+	bw := gzip.NewWriter(&bomb)
+	_, _ = bw.Write(bytes.Repeat([]byte("A"), 4096))
+	_ = bw.Close()
+	bombReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/hook", bytes.NewReader(bomb.Bytes()))
+	bombReq.Header.Set("Content-Encoding", "gzip")
+	if _, tooLarge, err := readRequestBody(bombReq, 512); err != nil || !tooLarge {
+		t.Fatalf("expected tooLarge=true for gzip bomb, got tooLarge=%v err=%v", tooLarge, err)
+	}
+
+	// 3. Multistream disabled: only first gzip member is read.
+	var multi bytes.Buffer
+	w1 := gzip.NewWriter(&multi)
+	_, _ = w1.Write([]byte(`{"first":true}`))
+	_ = w1.Close()
+	w2 := gzip.NewWriter(&multi)
+	_, _ = w2.Write([]byte(`{"second":true}`))
+	_ = w2.Close()
+	multiReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/hook", bytes.NewReader(multi.Bytes()))
+	multiReq.Header.Set("Content-Encoding", "gzip")
+	gotBody, tooLarge, err := readRequestBody(multiReq, 4096)
+	if err != nil || tooLarge {
+		t.Fatalf("unexpected multistream read error: tooLarge=%v err=%v", tooLarge, err)
+	}
+	if string(gotBody) != `{"first":true}` {
+		t.Fatalf("expected Multistream(false) to return only first member, got %q", string(gotBody))
+	}
+}
+
+func TestOTLPCardinalityLimits(t *testing.T) {
+	recv := New("127.0.0.1:4318", "dev-1", nil)
+	h := recv.Handler()
+
+	// 1. JSON > maxOTLPAttrsPerEntity on resource attributes -> 413.
+	var attrs []string
+	for i := 0; i <= maxOTLPAttrsPerEntity; i++ {
+		attrs = append(attrs, fmt.Sprintf(`{"key":"k%d","value":{"stringValue":"v"}}`, i))
+	}
+	tooManyAttrsJSON := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[%s]},"scopeMetrics":[]}]}`, strings.Join(attrs, ","))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newJSONPostRequest("/v1/metrics", strings.NewReader(tooManyAttrsJSON)))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many JSON resource attrs: expected 413, got %d", w.Code)
+	}
+
+	// 2. JSON > maxOTLPRecordsPerRequest -> 413.
+	var dps []string
+	for i := 0; i <= maxOTLPRecordsPerRequest; i++ {
+		dps = append(dps, fmt.Sprintf(`{"timeUnixNano":"%d","asInt":"1","attributes":[{"key":"model","value":{"stringValue":"gpt-4o"}}]}`, 1733054400000000000+int64(i)))
+	}
+	tooManyRecsJSON := fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"gen_ai.token.usage","sum":{"aggregationTemporality":1,"dataPoints":[%s]}}]}]}]}`, strings.Join(dps, ","))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, newJSONPostRequest("/v1/metrics", strings.NewReader(tooManyRecsJSON)))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many JSON records: expected 413, got %d", w.Code)
+	}
+
+	// 3. Protobuf > maxOTLPAttrsPerEntity -> 413.
+	var resMsg []byte
+	for i := 0; i <= maxOTLPAttrsPerEntity; i++ {
+		resMsg = appendProtoBytes(resMsg, 1, encodeProtoKV(fmt.Sprintf("k%d", i), "v"))
+	}
+	rmMsg := appendProtoBytes(nil, 1, resMsg)
+	pbPayload := appendProtoBytes(nil, 1, rmMsg)
+	pbReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/v1/metrics", bytes.NewReader(pbPayload))
+	pbReq.Header.Set("Content-Type", "application/x-protobuf")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, pbReq)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many protobuf attrs: expected 413, got %d", w.Code)
+	}
+
+	// 4. Traces > maxOTLPAttrsPerEntity -> 413.
+	tooManyTraceAttrs := fmt.Sprintf(`{"resourceSpans":[{"resource":{"attributes":[%s]},"scopeSpans":[]}]}`, strings.Join(attrs, ","))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, newJSONPostRequest("/v1/traces", strings.NewReader(tooManyTraceAttrs)))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many trace attrs: expected 413, got %d", w.Code)
+	}
+
+	// 5. Logs > maxOTLPAttrsPerEntity -> 413.
+	tooManyLogAttrs := fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":[%s]},"scopeLogs":[]}]}`, strings.Join(attrs, ","))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, newJSONPostRequest("/v1/logs", strings.NewReader(tooManyLogAttrs)))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many log attrs: expected 413, got %d", w.Code)
+	}
+}
+
+func TestOTLPCumulativeWatermarkNotMutatedOnInvalidSamples(t *testing.T) {
+	var got []protocol.UsageRecordDTO
+	recv := New("127.0.0.1:4318", "dev-1", func(recs []protocol.UsageRecordDTO) {
+		got = append(got, recs...)
+	})
+
+	send := func(val, ts int64) {
+		raw := buildOTLPSumJSON("claude-code", 2, map[string]any{
+			"timeUnixNano": ts,
+			"asInt":        val,
+			"attributes": []any{
+				map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": "claude-sonnet-4"}},
+				map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
+				map[string]any{"key": "session.id", "value": map[string]any{"stringValue": "sess-wm-guard"}},
+			},
+		})
+		w := httptest.NewRecorder()
+		recv.Handler().ServeHTTP(w, newJSONPostRequest("/v1/metrics", bytes.NewReader(raw)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+	}
+
+	baseTS := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano()
+	send(100, baseTS) // valid baseline -> delta 100
+
+	// Poison attempt 1: future timestamp (+48h) with huge cumulative value.
+	futureTS := time.Now().UTC().Add(48 * time.Hour).UnixNano()
+	send(500000, futureTS)
+
+	// Poison attempt 2: token count exceeding MaxTokenCount.
+	send(protocol.MaxTokenCount+1, baseTS+10)
+
+	// Poison attempt 3: negative timestamp.
+	send(999, -100)
+
+	// Next valid sample should still compute delta against baseline 100, not poisoned watermark!
+	send(150, baseTS+20)
+
+	if len(got) != 2 || got[0].InputTokens != 100 || got[1].InputTokens != 50 {
+		t.Fatalf("expected [100, 50] without watermark poisoning, got %+v", got)
 	}
 }

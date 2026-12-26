@@ -65,7 +65,7 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		active[path] = struct{}{}
 		defaultSession := filepath.Base(filepath.Dir(path))
 
-		info, statErr := os.Stat(path)
+		info, statErr := statRegularFile(path)
 		if statErr != nil {
 			noteReadFailure(ctx, state, path, statErr)
 			continue

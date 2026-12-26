@@ -27,6 +27,7 @@ func detectCmd(args []string) error {
 	fs.StringVar(&opts.Name, "name", "", "device name")
 	fs.StringVar(&opts.URL, "url", "", "hub URL")
 	fs.StringVar(&opts.Token, "token", "", "device token")
+	fs.StringVar(&opts.TokenFile, "token-file", "", "path to file containing device token")
 	fs.DurationVar(&opts.Interval, "interval", 0, "scan/heartbeat interval")
 	fs.StringVar(&opts.Listen, "listen", "", "optional passive HTTP receiver listen address")
 	fs.BoolVar(&asJSON, "json", false, "output detection results as JSON")
@@ -35,6 +36,7 @@ func detectCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	warnCLIToken(opts.Token)
 	cfg, err := config.Load(opts)
 	if err != nil {
 		return err
@@ -133,7 +135,7 @@ func statusCmd(args []string) error {
 
 	fmt.Printf("Device ID:      %s\n", st.DeviceID())
 	fmt.Printf("Device Name:    %s\n", cfg.DeviceName)
-	fmt.Printf("Hub URL:        %s\n", cfg.HubURL)
+	fmt.Printf("Hub URL:        %s\n", redactURL(cfg.HubURL))
 	fmt.Printf("Hub Status:     %s\n", hubStatus)
 	fmt.Printf("Today Sent:     %d\n", st.TodaySent())
 	fmt.Printf("Offline Queue:  %d\n", st.QueueLen())

@@ -15,16 +15,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 const (
-	maxJSONLLineBytes = 16 * 1024 * 1024 // 16 MiB per JSONL line
-	maxReadFileBytes  = 64 * 1024 * 1024 // 64 MiB per full-file JSON read
+	maxJSONLLineBytes          = 16 * 1024 * 1024 // 16 MiB per JSONL line
+	maxOversizedLineDrainBytes = 64 * 1024 * 1024 // 64 MiB max drain for an oversized line without newline
+	maxReadFileBytes           = 64 * 1024 * 1024 // 64 MiB per full-file JSON read
+	maxSQLiteRowTextBytes      = 16 * 1024 * 1024 // 16 MiB cap on SQLite TEXT/BLOB JSON payloads
+	maxDBSeenAtMaxIDs          = 10000            // cap per-DB IDs cached at identical max timestamp
 )
 
-var errFileTooLarge = errors.New("file exceeds maximum read size")
+var (
+	errFileTooLarge      = errors.New("file exceeds maximum read size")
+	errLineDrainExceeded = errors.New("oversized line exceeds maximum drain size")
+)
 
 type sqliteFileSig struct {
 	dbSize   int64
@@ -35,7 +42,7 @@ type sqliteFileSig struct {
 }
 
 func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
-	info, err := os.Stat(dbPath)
+	info, err := statRegularFile(dbPath)
 	if err != nil {
 		return sqliteFileSig{}, false
 	}
@@ -43,7 +50,7 @@ func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
 		dbSize:  info.Size(),
 		dbMtime: info.ModTime().UnixNano(),
 	}
-	if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+	if walInfo, walErr := statRegularFile(dbPath + "-wal"); walErr == nil {
 		sig.walExist = true
 		sig.walSize = walInfo.Size()
 		sig.walMtime = walInfo.ModTime().UnixNano()
@@ -52,14 +59,14 @@ func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
 }
 
 func readFileBounded(ctx context.Context, state OffsetStore, path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, info, err := openRegularReadOnly(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return nil, err
 	}
 	defer f.Close()
 
-	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+	if info.Size() > maxBytes {
 		noteReadFailure(ctx, state, path, errFileTooLarge)
 		return nil, errFileTooLarge
 	}
@@ -98,11 +105,20 @@ func releaseJSONLReader(br *bufio.Reader) {
 
 // readLineBounded reads a single '\n'-delimited line up to maxBytes without
 // unbounded memory growth. If a line exceeds maxBytes, its remaining bytes up to
-// '\n' (or EOF) are drained and discarded, n reports the exact byte length read,
-// and oversized is true.
+// '\n' (or EOF) are drained and discarded up to maxOversizedLineDrainBytes,
+// n reports the exact byte length read, and oversized is true.
 // Note: for single-fragment lines that fit in r's internal buffer, the returned
 // slice aliases r's buffer and is valid until the next read on r.
 func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, oversized bool, hasNewline bool, err error) {
+	return readLineBoundedCtx(context.Background(), r, maxBytes, maxOversizedLineDrainBytes)
+}
+
+func readLineBoundedCtx(ctx context.Context, r *bufio.Reader, maxBytes int, maxDrainBytes int64) (line []byte, n int64, oversized bool, hasNewline bool, err error) {
+	if ctx != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, 0, false, false, cerr
+		}
+	}
 	frag, rerr := r.ReadSlice('\n')
 	if rerr != bufio.ErrBufferFull {
 		n = int64(len(frag))
@@ -118,16 +134,20 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, overs
 	}
 
 	var buf []byte
+	var drained int64
 	for {
 		if len(frag) > 0 {
 			n += int64(len(frag))
 			if !oversized {
 				if len(buf)+len(frag) > maxBytes {
 					oversized = true
+					drained = int64(len(buf)) + int64(len(frag)) - int64(maxBytes)
 					buf = nil
 				} else {
 					buf = append(buf, frag...)
 				}
+			} else {
+				drained += int64(len(frag))
 			}
 			if frag[len(frag)-1] == '\n' {
 				hasNewline = true
@@ -135,6 +155,14 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, n int64, overs
 		}
 		if rerr != bufio.ErrBufferFull {
 			return buf, n, oversized, hasNewline, rerr
+		}
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, n, oversized, hasNewline, cerr
+			}
+		}
+		if oversized && maxDrainBytes > 0 && drained >= maxDrainBytes {
+			return nil, n, true, hasNewline, errLineDrainExceeded
 		}
 		frag, rerr = r.ReadSlice('\n')
 	}
@@ -145,7 +173,7 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	slashed = strings.ReplaceAll(slashed, "%", "%25")
 	slashed = strings.ReplaceAll(slashed, "?", "%3F")
 	slashed = strings.ReplaceAll(slashed, "#", "%23")
-	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", slashed)
+	return fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)&_pragma=query_only(1)&_pragma=trusted_schema(0)", slashed)
 }
 
 func probeSQLiteReadOnly(ctx context.Context, db *sql.DB) error {
@@ -167,9 +195,15 @@ func probeSQLiteReadOnly(ctx context.Context, db *sql.DB) error {
 // On read-only mounts (e.g. Docker :ro) where SQLite cannot create -shm for WAL,
 // it safely falls back to immutable=1 when no non-empty -wal sidecar exists.
 func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (*sql.DB, error) {
-	if _, err := os.Stat(dbPath); err != nil {
+	if _, err := statRegularFile(dbPath); err != nil {
 		noteReadFailure(ctx, state, dbPath, err)
 		return nil, err
+	}
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if info, err := os.Lstat(sidecar); err == nil && !info.Mode().IsRegular() {
+			noteReadFailure(ctx, state, dbPath, errNotRegularFile)
+			return nil, errNotRegularFile
+		}
 	}
 	dsn := sqliteReadOnlyDSN(dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -177,6 +211,7 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 		noteReadFailure(ctx, state, dbPath, err)
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
 	probeErr := probeSQLiteReadOnly(ctx, db)
 	if probeErr == nil {
 		return db, nil
@@ -185,7 +220,7 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 	if ctx != nil && ctx.Err() != nil {
 		return nil, probeErr
 	}
-	walInfo, walErr := os.Stat(dbPath + "-wal")
+	walInfo, walErr := statRegularFile(dbPath + "-wal")
 	if walErr == nil && walInfo.Size() > 0 {
 		noteReadFailure(ctx, state, dbPath, probeErr)
 		return nil, probeErr
@@ -195,6 +230,7 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 		noteReadFailure(ctx, state, dbPath, probeErr)
 		return nil, probeErr
 	}
+	immDB.SetMaxOpenConns(1)
 	if immProbe := probeSQLiteReadOnly(ctx, immDB); immProbe != nil {
 		_ = immDB.Close()
 		noteReadFailure(ctx, state, dbPath, probeErr)
@@ -204,12 +240,12 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 }
 
 func sqliteSigHash(dbPath string) int64 {
-	info, err := os.Stat(dbPath)
+	info, err := statRegularFile(dbPath)
 	if err != nil {
 		return 0
 	}
 	sig := info.ModTime().UnixNano() ^ info.Size()
-	if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+	if walInfo, walErr := statRegularFile(dbPath + "-wal"); walErr == nil {
 		sig ^= walInfo.ModTime().UnixNano() ^ walInfo.Size()
 	}
 	if sig == 0 {
@@ -258,34 +294,110 @@ func clampUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+func clampTokens(v int64) int64 {
+	if v <= 0 {
+		return 0
+	}
+	if v > protocol.MaxTokenCount {
+		return protocol.MaxTokenCount
+	}
+	return v
+}
+
+func clampUint64ToTokens(v uint64) int64 {
+	if v > uint64(protocol.MaxTokenCount) {
+		return protocol.MaxTokenCount
+	}
+	return int64(v)
+}
+
+func satAddTokens(a, b int64) int64 {
+	a = clampTokens(a)
+	b = clampTokens(b)
+	if a >= protocol.MaxTokenCount-b {
+		return protocol.MaxTokenCount
+	}
+	return a + b
+}
+
+func safeFloatToTokens(f float64) int64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	if f >= float64(protocol.MaxTokenCount) {
+		return protocol.MaxTokenCount
+	}
+	return int64(f)
+}
+
+func sanitizeSingleLineUTF8(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	clean := true
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			clean = false
+			break
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			clean = false
+			break
+		}
+		i += size
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != 0x7f {
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		b.WriteRune(r)
+		i += size
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func buildRecord(
 	deviceID, tool, model, sessionID, msgID, projectPath string,
 	inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64,
 	ts time.Time,
 ) (protocol.UsageRecordDTO, bool) {
-	model = strings.TrimSpace(model)
-	tool = strings.TrimSpace(tool)
+	tool = sanitizeSingleLineUTF8(tool)
+	model = sanitizeSingleLineUTF8(model)
 	if model == "" || tool == "" {
 		return protocol.UsageRecordDTO{}, false
 	}
-	tool = clampUTF8Bytes(tool, protocol.MaxToolLen)
-	model = clampUTF8Bytes(model, protocol.MaxModelLen)
+	tool = strings.TrimSpace(clampUTF8Bytes(tool, protocol.MaxToolLen))
+	model = strings.TrimSpace(clampUTF8Bytes(model, protocol.MaxModelLen))
 	if tool == "" || model == "" {
 		return protocol.UsageRecordDTO{}, false
 	}
 
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	if outputTokens < 0 {
-		outputTokens = 0
-	}
-	if cacheReadTokens < 0 {
-		cacheReadTokens = 0
-	}
-	if cacheWriteTokens < 0 {
-		cacheWriteTokens = 0
-	}
+	inputTokens = clampTokens(inputTokens)
+	outputTokens = clampTokens(outputTokens)
+	cacheReadTokens = clampTokens(cacheReadTokens)
+	cacheWriteTokens = clampTokens(cacheWriteTokens)
 	if inputTokens == 0 && outputTokens == 0 && cacheReadTokens == 0 && cacheWriteTokens == 0 {
 		return protocol.UsageRecordDTO{}, false
 	}
@@ -296,7 +408,7 @@ func buildRecord(
 		ts = ts.UTC()
 	}
 
-	return protocol.UsageRecordDTO{
+	rec := protocol.UsageRecordDTO{
 		DedupKey:         protocol.MakeDedupKey(deviceID, tool, sessionID, msgID),
 		Tool:             tool,
 		Model:            model,
@@ -307,7 +419,11 @@ func buildRecord(
 		ProjectHash:      protocol.HashOneWay(projectPath),
 		SessionHash:      protocol.HashOneWay(sessionID),
 		RecordedAt:       ts,
-	}, true
+	}
+	if err := protocol.ValidateUsageRecord(rec); err != nil {
+		return protocol.UsageRecordDTO{}, false
+	}
+	return rec, true
 }
 
 func parseTimestamp(v any) time.Time {

@@ -175,6 +175,9 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 	maxStarted := watermark
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var id, sessionID, modelID, dir string
 		var startedAt, inTok, outTok, reasonTok, crTok, cwTok int64
 		if err := rows.Scan(&id, &sessionID, &modelID, &startedAt, &inTok, &outTok, &reasonTok, &crTok, &cwTok, &dir); err != nil {
@@ -189,7 +192,7 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 			maxStarted = startedAt
 			atMaxIDs = make(map[string]struct{})
 		}
-		if startedAt == maxStarted {
+		if startedAt == maxStarted && len(atMaxIDs) < maxDBSeenAtMaxIDs {
 			atMaxIDs[id] = struct{}{}
 		}
 
@@ -212,7 +215,7 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 				uncachedIn = 0
 			}
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, uncachedIn, outTok+reasonTok, crTok, cwTok, ts); ok {
+		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, uncachedIn, satAddTokens(outTok, reasonTok), crTok, cwTok, ts); ok {
 			out = append(out, rec)
 		}
 	}

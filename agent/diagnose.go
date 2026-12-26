@@ -153,16 +153,22 @@ func printRedactedSample(path string, maxLines int) error {
 	if err != nil {
 		return err
 	}
-	if info.Size() <= 1<<20 {
-		data, err := io.ReadAll(f)
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("sample path %s is not a regular file", path)
+	}
+	const maxSampleBytes = 1 << 20
+	if info.Size() <= maxSampleBytes {
+		data, err := io.ReadAll(io.LimitReader(f, maxSampleBytes+1))
 		if err != nil {
 			return err
 		}
-		var doc any
-		if json.Unmarshal(data, &doc) == nil {
-			out, _ := json.MarshalIndent(redactSchemaValue(doc, 0), "", "  ")
-			fmt.Println(string(out))
-			return nil
+		if len(data) <= maxSampleBytes {
+			var doc any
+			if json.Unmarshal(data, &doc) == nil {
+				out, _ := json.MarshalIndent(redactSchemaValue(doc, 0), "", "  ")
+				fmt.Println(string(out))
+				return nil
+			}
 		}
 		// Reset and parse as JSONL.
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -170,8 +176,8 @@ func printRedactedSample(path string, maxLines int) error {
 		}
 	}
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc := bufio.NewScanner(io.LimitReader(f, maxSampleBytes+1))
+	sc.Buffer(make([]byte, 64*1024), maxSampleBytes+1)
 	printed := 0
 	for sc.Scan() && printed < maxLines {
 		line := strings.TrimSpace(sc.Text())
@@ -192,6 +198,38 @@ func printRedactedSample(path string, maxLines int) error {
 	return sc.Err()
 }
 
+func isSafeSchemaKey(k string) bool {
+	if k == "" || len(k) > 48 {
+		return false
+	}
+	for _, r := range k {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func mergeRedactedSchema(existing, incoming any) any {
+	if existing == nil {
+		return incoming
+	}
+	existingMap, ok1 := existing.(map[string]any)
+	incomingMap, ok2 := incoming.(map[string]any)
+	if ok1 && ok2 {
+		for k, v := range incomingMap {
+			if cur, exists := existingMap[k]; exists {
+				existingMap[k] = mergeRedactedSchema(cur, v)
+			} else {
+				existingMap[k] = v
+			}
+		}
+		return existingMap
+	}
+	return existing
+}
+
 func redactSchemaValue(v any, depth int) any {
 	if depth > 8 {
 		return "<max-depth>"
@@ -199,8 +237,22 @@ func redactSchemaValue(v any, depth int) any {
 	switch x := v.(type) {
 	case map[string]any:
 		res := make(map[string]any, len(x))
-		for k, val := range x {
-			res[k] = redactSchemaValue(val, depth+1)
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			outKey := k
+			if !isSafeSchemaKey(k) {
+				outKey = "<redacted-key>"
+			}
+			redactedVal := redactSchemaValue(x[k], depth+1)
+			if existing, exists := res[outKey]; exists {
+				res[outKey] = mergeRedactedSchema(existing, redactedVal)
+			} else {
+				res[outKey] = redactedVal
+			}
 		}
 		return res
 	case []any:

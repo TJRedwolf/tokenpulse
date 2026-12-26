@@ -754,3 +754,68 @@ func TestPrepareRetriesWithCacheBusterOnStaleHubArchive(t *testing.T) {
 		t.Fatalf("expected fresh payload after retry")
 	}
 }
+
+func TestWebhookCheckRedirectPolicy(t *testing.T) {
+	origHTTPS, _ := http.NewRequest(http.MethodPost, "https://updater.internal/v1/update", nil)
+	origHTTPS.Header.Set("Authorization", "Bearer secret-webhook-token")
+
+	// 1. HTTPS -> HTTP downgrade rejected.
+	downgradeReq, _ := http.NewRequest(http.MethodPost, "http://updater.internal/v1/update", nil)
+	if err := webhookCheckRedirect(downgradeReq, []*http.Request{origHTTPS}); err == nil {
+		t.Fatal("expected HTTPS->HTTP downgrade redirect to be rejected")
+	}
+
+	// 2. Non-HTTP(S) scheme rejected.
+	fileReq, _ := http.NewRequest(http.MethodPost, "file:///etc/passwd", nil)
+	if err := webhookCheckRedirect(fileReq, []*http.Request{origHTTPS}); err == nil {
+		t.Fatal("expected non-HTTP(S) redirect scheme to be rejected")
+	}
+
+	// 3. Cross-host redirect strips Authorization header.
+	crossHostReq, _ := http.NewRequest(http.MethodPost, "https://other.internal/v1/update", nil)
+	crossHostReq.Header.Set("Authorization", "Bearer secret-webhook-token")
+	if err := webhookCheckRedirect(crossHostReq, []*http.Request{origHTTPS}); err != nil {
+		t.Fatalf("unexpected error on HTTPS cross-host redirect: %v", err)
+	}
+	if crossHostReq.Header.Get("Authorization") != "" {
+		t.Fatalf("expected Authorization header stripped on cross-host redirect, got %q", crossHostReq.Header.Get("Authorization"))
+	}
+
+	// 4. Same-host redirect preserves Authorization header.
+	sameHostReq, _ := http.NewRequest(http.MethodPost, "https://updater.internal/v2/update", nil)
+	sameHostReq.Header.Set("Authorization", "Bearer secret-webhook-token")
+	if err := webhookCheckRedirect(sameHostReq, []*http.Request{origHTTPS}); err != nil {
+		t.Fatalf("unexpected error on same-host redirect: %v", err)
+	}
+	if sameHostReq.Header.Get("Authorization") != "Bearer secret-webhook-token" {
+		t.Fatalf("expected Authorization preserved on same-host redirect, got %q", sameHostReq.Header.Get("Authorization"))
+	}
+
+	// 5. Exceeding 5 redirects is rejected.
+	sixVia := []*http.Request{origHTTPS, origHTTPS, origHTTPS, origHTTPS, origHTTPS, origHTTPS}
+	if err := webhookCheckRedirect(sameHostReq, sixVia); err == nil {
+		t.Fatal("expected > 5 redirects to be rejected")
+	}
+
+	// 6. End-to-end: cross-host redirect via TriggerWebhookUpdate strips Authorization.
+	var gotTargetAuth string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTargetAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/final", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", redirSrv.URL+"/start")
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN", "top-secret-tok")
+	if err := TriggerWebhookUpdate(context.Background(), "0.2.0", "0.3.0"); err != nil {
+		t.Fatalf("TriggerWebhookUpdate across redirect failed: %v", err)
+	}
+	if gotTargetAuth != "" {
+		t.Fatalf("expected Authorization stripped across redirect, got %q", gotTargetAuth)
+	}
+}

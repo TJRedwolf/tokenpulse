@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -72,9 +73,28 @@ Flags:
   --config string     Path to YAML config (default ~/.config/tokenpulse/config.yaml)
   --name string       Device display name
   --url string        TokenPulse Hub URL
-  --token string      Device Bearer token
+  --token string      Device Bearer token (prefer --token-file or env/config to avoid process-list exposure)
+  --token-file string Path to file containing Device Bearer token
   --interval duration Scan/heartbeat interval (default 30s)
   --listen string     Optional passive HTTP receiver listen address (e.g. 127.0.0.1:4318)`)
+}
+
+func warnCLIToken(token string) {
+	if strings.TrimSpace(token) != "" {
+		fmt.Fprintln(os.Stderr, "WARNING: passing --token on the command line exposes the token in process listings; prefer --token-file, TOKENPULSE_TOKEN_FILE, TOKENPULSE_TOKEN, or config.yaml")
+	}
+}
+
+func redactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	return u.Redacted()
 }
 
 func parseCommonFlags(name string, args []string) (config.LoadOptions, error) {
@@ -84,11 +104,13 @@ func parseCommonFlags(name string, args []string) (config.LoadOptions, error) {
 	fs.StringVar(&opts.Name, "name", "", "device name")
 	fs.StringVar(&opts.URL, "url", "", "hub URL")
 	fs.StringVar(&opts.Token, "token", "", "device token")
+	fs.StringVar(&opts.TokenFile, "token-file", "", "path to file containing device token")
 	fs.DurationVar(&opts.Interval, "interval", 0, "scan/heartbeat interval")
 	fs.StringVar(&opts.Listen, "listen", "", "optional passive HTTP receiver listen address")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
+	warnCLIToken(opts.Token)
 	return opts, nil
 }
 

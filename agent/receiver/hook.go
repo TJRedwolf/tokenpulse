@@ -131,7 +131,13 @@ func (r *Receiver) handleHook(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if !r.checkRequestSecurity(w, req) {
+		return
+	}
 	if !r.authorize(w, req) {
+		return
+	}
+	if _, ok := checkContentType(w, req, "application/json"); !ok {
 		return
 	}
 	body, tooLarge, err := readRequestBody(req, maxBodyBytes)

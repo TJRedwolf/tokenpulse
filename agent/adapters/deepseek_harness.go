@@ -342,7 +342,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 		return nil
 	}
 
-	info, err := os.Stat(path)
+	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return nil, sessionID, model, false
@@ -371,7 +371,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			line, n, oversized, _, err := readLineBounded(r, maxJSONLLineBytes)
+			line, n, oversized, _, err := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)
 			if !oversized && matches(line) {
 				_ = handleLine(line, offset)
 			}
@@ -385,7 +385,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 		}
 	}
 	if isZstd {
-		f, err := os.Open(path)
+		f, _, err := openRegularReadOnly(path)
 		if err != nil {
 			noteReadFailure(ctx, state, path, err)
 			return nil, sessionID, model, false
@@ -418,7 +418,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			headVer, seedLength, lineIdx = cached.version, cached.seedLength, cached.lineIndex
 		} else if start > 0 {
 			// Rebuild prior coverage and context once on restart, even for an idle stream.
-			f, err := os.Open(path)
+			f, _, err := openRegularReadOnly(path)
 			if err != nil {
 				noteReadFailure(ctx, state, path, err)
 				return nil, sessionID, model, false
@@ -450,7 +450,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 }
 
 func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, deviceID, fallbackModel string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
-	info, err := os.Stat(path)
+	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return protocol.UsageRecordDTO{}, false

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -249,7 +250,7 @@ func collectPiJSONLFiles(
 			if !ok {
 				return nil
 			}
-			if u.Cost != nil && u.Cost.Total > 0 {
+			if u.Cost != nil && !math.IsNaN(u.Cost.Total) && !math.IsInf(u.Cost.Total, 0) && u.Cost.Total > 0 {
 				c := u.Cost.Total
 				rec.CostUSD = &c
 			}

@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -8,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1527,7 +1530,7 @@ func TestOpenCodeSQLiteZeroNullTimestampAndSigCache(t *testing.T) {
 
 func TestSQLiteReadOnlyDSNEscapingAndBounds(t *testing.T) {
 	dsn := sqliteReadOnlyDSN("/tmp/100%?a#b/state.db")
-	want := "file:/tmp/100%25%3Fa%23b/state.db?mode=ro&_pragma=busy_timeout(3000)"
+	want := "file:/tmp/100%25%3Fa%23b/state.db?mode=ro&_pragma=busy_timeout(3000)&_pragma=query_only(1)&_pragma=trusted_schema(0)"
 	if dsn != want {
 		t.Fatalf("sqliteReadOnlyDSN = %q, want %q", dsn, want)
 	}
@@ -2684,7 +2687,7 @@ func TestCodexDedupTokenUsageRecordAndDuplicateSnapshots(t *testing.T) {
 	}
 	_, _ = f2.WriteString(`{"timestamp":"2026-10-10T10:00:35Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"collaboration_mode":{"settings":{"model":"gpt-5.6-sol"}}}}}` + "\n")
 	_ = f2.Close()
-	if peeked := peekCodexSessionMeta(logPath, 1<<20); peeked.model != "gpt-5.6-sol" {
+	if peeked := peekCodexSessionMeta(context.Background(), logPath, 1<<20); peeked.model != "gpt-5.6-sol" {
 		t.Fatalf("expected peekCodexSessionMeta to pick up collaboration_mode model gpt-5.6-sol, got %q", peeked.model)
 	}
 }
@@ -3845,5 +3848,385 @@ func BenchmarkScanJSONLUnchanged(b *testing.B) {
 		if err := scanJSONLIncrementalFilteredWithLimit(context.Background(), path, st, maxJSONLLineBytes, nil, func([]byte, int64) error { return nil }); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestSecurityOpenRegularAndWalkRejectSymlink(t *testing.T) {
+	outsideDir := t.TempDir()
+	rootDir := t.TempDir()
+
+	secretLog := filepath.Join(outsideDir, "secret.jsonl")
+	line := `{"type":"assistant","sessionId":"s1","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":10,"output_tokens":5}}}` + "\n"
+	writeFixture(t, secretLog, line)
+
+	linkLog := filepath.Join(rootDir, "proj", "link.jsonl")
+	if err := os.MkdirAll(filepath.Dir(linkLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretLog, linkLog); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if f, _, err := openRegularReadOnly(linkLog); !errors.Is(err, errNotRegularFile) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("openRegularReadOnly(symlink) = %v, want errNotRegularFile", err)
+	}
+	if _, err := readFileBounded(context.Background(), nil, linkLog, 1024); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("readFileBounded(symlink) = %v, want errNotRegularFile", err)
+	}
+
+	// Directory is also rejected by openRegularReadOnly.
+	if f, _, err := openRegularReadOnly(rootDir); !errors.Is(err, errNotRegularFile) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("openRegularReadOnly(dir) = %v, want errNotRegularFile", err)
+	}
+
+	// collectMatchingFiles skips symlinks inside a directory and when passed directly.
+	files, _, err := collectMatchingFiles([]string{rootDir, linkLog}, isJSONLFile)
+	if err != nil {
+		t.Fatalf("collectMatchingFiles: %v", err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("expected symlinks to be skipped, got %v", files)
+	}
+
+	// SQLite open rejects symlinked DB and symlinked -wal sidecar.
+	realDB := filepath.Join(outsideDir, "real.db")
+	db, err := sql.Open("sqlite", realDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	linkDB := filepath.Join(rootDir, "link.db")
+	if err := os.Symlink(realDB, linkDB); err != nil {
+		t.Fatal(err)
+	}
+	if gotDB, err := openSQLiteReadOnly(context.Background(), nil, linkDB); !errors.Is(err, errNotRegularFile) {
+		if gotDB != nil {
+			_ = gotDB.Close()
+		}
+		t.Fatalf("openSQLiteReadOnly(symlink db) = %v, want errNotRegularFile", err)
+	}
+
+	regularDB := filepath.Join(rootDir, "regular.db")
+	rawDB, err := os.ReadFile(realDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(regularDB, rawDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretLog, regularDB+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if gotDB, err := openSQLiteReadOnly(context.Background(), nil, regularDB); !errors.Is(err, errNotRegularFile) {
+		if gotDB != nil {
+			_ = gotDB.Close()
+		}
+		t.Fatalf("openSQLiteReadOnly(symlink wal) = %v, want errNotRegularFile", err)
+	}
+}
+
+func TestSecurityFIFOAndNonRegularRejection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX FIFOs not applicable on Windows")
+	}
+	mkfifoPath, err := exec.LookPath("mkfifo")
+	if err != nil {
+		t.Skip("mkfifo not available")
+	}
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "hang.jsonl")
+	if out, err := exec.Command(mkfifoPath, fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo failed: %v (%s)", err, out)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		f, _, err := openRegularReadOnly(fifoPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errNotRegularFile) {
+			t.Fatalf("openRegularReadOnly(fifo) = %v, want errNotRegularFile", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("openRegularReadOnly blocked on FIFO")
+	}
+
+	files, _, err := collectMatchingFiles([]string{dir, fifoPath}, isJSONLFile)
+	if err != nil {
+		t.Fatalf("collectMatchingFiles(fifo): %v", err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("expected FIFO to be skipped, got %v", files)
+	}
+
+	var recs []protocol.UsageRecordDTO
+	if err := scanJSONLIncremental(context.Background(), fifoPath, newMemStore(), &recs, func([]byte, int64) error { return nil }); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("scanJSONLIncremental(fifo) = %v, want errNotRegularFile", err)
+	}
+}
+
+func TestSecurityCodexZstdDecompressionCeiling(t *testing.T) {
+	if got := codexZstdMaxAllowed(100); got != minCodexZstdRatioFloor {
+		t.Fatalf("codexZstdMaxAllowed(100) = %d, want %d", got, minCodexZstdRatioFloor)
+	}
+	if got := codexZstdMaxAllowed(1 << 20); got != 100<<20 {
+		t.Fatalf("codexZstdMaxAllowed(1MiB) = %d, want %d", got, 100<<20)
+	}
+	if got := codexZstdMaxAllowed(100 << 20); got != maxCodexZstdTotalBytes {
+		t.Fatalf("codexZstdMaxAllowed(100MiB) = %d, want %d", got, maxCodexZstdTotalBytes)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bomb.jsonl.zst")
+	var sb strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&sb, "{\"idx\":%03d,\"pad\":\"%s\"}\n", i, strings.Repeat("a", 40))
+	}
+	writeZstdFixture(t, path, sb.String())
+	info, err := statRegularFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := newMemStore()
+	emitted := 0
+	cb := func(_ []byte, _ int64, emit bool) error {
+		if emit {
+			emitted++
+		}
+		return nil
+	}
+
+	// Budget 1024, ceiling 2500 on a ~11 KiB payload:
+	// Pass 1 (1024) -> nil; Pass 2 (2048) -> nil; Pass 3 (2500 ceiling) -> errCodexZstdLimitExceeded.
+	if err := scanCodexZstdWithCeiling(context.Background(), path, info, st, 1024, 2500, cb); err != nil {
+		t.Fatalf("pass 1 unexpected error: %v", err)
+	}
+	if err := scanCodexZstdWithCeiling(context.Background(), path, info, st, 1024, 2500, cb); err != nil {
+		t.Fatalf("pass 2 unexpected error: %v", err)
+	}
+	if err := scanCodexZstdWithCeiling(context.Background(), path, info, st, 1024, 2500, cb); !errors.Is(err, errCodexZstdLimitExceeded) {
+		t.Fatalf("pass 3 = %v, want errCodexZstdLimitExceeded", err)
+	}
+	if emitted == 0 {
+		t.Fatal("expected lines within ceiling to be emitted before aborting")
+	}
+
+	// Pass 4 must NOT re-scan or loop because progressKey was reset to 0 on ceiling.
+	before := emitted
+	if err := scanCodexZstdWithCeiling(context.Background(), path, info, st, 1024, 2500, cb); err != nil {
+		t.Fatalf("pass 4 unexpected error: %v", err)
+	}
+	if emitted != before {
+		t.Fatalf("pass 4 re-emitted records (%d -> %d)", before, emitted)
+	}
+}
+
+func TestSecurityReadLineBoundedDrainAndCancel(t *testing.T) {
+	// Oversized line without newline must stop after maxDrainBytes.
+	huge := strings.Repeat("x", 256*1024)
+	r := bufio.NewReaderSize(strings.NewReader(huge), 4096)
+	_, n, oversized, hasNL, err := readLineBoundedCtx(context.Background(), r, 1024, 4096)
+	if !errors.Is(err, errLineDrainExceeded) {
+		t.Fatalf("err = %v, want errLineDrainExceeded", err)
+	}
+	if !oversized || hasNL || n >= int64(len(huge)) {
+		t.Fatalf("unexpected result: n=%d oversized=%v hasNL=%v", n, oversized, hasNL)
+	}
+
+	// Pre-canceled context returns context.Canceled immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r2 := bufio.NewReaderSize(strings.NewReader("hello\n"), 4096)
+	if _, _, _, _, err := readLineBoundedCtx(ctx, r2, 1024, 4096); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	}
+}
+
+func TestSecurityCustomRulesGlobHardening(t *testing.T) {
+	// 1. Pathological multi-** glob finishes immediately via DP (would explode exponentially with recursion).
+	relParts := make([]string, 40)
+	for i := range relParts {
+		relParts[i] = "a"
+	}
+	patParts := []string{"**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "b"}
+	start := time.Now()
+	if matchGlobSegments(relParts, patParts) {
+		t.Fatal("expected pathological glob not to match")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("matchGlobSegments took too long: %v", elapsed)
+	}
+	// Verify positive match with collapsed adjacent **.
+	if !matchGlobSegments([]string{"x", "y", "logs", "a.jsonl"}, []string{"**", "**", "logs", "*.jsonl"}) {
+		t.Fatal("expected valid multi-** glob to match")
+	}
+
+	// 2. Path traversal and root confinement.
+	parent := t.TempDir()
+	allowedDir := filepath.Join(parent, "allowed")
+	outsideDir := filepath.Join(parent, "outside")
+	allowedFile := filepath.Join(allowedDir, "sub", "ok.jsonl")
+	outsideFile := filepath.Join(outsideDir, "secret.jsonl")
+	writeFixture(t, allowedFile, `{"model":"m1","in":5,"out":5}`+"\n")
+	writeFixture(t, outsideFile, `{"model":"m2","in":9,"out":9}`+"\n")
+
+	// Reject .. traversal.
+	if matches := matchRuleGlob(context.Background(), "../outside/*.jsonl", []string{allowedDir}); len(matches) != 0 {
+		t.Fatalf("expected .. traversal to be rejected, got %v", matches)
+	}
+	if matches := matchRuleGlob(context.Background(), filepath.Join(allowedDir, "..", "outside", "*.jsonl"), []string{allowedDir}); len(matches) != 0 {
+		t.Fatalf("expected absolute .. traversal to be rejected, got %v", matches)
+	}
+	// Reject absolute pattern outside roots when roots is non-empty.
+	if matches := matchRuleGlob(context.Background(), filepath.Join(outsideDir, "*.jsonl"), []string{allowedDir}); len(matches) != 0 {
+		t.Fatalf("expected absolute path outside roots to be rejected, got %v", matches)
+	}
+	// Reject bare ** patterns when roots is empty.
+	for _, bare := range []string{"**/*.jsonl", "./**/*.jsonl", "/**/*.jsonl", "**"} {
+		if matches := matchRuleGlob(context.Background(), bare, nil); len(matches) != 0 {
+			t.Fatalf("expected bare pattern %q with empty roots to be rejected, got %v", bare, matches)
+		}
+	}
+	// Allow confined relative and in-root absolute patterns.
+	if matches := matchRuleGlob(context.Background(), "sub/**/*.jsonl", []string{allowedDir}); len(matches) != 1 || matches[0] != allowedFile {
+		t.Fatalf("expected confined relative match [%s], got %v", allowedFile, matches)
+	}
+	if matches := matchRuleGlob(context.Background(), filepath.Join(allowedDir, "**", "*.jsonl"), []string{allowedDir}); len(matches) != 1 || matches[0] != allowedFile {
+		t.Fatalf("expected confined absolute match [%s], got %v", allowedFile, matches)
+	}
+}
+
+func TestSecuritySQLiteTableColumnsValidation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ident.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE threads (id TEXT, data BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cols := sqliteTableColumns(context.Background(), db, "threads")
+	if !cols["id"] || !cols["data"] {
+		t.Fatalf("expected valid table columns, got %v", cols)
+	}
+	for _, bad := range []string{
+		"",
+		"123bad",
+		"threads; DROP TABLE threads",
+		"threads); SELECT 1; --",
+		"a-b",
+		"threads\n",
+	} {
+		if got := sqliteTableColumns(context.Background(), db, bad); len(got) != 0 {
+			t.Fatalf("expected empty columns for invalid identifier %q, got %v", bad, got)
+		}
+	}
+}
+
+func TestSecurityBuildRecordSanitizeAndSaturation(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Control characters and invalid UTF-8 bytes are stripped cleanly.
+	rec, ok := buildRecord("dev1", "claude\x00code\n", "gpt-5\r\t\x1b\x7f\xff-pro", "s1", "m1", "", 10, 20, 0, 0, ts)
+	if !ok {
+		t.Fatal("expected sanitized record to succeed")
+	}
+	if rec.Tool != "claudecode" || rec.Model != "gpt-5-pro" {
+		t.Fatalf("unexpected sanitized fields: tool=%q model=%q", rec.Tool, rec.Model)
+	}
+	if err := protocol.ValidateUsageRecord(rec); err != nil {
+		t.Fatalf("sanitized record failed ValidateUsageRecord: %v", err)
+	}
+
+	// Only control characters -> empty -> rejected.
+	if _, ok := buildRecord("dev1", "\x00\n\r\t", "gpt-5", "s1", "m1", "", 10, 0, 0, 0, ts); ok {
+		t.Fatal("expected control-char-only tool to be rejected")
+	}
+	if _, ok := buildRecord("dev1", "codex", "\x00\x1f\x7f", "s1", "m1", "", 10, 0, 0, 0, ts); ok {
+		t.Fatal("expected control-char-only model to be rejected")
+	}
+
+	// Out-of-range timestamps rejected by early ValidateUsageRecord.
+	if _, ok := buildRecord("dev1", "codex", "gpt-5", "s1", "m1", "", 10, 0, 0, 0, time.Date(1969, 1, 1, 0, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("expected pre-1970 timestamp to be rejected")
+	}
+	if _, ok := buildRecord("dev1", "codex", "gpt-5", "s1", "m1", "", 10, 0, 0, 0, time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("expected post-2200 timestamp to be rejected")
+	}
+
+	// Saturating token math.
+	if got := satAddTokens(math.MaxInt64, math.MaxInt64); got != protocol.MaxTokenCount {
+		t.Fatalf("satAddTokens(MaxInt64, MaxInt64) = %d, want %d", got, protocol.MaxTokenCount)
+	}
+	if got := satAddTokens(-50, 25); got != 25 {
+		t.Fatalf("satAddTokens(-50, 25) = %d, want 25", got)
+	}
+	if got := satAddTokens(protocol.MaxTokenCount, 1); got != protocol.MaxTokenCount {
+		t.Fatalf("satAddTokens(MaxTokenCount, 1) = %d, want %d", got, protocol.MaxTokenCount)
+	}
+	for _, badFloat := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -10.5, 0} {
+		if got := safeFloatToTokens(badFloat); got != 0 {
+			t.Fatalf("safeFloatToTokens(%v) = %d, want 0", badFloat, got)
+		}
+	}
+	if got := safeFloatToTokens(1e30); got != protocol.MaxTokenCount {
+		t.Fatalf("safeFloatToTokens(1e30) = %d, want %d", got, protocol.MaxTokenCount)
+	}
+}
+
+func TestSecurityClineUIMessagesSparseIndices(t *testing.T) {
+	dir := t.TempDir()
+	uiPath := filepath.Join(dir, "tasks", "task-sparse", "ui_messages.json")
+	payload := `[
+		{"say":"text","ts":1700000000000,"text":"noise 0"},
+		{"say":"text","ts":1700000001000,"text":"noise 1"},
+		{"say":"api_req_started","ts":1700000002000,"text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":100,\"tokensOut\":50}"},
+		{"say":"text","ts":1700000003000,"text":"noise 3"},
+		{"say":"api_req_started","ts":1700000004000,"text":"{\"model\":\"claude-sonnet-4\",\"tokensIn\":200,\"tokensOut\":80}"}
+	]`
+	writeFixture(t, uiPath, payload)
+
+	msgs, totalCount, _, err := readClineUIMessages(context.Background(), nil, uiPath)
+	if err != nil {
+		t.Fatalf("readClineUIMessages: %v", err)
+	}
+	if totalCount != 5 || len(msgs) != 2 {
+		t.Fatalf("expected totalCount=5 len(msgs)=2, got totalCount=%d len=%d", totalCount, len(msgs))
+	}
+	if msgs[0].Index != 2 || msgs[1].Index != 4 {
+		t.Fatalf("expected original indices [2, 4], got [%d, %d]", msgs[0].Index, msgs[1].Index)
+	}
+
+	st := newMemStore()
+	adapter := &ClineAdapter{}
+	recs, err := adapter.Collect(context.Background(), []string{dir}, st)
+	if err != nil {
+		t.Fatalf("Cline Collect: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	wantKey0 := protocol.MakeDedupKey(st.DeviceID(), protocol.ToolCline, "task-sparse", "ui-2")
+	wantKey1 := protocol.MakeDedupKey(st.DeviceID(), protocol.ToolCline, "task-sparse", "ui-4")
+	if recs[0].DedupKey != wantKey0 || recs[1].DedupKey != wantKey1 {
+		t.Fatalf("dedup keys changed: got [%s, %s], want [%s, %s]", recs[0].DedupKey, recs[1].DedupKey, wantKey0, wantKey1)
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -27,6 +30,7 @@ const (
 	defaultMaxRetries   = 3
 	maxRetryAfter       = 5 * time.Minute
 	gzipCompressMinSize = 2048
+	maxErrorBodyBytes   = 512
 )
 
 // Options configures optional HTTP transport features for the Hub API client.
@@ -45,7 +49,38 @@ type HTTPStatusError struct {
 }
 
 func (e *HTTPStatusError) Error() string {
-	return fmt.Sprintf("hub %s returned status %d: %s", e.Path, e.StatusCode, e.Body)
+	return fmt.Sprintf("hub %s returned status %d: %s", e.Path, e.StatusCode, sanitizeErrorBody(e.Body))
+}
+
+func sanitizeErrorBody(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxErrorBodyBytes))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		n := utf8.RuneLen(r)
+		if n < 0 {
+			continue
+		}
+		if b.Len()+n > maxErrorBodyBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Retryable reports whether the HTTP status code warrants a retry (429 or 5xx).
@@ -74,11 +109,26 @@ func New(baseURL, token string) *Client {
 
 // NewWithOptions creates a Hub API client with optional custom CA, proxy, User-Agent, and gzip settings.
 func NewWithOptions(baseURL, token string, opts Options) (*Client, error) {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if trimmedBase != "" {
+		parsedBase, err := url.Parse(trimmedBase)
+		if err != nil || parsedBase.Host == "" {
+			return nil, errors.New("invalid hub url: must include scheme and host")
+		}
+		scheme := strings.ToLower(parsedBase.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return nil, fmt.Errorf("invalid hub url scheme %q: must be http or https", parsedBase.Scheme)
+		}
+		if scheme == "http" && !isLoopbackHost(parsedBase.Hostname()) {
+			log.Printf("WARNING: hub url uses plaintext HTTP to non-loopback host %q; device token and usage metadata will be transmitted unencrypted — use HTTPS in production", parsedBase.Hostname())
+		}
+	}
+
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
 		proxyURL, err := url.Parse(proxyRaw)
 		if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
-			return nil, fmt.Errorf("invalid proxy_url %q", proxyRaw)
+			return nil, errors.New("invalid proxy_url: must include scheme and host")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
@@ -106,7 +156,7 @@ func NewWithOptions(baseURL, token string, opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL:    trimmedBase,
 		token:      strings.TrimSpace(token),
 		userAgent:  ua,
 		enableGzip: opts.EnableGzip,

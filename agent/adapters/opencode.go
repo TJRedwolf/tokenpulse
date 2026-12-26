@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -157,7 +156,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 			continue
 		}
 
-		info, err := os.Stat(path)
+		info, err := statRegularFile(path)
 		if err != nil {
 			noteReadFailure(ctx, state, path, err)
 			continue
@@ -235,10 +234,11 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 	var args []any
 	if watermark > 0 {
 		// Avoid wrapping time_updated in COALESCE so SQLite can use an index on time_updated.
-		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), time_updated, data FROM %s WHERE time_updated >= ? ORDER BY time_updated ASC", tableName)
-		args = []any{watermark}
+		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), time_updated, data FROM %s WHERE time_updated >= ? AND length(data) <= ? ORDER BY time_updated ASC", tableName)
+		args = []any{watermark, maxSQLiteRowTextBytes}
 	} else {
-		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s ORDER BY COALESCE(time_updated, 0) ASC", tableName)
+		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s WHERE length(data) <= ? ORDER BY COALESCE(time_updated, 0) ASC", tableName)
+		args = []any{maxSQLiteRowTextBytes}
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -264,6 +264,9 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 	}
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var msgID, sessionID, dataStr string
 		var timeCreated, timeUpdated int64
 		if err := rows.Scan(&msgID, &sessionID, &timeCreated, &timeUpdated, &dataStr); err != nil {
@@ -278,7 +281,7 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 			maxUpdated = timeUpdated
 			atMaxIDs = make(map[string]struct{})
 		}
-		if timeUpdated == maxUpdated {
+		if timeUpdated == maxUpdated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
 			atMaxIDs[msgID] = struct{}{}
 		}
 		if rec, ok := parseOpenCodeEntry(deviceID, dbPath, msgID, sessionID, timeCreated, []byte(dataStr)); ok {
@@ -318,7 +321,7 @@ func parseOpenCodeEntry(deviceID, path, fallbackMsgID, overrideSessionID string,
 	switch {
 	case e.Tokens != nil:
 		in = e.Tokens.Input
-		out = e.Tokens.Output + e.Tokens.Reasoning
+		out = satAddTokens(e.Tokens.Output, e.Tokens.Reasoning)
 		if e.Tokens.Cache != nil {
 			cacheRead = e.Tokens.Cache.Read
 			cacheWrite = e.Tokens.Cache.Write

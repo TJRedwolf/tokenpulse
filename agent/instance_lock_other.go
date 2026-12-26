@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,8 +23,21 @@ func acquireInstanceLock(statePath string, waitTimeout time.Duration) (func(), b
 		return nil, false, err
 	}
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		return nil, false, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("instance lock path %s is not a regular file", lockPath)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return nil, false, err
 	}
 

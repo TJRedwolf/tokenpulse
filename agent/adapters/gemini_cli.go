@@ -132,7 +132,7 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			continue
 		}
 		activeFiles[path] = struct{}{}
-		info, err := os.Stat(path)
+		info, err := statRegularFile(path)
 		if err != nil {
 			noteReadFailure(ctx, state, path, err)
 			continue

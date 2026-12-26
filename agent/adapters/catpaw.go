@@ -144,6 +144,9 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 	seenResp := make(map[string]struct{})
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var msgID, convID, respID, model string
 		var createdAt, input, output, cacheWrite, cached int64
 		var cacheRead sql.NullInt64
@@ -159,7 +162,7 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 			maxCreated = createdAt
 			atMaxIDs = make(map[string]struct{})
 		}
-		if createdAt == maxCreated {
+		if createdAt == maxCreated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
 			atMaxIDs[msgID] = struct{}{}
 		}
 

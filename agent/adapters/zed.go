@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,13 @@ import (
 	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
 )
+
+const (
+	maxZedDataBytes      = 64 * 1024 * 1024  // 64 MiB per row payload
+	maxZedZstdScanBudget = 256 * 1024 * 1024 // 256 MiB cumulative zstd decompression budget per DB scan
+)
+
+var validSQLiteIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 // Shared zstd decoder pool for adapters that read zstd-compressed logs/DB payloads (Zed, Codex, DeepSeek Harness).
 var adapterZstdDecoderPool = sync.Pool{
@@ -155,11 +163,11 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		rows *sql.Rows
 	)
 	if cols["updated_at"] && prevLastUpdated != "" {
-		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE updated_at >= ?`, updatedExpr, createdExpr)
-		rows, err = db.QueryContext(ctx, q, prevLastUpdated)
+		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE updated_at >= ? AND length(data) <= ?`, updatedExpr, createdExpr)
+		rows, err = db.QueryContext(ctx, q, prevLastUpdated, maxZedDataBytes)
 	} else {
-		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads`, updatedExpr, createdExpr)
-		rows, err = db.QueryContext(ctx, q)
+		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE length(data) <= ?`, updatedExpr, createdExpr)
+		rows, err = db.QueryContext(ctx, q, maxZedDataBytes)
 	}
 	if err != nil {
 		return nil
@@ -172,9 +180,13 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 	}
 
 	maxUpdated := prevLastUpdated
+	var totalZstdBytes int64
 	var out []protocol.UsageRecordDTO
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var id, updatedAt, createdAt, dataType string
 		var rawData []byte
 		if err := rows.Scan(&id, &updatedAt, &createdAt, &dataType, &rawData); err != nil {
@@ -195,14 +207,20 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 			}
 			jsonBytes = rawData
 		case "zstd":
-			if dec == nil {
+			if dec == nil || totalZstdBytes >= maxZedZstdScanBudget {
 				continue
 			}
 			if err := dec.Reset(bytes.NewReader(rawData)); err != nil {
 				continue
 			}
-			decompressed, err := io.ReadAll(io.LimitReader(dec, maxReadFileBytes+1))
-			if err != nil || int64(len(decompressed)) > maxReadFileBytes {
+			remaining := maxZedZstdScanBudget - totalZstdBytes
+			rowLimit := int64(maxReadFileBytes)
+			if remaining < rowLimit {
+				rowLimit = remaining
+			}
+			decompressed, err := io.ReadAll(io.LimitReader(dec, rowLimit+1))
+			totalZstdBytes += int64(len(decompressed))
+			if err != nil || int64(len(decompressed)) > rowLimit {
 				continue
 			}
 			jsonBytes = decompressed
@@ -231,10 +249,10 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		var wm sessionTokenWatermark
 		if thread.CumulativeTokenUsage != nil {
 			wm = sessionTokenWatermark{
-				input:      maxInt64Zero(thread.CumulativeTokenUsage.InputTokens),
-				output:     maxInt64Zero(thread.CumulativeTokenUsage.OutputTokens),
-				cacheRead:  maxInt64Zero(thread.CumulativeTokenUsage.CacheReadInputTokens),
-				cacheWrite: maxInt64Zero(thread.CumulativeTokenUsage.CacheCreationInputTokens),
+				input:      clampTokens(thread.CumulativeTokenUsage.InputTokens),
+				output:     clampTokens(thread.CumulativeTokenUsage.OutputTokens),
+				cacheRead:  clampTokens(thread.CumulativeTokenUsage.CacheReadInputTokens),
+				cacheWrite: clampTokens(thread.CumulativeTokenUsage.CacheCreationInputTokens),
 			}
 		} else if trimmed := bytes.TrimSpace(thread.RequestTokenUsage); len(trimmed) > 0 {
 			switch trimmed[0] {
@@ -242,20 +260,20 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 				var arr []zedUsage
 				if json.Unmarshal(trimmed, &arr) == nil {
 					for _, u := range arr {
-						wm.input += maxInt64Zero(u.InputTokens)
-						wm.output += maxInt64Zero(u.OutputTokens)
-						wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
-						wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+						wm.input = satAddTokens(wm.input, u.InputTokens)
+						wm.output = satAddTokens(wm.output, u.OutputTokens)
+						wm.cacheRead = satAddTokens(wm.cacheRead, u.CacheReadInputTokens)
+						wm.cacheWrite = satAddTokens(wm.cacheWrite, u.CacheCreationInputTokens)
 					}
 				}
 			case '{':
 				var objMap map[string]zedUsage
 				if json.Unmarshal(trimmed, &objMap) == nil {
 					for _, u := range objMap {
-						wm.input += maxInt64Zero(u.InputTokens)
-						wm.output += maxInt64Zero(u.OutputTokens)
-						wm.cacheRead += maxInt64Zero(u.CacheReadInputTokens)
-						wm.cacheWrite += maxInt64Zero(u.CacheCreationInputTokens)
+						wm.input = satAddTokens(wm.input, u.InputTokens)
+						wm.output = satAddTokens(wm.output, u.OutputTokens)
+						wm.cacheRead = satAddTokens(wm.cacheRead, u.CacheReadInputTokens)
+						wm.cacheWrite = satAddTokens(wm.cacheWrite, u.CacheCreationInputTokens)
 					}
 				}
 			}
@@ -287,7 +305,7 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		totalTok := wm.input + wm.output + wm.cacheRead + wm.cacheWrite
+		totalTok := satAddTokens(satAddTokens(wm.input, wm.output), satAddTokens(wm.cacheRead, wm.cacheWrite))
 		if rec, ok := buildRecord(deviceID, protocol.ToolZed, model, id, fmt.Sprintf("%s-%d", id, totalTok), "", emitIn, emitOut, emitCR, emitCW, ts); ok {
 			out = append(out, rec)
 		}
@@ -315,6 +333,9 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
 	cols := make(map[string]bool)
+	if !validSQLiteIdent.MatchString(table) {
+		return cols
+	}
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return cols

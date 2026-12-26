@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +16,8 @@ import (
 
 const (
 	// DefaultInterval is the default polling/scan interval for the agent.
-	DefaultInterval = 30 * time.Second
+	DefaultInterval   = 30 * time.Second
+	maxTokenFileBytes = 4096
 )
 
 // ReceiverConfig configures the optional local passive HTTP receiver.
@@ -114,6 +117,7 @@ type LoadOptions struct {
 	Name       string
 	URL        string
 	Token      string
+	TokenFile  string
 	Interval   time.Duration
 	Listen     string
 }
@@ -201,6 +205,11 @@ func Load(opts LoadOptions) (*Config, error) {
 				cfg.DeviceName = aliases.LegacyName
 			}
 		}
+		if cfg.Token != "" || cfg.Receiver.Token != "" {
+			if permErr := fileperm.VerifyOwnerOnly(cfgPath); permErr != nil {
+				log.Printf("WARNING: config file %s contains credentials with overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600)", cfgPath, permErr)
+			}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -208,6 +217,13 @@ func Load(opts LoadOptions) (*Config, error) {
 	// Environment variable overrides.
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_URL")); v != "" {
 		cfg.HubURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN_FILE")); v != "" {
+		tok, err := readTokenFile(v)
+		if err != nil {
+			return nil, fmt.Errorf("read TOKENPULSE_TOKEN_FILE: %w", err)
+		}
+		cfg.Token = tok
 	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN")); v != "" {
 		cfg.Token = v
@@ -273,6 +289,13 @@ func Load(opts LoadOptions) (*Config, error) {
 	if strings.TrimSpace(opts.URL) != "" {
 		cfg.HubURL = strings.TrimSpace(opts.URL)
 	}
+	if tf := strings.TrimSpace(opts.TokenFile); tf != "" {
+		tok, err := readTokenFile(tf)
+		if err != nil {
+			return nil, fmt.Errorf("read --token-file: %w", err)
+		}
+		cfg.Token = tok
+	}
 	if strings.TrimSpace(opts.Token) != "" {
 		cfg.Token = strings.TrimSpace(opts.Token)
 	}
@@ -302,6 +325,33 @@ func Load(opts LoadOptions) (*Config, error) {
 	return cfg, nil
 }
 
+func readTokenFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+		if permErr := fileperm.VerifyOwnerOnly(path); permErr != nil {
+			log.Printf("WARNING: token file %s has overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600)", path, permErr)
+		}
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxTokenFileBytes {
+		return "", fmt.Errorf("token file %q exceeds %d bytes", path, maxTokenFileBytes)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", fmt.Errorf("token file %q is empty", path)
+	}
+	return tok, nil
+}
+
 // Save writes the configuration to path in YAML format with 0600 file permissions.
 func Save(path string, cfg *Config) error {
 	if path == "" {
@@ -309,6 +359,9 @@ func Save(path string, cfg *Config) error {
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := fileperm.RestrictDirOwnerOnly(dir); err != nil {
 		return err
 	}
 	data, err := yaml.Marshal(cfg)

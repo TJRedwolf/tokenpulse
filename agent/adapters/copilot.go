@@ -153,7 +153,7 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 			if inTok < 0 {
 				inTok = 0
 			}
-			outTok += thinkTok
+			outTok = satAddTokens(outTok, thinkTok)
 			if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
 				return nil
 			}
@@ -249,16 +249,12 @@ func attrInt64(attrs map[string]any, key string) int64 {
 	}
 	switch v := attrs[key].(type) {
 	case float64:
-		if v > 0 {
-			return int64(v)
-		}
+		return safeFloatToTokens(v)
 	case int64:
-		if v > 0 {
-			return v
-		}
+		return clampTokens(v)
 	case json.Number:
-		if n, err := v.Int64(); err == nil && n > 0 {
-			return n
+		if n, err := v.Int64(); err == nil {
+			return clampTokens(n)
 		}
 	}
 	return 0

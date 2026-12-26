@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -55,4 +57,49 @@ func TestAcquireInstanceLock(t *testing.T) {
 		t.Fatal("expected alreadyRunning=false after release")
 	}
 	releaseA2()
+}
+
+func TestAcquireInstanceLockRejectsSymlinkAndTightensMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix O_NOFOLLOW and chmod lock test")
+	}
+	dir := t.TempDir()
+
+	// 1. Symlink at lock path must fail.
+	target := filepath.Join(dir, "victim")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateWithSym := filepath.Join(dir, "sym.json")
+	if err := os.Symlink(target, stateWithSym+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if release, _, err := acquireInstanceLock(stateWithSym, 0); err == nil {
+		if release != nil {
+			release()
+		}
+		t.Fatal("expected acquireInstanceLock to reject symlink lock path")
+	}
+
+	// 2. Existing lock file with loose mode (0644) is tightened to 0600.
+	stateLoose := filepath.Join(dir, "loose.json")
+	lockLoose := stateLoose + ".lock"
+	if err := os.WriteFile(lockLoose, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockLoose, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release, alreadyRunning, err := acquireInstanceLock(stateLoose, 0)
+	if err != nil || alreadyRunning {
+		t.Fatalf("acquireInstanceLock(loose) failed: alreadyRunning=%v err=%v", alreadyRunning, err)
+	}
+	defer release()
+	info, err := os.Stat(lockLoose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected lock file mode 0600, got %#o", perm)
+	}
 }

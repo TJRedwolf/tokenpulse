@@ -116,7 +116,7 @@ func (a *CodeFuseAdapter) Collect(ctx context.Context, roots []string, state Off
 				u := entry.Message.Usage
 				model = firstNonEmpty(entry.Message.Model, entry.Model)
 				inTok = u.InputTokens
-				outTok = u.OutputTokens + u.ThinkingTokens
+				outTok = satAddTokens(u.OutputTokens, u.ThinkingTokens)
 				crTok = u.CacheReadInputTokens
 				cwTok = u.CacheCreationInputTokens
 			case entry.Usage != nil:
@@ -142,7 +142,7 @@ func (a *CodeFuseAdapter) Collect(ctx context.Context, roots []string, state Off
 				)
 				crTok = ltu.CachedInputTokens
 				inTok = subtractCacheRead(ltu.InputTokens, crTok)
-				outTok = ltu.OutputTokens + ltu.ReasoningOutputTokens
+				outTok = satAddTokens(ltu.OutputTokens, ltu.ReasoningOutputTokens)
 			default:
 				return nil
 			}

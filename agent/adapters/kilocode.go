@@ -134,24 +134,28 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 		if watermark > 0 {
 			query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data
 				FROM message
-				WHERE (time_updated >= ? OR (time_updated IS NULL AND time_created >= ?))
+				WHERE (time_updated >= ? OR (time_updated IS NULL AND time_created >= ?)) AND length(data) <= ?
 				ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC`
-			args = []any{watermark, watermark}
+			args = []any{watermark, watermark, maxSQLiteRowTextBytes}
 		} else {
 			query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data
 				FROM message
+				WHERE length(data) <= ?
 				ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC`
+			args = []any{maxSQLiteRowTextBytes}
 		}
 	} else if watermark > 0 {
 		query = `SELECT id, COALESCE(session_id, ''), time_created, time_created, data
 			FROM message
-			WHERE time_created >= ?
+			WHERE time_created >= ? AND length(data) <= ?
 			ORDER BY time_created ASC, id ASC`
-		args = []any{watermark}
+		args = []any{watermark, maxSQLiteRowTextBytes}
 	} else {
 		query = `SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_created, 0), data
 			FROM message
+			WHERE length(data) <= ?
 			ORDER BY COALESCE(time_created, 0) ASC, id ASC`
+		args = []any{maxSQLiteRowTextBytes}
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -177,6 +181,9 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 	maxTS := watermark
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var id, sessionID, rawData string
 		var timeCreated, wmTS int64
 		if err := rows.Scan(&id, &sessionID, &timeCreated, &wmTS, &rawData); err != nil {
@@ -191,7 +198,7 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 			maxTS = wmTS
 			atMaxIDs = make(map[string]struct{})
 		}
-		if wmTS == maxTS {
+		if wmTS == maxTS && len(atMaxIDs) < maxDBSeenAtMaxIDs {
 			atMaxIDs[id] = struct{}{}
 		}
 
@@ -236,7 +243,7 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 			crTok = payload.Tokens.Cache.Read
 			cwTok = payload.Tokens.Cache.Write
 		}
-		outTok := payload.Tokens.Output + payload.Tokens.Reasoning
+		outTok := satAddTokens(payload.Tokens.Output, payload.Tokens.Reasoning)
 
 		var ts time.Time
 		if payload.Time != nil {

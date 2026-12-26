@@ -90,7 +90,7 @@ func saveSessionWatermark(state OffsetStore, key string, wm sessionTokenWatermar
 		Output:     wm.output,
 		CacheRead:  wm.cacheRead,
 		CacheWrite: wm.cacheWrite,
-		Total:      wm.input + wm.output + wm.cacheRead + wm.cacheWrite,
+		Total:      satAddTokens(satAddTokens(wm.input, wm.output), satAddTokens(wm.cacheRead, wm.cacheWrite)),
 	})
 }
 
@@ -282,22 +282,17 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 	}
 	// Fast path: stat before open so unchanged historical JSONL files avoid open/close syscalls.
 	if state != nil {
-		if stInfo, stErr := os.Stat(path); stErr == nil {
+		if stInfo, stErr := statRegularFile(path); stErr == nil {
 			if off := state.GetOffset(path); off > 0 && off == stInfo.Size() {
 				return nil
 			}
 		}
 	}
-	f, err := os.Open(path)
+	f, info, err := openRegularReadOnly(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
 
 	startOffset := resumeJSONLOffset(state, path, info.Size())
 	if startOffset == info.Size() {
@@ -316,7 +311,7 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		line, n, oversized, hasNewline, readErr := readLineBounded(reader, maxLineBytes)
+		line, n, oversized, hasNewline, readErr := readLineBoundedCtx(ctx, reader, maxLineBytes, maxOversizedLineDrainBytes)
 		if n > 0 {
 			if oversized {
 				// Skip oversized line while advancing offset so we don't stall.

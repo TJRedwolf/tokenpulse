@@ -23,10 +23,13 @@ import (
 
 const (
 	// DefaultMaxQueueSize bounds the offline pending queue to prevent unbounded disk growth.
-	DefaultMaxQueueSize    = 100000
-	maxDailyHistoryDays    = 30
-	maxPersistedWatermarks = 20000
-	watermarkTTL           = 30 * 24 * time.Hour
+	DefaultMaxQueueSize         = 100000
+	maxDailyHistoryDays         = 30
+	maxPersistedWatermarks      = 20000
+	maxPersistedOTLPWatermarks  = 5000
+	maxPersistedLocalWatermarks = maxPersistedWatermarks - maxPersistedOTLPWatermarks
+	maxPersistedOffsets         = 100000
+	watermarkTTL                = 30 * 24 * time.Hour
 )
 
 // FileOffset tracks the last processed byte or size offset for an individual log file.
@@ -254,8 +257,32 @@ func (s *Store) setOffsetLocked(path string, offset int64) {
 		Offset:    offset,
 		UpdatedAt: s.nowFn().UTC(),
 	}
+	s.pruneOffsetsCapLocked(path)
 	s.version++
 	s.dirty = true
+}
+
+func (s *Store) pruneOffsetsCapLocked(keepKey string) {
+	if len(s.state.Offsets) <= maxPersistedOffsets {
+		return
+	}
+	targetEvict := len(s.state.Offsets) - maxPersistedOffsets + maxPersistedOffsets/10
+	type offAge struct {
+		key string
+		at  time.Time
+	}
+	items := make([]offAge, 0, len(s.state.Offsets)-1)
+	for k, v := range s.state.Offsets {
+		if k != keepKey {
+			items = append(items, offAge{key: k, at: v.UpdatedAt})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].at.Before(items[j].at)
+	})
+	for i := 0; i < targetEvict && i < len(items); i++ {
+		delete(s.state.Offsets, items[i].key)
+	}
 }
 
 // GetWatermark returns the persisted cumulative token watermark for a key.
@@ -282,16 +309,28 @@ func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 	}
 	wm.UpdatedAt = s.nowFn().UTC()
 	s.state.Watermarks[key] = wm
-	if len(s.state.Watermarks) > maxPersistedWatermarks {
-		// Evict the oldest 10% to avoid pruning on every single write.
-		targetEvict := len(s.state.Watermarks) - maxPersistedWatermarks + maxPersistedWatermarks/10
+
+	isOTLP := strings.HasPrefix(key, "otlp:")
+	capLimit := maxPersistedLocalWatermarks
+	if isOTLP {
+		capLimit = maxPersistedOTLPWatermarks
+	}
+	partCount := 0
+	for k := range s.state.Watermarks {
+		if strings.HasPrefix(k, "otlp:") == isOTLP {
+			partCount++
+		}
+	}
+	if partCount > capLimit {
+		// Evict the oldest 10% within the same partition so OTLP can never evict local adapter watermarks.
+		targetEvict := partCount - capLimit + capLimit/10
 		type wmAge struct {
 			key string
 			at  time.Time
 		}
-		items := make([]wmAge, 0, len(s.state.Watermarks)-1)
+		items := make([]wmAge, 0, partCount-1)
 		for k, v := range s.state.Watermarks {
-			if k != key {
+			if k != key && strings.HasPrefix(k, "otlp:") == isOTLP {
 				items = append(items, wmAge{key: k, at: v.UpdatedAt})
 			}
 		}
@@ -405,6 +444,7 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 		if entry.Reader == "" {
 			entry.Reader, entry.UpdatedAt = c.tool, s.nowFn().UTC()
 			s.state.Offsets[path] = entry
+			s.pruneOffsetsCapLocked(path)
 			s.version++
 			s.dirty = true
 		}
@@ -705,6 +745,9 @@ func (s *Store) Save() error {
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := fileperm.RestrictDirOwnerOnly(dir); err != nil {
 		return err
 	}
 

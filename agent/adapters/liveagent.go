@@ -84,15 +84,15 @@ func (a *LiveAgentAdapter) Collect(ctx context.Context, roots []string, state Of
 	return records, nil
 }
 
-func readLiveAgentHeaderMeta(path string, meta *liveAgentSessionMeta) {
-	f, err := os.Open(path)
+func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSessionMeta) {
+	f, _, err := openRegularReadOnly(path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
 	for i := 0; i < 4; i++ {
-		line, _, oversized, _, err := readLineBounded(r, maxJSONLLineBytes)
+		line, _, oversized, _, err := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)
 		if len(line) > 0 && !oversized && bytes.Contains(line, []byte(`"session_meta"`)) {
 			var row struct {
 				Type    string `json:"type"`
@@ -127,7 +127,7 @@ func readLiveAgentHeaderMeta(path string, meta *liveAgentSessionMeta) {
 
 func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var out []protocol.UsageRecordDTO
-	info, statErr := os.Stat(path)
+	info, statErr := statRegularFile(path)
 	if statErr != nil {
 		noteReadFailure(ctx, state, path, statErr)
 		return nil
@@ -148,7 +148,7 @@ func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, devic
 	if !hasMeta {
 		meta = liveAgentSessionMeta{sessionID: filepath.Base(filepath.Dir(path))}
 		if startOffset > 0 {
-			readLiveAgentHeaderMeta(path, &meta)
+			readLiveAgentHeaderMeta(ctx, path, &meta)
 		}
 	}
 

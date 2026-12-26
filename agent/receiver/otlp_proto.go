@@ -88,8 +88,30 @@ func (c *protoCursor) skip(wireType uint8) error {
 	}
 }
 
+type protoDecodeLimits struct {
+	elements   int
+	containers int
+}
+
+func (l *protoDecodeLimits) addElement() error {
+	l.elements++
+	if l.elements > maxOTLPElementsPerRequest {
+		return errOTLPLimitExceeded
+	}
+	return nil
+}
+
+func (l *protoDecodeLimits) addContainer() error {
+	l.containers++
+	if l.containers > maxOTLPElementsPerRequest {
+		return errOTLPLimitExceeded
+	}
+	return nil
+}
+
 func decodeOTLPMetricsProto(data []byte) (otlpExportRequest, error) {
 	var out otlpExportRequest
+	lim := &protoDecodeLimits{}
 	c := protoCursor{b: data}
 	for !c.eof() {
 		field, wt, err := c.readTag()
@@ -97,11 +119,14 @@ func decodeOTLPMetricsProto(data []byte) (otlpExportRequest, error) {
 			return out, err
 		}
 		if field == 1 && wt == wireBytes {
+			if err := lim.addContainer(); err != nil {
+				return out, err
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return out, err
 			}
-			rm, err := decodeOTLPResourceMetrics(raw)
+			rm, err := decodeOTLPResourceMetrics(raw, lim)
 			if err != nil {
 				return out, err
 			}
@@ -115,7 +140,7 @@ func decodeOTLPMetricsProto(data []byte) (otlpExportRequest, error) {
 	return out, nil
 }
 
-func decodeOTLPResourceMetrics(data []byte) (otlpResourceMetrics, error) {
+func decodeOTLPResourceMetrics(data []byte, lim *protoDecodeLimits) (otlpResourceMetrics, error) {
 	var rm otlpResourceMetrics
 	c := protoCursor{b: data}
 	for !c.eof() {
@@ -129,17 +154,20 @@ func decodeOTLPResourceMetrics(data []byte) (otlpResourceMetrics, error) {
 			if err != nil {
 				return rm, err
 			}
-			attrs, err := decodeOTLPResource(raw)
+			attrs, err := decodeOTLPResource(raw, len(rm.Resource.Attributes))
 			if err != nil {
 				return rm, err
 			}
 			rm.Resource.Attributes = append(rm.Resource.Attributes, attrs...)
 		case field == 2 && wt == wireBytes: // ScopeMetrics
+			if err := lim.addContainer(); err != nil {
+				return rm, err
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return rm, err
 			}
-			sm, err := decodeOTLPScopeMetrics(raw)
+			sm, err := decodeOTLPScopeMetrics(raw, lim)
 			if err != nil {
 				return rm, err
 			}
@@ -153,7 +181,7 @@ func decodeOTLPResourceMetrics(data []byte) (otlpResourceMetrics, error) {
 	return rm, nil
 }
 
-func decodeOTLPResource(data []byte) ([]otlpAttribute, error) {
+func decodeOTLPResource(data []byte, existingAttrs int) ([]otlpAttribute, error) {
 	var attrs []otlpAttribute
 	c := protoCursor{b: data}
 	for !c.eof() {
@@ -162,6 +190,9 @@ func decodeOTLPResource(data []byte) ([]otlpAttribute, error) {
 			return nil, err
 		}
 		if field == 1 && wt == wireBytes { // repeated KeyValue attributes
+			if existingAttrs+len(attrs) >= maxOTLPAttrsPerEntity {
+				return nil, errOTLPLimitExceeded
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return nil, err
@@ -248,7 +279,7 @@ func decodeOTLPAnyValue(data []byte, dst *otlpAttribute) error {
 	return nil
 }
 
-func decodeOTLPScopeMetrics(data []byte) (otlpScopeMetrics, error) {
+func decodeOTLPScopeMetrics(data []byte, lim *protoDecodeLimits) (otlpScopeMetrics, error) {
 	var sm otlpScopeMetrics
 	c := protoCursor{b: data}
 	for !c.eof() {
@@ -257,11 +288,14 @@ func decodeOTLPScopeMetrics(data []byte) (otlpScopeMetrics, error) {
 			return sm, err
 		}
 		if field == 2 && wt == wireBytes { // repeated Metric metrics
+			if err := lim.addContainer(); err != nil {
+				return sm, err
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return sm, err
 			}
-			m, err := decodeOTLPMetric(raw)
+			m, err := decodeOTLPMetric(raw, lim)
 			if err != nil {
 				return sm, err
 			}
@@ -275,7 +309,7 @@ func decodeOTLPScopeMetrics(data []byte) (otlpScopeMetrics, error) {
 	return sm, nil
 }
 
-func decodeOTLPMetric(data []byte) (otlpMetric, error) {
+func decodeOTLPMetric(data []byte, lim *protoDecodeLimits) (otlpMetric, error) {
 	var m otlpMetric
 	var rawGauge, rawSum []byte
 	c := protoCursor{b: data}
@@ -314,14 +348,14 @@ func decodeOTLPMetric(data []byte) (otlpMetric, error) {
 		return m, nil
 	}
 	if rawGauge != nil {
-		md, err := decodeOTLPMetricData(rawGauge)
+		md, err := decodeOTLPMetricData(rawGauge, lim)
 		if err != nil {
 			return m, err
 		}
 		m.Gauge = md
 	}
 	if rawSum != nil {
-		md, err := decodeOTLPMetricData(rawSum)
+		md, err := decodeOTLPMetricData(rawSum, lim)
 		if err != nil {
 			return m, err
 		}
@@ -330,7 +364,7 @@ func decodeOTLPMetric(data []byte) (otlpMetric, error) {
 	return m, nil
 }
 
-func decodeOTLPMetricData(data []byte) (*otlpMetricData, error) {
+func decodeOTLPMetricData(data []byte, lim *protoDecodeLimits) (*otlpMetricData, error) {
 	md := &otlpMetricData{}
 	c := protoCursor{b: data}
 	for !c.eof() {
@@ -340,6 +374,9 @@ func decodeOTLPMetricData(data []byte) (*otlpMetricData, error) {
 		}
 		switch {
 		case field == 1 && wt == wireBytes: // repeated NumberDataPoint data_points
+			if err := lim.addElement(); err != nil {
+				return nil, err
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return nil, err
@@ -399,6 +436,9 @@ func decodeOTLPNumberDataPoint(data []byte) (otlpDataPoint, error) {
 			}
 			dp.AsInt = int64(v)
 		case field == 7 && wt == wireBytes: // repeated KeyValue attributes
+			if len(dp.Attributes) >= maxOTLPAttrsPerEntity {
+				return dp, errOTLPLimitExceeded
+			}
 			raw, err := c.readBytes()
 			if err != nil {
 				return dp, err
