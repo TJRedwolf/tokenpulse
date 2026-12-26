@@ -207,6 +207,11 @@ func TestRateLimiterLRUEvictionAndTTL(t *testing.T) {
 func TestRouteRateLimitsAndNoStoreVaryHeaders(t *testing.T) {
 	t.Setenv("TOKENPULSE_RATE_LIMIT", "true")
 	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	prevNow := rateLimitNow
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	rateLimitNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { rateLimitNow = prevNow })
+
 	env := newTestEnv(t)
 	_, adminTok := env.createUser(t, "rl-admin@example.com", "admin", "", false)
 	_, memberTok := env.createUser(t, "rl-member@example.com", "member", "", false)

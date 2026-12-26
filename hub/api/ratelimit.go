@@ -17,6 +17,8 @@ import (
 
 const maxRateLimitBuckets = 16384
 
+var rateLimitNow = time.Now
+
 type tokenBucket struct {
 	key      string
 	tokens   float64
@@ -53,7 +55,7 @@ func newRateLimiterWithCap(ratePerSec float64, burst, maxBuckets int) *rateLimit
 		maxBuckets:  maxBuckets,
 		ratePerSec:  ratePerSec,
 		burst:       float64(burst),
-		lastCleanup: time.Now(),
+		lastCleanup: rateLimitNow(),
 	}
 }
 
@@ -151,7 +153,7 @@ func rateLimitMiddleware(
 			if !ok || key == "" {
 				return e.Next()
 			}
-			allowed, retryAfter := limiter.allow(key, time.Now())
+			allowed, retryAfter := limiter.allow(key, rateLimitNow())
 			if !allowed {
 				sec := int(retryAfter.Seconds())
 				if sec < 1 {
