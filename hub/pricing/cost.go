@@ -12,8 +12,11 @@ import (
 )
 
 func effectiveCacheReadRate(rate ModelRate) float64 {
-	if rate.CacheReadPriceSet || rate.CacheReadCostPerToken != 0 {
+	if rate.CacheReadPriceSet {
 		return sanitizeCostRate(rate.CacheReadCostPerToken)
+	}
+	if isValidCost(rate.CacheReadCostPerToken) && rate.CacheReadCostPerToken > 0 {
+		return rate.CacheReadCostPerToken
 	}
 	return sanitizeCostRate(rate.InputCostPerToken) * 0.25
 }
@@ -81,12 +84,21 @@ func ReconcileCostBreakdown(cb CostBreakdown, hasRate bool, actualCostUSD float6
 	if math.Abs(base-actualCostUSD) <= 1e-12 {
 		return cb
 	}
-	scale := actualCostUSD / base
+	componentCost := func(component float64) float64 {
+		share := component / base
+		if share <= 0 || math.IsNaN(share) || math.IsInf(share, 0) {
+			return 0
+		}
+		if share > 1 {
+			share = 1
+		}
+		return clampNonNegativeCost(actualCostUSD * share)
+	}
 	return CostBreakdown{
-		InputUSD:      clampNonNegativeCost(cb.InputUSD * scale),
-		OutputUSD:     clampNonNegativeCost(cb.OutputUSD * scale),
-		CacheReadUSD:  clampNonNegativeCost(cb.CacheReadUSD * scale),
-		CacheWriteUSD: clampNonNegativeCost(cb.CacheWriteUSD * scale),
+		InputUSD:      componentCost(cb.InputUSD),
+		OutputUSD:     componentCost(cb.OutputUSD),
+		CacheReadUSD:  componentCost(cb.CacheReadUSD),
+		CacheWriteUSD: componentCost(cb.CacheWriteUSD),
 	}
 }
 
@@ -165,8 +177,12 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 			"limit":          costUpdateBatchSize,
 		}
 		if onlyZeroCost {
-			// Updated rows leave cost_usd <= 0 immediately; walk idx_usage_records_zero_cost without temp B-tree sort.
-			selSQL += " LIMIT {:limit}"
+			if lastRowID > 0 {
+				selSQL += " AND rowid > {:last_rowid}"
+				selParams["last_rowid"] = lastRowID
+			}
+			// The rowid cursor keeps the scan stable when another writer prices selected rows.
+			selSQL += " ORDER BY rowid ASC LIMIT {:limit}"
 		} else {
 			if lastRowID > 0 {
 				selSQL += " AND rowid > {:last_rowid}"
@@ -220,7 +236,7 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 			return totalAffected, fmt.Errorf("rows affected for model %s: %w", model, err)
 		}
 		totalAffected += int(affected)
-		if (onlyZeroCost && affected == 0) || len(rows) < costUpdateBatchSize {
+		if len(rows) < costUpdateBatchSize {
 			break
 		}
 		select {

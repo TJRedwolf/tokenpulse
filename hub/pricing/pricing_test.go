@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 		t.Fatalf("UpsertManualPrice: %v", err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"gpt-4o": {
@@ -111,10 +112,10 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 				"mode": "chat"
 			}
 		}`))
-	}))
-	defer srv.Close()
+	})
 
-	svc.SetSourceURL(srv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 	count, err := svc.SyncFromLiteLLM(context.Background())
 	if err != nil {
 		t.Fatalf("SyncFromLiteLLM: %v", err)
@@ -324,7 +325,7 @@ func TestSyncDoesNotClearStaleFlagAfterConcurrentPriceEdit(t *testing.T) {
 		return nil
 	})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"sync-race-model": {
@@ -333,9 +334,9 @@ func TestSyncDoesNotClearStaleFlagAfterConcurrentPriceEdit(t *testing.T) {
 				"mode": "chat"
 			}
 		}`))
-	}))
-	defer srv.Close()
-	svc.SetSourceURL(srv.URL)
+	})
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 
 	synced, err := svc.SyncFromLiteLLM(context.Background())
 	if err != nil || synced != 1 {
@@ -384,12 +385,12 @@ func TestSyncAndRecalculateRecoversCommittedChunksAfterSyncError(t *testing.T) {
 		fmt.Fprintf(&payload, `"chunk-model-%03d":{"input_cost_per_token":0.000001,"output_cost_per_token":0,"mode":"chat"}`, i)
 	}
 	payload.WriteString("}")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(payload.String()))
-	}))
-	defer srv.Close()
-	svc.SetSourceURL(srv.URL)
+	})
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 
 	synced, recalculated, err := svc.SyncAndRecalculate(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "simulated chunk 2 failure") {
@@ -571,7 +572,7 @@ func TestLookupRateIndexedEquivalence(t *testing.T) {
 	_, svc := newPricingTestEnv(t, false)
 
 	// Sync prefixed, mixed-case, and prefix-overlapping models to exercise all index tiers.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"anthropic/Custom-Alpha": {
@@ -590,10 +591,10 @@ func TestLookupRateIndexedEquivalence(t *testing.T) {
 				"mode": "chat"
 			}
 		}`))
-	}))
-	defer srv.Close()
+	})
 
-	svc.SetSourceURL(srv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 	if _, err := svc.SyncFromLiteLLM(context.Background()); err != nil {
 		t.Fatalf("SyncFromLiteLLM: %v", err)
 	}
@@ -663,7 +664,7 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 		return e.Next()
 	})
 
-	txSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	txSrv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"valid-tx-model": {
@@ -677,10 +678,10 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 				"mode": "chat"
 			}
 		}`))
-	}))
-	defer txSrv.Close()
+	})
 
-	svc.SetSourceURL(txSrv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(txSrv))
 	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil {
 		t.Fatalf("expected SyncFromLiteLLM to fail on poisoned record")
 	}
@@ -696,7 +697,7 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 	// Oversized response (> maxBodyBytes) must be rejected by body limit.
 	svc.SetMaxBodyBytes(128 << 10) // 128 KiB for fast, deterministic test execution
 
-	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	bigSrv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		chunk := []byte(strings.Repeat(" ", 16*1024))
 		_, _ = w.Write([]byte("{"))
@@ -706,10 +707,10 @@ func TestSyncFromLiteLLMTransactionRollbackAndBodyLimit(t *testing.T) {
 			}
 		}
 		_, _ = w.Write([]byte("}"))
-	}))
-	defer bigSrv.Close()
+	})
 
-	svc.SetSourceURL(bigSrv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(bigSrv))
 	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil {
 		t.Fatalf("expected SyncFromLiteLLM to reject response exceeding body limit")
 	} else if !strings.Contains(err.Error(), "exceeds") {
@@ -724,16 +725,16 @@ func TestStartSyncLoopNonBlockingBackfill(t *testing.T) {
 	recID := insertUsageRecord(t, app, "async-bf-1", userID, deviceID, "claude-sonnet-4-20250514", 100_000, 10_000, 0, 0, 0)
 
 	syncHit := make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case syncHit <- struct{}{}:
 		default:
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
+	})
 
-	svc.SetSourceURL(srv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
@@ -832,7 +833,7 @@ func TestPricingETagPrefixAndOverrideReset(t *testing.T) {
 	app, svc := newPricingTestEnv(t, true)
 
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.Header.Get("If-None-Match") == `"etag-v1"` {
 			w.WriteHeader(http.StatusNotModified)
@@ -846,10 +847,10 @@ func TestPricingETagPrefixAndOverrideReset(t *testing.T) {
 			"acme-model-7x": {"input_cost_per_token": 0.00002, "output_cost_per_token": 0.00004, "mode": "chat"},
 			"synced-etag-model": {"input_cost_per_token": 0.000004, "output_cost_per_token": 0.000008, "mode": "chat"}
 		}`))
-	}))
-	defer srv.Close()
+	})
 
-	svc.SetSourceURL(srv.URL)
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 	// SeedDefaults must mark cache_read_price_set=true.
 	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
 	if err != nil || !rec.GetBool("cache_read_price_set") {
@@ -980,7 +981,7 @@ func TestCalculateCostBreakdown(t *testing.T) {
 
 func TestResetOverrideThenSyncAndRecalculateRestoresOfficialRate(t *testing.T) {
 	app, svc := newPricingTestEnv(t, true)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"gpt-5": {
@@ -990,9 +991,9 @@ func TestResetOverrideThenSyncAndRecalculateRestoresOfficialRate(t *testing.T) {
 				"mode": "chat"
 			}
 		}`))
-	}))
-	defer srv.Close()
-	svc.SetSourceURL(srv.URL)
+	})
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 
 	var changeCallbacks int
 	svc.SetOnPricingChanged(func() { changeCallbacks++ })
@@ -1062,7 +1063,7 @@ func TestPricingValidationBoundsRedirectsAndOverflow(t *testing.T) {
 
 	// 2. SyncFromLiteLLM skips invalid model names and out-of-bounds costs while syncing valid entries.
 	longModel := strings.Repeat("m", protocol.MaxModelLen+5)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{
 			%q: {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002, "mode": "chat"},
@@ -1070,9 +1071,9 @@ func TestPricingValidationBoundsRedirectsAndOverflow(t *testing.T) {
 			"absurd-cost-model": {"input_cost_per_token": 5.0, "output_cost_per_token": 0.000002, "mode": "chat"},
 			"valid-bounded-model": {"input_cost_per_token": 0.5, "output_cost_per_token": 1.0, "mode": "chat"}
 		}`, longModel)
-	}))
-	defer srv.Close()
-	svc.SetSourceURL(srv.URL)
+	})
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(srv))
 
 	synced, err := svc.SyncFromLiteLLM(context.Background())
 	if err != nil {
@@ -1095,11 +1096,11 @@ func TestPricingValidationBoundsRedirectsAndOverflow(t *testing.T) {
 	}
 
 	// 3. Redirect cap (> 3 redirects) is enforced on LiteLLM sync client.
-	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	loopSrv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/again", http.StatusFound)
-	}))
-	defer loopSrv.Close()
-	svc.SetSourceURL(loopSrv.URL)
+	})
+	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingHandlerTransport(loopSrv))
 	if _, err := svc.SyncFromLiteLLM(context.Background()); err == nil || !strings.Contains(err.Error(), "stopped after 3 redirects") {
 		t.Fatalf("expected redirect cap error, got %v", err)
 	}
@@ -1164,6 +1165,30 @@ type pricingRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f pricingRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func pricingHandlerTransport(handler http.Handler) http.RoundTripper {
+	return pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		response := recorder.Result()
+		response.Request = req
+		return response, nil
+	})
+}
+
+type cancelOnEOFBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelOnEOFBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.once.Do(b.cancel)
+	}
+	return n, err
 }
 
 func newPricingTestResponse(req *http.Request, status int, body, etag string) *http.Response {
@@ -1311,7 +1336,13 @@ func newCostTestService(t *testing.T) (core.App, *pricing.Service) {
 		(id, model, input_cost_per_token, output_cost_per_token, cache_read_cost_per_token, cache_read_price_set, cache_write_cost_per_token)
 		VALUES ('mixed', 'mixed-rate', -1, 0.5, 1e999, 1, 2),
 		       ('invalid', 'invalid-rate', 1e999, -1e999, 'NaN', 1, -1),
-		       ('negative', 'negative-read', 1, 0, -1, 0, 0)`).Execute(); err != nil {
+		       ('negative', 'negative-read', 1, 0, -1, 0, 0),
+		       ('unset-nan', 'unset-nan-read', 1, 0, 'NaN', 0, 0),
+		       ('unset-posinf', 'unset-posinf-read', 1, 0, 1e999, 0, 0),
+		       ('unset-neginf', 'unset-neginf-read', 1, 0, -1e999, 0, 0),
+		       ('unset-over', 'unset-over-read', 1, 0, 2, 0, 0),
+		       ('unset-zero', 'unset-zero-read', 1, 0, 0, 0, 0),
+		       ('explicit-zero', 'explicit-zero-read', 1, 0, 0, 1, 0)`).Execute(); err != nil {
 		t.Fatal(err)
 	}
 	svc := pricing.NewService(app)
@@ -1334,18 +1365,28 @@ func TestCostRateSanitization(t *testing.T) {
 	}{
 		{"mixed-rate", pricing.CostBreakdown{OutputUSD: 1}, 0},
 		{"invalid-rate", pricing.CostBreakdown{}, 0},
-		{"negative-read", pricing.CostBreakdown{InputUSD: 1}, 1},
+		{"negative-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"unset-nan-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"unset-posinf-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"unset-neginf-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"unset-over-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"unset-zero-read", pricing.CostBreakdown{InputUSD: 1, CacheReadUSD: 0.25}, 0.75},
+		{"explicit-zero-read", pricing.CostBreakdown{InputUSD: 1}, 1},
 	} {
 		got, ok := svc.CalculateCostBreakdown(tc.model, 1, 2, 1, 1)
 		if !ok || got != tc.want {
 			t.Errorf("%s breakdown = %+v, ok=%v, want %+v", tc.model, got, ok, tc.want)
 		}
-		if cost, ok := svc.CalculateCostQuoted(tc.model, 1, 2, 1, 1); !ok || cost != tc.want.InputUSD+tc.want.OutputUSD {
+		if cost, ok := svc.CalculateCostQuoted(tc.model, 1, 2, 1, 1); !ok || cost != tc.want.InputUSD+tc.want.OutputUSD+tc.want.CacheReadUSD+tc.want.CacheWriteUSD {
 			t.Errorf("%s quoted cost = %g, ok=%v", tc.model, cost, ok)
 		}
 		if got := svc.CalculateCacheSavings(tc.model, 1); got != tc.savings {
 			t.Errorf("%s savings = %g, want %g", tc.model, got, tc.savings)
 		}
+	}
+	minimal := pricing.ReconcileCostBreakdown(pricing.CostBreakdown{InputUSD: math.SmallestNonzeroFloat64}, true, 1, false)
+	if minimal.InputUSD != 1 || math.IsInf(minimal.InputUSD, 0) || math.IsNaN(minimal.InputUSD) {
+		t.Fatalf("minimal positive base reconciliation = %+v, want finite input 1", minimal)
 	}
 	if got := svc.CalculateCost("mixed-rate", -1, -2, -1, -1); got != 0 {
 		t.Fatalf("cost with negative counts = %g, want 0", got)
@@ -1413,4 +1454,169 @@ func TestBackfillNilContextAndBatchedRollupDelta(t *testing.T) {
 		t.Fatalf("recalculation = %d, %v, want 1, nil", n, err)
 	}
 	checkHour(2002)
+}
+
+func TestBackfillZeroCostsContinuesPastConcurrentFirstBatch(t *testing.T) {
+	app, svc := newCostTestService(t)
+	if _, err := app.DB().NewQuery(`WITH RECURSIVE seq(n) AS (
+		VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2001
+	) INSERT INTO usage_records (id, dedup_key, device, owner, tool, model, recorded_at,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
+		SELECT printf('cursor-%04d', n), n, 'device', 'owner', 'tool', 'negative-read', '2025-01-01 10:05:00.000Z',
+			1, 0, 0, 0, 0 FROM seq`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`CREATE TABLE prepriced_once (done INTEGER NOT NULL);
+		CREATE TRIGGER preprice_first_batch BEFORE UPDATE OF cost_usd ON usage_records
+		WHEN NEW.model = 'negative-read' AND NOT EXISTS (SELECT 1 FROM prepriced_once)
+		BEGIN
+			INSERT INTO prepriced_once VALUES (0);
+			UPDATE usage_records SET cost_usd = 99 WHERE model = 'negative-read' AND rowid <= 2000;
+			UPDATE prepriced_once SET done = 1;
+			SELECT RAISE(IGNORE);
+		END;
+		CREATE TRIGGER skip_prepriced_first_batch BEFORE UPDATE OF cost_usd ON usage_records
+		WHEN NEW.model = 'negative-read' AND NEW.rowid <= 2000 AND EXISTS (SELECT 1 FROM prepriced_once WHERE done = 1)
+		BEGIN
+			SELECT RAISE(IGNORE);
+		END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := svc.BackfillZeroCosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 1 {
+		t.Fatalf("BackfillZeroCosts updated %d rows, want tail row 1", updated)
+	}
+	var zeroCount, prepricedCount int
+	if err := app.DB().NewQuery(`SELECT COUNT(*) FROM usage_records WHERE model = 'negative-read' AND cost_usd <= 0`).Row(&zeroCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.DB().NewQuery(`SELECT COUNT(*) FROM usage_records WHERE model = 'negative-read' AND cost_usd = 99`).Row(&prepricedCount); err != nil {
+		t.Fatal(err)
+	}
+	if zeroCount != 0 || prepricedCount != 2000 {
+		t.Fatalf("zero rows=%d prepriced rows=%d, want 0/2000", zeroCount, prepricedCount)
+	}
+}
+
+func TestSyncRejectsTrailingJSONAndWhitespaceBeyondLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"trailing-json", `{} {}`, "trailing JSON"},
+		{"trailing-garbage", `{} garbage`, "decode trailing"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, svc := newPricingTestEnv(t, false)
+			svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return newPricingTestResponse(req, http.StatusOK, tc.body, ""), nil
+			}))
+			if _, err := svc.SyncFromLiteLLM(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("SyncFromLiteLLM error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	_, svc := newPricingTestEnv(t, false)
+	svc.SetMaxBodyBytes(8)
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, "{}"+strings.Repeat(" ", 16), ""), nil
+	}))
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("whitespace overflow error = %v, want body limit error", err)
+	}
+}
+
+func TestSyncTrimsModelNamesAndRejectsWhitespaceOnly(t *testing.T) {
+	app, svc := newPricingTestEnv(t, false)
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, `{"  trimmed-sync-model  ":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002},"   ":{"input_cost_per_token":0.000001}}`, ""), nil
+	}))
+	if synced, err := svc.SyncFromLiteLLM(t.Context()); err != nil || synced != 1 {
+		t.Fatalf("sync = %d, %v, want 1", synced, err)
+	}
+	if _, ok := svc.LookupRate("  trimmed-sync-model "); !ok {
+		t.Fatal("trimmed model was not indexed")
+	}
+	if _, err := app.FindFirstRecordByData("model_prices", "model", "trimmed-sync-model"); err != nil {
+		t.Fatalf("trimmed model record missing: %v", err)
+	}
+}
+
+func TestListPricesDoesNotPublishStaleSnapshot(t *testing.T) {
+	app, svc := newPricingTestEnv(t, true)
+	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	svc.SetBeforeListPricesPublishHookForTest(func() {
+		calls++
+		if calls != 1 {
+			return
+		}
+		rec.Set("input_cost_per_token", 0.000321)
+		if err := app.Save(rec); err != nil {
+			t.Errorf("concurrent price update: %v", err)
+		}
+	})
+	defer svc.SetBeforeListPricesPublishHookForTest(nil)
+	prices, err := svc.ListPrices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, price := range prices {
+		if price.Model == "gpt-4o" {
+			if math.Abs(price.InputCostPerToken-0.000321) > 1e-12 {
+				t.Fatalf("published stale gpt-4o price %v", price.InputCostPerToken)
+			}
+			return
+		}
+	}
+	t.Fatal("gpt-4o price missing")
+}
+
+func TestSyncAndRecalculateSerializesCancelableRuns(t *testing.T) {
+	app, svc := newPricingTestEnv(t, false)
+	userID, deviceID := seedTestUserAndDevice(t, app, "serial-sync")
+	insertUsageRecord(t, app, "serial-sync-a", userID, deviceID, "serial-model-a", 1_000_000, 0, 0, 0, 99)
+	insertUsageRecord(t, app, "serial-sync-b", userID, deviceID, "serial-model-b", 1_000_000, 0, 0, 0, 99)
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			response := newPricingTestResponse(req, http.StatusOK, `{"serial-model-a":{"input_cost_per_token":0.000001}}`, "")
+			response.Body = &cancelOnEOFBody{ReadCloser: response.Body, cancel: cancelFirst}
+			return response, nil
+		}
+		return newPricingTestResponse(req, http.StatusOK, `{"serial-model-b":{"input_cost_per_token":0.000002}}`, ""), nil
+	}))
+	firstDone := make(chan error, 1)
+	go func() { _, _, err := svc.SyncAndRecalculate(firstCtx); firstDone <- err }()
+	<-firstStarted
+	secondDone := make(chan error, 1)
+	go func() { _, _, err := svc.SyncAndRecalculate(context.Background()); secondDone <- err }()
+	close(releaseFirst)
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first canceled sync error = %v, want context.Canceled", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second serialized sync error = %v", err)
+	}
+	if _, err := app.FindFirstRecordByData("model_prices", "model", "serial-model-b"); err != nil {
+		t.Fatalf("second sync did not complete: %v", err)
+	}
 }

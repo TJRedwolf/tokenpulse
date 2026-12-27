@@ -163,7 +163,12 @@ func (s *Service) rebuildIndexLocked() {
 	}
 
 	for k, r := range s.rates {
-		lk := strings.ToLower(k)
+		model := strings.TrimSpace(k)
+		if model == "" {
+			continue
+		}
+		r.Model = model
+		lk := strings.ToLower(model)
 		if lk == "" {
 			continue
 		}
@@ -243,7 +248,7 @@ func (s *Service) LookupRate(model string) (ModelRate, bool) {
 }
 
 func (s *Service) lookupRateSlowLocked(raw string) (ModelRate, bool) {
-	norm := strings.ToLower(raw)
+	norm := strings.ToLower(strings.TrimSpace(raw))
 	if norm == "" {
 		return ModelRate{}, false
 	}

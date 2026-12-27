@@ -78,6 +78,11 @@ type Service struct {
 	lookupCache map[string]lookupCacheEntry
 
 	loopWG sync.WaitGroup
+	syncMu sync.Mutex
+
+	pendingVersion int64
+
+	beforeListPricesPublish func()
 }
 
 // NewService constructs a pricing Service pre-populated with built-in fallback rates.
@@ -288,11 +293,13 @@ func (s *Service) loadFromDBLocked() error {
 			rates[r.Model] = r
 		}
 		for _, rec := range records {
-			model := rec.GetString("model")
-			if model == "" {
+			model := strings.TrimSpace(rec.GetString("model"))
+			if !isValidModelName(model) {
 				continue
 			}
-			rates[model] = recordToRate(rec)
+			rate := recordToRate(rec)
+			rate.Model = model
+			rates[model] = rate
 		}
 
 		s.mu.RLock()
@@ -482,38 +489,61 @@ func (s *Service) ResetManualOverride(model string) error {
 // ListPrices returns all stored model prices sorted alphabetically by model name.
 // Results are served from an in-memory sorted snapshot invalidated on any model_prices change.
 func (s *Service) ListPrices() ([]protocol.ModelPriceDTO, error) {
-	s.mu.RLock()
-	if s.dbPricesValid {
-		out := slices.Clone(s.dbPrices)
+	for attempt := 0; attempt < 3; attempt++ {
+		s.mu.RLock()
+		if s.dbPricesValid {
+			out := slices.Clone(s.dbPrices)
+			s.mu.RUnlock()
+			return out, nil
+		}
+		revision := s.modelPricesRevision
 		s.mu.RUnlock()
-		return out, nil
-	}
-	s.mu.RUnlock()
 
-	records, err := s.app.FindAllRecords("model_prices")
-	if err != nil {
-		return nil, fmt.Errorf("list model_prices: %w", err)
-	}
+		records, err := s.app.FindAllRecords("model_prices")
+		if err != nil {
+			return nil, fmt.Errorf("list model_prices: %w", err)
+		}
 
-	out := make([]protocol.ModelPriceDTO, 0, len(records))
-	for _, rec := range records {
-		out = append(out, rateToDTO(recordToRate(rec)))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Model < out[j].Model
-	})
+		out := make([]protocol.ModelPriceDTO, 0, len(records))
+		for _, rec := range records {
+			out = append(out, rateToDTO(recordToRate(rec)))
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].Model < out[j].Model
+		})
 
+		s.mu.RLock()
+		beforePublish := s.beforeListPricesPublish
+		s.mu.RUnlock()
+		if beforePublish != nil {
+			beforePublish()
+		}
+
+		s.mu.Lock()
+		if s.modelPricesRevision != revision {
+			s.mu.Unlock()
+			continue
+		}
+		s.dbPrices = out
+		s.dbPricesValid = true
+		s.mu.Unlock()
+
+		return slices.Clone(out), nil
+	}
+	return nil, errors.New("model_prices changed concurrently while listing prices")
+}
+
+// SetBeforeListPricesPublishHookForTest installs a test hook immediately before
+// ListPrices publishes a database snapshot into its in-memory cache.
+func (s *Service) SetBeforeListPricesPublishHookForTest(fn func()) {
 	s.mu.Lock()
-	s.dbPrices = out
-	s.dbPricesValid = true
+	s.beforeListPricesPublish = fn
 	s.mu.Unlock()
-
-	return slices.Clone(out), nil
 }
 
 func recordToRate(rec *core.Record) ModelRate {
 	return ModelRate{
-		Model:                  rec.GetString("model"),
+		Model:                  strings.TrimSpace(rec.GetString("model")),
 		InputCostPerToken:      rec.GetFloat("input_cost_per_token"),
 		OutputCostPerToken:     rec.GetFloat("output_cost_per_token"),
 		CacheReadPriceSet:      rec.GetBool("cache_read_price_set"),

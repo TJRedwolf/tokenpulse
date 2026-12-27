@@ -36,6 +36,7 @@ func isValidCost(v float64) bool {
 }
 
 func isValidModelName(name string) bool {
+	name = strings.TrimSpace(name)
 	if name == "" || len(name) > protocol.MaxModelLen {
 		return false
 	}
@@ -49,6 +50,8 @@ func isValidModelName(name string) bool {
 
 // SyncFromLiteLLM fetches model pricing from LiteLLM and upserts non-overridden records.
 func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	updated, _, err := s.syncFromLiteLLM(ctx)
 	if updated > 0 {
 		s.notifyPricingChanged()
@@ -59,18 +62,24 @@ func (s *Service) SyncFromLiteLLM(ctx context.Context) (int, error) {
 // SyncAndRecalculate fetches LiteLLM pricing, recalculates retained usage_records whose model
 // pricing was added or updated in this sync, and backfills any remaining zero-cost records.
 func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	synced, changedModels, syncErr := s.syncFromLiteLLM(ctx)
+	pending, pendingErr := s.pendingRecalculationModels(ctx)
+	if pendingErr != nil {
+		syncErr = errors.Join(syncErr, pendingErr)
+	} else {
+		models := make([]string, 0, len(pending))
+		for _, marker := range pending {
+			models = append(models, marker.Model)
+		}
+		changedModels = mergeModelNames(changedModels, models...)
+	}
 	if ctx.Err() != nil {
 		return synced, 0, errors.Join(syncErr, ctx.Err())
-	}
-	if syncErr != nil {
-		if err := s.ensurePendingRecalculationTable(); err != nil {
-			syncErr = errors.Join(syncErr, err)
-		} else if pending, err := s.pendingRecalculationModels(ctx); err != nil {
-			syncErr = errors.Join(syncErr, err)
-		} else {
-			changedModels = mergeModelNames(changedModels, pending...)
-		}
 	}
 	recalculated := 0
 	var recalcErr error
@@ -89,7 +98,7 @@ func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
 				}
 			}
 			if recalcErr == nil {
-				if err := s.clearPendingRecalculations(ctx, changedModels); err != nil {
+				if err := s.clearPendingRecalculations(ctx, pending); err != nil {
 					recalcErr = err
 				}
 			}
@@ -132,8 +141,7 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		pending, err := s.pendingRecalculationModels(ctx)
-		return 0, pending, err
+		return 0, nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, nil, fmt.Errorf("litellm returned status %d", resp.StatusCode)
@@ -146,7 +154,8 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: limit + 1}
 	var raw map[string]litellmEntry
-	if err := json.NewDecoder(lr).Decode(&raw); err != nil {
+	decoder := json.NewDecoder(lr)
+	if err := decoder.Decode(&raw); err != nil {
 		if lr.N == 0 {
 			return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
 		}
@@ -154,6 +163,13 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 	if lr.N == 0 {
 		return 0, nil, fmt.Errorf("litellm response exceeds %d bytes limit", limit)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return 0, nil, errors.New("decode litellm json: trailing JSON data")
+		}
+		return 0, nil, fmt.Errorf("decode trailing litellm json: %w", err)
 	}
 
 	col, err := s.app.FindCollectionByNameOrId("model_prices")
@@ -168,13 +184,14 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 	existingByModel := make(map[string]*core.Record, len(existingRecords))
 	for _, rec := range existingRecords {
-		existingByModel[rec.GetString("model")] = rec
+		existingByModel[strings.TrimSpace(rec.GetString("model"))] = rec
 	}
 
 	now := time.Now().UTC()
 	syncedRates := make(map[string]ModelRate, len(raw))
 	toSave := make([]*core.Record, 0)
-	for modelName, entry := range raw {
+	for rawModelName, entry := range raw {
+		modelName := strings.TrimSpace(rawModelName)
 		if !isValidModelName(modelName) || modelName == "sample_spec" {
 			continue
 		}
@@ -211,8 +228,8 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 		}
 		if !exists {
 			rec = core.NewRecord(col)
-			rec.Set("model", modelName)
 		}
+		rec.Set("model", modelName)
 
 		rec.Set("input_cost_per_token", entry.InputCostPerToken)
 		rec.Set("output_cost_per_token", entry.OutputCostPerToken)
@@ -232,6 +249,14 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 
 	updated := 0
 	changedModels := make([]string, 0, len(toSave))
+	syncVersion := ""
+	if len(toSave) > 0 {
+		s.pendingVersion++
+		if now := time.Now().UTC().UnixNano(); now > s.pendingVersion {
+			s.pendingVersion = now
+		}
+		syncVersion = fmt.Sprintf("%d", s.pendingVersion)
+	}
 	for start := 0; start < len(toSave); start += syncTxBatchSize {
 		end := start + syncTxBatchSize
 		if end > len(toSave) {
@@ -246,8 +271,8 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 					return fmt.Errorf("save synced price for %s: %w", modelName, err)
 				}
 				if _, err := txApp.DB().NewQuery(
-					"INSERT OR IGNORE INTO " + pendingRecalculationTable + " (model) VALUES ({:model})",
-				).Bind(dbx.Params{"model": rec.GetString("model")}).Execute(); err != nil {
+					"INSERT INTO " + pendingRecalculationTable + " (model, version) VALUES ({:model}, {:version}) ON CONFLICT(model) DO UPDATE SET version = excluded.version",
+				).Bind(dbx.Params{"model": rec.GetString("model"), "version": syncVersion}).Execute(); err != nil {
 					return fmt.Errorf("mark pending recalculation for %s: %w", rec.GetString("model"), err)
 				}
 			}
@@ -290,63 +315,74 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 	s.mu.Unlock()
 
-	pending, err := s.pendingRecalculationModels(ctx)
-	if err != nil {
-		return updated, changedModels, err
-	}
-	return updated, mergeModelNames(changedModels, pending...), nil
+	return updated, changedModels, nil
 }
 
 func (s *Service) ensurePendingRecalculationTable() error {
 	if s.app == nil {
 		return errors.New("pricing app is not configured")
 	}
-	_, err := s.app.DB().NewQuery(
-		"CREATE TABLE IF NOT EXISTS " + pendingRecalculationTable + " (model TEXT PRIMARY KEY NOT NULL)",
-	).Execute()
+	_, err := s.app.DB().NewQuery("CREATE TABLE IF NOT EXISTS " + pendingRecalculationTable + " (model TEXT PRIMARY KEY NOT NULL, version TEXT NOT NULL DEFAULT '')").Execute()
 	if err != nil {
 		return fmt.Errorf("ensure pending recalculation table: %w", err)
+	}
+	type columnInfo struct {
+		Name string `db:"name"`
+	}
+	var columns []columnInfo
+	if err := s.app.DB().NewQuery("PRAGMA table_info(" + pendingRecalculationTable + ")").All(&columns); err != nil {
+		return fmt.Errorf("inspect pending recalculation table: %w", err)
+	}
+	for _, column := range columns {
+		if column.Name == "version" {
+			return nil
+		}
+	}
+	if _, err := s.app.DB().NewQuery("ALTER TABLE " + pendingRecalculationTable + " ADD COLUMN version TEXT NOT NULL DEFAULT ''").Execute(); err != nil {
+		return fmt.Errorf("add pending recalculation version: %w", err)
 	}
 	return nil
 }
 
-func (s *Service) pendingRecalculationModels(ctx context.Context) ([]string, error) {
+type pendingRecalculation struct {
+	Model   string `db:"model"`
+	Version string `db:"version"`
+}
+
+func (s *Service) pendingRecalculationModels(ctx context.Context) ([]pendingRecalculation, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var models []string
-	if err := s.app.DB().NewQuery(
-		"SELECT model FROM " + pendingRecalculationTable + " ORDER BY model",
-	).WithContext(ctx).Column(&models); err != nil {
+	var models []pendingRecalculation
+	if err := s.app.DB().NewQuery("SELECT model, version FROM " + pendingRecalculationTable + " ORDER BY model").WithContext(ctx).All(&models); err != nil {
 		return nil, fmt.Errorf("load pending recalculations: %w", err)
 	}
 	return models, nil
 }
 
-func (s *Service) clearPendingRecalculations(ctx context.Context, models []string) error {
-	models = mergeModelNames(nil, models...)
-	if len(models) == 0 {
+func (s *Service) clearPendingRecalculations(ctx context.Context, markers []pendingRecalculation) error {
+	if len(markers) == 0 {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for start := 0; start < len(models); start += syncTxBatchSize {
+	for start := 0; start < len(markers); start += syncTxBatchSize {
 		end := start + syncTxBatchSize
-		if end > len(models) {
-			end = len(models)
+		if end > len(markers) {
+			end = len(markers)
 		}
-		chunk := models[start:end]
+		chunk := markers[start:end]
 		places := make([]string, len(chunk))
 		params := dbx.Params{}
-		for i, model := range chunk {
-			key := fmt.Sprintf("model_%d", i)
-			places[i] = "{:" + key + "}"
-			params[key] = model
+		for i, marker := range chunk {
+			mk := fmt.Sprintf("model_%d", i)
+			vk := fmt.Sprintf("version_%d", i)
+			places[i] = "(model = {:" + mk + "} AND version = {:" + vk + "})"
+			params[mk] = strings.TrimSpace(marker.Model)
+			params[vk] = marker.Version
 		}
-		if _, err := s.app.DB().NewQuery(
-			"DELETE FROM " + pendingRecalculationTable + " WHERE model IN (" + strings.Join(places, ", ") + ")",
-		).WithContext(ctx).Bind(params).Execute(); err != nil {
+		if _, err := s.app.DB().NewQuery("DELETE FROM " + pendingRecalculationTable + " WHERE " + strings.Join(places, " OR ")).WithContext(ctx).Bind(params).Execute(); err != nil {
 			return fmt.Errorf("clear pending recalculations: %w", err)
 		}
 	}
@@ -357,6 +393,7 @@ func mergeModelNames(models []string, more ...string) []string {
 	seen := make(map[string]struct{}, len(models)+len(more))
 	result := make([]string, 0, len(models)+len(more))
 	for _, model := range append(models, more...) {
+		model = strings.TrimSpace(model)
 		if model == "" {
 			continue
 		}
