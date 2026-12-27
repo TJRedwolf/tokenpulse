@@ -195,7 +195,7 @@ tokenpulse-agent version                                       # 查看探针版
 
 #### 统计与留存口径
 
-- 开启明细清理后，「全部时间」和热力图包含小时归档，项目排行只统计留存明细。已归档数据按 UTC 小时起点折算本地日期，非整点时区的午夜附近可能有跨日偏差。所有留存明细费用统一按 Hub 定价表（手动覆盖 > LiteLLM > 内置兜底）计算，设备上报的原始价格单独保留不参与计费；手动改价或 LiteLLM 同步变价会重算受影响的留存明细，不改动已归档小时汇总。
+- 开启明细清理后，「全部时间」和热力图包含小时归档，项目排行只统计留存明细。已归档数据按 UTC 小时起点折算本地日期，非整点时区的午夜附近可能有跨日偏差。所有留存明细费用统一按 Hub 定价表（手动覆盖 > LiteLLM > 内置兜底）计算，设备上报的原始价格单独保留不参与计费；手动改价或 LiteLLM 同步变价会重算受影响的留存明细，不改动已归档小时汇总；同步中断或取消后，下次同步会继续补算未完成的待重算明细。
 - 清理明细时，Hub 保留设备级去重键直到设备删除。已处理的记录重传不会重复计数，首次迟到的记录仍可补传。升级前已清理的去重键无法从小时汇总还原。
 - OTLP `/v1/metrics` 按指标流和 Token 类别分别记录采样点。输入、输出等分开上报时，记录数表示采样点数，不是请求数。
 
@@ -295,9 +295,9 @@ TokenPulse 坚持 **100% 纯只读本地日志采集**（不做流量代理、�
 
 #### 2. 预算、定期报告与设备健康规则
 
-- **预算**：周期为每日 / 每周（周一起算）/ 每月，阈值范围 `1–200%`（默认 `80%, 100%`），单次跃过多档只推送最高档，全部发送失败时不推进水位并在下一轮自动重试。看板进度条按 `<80%` 绿色、`80%–99%` 琥珀色、`≥100%` 红色渲染。
-- **定期报告**：支持汇总昨日 / 上周 / 上月（可选每月 `1–28` 日发送）；若 Hub 停机错过推送时刻，会在当前周期内下一轮自动补发，跨周期不再补发。消息中附带的看板链接取自 PocketBase `Settings -> Application -> Application URL`（回环地址或单标签主机名会自动省略）。
-- **设备健康告警**：仅支持个人与全站（不开放团队作用域，避免跨成员暴露设备名），离线超时 `5–1440` 分钟（默认 `15` 分钟），持续采集异常（`shared_root_error`、连续上报失败 `>= 3` 次或工具 `read_error`/`parse_error`）需连续 2 轮存在才触发。
+- **预算**：周期为每日 / 每周（周一起算）/ 每月，阈值须为 `1–200` 的整数（最多 5 档，默认 `80%, 100%`），单次跃过多档只推送最高档，全部发送失败时不推进水位并在下一轮自动重试。看板进度条按 `<80%` 绿色、`80%–99%` 琥珀色、`≥100%` 红色渲染。
+- **定期报告**：支持汇总昨日 / 上周 / 上月（可选每月 `1–28` 日发送）；若 Hub 停机错过推送时刻，会在当前周期内下一轮自动补发，跨周期不再补发。消息中附带的看板链接取自 PocketBase `Settings -> Application -> Application URL`（回环地址、单标签主机名及 `127.1` 等非标准数字 IPv4 形式会自动省略）。
+- **设备健康告警**：仅支持个人与全站（不开放团队作用域，避免跨成员暴露设备名），离线超时 `5–1440` 分钟（默认 `15` 分钟），持续采集异常（`shared_root_error`、连续上报失败 `>= 3` 次或工具 `read_error`/`parse_error`）需连续 2 轮存在才触发；超出允许时钟偏差的未来健康快照按未知处理，异常签名变化不会清除已激活告警的恢复状态。
 
 #### 3. 隐私与 SSRF 防护
 
@@ -321,8 +321,8 @@ tokenpulse/
 ├── agent/                # 纯 Go 探针（零依赖单二进制）
 │   ├── adapters/         # 36 个插件化 AI 工具日志只读适配器 + 自定义 YAML/JSON 规则
 │   ├── receiver/         # 可选本地被动接收器（OTLP /v1/metrics、/v1/traces、/v1/logs 与 /hook）
-│   ├── store/            # 本地断点续传 Offset 与断网缓存补传队列
-│   ├── config/           # 0600 权限配置文件与 AGENT_HOST_HOME / AGENT_SCAN_ROOTS 容器路径映射
+│   ├── store/            # 本地断点续传 Offset、文件指纹与断网缓存补传队列
+│   ├── config/           # 仅当前用户可读写（POSIX 0600 / Windows 受保护 DACL）的配置文件与 AGENT_HOST_HOME / AGENT_SCAN_ROOTS 容器路径映射
 │   ├── updater/          # 探针安全自更新与失败回滚
 │   └── client/           # Hub 心跳与批量幂等上报客户端
 ├── shared/               # Hub 与 Agent 共享的协议 DTO 与脱敏校验逻辑
@@ -341,7 +341,7 @@ go vet ./...
 go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
 # 前端类型检查、单元测试与生产构建
-cd web && npm ci && npm run typecheck && npm test && npm run build && cd ..
+cd web && npm ci && npm run typecheck && npm test && npm run build && npm run build:demo && cd ..
 
 # 编译内嵌前端的 Hub 单二进制与 Agent 二进制（build-hub 已自动触发 build-web）
 make build-hub
@@ -352,7 +352,7 @@ make build-agent
 推送 `v*` 标签即可触发 [.github/workflows/release.yml](./.github/workflows/release.yml)，自动构建 `linux/amd64` + `linux/arm64` 镜像至 GHCR 并通过 GoReleaser 发布各平台二进制：
 
 ```bash
-git tag v0.5.2 && git push origin v0.5.2
+git tag v0.5.4 && git push origin v0.5.4
 ```
 
 ---

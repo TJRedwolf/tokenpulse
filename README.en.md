@@ -194,7 +194,7 @@ tokenpulse-agent version                                       # Print agent ver
 
 #### Usage Accounting & Retention
 
-- With retention enabled, All Time and the heatmap include hourly archives, while project rankings use only retained records. Archived entries map to local dates from the start of the UTC hour, so fractional-hour time zones may see minor midnight boundary shifts. All retained usage costs are calculated uniformly from the Hub pricing table (manual overrides > LiteLLM > built-in fallback), while raw device-reported prices are preserved separately and excluded from billing; manual price edits and LiteLLM price updates recalculate affected retained records without altering archived hourly rollups.
+- With retention enabled, All Time and the heatmap include hourly archives, while project rankings use only retained records. Archived entries map to local dates from the start of the UTC hour, so fractional-hour time zones may see minor midnight boundary shifts. All retained usage costs are calculated uniformly from the Hub pricing table (manual overrides > LiteLLM > built-in fallback), while raw device-reported prices are preserved separately and excluded from billing; manual price edits and LiteLLM price updates recalculate affected retained records without altering archived hourly rollups; interrupted or cancelled recalculations resume on the next sync.
 - When pruning records, the Hub retains per-device deduplication keys until the device is deleted. Retries never double-count and late arrivals still count; keys pruned prior to upgrading cannot be reconstructed from hourly rollups.
 - OTLP `/v1/metrics` records each sample by metric stream and token category. When input, output, or other categories arrive separately, record counts reflect samples rather than requests.
 
@@ -294,9 +294,9 @@ Manage channels, budgets, reports, and device health alerts in **Manage → Budg
 
 #### 2. Budgets, Reports & Device Health Rules
 
-- **Budgets**: Track daily, weekly (Monday start), or monthly tokens or estimated USD cost with up to 5 thresholds (`1–200%`, default `80%, 100%`). Crossing multiple thresholds in a single pass sends only the highest level; failed deliveries retry on the next evaluation tick.
-- **Scheduled Reports**: Summarize yesterday, last week, or last month (configurable send day `1–28`). Missed runs backfill once within the same period and skip once the next period starts. Dashboard links read PocketBase `Settings -> Application -> Application URL` (loopback and single-label hostnames are omitted).
-- **Device Health Alerts**: Personal and global scopes only (`team` scope is disallowed so hostnames are never exposed across members). Configurable offline timeout (`5–1440` min, default `15`) and persistent collection error monitoring (`shared_root_error`, `upload_failures >= 3`, or tool `read_error`/`parse_error` across 2 consecutive ticks).
+- **Budgets**: Track daily, weekly (Monday start), or monthly tokens or estimated USD cost with up to 5 integer thresholds (`1–200`, default `80%, 100%`). Crossing multiple thresholds in a single pass sends only the highest level; failed deliveries retry on the next evaluation tick.
+- **Scheduled Reports**: Summarize yesterday, last week, or last month (configurable send day `1–28`). Missed runs backfill once within the same period and skip once the next period starts. Dashboard links read PocketBase `Settings -> Application -> Application URL` (loopback, single-label, and non-standard numeric IPv4 hostnames such as `127.1` are omitted).
+- **Device Health Alerts**: Personal and global scopes only (`team` scope is disallowed so hostnames are never exposed across members). Configurable offline timeout (`5–1440` min, default `15`) and persistent collection error monitoring (`shared_root_error`, `upload_failures >= 3`, or tool `read_error`/`parse_error` across 2 consecutive ticks). Future health snapshots beyond the allowed clock skew are treated as unknown, and anomaly signature changes do not discard the recovery state of an active alert.
 
 #### 3. Privacy & SSRF Protection
 
@@ -320,8 +320,8 @@ tokenpulse/
 ├── agent/                # Pure Go read-only agent (zero-dependency single binary)
 │   ├── adapters/         # 36 pluggable read-only AI tool log adapters + declarative YAML/JSON rules
 │   ├── receiver/         # Optional passive local receiver (OTLP /v1/metrics, /v1/traces, /v1/logs, /hook)
-│   ├── store/            # Persistent resume offsets and offline retry queue
-│   ├── config/           # 0600-permission config & AGENT_HOST_HOME / AGENT_SCAN_ROOTS path mapping
+│   ├── store/            # Persistent resume offsets, file fingerprints, and offline retry queue
+│   ├── config/           # Owner-only config (POSIX 0600 / Windows protected DACL) & AGENT_HOST_HOME / AGENT_SCAN_ROOTS path mapping
 │   ├── updater/          # Safe agent self-update with rollback on restart failure
 │   └── client/           # Hub heartbeat & idempotent batch ingest client
 ├── shared/               # Shared protocol DTOs and privacy validation
@@ -340,7 +340,7 @@ go vet ./...
 go test -race -count=1 ./shared/... ./hub/... ./agent/...
 
 # Frontend typecheck, unit tests, and production build
-cd web && npm ci && npm run typecheck && npm test && npm run build && cd ..
+cd web && npm ci && npm run typecheck && npm test && npm run build && npm run build:demo && cd ..
 
 # Build Hub (with embedded frontend; build-hub runs build-web automatically) and Agent binaries
 make build-hub
@@ -351,7 +351,7 @@ make build-agent
 Push a `v*` tag to trigger [.github/workflows/release.yml](./.github/workflows/release.yml) for multi-arch GHCR Docker images (`linux/amd64` + `linux/arm64`) and GoReleaser cross-platform binaries:
 
 ```bash
-git tag v0.5.2 && git push origin v0.5.2
+git tag v0.5.4 && git push origin v0.5.4
 ```
 
 ---
