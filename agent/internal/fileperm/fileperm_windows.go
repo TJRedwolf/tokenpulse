@@ -5,6 +5,7 @@ package fileperm
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -103,7 +104,7 @@ func RestrictDirOwnerOnly(dir string) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil
+		return fmt.Errorf("%s is a symlink", dir)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%s is not a directory", dir)
@@ -176,7 +177,7 @@ func restrictPathWithSDDL(path string, info os.FileInfo, sddl string) error {
 		return fmt.Errorf("constructed security descriptor has no DACL")
 	}
 
-	f, err := openSecurityFile(path, info, writeDAC)
+	f, err := openSecurityFile(path, info, readControl|writeDAC)
 	if err != nil {
 		return err
 	}
@@ -271,31 +272,26 @@ func VerifyOwnerOnly(path string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateOwnerOnlySDDL(sddl, userSID); err != nil {
+		return fmt.Errorf("%w on %s", err, path)
+	}
+	return nil
+}
+
+func validateOwnerOnlySDDL(sddl, userSID string) error {
 	if !strings.HasPrefix(sddl, "D:P") {
-		return fmt.Errorf("expected protected DACL (D:P) on %s, got %q", path, sddl)
+		return fmt.Errorf("expected protected DACL (D:P), got %q", sddl)
 	}
 	start := strings.IndexByte(sddl, '(')
 	if start < 0 {
-		return fmt.Errorf("no ACEs found in DACL %q for %s", sddl, path)
+		return fmt.Errorf("no ACEs found in DACL %q", sddl)
 	}
-
 	userMatchesTrustee := func(trustee string) bool {
-		if trustee == userSID {
+		if trustee == userSID || (userSID == "S-1-5-18" && trustee == "SY") || (userSID == "S-1-5-32-544" && trustee == "BA") {
 			return true
 		}
-		if userSID == "S-1-5-18" && trustee == "SY" {
-			return true
-		}
-		if userSID == "S-1-5-32-544" && trustee == "BA" {
-			return true
-		}
-		// SDDL normalizes built-in Administrator RID -500 to "LA".
-		if strings.HasSuffix(userSID, "-500") && trustee == "LA" {
-			return true
-		}
-		return false
+		return strings.HasSuffix(userSID, "-500") && trustee == "LA"
 	}
-
 	allowedTrustee := func(trustee string) bool {
 		if userMatchesTrustee(trustee) {
 			return true
@@ -307,37 +303,54 @@ func VerifyOwnerOnly(path string) error {
 			return false
 		}
 	}
-
+	fullAccess := func(rights string) bool {
+		if rights == "FA" || rights == "GA" {
+			return true
+		}
+		if len(rights) < 3 || !strings.EqualFold(rights[:2], "0x") {
+			return false
+		}
+		mask, err := strconv.ParseUint(rights[2:], 16, 32)
+		return err == nil && uint32(mask)&0x001f01ff == 0x001f01ff
+	}
 	hasCurrentUser := false
 	rest := sddl[start:]
 	for len(rest) > 0 {
 		if rest[0] != '(' {
-			return fmt.Errorf("unexpected SDDL syntax %q for %s", sddl, path)
+			return fmt.Errorf("unexpected SDDL syntax %q", sddl)
 		}
 		end := strings.IndexByte(rest, ')')
 		if end < 0 {
-			return fmt.Errorf("unterminated ACE in SDDL %q for %s", sddl, path)
+			return fmt.Errorf("unterminated ACE in SDDL %q", sddl)
 		}
 		ace := rest[1:end]
 		rest = rest[end+1:]
 		fields := strings.Split(ace, ";")
-		if len(fields) < 6 {
+		if len(fields) != 6 {
 			return fmt.Errorf("malformed ACE %q in SDDL %q", ace, sddl)
 		}
-		aceFlags := fields[1]
-		trustee := fields[5]
+		aceType, aceFlags, rights, trustee := fields[0], fields[1], fields[2], fields[5]
+		if aceType != "A" {
+			return fmt.Errorf("unexpected ACE type %q in SDDL %q", aceType, sddl)
+		}
+		if fields[3] != "" || fields[4] != "" {
+			return fmt.Errorf("object ACE fields are not allowed in SDDL %q", sddl)
+		}
 		if strings.Contains(aceFlags, "ID") {
-			return fmt.Errorf("unexpected inherited ACE %q in SDDL %q for %s", ace, sddl, path)
+			return fmt.Errorf("unexpected inherited ACE %q in SDDL %q", ace, sddl)
+		}
+		if !fullAccess(rights) {
+			return fmt.Errorf("insufficient ACE permissions %q in SDDL %q", rights, sddl)
 		}
 		if !allowedTrustee(trustee) {
-			return fmt.Errorf("unexpected trustee %q in SDDL %q for %s", trustee, sddl, path)
+			return fmt.Errorf("unexpected trustee %q in SDDL %q", trustee, sddl)
 		}
 		if userMatchesTrustee(trustee) {
 			hasCurrentUser = true
 		}
 	}
 	if !hasCurrentUser {
-		return fmt.Errorf("current user SID %s missing from DACL %q for %s", userSID, sddl, path)
+		return fmt.Errorf("current user SID %s missing from DACL %q", userSID, sddl)
 	}
 	return nil
 }

@@ -59,7 +59,7 @@ func TestRestrictDirOwnerOnly(t *testing.T) {
 			t.Fatalf("expected 0700 on restricted dir, got %#o", perm)
 		}
 
-		// Symlink directory should be ignored rather than chmodding the target.
+		// Symlink directories must be rejected rather than redirecting the ACL change.
 		target := filepath.Join(dir, "target")
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			t.Fatal(err)
@@ -71,8 +71,8 @@ func TestRestrictDirOwnerOnly(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		if err := RestrictDirOwnerOnly(link); err != nil {
-			t.Fatalf("RestrictDirOwnerOnly(symlink): %v", err)
+		if err := RestrictDirOwnerOnly(link); err == nil {
+			t.Fatal("RestrictDirOwnerOnly accepted a symlink directory")
 		}
 		tinfo, err := os.Stat(target)
 		if err != nil {
@@ -272,8 +272,8 @@ func TestRestrictDirOwnerOnlySymlinkTrailingSlash(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := RestrictDirOwnerOnly(link + "/"); err != nil {
-		t.Fatal(err)
+	if err := RestrictDirOwnerOnly(link + "/"); err == nil {
+		t.Fatal("RestrictDirOwnerOnly accepted a symlink directory with a trailing slash")
 	}
 	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o755 {
 		t.Fatalf("symlink target changed: %v, %v", info, err)
@@ -298,5 +298,31 @@ func TestRestrictDirOwnerOnlyRejectsReadOnlyFile(t *testing.T) {
 	}
 	if after.Mode() != before.Mode() {
 		t.Errorf("file mode changed from %v to %v", before.Mode(), after.Mode())
+	}
+}
+
+func TestValidateOwnerOnlySDDL(t *testing.T) {
+	userSID := "S-1-5-21-1000"
+	valid := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")"
+	for _, tc := range []struct {
+		name string
+		sddl string
+		ok   bool
+	}{
+		{name: "valid", sddl: valid, ok: true},
+		{name: "numeric full access", sddl: "D:P(A;;0x001f01ff;;;" + userSID + ")", ok: true},
+		{name: "deny", sddl: "D:P(D;;FA;;;" + userSID + ")", ok: false},
+		{name: "read only", sddl: "D:P(A;;FR;;;" + userSID + ")", ok: false},
+		{name: "object ace", sddl: "D:P(OA;;FA;;;" + userSID + ")", ok: false},
+		{name: "callback ace", sddl: "D:P(XA;;FA;;;" + userSID + ")", ok: false},
+		{name: "object guid", sddl: "D:P(A;;FA;00000000-0000-0000-0000-000000000000;;" + userSID + ")", ok: false},
+		{name: "inherited", sddl: "D:P(A;ID;FA;;;" + userSID + ")", ok: false},
+		{name: "unexpected trustee", sddl: "D:P(A;;FA;;;S-1-5-32-545)", ok: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateOwnerOnlySDDL(tc.sddl, userSID); (err == nil) != tc.ok {
+				t.Fatalf("validateOwnerOnlySDDL() error = %v, want success %v", err, tc.ok)
+			}
+		})
 	}
 }

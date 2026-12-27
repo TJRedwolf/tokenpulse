@@ -418,3 +418,25 @@ func TestSaveNilAndZeroInterval(t *testing.T) {
 		t.Fatalf("saved interval: got %v, want %v", saved.Interval, DefaultInterval)
 	}
 }
+
+func TestSaveRejectsSymlinkDirectoryWithoutWriting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink directory test uses POSIX semantics")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(link, "config.yaml")
+	if err := Save(path, &Config{DeviceName: "symlink-check"}); err == nil {
+		t.Fatal("Save accepted a symlink directory")
+	}
+	if _, err := os.Stat(filepath.Join(target, "config.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("Save wrote through the symlink directory, stat error: %v", err)
+	}
+}
