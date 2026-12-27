@@ -542,70 +542,116 @@ func TestTriggerHubSelfUpdate_ExecAndRollback(t *testing.T) {
 	t.Setenv("INVOCATION_ID", "")
 	t.Setenv("XPC_SERVICE_NAME", "")
 
-	tmpDir := t.TempDir()
-	binName := "tokenpulse-hub"
-	execPath := filepath.Join(tmpDir, binName)
-	if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
-		t.Fatalf("write old binary: %v", err)
+	const binName = "tokenpulse-hub"
+	runScenario := func(t *testing.T, execPath, expectedExecPath string) {
+		t.Helper()
+
+		newContent := []byte("new-hub-binary-v0.3.0")
+		archiveName := fmt.Sprintf("tokenpulse-hub_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+		archiveBytes := buildTestArchive(t, archiveName, binName, newContent)
+		sum := sha256.Sum256(archiveBytes)
+		checksums := fmt.Sprintf("# comment line\n%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0.3.0/checksums.txt":
+				_, _ = w.Write([]byte(checksums))
+			case "/v0.3.0/" + archiveName:
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		execCalled := make(chan string, 1)
+		svc := updates.NewService("0.2.0")
+		svc.SetDeployInfo(protocol.DeployModeBinary, true)
+		svc.SetReleaseDownloadBaseURL(srv.URL)
+		svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
+		svc.SetRestartDelay(0)
+		svc.SetExecFunc(func(argv0 string, argv []string, envv []string) error {
+			execCalled <- argv0
+			return errors.New("simulated exec failure")
+		})
+
+		if err := svc.TriggerHubSelfUpdate(context.Background(), "0.3.0"); err != nil {
+			t.Fatalf("TriggerHubSelfUpdate: %v", err)
+		}
+
+		select {
+		case got := <-execCalled:
+			if got != expectedExecPath {
+				t.Fatalf("expected execFunc called with %q, got %q", expectedExecPath, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for execFunc")
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if svc.GetUpdates(0).Hub.UpdateStatus == protocol.UpdateStatusFailed {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if status := svc.GetUpdates(0).Hub.UpdateStatus; status != protocol.UpdateStatusFailed {
+			t.Fatalf("expected failed update status after exec failure, got %v", status)
+		}
+
+		for _, path := range []struct {
+			name string
+			path string
+		}{
+			{name: "execPath", path: execPath},
+			{name: "expectedExecPath", path: expectedExecPath},
+		} {
+			gotBytes, err := os.ReadFile(path.path)
+			if err != nil {
+				t.Fatalf("read rolled-back binary through %s: %v", path.name, err)
+			}
+			if string(gotBytes) != "old-binary" {
+				t.Fatalf("expected old-binary through %s, got %q", path.name, gotBytes)
+			}
+		}
 	}
 
-	newContent := []byte("new-hub-binary-v0.3.0")
-	archiveName := fmt.Sprintf("tokenpulse-hub_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
-	archiveBytes := buildTestArchive(t, archiveName, binName, newContent)
-	sum := sha256.Sum256(archiveBytes)
-	checksums := fmt.Sprintf("# comment line\n%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v0.3.0/checksums.txt":
-			_, _ = w.Write([]byte(checksums))
-		case "/v0.3.0/" + archiveName:
-			_, _ = w.Write(archiveBytes)
-		default:
-			http.NotFound(w, r)
+	t.Run("DirectTempDir", func(t *testing.T) {
+		execPath := filepath.Join(t.TempDir(), binName)
+		if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
+			t.Fatalf("write old binary: %v", err)
 		}
-	}))
-	defer srv.Close()
-
-	execCalled := make(chan string, 1)
-	svc := updates.NewService("0.2.0")
-	svc.SetDeployInfo(protocol.DeployModeBinary, true)
-	svc.SetReleaseDownloadBaseURL(srv.URL)
-	svc.SetExecPathFunc(func() (string, error) { return execPath, nil })
-	svc.SetRestartDelay(0)
-	svc.SetExecFunc(func(argv0 string, argv []string, envv []string) error {
-		execCalled <- argv0
-		return errors.New("simulated exec failure")
+		expectedExecPath, err := filepath.EvalSymlinks(execPath)
+		if err != nil {
+			t.Fatalf("resolve expected exec path: %v", err)
+		}
+		runScenario(t, execPath, expectedExecPath)
 	})
 
-	if err := svc.TriggerHubSelfUpdate(context.Background(), "0.3.0"); err != nil {
-		t.Fatalf("TriggerHubSelfUpdate: %v", err)
-	}
-
-	select {
-	case got := <-execCalled:
-		if got != execPath {
-			t.Fatalf("expected execFunc called with %q, got %q", execPath, got)
+	t.Run("SymlinkDir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		realDir := filepath.Join(tmpDir, "real")
+		linkDir := filepath.Join(tmpDir, "link")
+		if err := os.Mkdir(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir real directory: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for execFunc")
-	}
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if svc.GetUpdates(0).Hub.UpdateStatus == protocol.UpdateStatusFailed {
-			break
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("symlink directory: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
 
-	gotBytes, err := os.ReadFile(execPath)
-	if err != nil {
-		t.Fatalf("read rolled-back binary: %v", err)
-	}
-	if string(gotBytes) != "old-binary" {
-		t.Fatalf("expected old-binary to be restored on exec failure, got %q", gotBytes)
-	}
+		execPath := filepath.Join(linkDir, binName)
+		if err := os.WriteFile(execPath, []byte("old-binary"), 0o755); err != nil {
+			t.Fatalf("write old binary: %v", err)
+		}
+		expectedExecPath, err := filepath.EvalSymlinks(execPath)
+		if err != nil {
+			t.Fatalf("resolve expected exec path: %v", err)
+		}
+		if expectedExecPath == execPath {
+			t.Fatalf("expected symlinked executable path to resolve: %q", execPath)
+		}
+		runScenario(t, execPath, expectedExecPath)
+	})
 }
 
 func TestSecurity_RedirectWhitelistAndURLAndChecksumValidation(t *testing.T) {

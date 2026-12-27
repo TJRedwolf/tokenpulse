@@ -4472,17 +4472,53 @@ func TestAuditFixesRegressions(t *testing.T) {
 		// ideAppGlobalStorageFile respects XDG_CONFIG_HOME and hides APPDATA under AGENT_HOST_HOME.
 		t.Setenv("AGENT_HOST_HOME", "")
 		t.Setenv("XDG_CONFIG_HOME", "/custom/xdg")
+		t.Setenv("XDG_DATA_HOME", "/custom/data")
 		t.Setenv("APPDATA", "/fake/appdata")
 		got := ideAppGlobalStorageFile([]string{"Code"}, "state.vscdb")
-		if len(got) == 0 || !strings.HasPrefix(got[0], "/custom/xdg/") {
-			t.Fatalf("expected XDG_CONFIG_HOME root, got %v", got)
+		normalizePath := func(p string) string {
+			return filepath.ToSlash(filepath.Clean(p))
+		}
+		hasPath := func(paths []string, want string) bool {
+			want = normalizePath(want)
+			for _, p := range paths {
+				if normalizePath(p) == want {
+					return true
+				}
+			}
+			return false
+		}
+		expectedXDG := filepath.Join("/custom/xdg", "Code", "state.vscdb")
+		expectedAPPDATA := filepath.Join("/fake/appdata", "Code", "state.vscdb")
+		if !hasPath(got, expectedXDG) {
+			t.Fatalf("expected XDG_CONFIG_HOME path %q, got %v", normalizePath(expectedXDG), got)
+		}
+		if !hasPath(got, expectedAPPDATA) {
+			t.Fatalf("expected APPDATA path %q, got %v", normalizePath(expectedAPPDATA), got)
+		}
+		expectedData := filepath.Join("/custom/data", "demo")
+		if normalized := normalizePath(xdgDataDir("demo")); normalized != normalizePath(expectedData) {
+			t.Fatalf("expected XDG_DATA_HOME path %q, got %q", normalizePath(expectedData), normalized)
 		}
 		t.Setenv("AGENT_HOST_HOME", "/host/home")
 		gotHost := ideAppGlobalStorageFile([]string{"Code"}, "state.vscdb")
+		expectedDefault := filepath.Join("~/.config", "Code", "state.vscdb")
+		if !hasPath(gotHost, expectedDefault) {
+			t.Fatalf("expected default config path %q, got %v", normalizePath(expectedDefault), gotHost)
+		}
+		xdgPath := normalizePath(expectedXDG)
+		appDataPath := normalizePath(expectedAPPDATA)
+		xdgPrefix := normalizePath("/custom/xdg") + "/"
+		appDataPrefix := normalizePath("/fake/appdata") + "/"
 		for _, p := range gotHost {
-			if strings.Contains(p, "/fake/appdata") {
-				t.Fatalf("AGENT_HOST_HOME must suppress APPDATA, got %v", gotHost)
+			normalized := normalizePath(p)
+			if normalized == xdgPath || normalized == appDataPath ||
+				strings.HasPrefix(normalized, xdgPrefix) || strings.HasPrefix(normalized, appDataPrefix) {
+				t.Fatalf("AGENT_HOST_HOME must suppress XDG_CONFIG_HOME and APPDATA, got %v", gotHost)
 			}
+		}
+		expectedDataDefault := filepath.Join("~/.local/share", "demo")
+		if normalized := normalizePath(xdgDataDir("demo")); normalized != normalizePath(expectedDataDefault) {
+			t.Fatalf("expected default XDG data path %q, got %q", normalizePath(expectedDataDefault), normalized)
 		}
 	})
 
