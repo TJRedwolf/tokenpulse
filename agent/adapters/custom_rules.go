@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -255,6 +256,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	var scanErr error
 	activeKeys := make(map[string]struct{})
 	filesByRule := make([][]string, len(rules))
 	readers := make(map[string]int)
@@ -315,6 +317,9 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				a.mu.Lock()
 				prevEmitted := a.msgStates[sigKey]
 				a.mu.Unlock()
+				if prevEmitted == nil {
+					prevEmitted = loadCustomJSONMessageState(state, sigKey)
+				}
 				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, rule.Name, path, compiledFields, data, prevEmitted)
 				if !valid {
 					continue
@@ -336,11 +341,14 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 					delete(a.fileSigs, sigKey)
 				}
 				a.mu.Unlock()
+				if nextEmitted != nil {
+					saveCustomJSONMessageState(state, sigKey, nextEmitted)
+				}
 				if readerState != nil {
 					readerState.SetOffset(path, int64(len(data)))
 				}
 			default: // "jsonl"
-				_ = scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
+				if err := scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
 					var obj map[string]any
 					if !decodeCustomJSON(line, &obj) {
 						return nil
@@ -349,7 +357,9 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 						records = append(records, rec)
 					}
 					return nil
-				})
+				}); err != nil && ctx.Err() == nil {
+					scanErr = errors.Join(scanErr, fmt.Errorf("custom rule %q JSONL scan failed: %w", rule.Name, err))
+				}
 			}
 		}
 	}
@@ -369,7 +379,10 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		a.mu.Unlock()
 	}
 
-	return records, nil
+	if ctx.Err() != nil {
+		return records, nil
+	}
+	return records, scanErr
 }
 
 type compiledCustomFields struct {
@@ -413,6 +426,58 @@ func decodeCustomJSON(data []byte, dst any) bool {
 	return dec.Decode(dst) == nil && len(bytes.TrimSpace(data[dec.InputOffset():])) == 0
 }
 
+const customJSONMessageStatePrefix = "v1:"
+
+func customJSONMessageStateKey(path string) string {
+	return path
+}
+
+func customJSONItemKey(fields compiledCustomFields, obj map[string]any) string {
+	if msgID := lookupStringParts(obj, fields.messageID); msgID != "" {
+		identity := lookupStringParts(obj, fields.sessionID)
+		if identity != "" {
+			identity += "\x00"
+		}
+		return "id:" + protocol.HashOneWay(identity+msgID)
+	}
+	data, err := json.Marshal(obj)
+	if err != nil {
+		return ""
+	}
+	return "body:" + protocol.HashOneWay(string(data))
+}
+
+func loadCustomJSONMessageState(state OffsetStore, path string) *fileEmittedIndices {
+	store, ok := state.(fileFingerprintStore)
+	if !ok {
+		return nil
+	}
+	encoded := store.GetFileFingerprint(customJSONMessageStateKey(path))
+	if !strings.HasPrefix(encoded, customJSONMessageStatePrefix) {
+		return nil
+	}
+	emitted := make(map[string]struct{})
+	for _, key := range strings.Split(strings.TrimPrefix(encoded, customJSONMessageStatePrefix), ",") {
+		if key != "" {
+			emitted[key] = struct{}{}
+		}
+	}
+	return &fileEmittedIndices{emittedKeys: emitted}
+}
+
+func saveCustomJSONMessageState(state OffsetStore, path string, emitted *fileEmittedIndices) {
+	store, ok := state.(fileFingerprintStore)
+	if !ok || emitted == nil {
+		return
+	}
+	keys := make([]string, 0, len(emitted.emittedKeys))
+	for key := range emitted.emittedKeys {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	store.SetFileFingerprint(customJSONMessageStateKey(path), customJSONMessageStatePrefix+strings.Join(keys, ","))
+}
+
 func extractCustomJSON(deviceID, toolName, path string, fields compiledCustomFields, data []byte) ([]protocol.UsageRecordDTO, bool) {
 	recs, valid, _ := extractCustomJSONIncremental(deviceID, toolName, path, fields, data, nil)
 	return recs, valid
@@ -428,23 +493,27 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 		if !decodeCustomJSON(trimmed, &items) {
 			return nil, false, nil
 		}
-		emitted := make(map[int]struct{})
-		if prev != nil && len(items) >= prev.lastLen {
-			for idx := range prev.emitted {
-				emitted[idx] = struct{}{}
+		emitted := make(map[string]struct{})
+		if prev != nil {
+			for key := range prev.emittedKeys {
+				emitted[key] = struct{}{}
 			}
 		}
 		var out []protocol.UsageRecordDTO
 		for i, obj := range items {
-			if _, already := emitted[i]; already {
+			key := customJSONItemKey(fields, obj)
+			if key == "" {
+				continue
+			}
+			if _, already := emitted[key]; already {
 				continue
 			}
 			if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("idx-%d", i), fields, obj); ok {
 				out = append(out, rec)
-				emitted[i] = struct{}{}
+				emitted[key] = struct{}{}
 			}
 		}
-		return out, true, &fileEmittedIndices{lastLen: len(items), emitted: emitted}
+		return out, true, &fileEmittedIndices{emittedKeys: emitted}
 	}
 
 	var obj map[string]any

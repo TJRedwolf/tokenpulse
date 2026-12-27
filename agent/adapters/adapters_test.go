@@ -5036,3 +5036,146 @@ func TestCustomRulesCollection(t *testing.T) {
 		})
 	}
 }
+
+func TestCustomAdapterRegressionCoverage(t *testing.T) {
+	t.Run("fingerprint detects equal length replacement after prefix", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		oldContent := strings.Repeat("a", fileFingerprintBytes+128) + "\n"
+		newContent := oldContent[:fileFingerprintBytes] + strings.Repeat("b", 128) + "\n"
+		if len(oldContent) != len(newContent) || oldContent[:fileFingerprintBytes] != newContent[:fileFingerprintBytes] {
+			t.Fatal("fingerprint fixtures must preserve the prefix and length")
+		}
+		if err := os.WriteFile(path, []byte(oldContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state, err := store.Open(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan := func() []string {
+			var lines []string
+			var records []protocol.UsageRecordDTO
+			err := scanJSONLIncremental(context.Background(), path, state, &records, func(line []byte, _ int64) error {
+				lines = append(lines, string(line))
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("scanJSONLIncremental: %v", err)
+			}
+			return lines
+		}
+		if got := scan(); len(got) != 1 || got[0] != strings.TrimSuffix(oldContent, "\n") {
+			t.Fatalf("initial scan returned %d lines", len(got))
+		}
+		if err := os.WriteFile(path, []byte(newContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := scan(); len(got) != 1 || got[0] != strings.TrimSuffix(newContent, "\n") {
+			t.Fatalf("tail replacement scan returned %d lines", len(got))
+		}
+	})
+
+	t.Run("fingerprint failure does not produce a false fast path", func(t *testing.T) {
+		if _, err := fileHeadFingerprint(filepath.Join(t.TempDir(), "missing.jsonl"), 1); err == nil {
+			t.Fatal("missing file fingerprint unexpectedly succeeded")
+		}
+	})
+
+	t.Run("JSONL scan errors reach Collect", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		if err := os.WriteFile(path, []byte(`{"model":"model-a","input":1}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state := &removingOffsetStore{memOffsetStore: newMemStore(), removePath: path}
+		adapter := NewCustomRulesAdapter([]config.CustomRule{{
+			Name: "local-ai", Glob: "*.jsonl", Format: "jsonl",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "input"},
+		}})
+		if _, err := adapter.Collect(context.Background(), []string{dir}, state); err == nil {
+			t.Fatal("Collect swallowed the JSONL scan error")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Collect error = %v, want missing-file cause", err)
+		}
+	})
+
+	t.Run("JSON array deduplicates replacement and reorder by message ID", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.json")
+		adapter := NewCustomRulesAdapter([]config.CustomRule{{
+			Name: "local-ai", Glob: "*.json", Format: "json",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "input", MessageID: "id"},
+		}})
+		state := newMemStore()
+		write := func(content string) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(`[{"id":"a","model":"model-a","input":1},{"id":"b","model":"model-b","input":2}]`)
+		first, err := adapter.Collect(context.Background(), []string{dir}, state)
+		if err != nil || len(first) != 2 {
+			t.Fatalf("initial JSON array collection = %d records, err=%v", len(first), err)
+		}
+		write(`[{"id":"c","model":"model-c","input":3},{"id":"b","model":"model-b","input":2}]`)
+		replacement, err := adapter.Collect(context.Background(), []string{dir}, state)
+		if err != nil || len(replacement) != 1 || replacement[0].Model != "model-c" {
+			t.Fatalf("equal replacement collection = %#v, err=%v", replacement, err)
+		}
+		write(`[{"id":"b","model":"model-b","input":2},{"id":"c","model":"model-c","input":3}]`)
+		reordered, err := adapter.Collect(context.Background(), []string{dir}, state)
+		if err != nil || len(reordered) != 0 {
+			t.Fatalf("reordered collection = %#v, err=%v", reordered, err)
+		}
+	})
+
+	t.Run("JSON array content fingerprint survives restart", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.json")
+		if err := os.WriteFile(path, []byte(`[{"model":"model-a","input":1},{"model":"model-b","input":2}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rules := []config.CustomRule{{
+			Name: "local-ai", Glob: "*.json", Format: "json",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "input"},
+		}}
+		statePath := filepath.Join(dir, "state.json")
+		state, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstCheckpoint := state.BeginCollection(protocol.ToolCustom, store.ToolRoots)
+		first, err := NewCustomRulesAdapter(rules).Collect(context.Background(), []string{dir}, firstCheckpoint)
+		if err != nil || len(first) != 2 {
+			t.Fatalf("initial restart fixture collection = %d records, err=%v", len(first), err)
+		}
+		firstCheckpoint.Commit(first)
+		if err := state.Save(); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := NewCustomRulesAdapter(rules).Collect(context.Background(), []string{dir}, restarted.BeginCollection(protocol.ToolCustom, store.ToolRoots))
+		if err != nil || len(second) != 0 {
+			t.Fatalf("restarted JSON array collection = %#v, err=%v", second, err)
+		}
+	})
+}
+
+type removingOffsetStore struct {
+	*memOffsetStore
+	removePath string
+	removed    bool
+}
+
+func (s *removingOffsetStore) GetOffset(path string) int64 {
+	if path == s.removePath && !s.removed {
+		s.removed = true
+		_ = os.Remove(path)
+	}
+	return s.memOffsetStore.GetOffset(path)
+}

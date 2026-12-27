@@ -239,8 +239,9 @@ func DefaultAdapters() []AgentAdapter {
 }
 
 type fileEmittedIndices struct {
-	lastLen int
-	emitted map[int]struct{}
+	lastLen     int
+	emitted     map[int]struct{}
+	emittedKeys map[string]struct{}
 }
 
 func deviceIDFromStore(state OffsetStore) string {
@@ -290,10 +291,7 @@ func fileHeadFingerprint(path string, offset int64) (string, error) {
 	defer f.Close()
 
 	hash := sha256.New()
-	limit := int64(fileFingerprintBytes)
-	if offset < limit {
-		limit = offset
-	}
+	limit := offset
 	if limit < 0 {
 		limit = 0
 	}
@@ -357,6 +355,7 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 	if state != nil {
 		if stInfo, stErr := statRegularFile(path); stErr == nil {
 			if off := state.GetOffset(path); off > 0 && off <= stInfo.Size() {
+				fingerprintOK := true
 				if fingerprintStore, ok := state.(fileFingerprintStore); ok {
 					if current, fingerprintErr := fileHeadFingerprint(path, off); fingerprintErr == nil {
 						stored := fingerprintStore.GetFileFingerprint(path)
@@ -366,9 +365,12 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 							state.SetOffset(path, 0)
 							fingerprintStore.SetFileFingerprint(path, current)
 						}
+					} else {
+						fingerprintOK = false
 					}
 				}
-				if off = state.GetOffset(path); off > 0 && off == stInfo.Size() {
+				off = state.GetOffset(path)
+				if fingerprintOK && off > 0 && off == stInfo.Size() {
 					return nil
 				}
 			}
