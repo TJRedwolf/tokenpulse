@@ -20,6 +20,11 @@ const (
 	retentionTimeLayout    = "2006-01-02 15:04:05.000Z"
 )
 
+var retentionLoopState struct {
+	sync.Mutex
+	running map[core.App]chan struct{}
+}
+
 // RetentionDays returns the configured raw usage_records retention window in days (0 disables pruning).
 func RetentionDays() int {
 	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_RETENTION_DAYS"))
@@ -35,16 +40,32 @@ func RetentionDays() int {
 
 // StartRetentionLoop launches a background job that prunes expired raw usage_records
 // while preserving usage_hourly_rollups summaries whenever TOKENPULSE_RETENTION_DAYS > 0.
-// It returns a wait function that blocks until the background goroutine has exited.
+// The first caller's context controls the loop. Repeated calls for the same app
+// wait for that same loop to exit.
 func StartRetentionLoop(ctx context.Context, app core.App) func() {
 	days := RetentionDays()
-	if days <= 0 || app == nil {
+	if days <= 0 || app == nil || ctx == nil || ctx.Err() != nil {
 		return func() {}
 	}
-	var wg sync.WaitGroup
-	wg.Add(1)
+	retentionLoopState.Lock()
+	if retentionLoopState.running == nil {
+		retentionLoopState.running = make(map[core.App]chan struct{})
+	}
+	if done, exists := retentionLoopState.running[app]; exists {
+		retentionLoopState.Unlock()
+		return func() { <-done }
+	}
+	done := make(chan struct{})
+	retentionLoopState.running[app] = done
+	retentionLoopState.Unlock()
+
 	go func() {
-		defer wg.Done()
+		defer func() {
+			retentionLoopState.Lock()
+			delete(retentionLoopState.running, app)
+			close(done)
+			retentionLoopState.Unlock()
+		}()
 		runOnce := func() {
 			pruned, err := PruneExpiredUsageRecords(ctx, app, days)
 			if err != nil && ctx.Err() == nil {
@@ -76,14 +97,20 @@ func StartRetentionLoop(ctx context.Context, app core.App) func() {
 			}
 		}
 	}()
-	return wg.Wait
+	return func() { <-done }
 }
 
 // PruneExpiredUsageRecords deletes raw usage_records older than retentionDays in bounded batches
 // so SQLite write locks remain short. Pre-aggregated usage_hourly_rollups rows are kept intact.
 func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays int) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if retentionDays <= 0 || app == nil {
 		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(retentionTimeLayout)
 
@@ -94,7 +121,7 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 		}
 		var ids []string
 		if err := app.DB().
-			NewQuery("SELECT id FROM usage_records WHERE recorded_at < {:cutoff} LIMIT {:limit}").
+			NewQuery("SELECT id FROM usage_records WHERE recorded_at < {:cutoff} ORDER BY recorded_at, id LIMIT {:limit}").
 			WithContext(ctx).
 			Bind(dbx.Params{"cutoff": cutoff, "limit": retentionBatchSize}).
 			Column(&ids); err != nil {
@@ -111,16 +138,26 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 			placeholders[i] = "{:" + key + "}"
 			params[key] = id
 		}
-		filter := " WHERE id IN (" + strings.Join(placeholders, ", ") + ")"
+		params["cutoff"] = cutoff
+		filter := " WHERE recorded_at < {:cutoff} AND id IN (" + strings.Join(placeholders, ", ") + ")"
 		var affected int64
 		if err := app.RunInTransaction(func(txApp core.App) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if _, err := txApp.DB().NewQuery(`INSERT INTO usage_archived_keys (device, dedup_key)
 				SELECT device, dedup_key FROM usage_records` + filter + ` ON CONFLICT(device, dedup_key) DO NOTHING`).
 				WithContext(ctx).Bind(params).Execute(); err != nil {
 				return fmt.Errorf("archive dedup keys: %w", err)
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			result, err := txApp.DB().NewQuery("DELETE FROM usage_records" + filter).WithContext(ctx).Bind(params).Execute()
 			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			affected, err = result.RowsAffected()
@@ -129,6 +166,9 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 			return totalDeleted, fmt.Errorf("prune expired usage_records batch: %w", err)
 		}
 		totalDeleted += affected
+		if err := ctx.Err(); err != nil {
+			return totalDeleted, err
+		}
 		if len(ids) < retentionBatchSize {
 			break
 		}
@@ -140,7 +180,13 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 	}
 
 	if totalDeleted > 0 {
+		if err := ctx.Err(); err != nil {
+			return totalDeleted, err
+		}
 		_, _ = app.DB().NewQuery("PRAGMA optimize;").WithContext(ctx).Execute()
+	}
+	if err := ctx.Err(); err != nil {
+		return totalDeleted, err
 	}
 	return totalDeleted, nil
 }

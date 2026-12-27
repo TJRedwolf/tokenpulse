@@ -100,9 +100,11 @@ func NewService() *Service {
 	}
 }
 
+var errRedirectLimit = fmt.Errorf("stopped after %d redirects", maxRedirects)
+
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		return errRedirectLimit
 	}
 	if req == nil || req.URL == nil {
 		return errors.New("invalid redirect URL")
@@ -294,7 +296,7 @@ func (s *Service) Snapshot(envRaw string) Snapshot {
 }
 
 // ParseEnvRates parses an optional comma-separated TOKENPULSE_FX_RATES string
-// such as "CNY=7.25,EUR=0.92,JPY=154". Only valid positive finite rates for supported non-USD codes are kept.
+// such as "CNY=7.25,EUR=0.92,JPY=154". Supported rates must remain positive after rounding to four decimal places.
 func ParseEnvRates(raw string) map[string]float64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -315,10 +317,12 @@ func ParseEnvRates(raw string) map[string]float64 {
 			continue
 		}
 		rate, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil || !isValidRate(rate) {
+		if err != nil {
 			continue
 		}
-		out[code] = rate
+		if rounded, ok := normalizeRate(rate); ok {
+			out[code] = rounded
+		}
 	}
 	if len(out) == 0 {
 		return nil
@@ -330,22 +334,40 @@ func isValidRate(rate float64) bool {
 	return !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 && rate <= maxValidRate
 }
 
+func normalizeRate(rate float64) (float64, bool) {
+	if !isValidRate(rate) {
+		return 0, false
+	}
+	rounded := math.Round(rate*10000) / 10000
+	return rounded, rounded > 0
+}
+
 type fxPayload struct {
 	Rates           map[string]float64 `json:"rates"`
 	ConversionRates map[string]float64 `json:"conversion_rates"`
 }
 
+// HTTP errors may contain the full source URL or upstream text. Only wrap known safe causes.
+func upstreamError(message string, err error) error {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, errRedirectLimit} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("%s: %w", message, cause)
+		}
+	}
+	return errors.New(message)
+}
+
 func fetchRatesFromURL(ctx context.Context, client *http.Client, targetURL string) (map[string]float64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, errors.New("invalid fx source URL")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "TokenPulse-Hub")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, upstreamError("request failed", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -355,7 +377,7 @@ func fetchRatesFromURL(ctx context.Context, client *http.Client, targetURL strin
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, upstreamError("read response failed", err)
 	}
 	if int64(len(body)) > maxBodyBytes {
 		return nil, errors.New("upstream response exceeded size limit")
@@ -363,7 +385,7 @@ func fetchRatesFromURL(ctx context.Context, client *http.Client, targetURL strin
 
 	var payload fxPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("decode json: %w", err)
+		return nil, errors.New("invalid upstream JSON")
 	}
 	rawRates := payload.Rates
 	if len(rawRates) == 0 {
@@ -376,10 +398,9 @@ func fetchRatesFromURL(ctx context.Context, client *http.Client, targetURL strin
 		if _, ok := SupportedCodes[code]; !ok {
 			continue
 		}
-		if !isValidRate(val) {
-			continue
+		if rounded, ok := normalizeRate(val); ok {
+			out[code] = rounded
 		}
-		out[code] = math.Round(val*10000) / 10000
 	}
 	if len(out) == 0 {
 		return nil, errors.New("no supported rates found in payload")

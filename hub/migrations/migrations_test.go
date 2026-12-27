@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
@@ -842,4 +844,145 @@ func TestStartRetentionLoopGracefulWait(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("StartRetentionLoop wait did not return promptly after ctx cancel")
 	}
+}
+
+type retentionTestApp struct {
+	core.App
+	db dbx.Builder
+}
+
+func (app *retentionTestApp) DB() dbx.Builder {
+	// A single app can return distinct query builders.
+	return &struct{ dbx.Builder }{app.db}
+}
+
+func (app *retentionTestApp) RunInTransaction(fn func(core.App) error) error {
+	return app.db.(*dbx.DB).Transactional(func(tx *dbx.Tx) error {
+		return fn(&retentionTestApp{db: tx})
+	})
+}
+
+func newRetentionTestApp(t *testing.T) *retentionTestApp {
+	t.Helper()
+	db, err := dbx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	for _, stmt := range []string{
+		`CREATE TABLE usage_records (id TEXT PRIMARY KEY, dedup_key TEXT, device TEXT,
+			owner TEXT, tool TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
+			cost_usd REAL, recorded_at TEXT, UNIQUE(device, dedup_key))`,
+		`CREATE TABLE usage_archived_keys (device TEXT, dedup_key TEXT, PRIMARY KEY(device, dedup_key)) WITHOUT ROWID`,
+	} {
+		if _, err := db.NewQuery(stmt).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &retentionTestApp{db: db}
+}
+
+func TestRetentionConfigurationAndPruneBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 0},
+		{"  ", 0},
+		{"0", 0},
+		{"-1", 0},
+		{"invalid", 0},
+		{" 42 ", 42},
+	} {
+		t.Run(fmt.Sprintf("config_%q", tc.raw), func(t *testing.T) {
+			t.Setenv("TOKENPULSE_RETENTION_DAYS", tc.raw)
+			if got := migrations.RetentionDays(); got != tc.want {
+				t.Fatalf("RetentionDays(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	app := newRetentionTestApp(t)
+	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || deleted != 0 {
+		t.Fatalf("prune with no expired records: deleted=%d err=%v", deleted, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if deleted, err := migrations.PruneExpiredUsageRecords(ctx, app, 30); err != context.Canceled || deleted != 0 {
+		t.Fatalf("prune with canceled context: deleted=%d err=%v", deleted, err)
+	}
+	if deleted, err := migrations.PruneExpiredUsageRecords(ctx, app, 0); err != nil || deleted != 0 {
+		t.Fatalf("disabled prune with canceled context: deleted=%d err=%v", deleted, err)
+	}
+}
+
+func TestPruneExpiredUsageRecordsCrossBatchArchiveIsIdempotent(t *testing.T) {
+	app := newRetentionTestApp(t)
+
+	const recordCount = 1001
+	oldTime := time.Now().UTC().AddDate(0, 0, -60)
+	for i := 0; i < recordCount; i++ {
+		if _, err := app.DB().NewQuery(`INSERT INTO usage_records
+			(id, dedup_key, device, owner, tool, model, input_tokens, output_tokens, cost_usd, recorded_at)
+			VALUES ({:id}, {:dedup_key}, {:device}, {:owner}, {:tool}, {:model}, 1, 2, 0.01, {:recorded_at})`).
+			Bind(dbx.Params{
+				"id":          fmt.Sprintf("retention-record-%04d", i),
+				"dedup_key":   fmt.Sprintf("retention-key-%04d", i),
+				"device":      "retention-device",
+				"owner":       "retention-owner",
+				"tool":        "retention-tool",
+				"model":       "retention-model",
+				"recorded_at": oldTime,
+			}).Execute(); err != nil {
+			t.Fatalf("insert expired record %d: %v", i, err)
+		}
+	}
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_archived_keys (device, dedup_key)
+		VALUES ({:device}, {:dedup_key})`).Bind(dbx.Params{
+		"device":    "retention-device",
+		"dedup_key": "retention-key-0000",
+	}).Execute(); err != nil {
+		t.Fatalf("seed archived key: %v", err)
+	}
+
+	deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30)
+	if err != nil || deleted != recordCount {
+		t.Fatalf("cross-batch prune: deleted=%d err=%v, want %d", deleted, err, recordCount)
+	}
+	var rawCount, archivedCount int
+	if err := app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records),
+		(SELECT COUNT(*) FROM usage_archived_keys)`).Row(&rawCount, &archivedCount); err != nil {
+		t.Fatal(err)
+	}
+	if rawCount != 0 || archivedCount != recordCount {
+		t.Fatalf("after cross-batch prune: raw=%d archived=%d, want 0 and %d", rawCount, archivedCount, recordCount)
+	}
+	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || deleted != 0 {
+		t.Fatalf("idempotent second prune: deleted=%d err=%v", deleted, err)
+	}
+}
+
+func TestStartRetentionLoopDeduplicatesSameApp(t *testing.T) {
+	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
+	synctest.Test(t, func(t *testing.T) {
+		app := &retentionTestApp{}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waitFirst := migrations.StartRetentionLoop(ctx, app)
+		waitSecond := migrations.StartRetentionLoop(t.Context(), app)
+		done := make(chan struct{}, 2)
+		go func() { waitFirst(); done <- struct{}{} }()
+		go func() { waitSecond(); done <- struct{}{} }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("wait returned before cancellation")
+		}
+
+		// Only the first context is canceled. An independent second loop would still be running.
+		cancel()
+		synctest.Wait()
+		if len(done) != 2 {
+			t.Fatal("both callers must return when the first loop exits")
+		}
+	})
 }

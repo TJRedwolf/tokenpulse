@@ -3,6 +3,7 @@ package updates
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -299,7 +301,7 @@ func (s *Service) runBinarySelfUpdate(normTarget string) {
 		s.setSelfUpdateFailed(fmt.Errorf("download checksums.txt: %w", err))
 		return
 	}
-	expectedSHA, ok := parseChecksumForFile(checksumData, archiveName)
+	expectedSHA, ok := parseChecksumForFileStrict(checksumData, archiveName)
 	if !ok {
 		s.setSelfUpdateFailed(fmt.Errorf("checksum entry not found for %s", archiveName))
 		return
@@ -454,10 +456,30 @@ func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) 
 			return "", fmt.Errorf("open zip: %w", err)
 		}
 		var found *zip.File
+		var uncompressedTotal uint64
 		for _, zf := range zr.File {
+			if err := validateArchiveEntryName(zf.Name); err != nil {
+				return "", fmt.Errorf("unsafe zip entry %q: %w", zf.Name, err)
+			}
+			if zf.UncompressedSize64 > uint64(maxHubArchiveBytes) ||
+				uncompressedTotal > uint64(maxHubArchiveBytes)-zf.UncompressedSize64 {
+				return "", fmt.Errorf("decompressed zip archive exceeded size limit of %d bytes", maxHubArchiveBytes)
+			}
+			uncompressedTotal += zf.UncompressedSize64
+			if zf.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("symlink zip entry %q is not allowed", zf.Name)
+			}
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			if !zf.Mode().IsRegular() {
+				return "", fmt.Errorf("non-regular zip entry %q is not allowed", zf.Name)
+			}
 			if zf.Mode().IsRegular() && filepath.Base(zf.Name) == binName {
+				if found != nil {
+					return "", fmt.Errorf("duplicate binary %s in zip archive", binName)
+				}
 				found = zf
-				break
 			}
 		}
 		if found == nil {
@@ -474,25 +496,69 @@ func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) 
 		if err != nil {
 			return "", fmt.Errorf("open gzip: %w", err)
 		}
-		defer gzr.Close()
-		tr := tar.NewReader(gzr)
+		defer func() {
+			_ = gzr.Close()
+		}()
+		decompressed := &countingReader{Reader: io.LimitReader(gzr, maxHubArchiveBytes+1)}
+		tr := tar.NewReader(decompressed)
 		found := false
 		for {
 			hdr, err := tr.Next()
 			if err == io.EOF {
+				if _, err := io.Copy(io.Discard, decompressed); err != nil {
+					return "", fmt.Errorf("read gzip archive: %w", err)
+				}
+				if decompressed.n > maxHubArchiveBytes {
+					return "", fmt.Errorf("decompressed tar archive exceeded size limit of %d bytes", maxHubArchiveBytes)
+				}
 				break
 			}
 			if err != nil {
+				if decompressed.n > maxHubArchiveBytes {
+					return "", fmt.Errorf("decompressed tar archive exceeded size limit of %d bytes", maxHubArchiveBytes)
+				}
 				return "", fmt.Errorf("read tar: %w", err)
 			}
+			if err := validateArchiveEntryName(hdr.Name); err != nil {
+				return "", fmt.Errorf("unsafe tar entry %q: %w", hdr.Name, err)
+			}
+			if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+				return "", fmt.Errorf("link tar entry %q is not allowed", hdr.Name)
+			}
+			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
+				return "", fmt.Errorf("non-regular tar entry %q is not allowed", hdr.Name)
+			}
 			if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == binName {
-				binReader = tr
+				if found {
+					return "", fmt.Errorf("duplicate binary %s in tar.gz archive", binName)
+				}
 				found = true
-				break
 			}
 		}
 		if !found {
 			return "", fmt.Errorf("binary %s not found in tar.gz archive", binName)
+		}
+		if err := gzr.Close(); err != nil {
+			return "", fmt.Errorf("close gzip archive: %w", err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return "", fmt.Errorf("rewind tar.gz archive: %w", err)
+		}
+		gzr, err = gzip.NewReader(f)
+		if err != nil {
+			return "", fmt.Errorf("reopen gzip: %w", err)
+		}
+		decompressed = &countingReader{Reader: io.LimitReader(gzr, maxHubArchiveBytes+1)}
+		tr = tar.NewReader(decompressed)
+		for {
+			hdr, err := tr.Next()
+			if err != nil {
+				return "", fmt.Errorf("read tar for binary: %w", err)
+			}
+			if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == binName {
+				binReader = tr
+				break
+			}
 		}
 	}
 
@@ -505,34 +571,62 @@ func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) 
 		return "", fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-
-	cleanup := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
+	completed := false
+	defer func() {
+		if !completed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	n, err := io.Copy(tmpFile, io.LimitReader(binReader, maxHubArchiveBytes+1))
 	if err != nil {
-		cleanup()
 		return "", fmt.Errorf("write temp binary: %w", err)
 	}
+	if n == 0 {
+		return "", errors.New("extracted binary is empty")
+	}
 	if n > maxHubArchiveBytes {
-		cleanup()
 		return "", fmt.Errorf("extracted binary exceeded size limit of %d bytes", maxHubArchiveBytes)
 	}
 	if err := tmpFile.Chmod(0o755); err != nil {
-		cleanup()
 		return "", fmt.Errorf("chmod temp binary: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
-		cleanup()
 		return "", fmt.Errorf("sync temp binary: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("close temp binary: %w", err)
 	}
+	completed = true
 	return tmpPath, nil
+}
+
+type countingReader struct {
+	io.Reader
+	n int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n += int64(n)
+	return n, err
+}
+
+func validateArchiveEntryName(name string) error {
+	trimmed := strings.TrimSuffix(name, "/")
+	if trimmed == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, `\`) {
+		return errors.New("absolute or empty path")
+	}
+	for _, part := range strings.Split(trimmed, "/") {
+		if part == "" || part == "." || part == ".." {
+			return errors.New("path traversal")
+		}
+	}
+	if path.Clean(trimmed) != trimmed {
+		return errors.New("non-canonical path")
+	}
+	return nil
 }
 
 func isSafeVersionString(v string) bool {
@@ -548,11 +642,79 @@ func isTrustedReleaseURL(rawURL, allowedBase string) bool {
 	if err != nil {
 		return false
 	}
-	if !strings.HasPrefix(rawURL, strings.TrimRight(allowedBase, "/")+"/") {
+	if !u.IsAbs() || !base.IsAbs() || u.Scheme == "" || base.Scheme == "" ||
+		(!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) ||
+		(!strings.EqualFold(base.Scheme, "http") && !strings.EqualFold(base.Scheme, "https")) ||
+		u.User != nil || base.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return false
 	}
-	if allowedBase == defaultReleaseDownloadBase {
-		return u.Scheme == "https" && strings.EqualFold(u.Host, "github.com")
+	if !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Hostname(), base.Hostname()) || u.Port() != base.Port() {
+		return false
 	}
-	return u.Scheme == base.Scheme && strings.EqualFold(u.Host, base.Host)
+	if u.Hostname() == "" || base.Hostname() == "" {
+		return false
+	}
+	if strings.TrimRight(allowedBase, "/") == defaultReleaseDownloadBase &&
+		(!strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(base.Scheme, "https") ||
+			!strings.EqualFold(u.Hostname(), "github.com") || !strings.EqualFold(base.Hostname(), "github.com") ||
+			u.Port() != "" || base.Port() != "") {
+		return false
+	}
+
+	basePath := strings.TrimRight(base.Path, "/")
+	targetPath := u.Path
+	if (basePath != "" && path.Clean(basePath) != basePath) || path.Clean(targetPath) != targetPath {
+		return false
+	}
+	if basePath == "" {
+		return strings.HasPrefix(targetPath, "/") && targetPath != "/"
+	}
+	return strings.HasPrefix(targetPath, basePath+"/")
+}
+
+// IsTrustedReleaseURL reports whether rawURL is within the configured release base URL.
+func IsTrustedReleaseURL(rawURL, allowedBase string) bool {
+	return isTrustedReleaseURL(rawURL, allowedBase)
+}
+
+func parseChecksumForFileStrict(checksums []byte, filename string) (string, bool) {
+	if filename == "" || filepath.Base(filename) != filename || strings.ContainsAny(filename, `/\`) {
+		return "", false
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(checksums))
+	found := false
+	var sum string
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if name != filename {
+			continue
+		}
+		if found {
+			return "", false
+		}
+		found = true
+		sum = fields[0]
+		if len(sum) != sha256.Size*2 {
+			return "", false
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			return "", false
+		}
+		sum = strings.ToLower(sum)
+	}
+	if scanner.Err() != nil || !found {
+		return "", false
+	}
+	return sum, true
+}
+
+// ParseChecksumForFile parses one exact checksum entry for a release artifact.
+func ParseChecksumForFile(checksums []byte, filename string) (string, bool) {
+	return parseChecksumForFileStrict(checksums, filename)
 }

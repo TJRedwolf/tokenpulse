@@ -904,3 +904,120 @@ func TestTriggerHubUpdateSyncErrorAndCheckErrorSanitized(t *testing.T) {
 		}
 	}
 }
+
+func TestParseChecksumForFileStrict(t *testing.T) {
+	digest := sha256.Sum256([]byte("binary"))
+	want := hex.EncodeToString(digest[:])
+	valid := []byte(fmt.Sprintf("%s  *tokenpulse-hub\n", want))
+
+	got, ok := updates.ParseChecksumForFile(valid, "tokenpulse-hub")
+	if !ok || got != want {
+		t.Fatalf("ParseChecksumForFile() = %q, %v, want %q, true", got, ok, want)
+	}
+
+	cases := []struct {
+		name     string
+		data     []byte
+		filename string
+	}{
+		{
+			name:     "duplicate entry",
+			data:     []byte(fmt.Sprintf("%s  tokenpulse-hub\n%s  *tokenpulse-hub\n", want, want)),
+			filename: "tokenpulse-hub",
+		},
+		{
+			name:     "extra fields",
+			data:     []byte(fmt.Sprintf("%s  tokenpulse-hub unexpected\n", want)),
+			filename: "tokenpulse-hub",
+		},
+		{
+			name:     "invalid digest",
+			data:     []byte(strings.Repeat("z", sha256.Size*2) + "  tokenpulse-hub\n"),
+			filename: "tokenpulse-hub",
+		},
+		{
+			name:     "path filename",
+			data:     valid,
+			filename: "bin/tokenpulse-hub",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := updates.ParseChecksumForFile(tc.data, tc.filename); ok || got != "" {
+				t.Fatalf("ParseChecksumForFile() = %q, %v, want empty, false", got, ok)
+			}
+		})
+	}
+}
+
+func TestExtractBinaryToTempFileRejectsUnsafeAndEmptyEntries(t *testing.T) {
+	writeZip := func(t *testing.T, entryName string, content []byte) string {
+		t.Helper()
+		var archive bytes.Buffer
+		zw := zip.NewWriter(&archive)
+		entry, err := zw.Create(entryName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write(content); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		archivePath := filepath.Join(t.TempDir(), "archive.zip")
+		if err := os.WriteFile(archivePath, archive.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return archivePath
+	}
+
+	unsafePath := writeZip(t, "../tokenpulse", []byte("binary"))
+	unsafeDest := filepath.Dir(unsafePath)
+	if _, err := updates.ExtractBinaryToTempFile("archive.zip", unsafePath, unsafeDest, "tokenpulse"); err == nil || !strings.Contains(err.Error(), "unsafe zip entry") {
+		t.Fatalf("unsafe archive entry error = %v", err)
+	}
+
+	emptyPath := writeZip(t, "tokenpulse", nil)
+	emptyDest := filepath.Dir(emptyPath)
+	if _, err := updates.ExtractBinaryToTempFile("archive.zip", emptyPath, emptyDest, "tokenpulse"); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty binary error = %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(emptyDest, ".tokenpulse-hub-update-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("empty binary left temporary files: %v", matches)
+	}
+}
+
+func TestIsTrustedReleaseURLBoundaries(t *testing.T) {
+	githubBase := "https://github.com/TJRedwolf/tokenpulse/releases/download"
+	exampleBase := "https://example.com/releases"
+	cases := []struct {
+		name  string
+		raw   string
+		base  string
+		trust bool
+	}{
+		{name: "github child", raw: githubBase + "/v1.0.0/tokenpulse-hub", base: githubBase, trust: true},
+		{name: "github base", raw: githubBase, base: githubBase, trust: false},
+		{name: "github sibling", raw: githubBase + "-mirror/file", base: githubBase, trust: false},
+		{name: "github traversal", raw: githubBase + "/v1/../escape", base: githubBase, trust: false},
+		{name: "github query", raw: githubBase + "/v1/file?download=1", base: githubBase, trust: false},
+		{name: "github userinfo", raw: "https://user@github.com/TJRedwolf/tokenpulse/releases/download/v1/file", base: githubBase, trust: false},
+		{name: "example child", raw: exampleBase + "/v1/file", base: exampleBase, trust: true},
+		{name: "example root child", raw: "https://example.com/file", base: "https://example.com", trust: true},
+		{name: "example base", raw: exampleBase, base: exampleBase, trust: false},
+		{name: "example sibling", raw: exampleBase + "-mirror/file", base: exampleBase, trust: false},
+		{name: "example query", raw: exampleBase + "/v1/file?download=1", base: exampleBase, trust: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := updates.IsTrustedReleaseURL(tc.raw, tc.base); got != tc.trust {
+				t.Fatalf("IsTrustedReleaseURL(%q, %q) = %v, want %v", tc.raw, tc.base, got, tc.trust)
+			}
+		})
+	}
+}

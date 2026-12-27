@@ -41,12 +41,11 @@ func RequireDeviceToken() *hook.Handler[*core.RequestEvent] {
 				return e.UnauthorizedError("Missing Authorization header.", nil)
 			}
 
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+			token, ok := parseBearerToken(authHeader)
+			if !ok {
 				return e.UnauthorizedError("Authorization header must use Bearer scheme.", nil)
 			}
 
-			token := strings.TrimSpace(parts[1])
 			if token == "" {
 				return e.UnauthorizedError("Empty Bearer token.", nil)
 			}
@@ -72,6 +71,14 @@ func RequireDeviceToken() *hook.Handler[*core.RequestEvent] {
 }
 
 // DeviceFromEvent retrieves the authenticated device record attached by RequireDeviceToken.
+func parseBearerToken(header string) (string, bool) {
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || strings.Contains(parts[1], ",") {
+		return "", false
+	}
+	return parts[1], true
+}
+
 func DeviceFromEvent(e *core.RequestEvent) *core.Record {
 	v := e.Get(deviceContextKey)
 	if v == nil {

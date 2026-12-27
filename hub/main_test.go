@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -702,5 +703,100 @@ func TestProfileCardCache_IsolationSingleflightAndUnpublish(t *testing.T) {
 	repubRec := doMuxJSON(t, mux1, http.MethodGet, "/u/demo/stats.svg?locale=en&theme=light", "", nil)
 	if repubRec.Code != http.StatusOK || !strings.Contains(repubRec.Body.String(), ">750<") {
 		t.Fatalf("expected refreshed card after republish (750), got status=%d body=%s", repubRec.Code, repubRec.Body.String())
+	}
+}
+
+func TestSetupAppDoesNotCleanOldBinaryBeforeServe(t *testing.T) {
+	called := make(chan struct{}, 1)
+	previous := cleanupOldBinary
+	cleanupOldBinary = func() { called <- struct{}{} }
+	t.Cleanup(func() { cleanupOldBinary = previous })
+
+	app, err := tests.NewTestApp(mainTemplateDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+	if err := setupApp(app); err != nil {
+		t.Fatalf("setupApp: %v", err)
+	}
+
+	select {
+	case <-called:
+		t.Fatal("cleanup called before OnServe")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSetupAppCleansOldBinaryOnceOnServe(t *testing.T) {
+	called := make(chan struct{}, 2)
+	previous := cleanupOldBinary
+	cleanupOldBinary = func() { called <- struct{}{} }
+	t.Cleanup(func() { cleanupOldBinary = previous })
+
+	app, err := tests.NewTestApp(mainTemplateDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+	t.Cleanup(func() {
+		_ = app.OnTerminate().Trigger(&core.TerminateEvent{App: app})
+	})
+	if err := setupApp(app); err != nil {
+		t.Fatalf("setupApp: %v", err)
+	}
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	serve := func() error {
+		return app.OnServe().Trigger(&core.ServeEvent{App: app, Router: r})
+	}
+
+	if err := serve(); err != nil {
+		t.Fatalf("first OnServe: %v", err)
+	}
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup was not called after OnServe")
+	}
+
+	if err := serve(); err != nil {
+		t.Fatalf("second OnServe: %v", err)
+	}
+	select {
+	case <-called:
+		t.Fatal("cleanup called more than once")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSetupAppDoesNotCleanOldBinaryWhenOnServePreHookFails(t *testing.T) {
+	called := make(chan struct{}, 1)
+	previous := cleanupOldBinary
+	cleanupOldBinary = func() { called <- struct{}{} }
+	t.Cleanup(func() { cleanupOldBinary = previous })
+
+	app, err := tests.NewTestApp(mainTemplateDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+	app.OnServe().BindFunc(func(*core.ServeEvent) error {
+		return errors.New("serve setup failed")
+	})
+	if err := setupApp(app); err != nil {
+		t.Fatalf("setupApp: %v", err)
+	}
+
+	err = app.OnServe().Trigger(&core.ServeEvent{App: app})
+	if err == nil {
+		t.Fatal("OnServe succeeded, want pre-hook error")
+	}
+	select {
+	case <-called:
+		t.Fatal("cleanup called after failed OnServe pre-hook")
+	case <-time.After(100 * time.Millisecond):
 	}
 }

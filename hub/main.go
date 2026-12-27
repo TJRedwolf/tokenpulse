@@ -30,13 +30,14 @@ import (
 
 var version = "dev"
 
+var cleanupOldBinary = updates.CleanupOldBinary
+
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "healthcheck" {
 		os.Exit(runHealthcheck(os.Args[2:]))
 	}
 
 	updates.WaitForPreviousProcess()
-	updates.CleanupOldBinary()
 
 	app := pocketbase.New()
 	if err := setupApp(app); err != nil {
@@ -71,6 +72,7 @@ func runHealthcheck(args []string) int {
 
 func setupApp(app core.App) error {
 	migrations.Register(app)
+	var cleanupOldBinaryOnce sync.Once
 
 	pricingSvc := pricing.NewService(app)
 	updatesSvc := updates.NewService(version)
@@ -135,6 +137,11 @@ func setupApp(app core.App) error {
 		if fsys := webFS(); fsys != nil {
 			registerSPAStaticRoutes(se.Router, fsys)
 		}
+
+		cleanupOldBinaryOnce.Do(func() {
+			fn := cleanupOldBinary
+			go fn()
+		})
 
 		return se.Next()
 	})

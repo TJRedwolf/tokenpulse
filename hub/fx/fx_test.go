@@ -2,6 +2,8 @@ package fx
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -180,5 +184,150 @@ func TestCheckRedirectPolicy(t *testing.T) {
 	}
 	if err := checkRedirect(httpReq, []*http.Request{httpsReq}); err == nil {
 		t.Fatal("expected HTTPS->HTTP downgrade redirect to be blocked")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func fxResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestSyncNowKeepsLastGoodRates(t *testing.T) {
+	valid := `{"rates":{"CNY":7.25}}`
+	for _, tc := range []struct {
+		name string
+		resp *http.Response
+		err  error
+	}{
+		{"rounds to zero", fxResponse(200, `{"rates":{"CNY":0.000049}}`), nil},
+		{"invalid rates", fxResponse(200, `{"rates":{"CNY":0,"GBP":-1,"EUR":1000001}}`), nil},
+		{"malformed", fxResponse(200, valid+"{}"), nil},
+		{"overflow", fxResponse(200, `{"rates":{"CNY":1e999}}`), nil},
+		{"oversize", fxResponse(200, valid+strings.Repeat(" ", maxBodyBytes+1-len(valid))), nil},
+		{"unavailable", fxResponse(503, "detail"), nil},
+		{"transport", nil, errors.New("detail")},
+		{"timeout", nil, context.DeadlineExceeded},
+		{"canceled", nil, context.Canceled},
+		{"read", &http.Response{StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(errors.New("detail")))}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewService()
+			svc.SetSyncEnabled(true)
+			svc.SetURLs("https://example.com/detail", "")
+			updated := time.Unix(1, 0)
+			svc.liveRates["CNY"] = 7.25
+			svc.updatedAt = updated
+			svc.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return tc.resp, tc.err
+			})
+			err := svc.SyncNow(t.Context())
+			if err == nil || strings.Contains(err.Error(), "detail") || strings.Contains(err.Error(), "1e999") {
+				t.Error("expected a sanitized sync error")
+			}
+			if (tc.err == context.DeadlineExceeded || tc.err == context.Canceled) && !errors.Is(err, tc.err) {
+				t.Error("lost context error")
+			}
+			if snap := svc.Snapshot(""); len(snap.Rates) != 1 || snap.Rates["CNY"] != 7.25 || svc.updatedAt != updated {
+				t.Error("failed sync changed cached rates or timestamp")
+			}
+		})
+	}
+}
+
+func TestFetchRatesFromURLBoundaries(t *testing.T) {
+	client := &http.Client{CheckRedirect: checkRedirect}
+	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		valid := `{"rates":{"CNY":7.25}}`
+		return fxResponse(200, valid+strings.Repeat(" ", maxBodyBytes-len(valid))), nil
+	})
+	if _, err := fetchRatesFromURL(t.Context(), client, "https://example.com/"); err != nil {
+		t.Fatalf("response at size limit failed: %v", err)
+	}
+	if _, err := fetchRatesFromURL(t.Context(), client, "https://example.com/detail%"); err == nil || strings.Contains(err.Error(), "detail") {
+		t.Error("invalid URL should return a sanitized error")
+	}
+	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		resp := fxResponse(http.StatusFound, "")
+		resp.Header = http.Header{"Location": {"/detail"}}
+		return resp, nil
+	})
+	_, err := fetchRatesFromURL(t.Context(), client, "https://example.com/detail")
+	if !errors.Is(err, errRedirectLimit) || strings.Contains(err.Error(), "detail") {
+		t.Error("expected redirect limit error without the URL")
+	}
+}
+
+func TestSyncNowSharesFallbackAfterRounding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := NewService()
+		svc.SetSyncEnabled(true)
+		svc.SetURLs("https://example.com/primary", "https://example.com/fallback")
+		release := make(chan struct{})
+		var hits atomic.Int32
+		svc.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			if r.URL.Path == "/primary" {
+				<-release
+				return fxResponse(200, `{"rates":{"CNY":0.00001}}`), nil
+			}
+			return fxResponse(200, `{"conversion_rates":{" cny ":0.00005,"EUR":0.00001}}`), nil
+		})
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- svc.SyncNow(t.Context()) }()
+		}
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if !errors.Is(svc.SyncNow(ctx), context.Canceled) {
+			t.Error("canceled waiter should leave the shared sync")
+		}
+		close(release)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatalf("shared sync failed: %v", err)
+			}
+		}
+		if got := svc.Snapshot("").Rates; hits.Load() != 2 || len(got) != 1 || got["CNY"] != 0.0001 {
+			t.Fatalf("expected one primary and one fallback request, got %d requests and %v", hits.Load(), got)
+		}
+	})
+}
+
+func TestParseEnvRatesRejectsNonFinite(t *testing.T) {
+	if got := ParseEnvRates("CNY=NaN,EUR=+Inf,GBP=-Inf,JPY=1e999"); got != nil {
+		t.Errorf("unexpected rates: %v", got)
+	}
+}
+
+func TestParseEnvRatesRounding(t *testing.T) {
+	got := ParseEnvRates("CNY=0.000049, EUR=0.00005, jpy =154.12346, GBP=0.78")
+	if len(got) != 3 || got["EUR"] != 0.0001 || got["JPY"] != 154.1235 || got["GBP"] != 0.78 {
+		t.Fatalf("unexpected rounded rates: %v", got)
+	}
+	if got := ParseEnvRates("CNY=0.000049"); got != nil {
+		t.Errorf("expected nil when all rates round to zero, got %v", got)
+	}
+}
+
+func TestSnapshotRatesAreIndependent(t *testing.T) {
+	svc := NewService()
+	svc.liveRates["CNY"] = 7.25
+	svc.liveRates["EUR"] = 0.92
+	rates := svc.Snapshot("").Rates
+	rates["CNY"] = 1
+	delete(rates, "EUR")
+	rates["JPY"] = 154
+
+	if got := svc.Snapshot("").Rates; len(got) != 2 || got["CNY"] != 7.25 || got["EUR"] != 0.92 {
+		t.Fatalf("snapshot mutation changed cached rates: %v", got)
+	}
+	if snap := svc.Snapshot("CNY=0.000049"); snap.Rates["CNY"] != 7.25 || snap.Sources["CNY"] != "live" {
+		t.Error("a rate that rounds to zero must not override the live rate")
 	}
 }

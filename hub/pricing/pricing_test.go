@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
 )
@@ -1156,4 +1158,259 @@ func TestRecalculateModelCostsRespectsContextCancellation(t *testing.T) {
 	if _, err := svc.RecalculateModelCostsContext(canceledCtx, "claude-sonnet-4-20250514"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("RecalculateModelCostsContext(canceled) err = %v, want context.Canceled", err)
 	}
+}
+
+type pricingRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f pricingRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newPricingTestResponse(req *http.Request, status int, body, etag string) *http.Response {
+	header := make(http.Header)
+	if etag != "" {
+		header.Set("ETag", etag)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+func runPendingRecalculationRecoveryTest(t *testing.T, secondStatus int, restart bool) {
+	t.Helper()
+	app, svc := newPricingTestEnv(t, false)
+	userID, deviceID := seedTestUserAndDevice(t, app, fmt.Sprintf("pending-%d-%t", secondStatus, restart))
+	recID := insertUsageRecord(t, app, "pending-recalc", userID, deviceID, "pending-recovery-model", 1_000_000, 0, 0, 0, 999)
+	payload := `{"pending-recovery-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0,"mode":"chat"}}`
+	sourceURL := "https://pricing.test/model_prices.json"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	svc.SetSourceURL(sourceURL)
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			cancel()
+			return newPricingTestResponse(req, http.StatusOK, payload, `"pending-v1"`), nil
+		}
+		if secondStatus == http.StatusNotModified {
+			return newPricingTestResponse(req, http.StatusNotModified, "", ""), nil
+		}
+		return newPricingTestResponse(req, http.StatusOK, payload, `"pending-v1"`), nil
+	}))
+
+	synced, recalculated, err := svc.SyncAndRecalculate(ctx)
+	if !errors.Is(err, context.Canceled) || synced != 1 || recalculated != 0 {
+		t.Fatalf("interrupted sync = synced:%d recalculated:%d err:%v, want 1/0 with cancellation", synced, recalculated, err)
+	}
+	first, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.GetFloat("cost_usd") != 999 {
+		t.Fatalf("interrupted sync changed historical cost to %v", first.GetFloat("cost_usd"))
+	}
+
+	recoverySvc := svc
+	if restart {
+		recoverySvc = pricing.NewService(app)
+		recoverySvc.SetSourceURL(sourceURL)
+		recoverySvc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return newPricingTestResponse(req, http.StatusOK, payload, `"pending-v1"`), nil
+		}))
+	}
+	synced, recalculated, err = recoverySvc.SyncAndRecalculate(context.Background())
+	if err != nil || synced != 0 || recalculated != 1 {
+		t.Fatalf("recovery sync = synced:%d recalculated:%d err:%v, want 0/1", synced, recalculated, err)
+	}
+	final, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(final.GetFloat("cost_usd")-1) > 1e-12 {
+		t.Fatalf("recovered historical cost = %v, want 1", final.GetFloat("cost_usd"))
+	}
+	var pending int
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM pricing_pending_recalculations").Row(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending recalculation markers remain: %d", pending)
+	}
+}
+
+func TestSyncAndRecalculateResumesPendingOnNotModified(t *testing.T) {
+	runPendingRecalculationRecoveryTest(t, http.StatusNotModified, false)
+}
+
+func TestSyncAndRecalculateResumesPendingOnSameQuote(t *testing.T) {
+	runPendingRecalculationRecoveryTest(t, http.StatusOK, false)
+}
+
+func TestSyncAndRecalculateResumesPendingAfterServiceRestart(t *testing.T) {
+	runPendingRecalculationRecoveryTest(t, http.StatusOK, true)
+}
+
+func TestSyncAndRecalculateRecoversPendingAfterUpstreamFailure(t *testing.T) {
+	app, svc := newPricingTestEnv(t, false)
+	userID, deviceID := seedTestUserAndDevice(t, app, "pending-upstream-failure")
+	recID := insertUsageRecord(t, app, "pending-upstream-failure", userID, deviceID, "pending-upstream-model", 1_000_000, 0, 0, 0, 999)
+	payload := `{"pending-upstream-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0,"mode":"chat"}}`
+	sourceURL := "https://pricing.test/model_prices.json"
+	svc.SetSourceURL(sourceURL)
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, payload, `"pending-upstream-v1"`), nil
+	}))
+	if synced, err := svc.SyncFromLiteLLM(context.Background()); err != nil || synced != 1 {
+		t.Fatalf("initial price sync = synced:%d err:%v, want 1 with no error", synced, err)
+	}
+
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusInternalServerError, "", ""), nil
+	}))
+	synced, recalculated, err := svc.SyncAndRecalculate(context.Background())
+	if synced != 0 || recalculated != 1 || err == nil || !strings.Contains(err.Error(), "litellm returned status 500") {
+		t.Fatalf("failed-upstream recovery = synced:%d recalculated:%d err:%v, want 0/1 with status 500", synced, recalculated, err)
+	}
+	rec, err := app.FindRecordById("usage_records", recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(rec.GetFloat("cost_usd")-1) > 1e-12 {
+		t.Fatalf("recovered historical cost = %v, want 1", rec.GetFloat("cost_usd"))
+	}
+	var pending int
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM pricing_pending_recalculations").Row(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending recalculation markers remain: %d", pending)
+	}
+}
+
+func newCostTestService(t *testing.T) (core.App, *pricing.Service) {
+	t.Helper()
+	app := core.NewBaseApp(core.BaseAppConfig{
+		DataDir: ".",
+		DBConnect: func(path string) (*dbx.DB, error) {
+			return dbx.Open("sqlite", "file:"+t.Name()+"-"+path+"?mode=memory&cache=shared")
+		},
+	})
+	t.Cleanup(func() { app.ResetBootstrapState() })
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	// Bypass write-time validation to exercise malformed stored prices.
+	if _, err := app.DB().NewQuery(`INSERT INTO model_prices
+		(id, model, input_cost_per_token, output_cost_per_token, cache_read_cost_per_token, cache_read_price_set, cache_write_cost_per_token)
+		VALUES ('mixed', 'mixed-rate', -1, 0.5, 1e999, 1, 2),
+		       ('invalid', 'invalid-rate', 1e999, -1e999, 'NaN', 1, -1),
+		       ('negative', 'negative-read', 1, 0, -1, 0, 0)`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	svc := pricing.NewService(app)
+	if err := svc.LoadFromDB(); err != nil {
+		t.Fatal(err)
+	}
+	return app, svc
+}
+
+func TestCostRateSanitization(t *testing.T) {
+	_, svc := newCostTestService(t)
+	rate, ok := svc.LookupRate("invalid-rate")
+	if !ok || !math.IsInf(rate.InputCostPerToken, 1) || !math.IsInf(rate.OutputCostPerToken, -1) || !math.IsNaN(rate.CacheReadCostPerToken) {
+		t.Fatalf("non-finite prices did not reach the cost calculator: %+v", rate)
+	}
+	for _, tc := range []struct {
+		model   string
+		want    pricing.CostBreakdown
+		savings float64
+	}{
+		{"mixed-rate", pricing.CostBreakdown{OutputUSD: 1}, 0},
+		{"invalid-rate", pricing.CostBreakdown{}, 0},
+		{"negative-read", pricing.CostBreakdown{InputUSD: 1}, 1},
+	} {
+		got, ok := svc.CalculateCostBreakdown(tc.model, 1, 2, 1, 1)
+		if !ok || got != tc.want {
+			t.Errorf("%s breakdown = %+v, ok=%v, want %+v", tc.model, got, ok, tc.want)
+		}
+		if cost, ok := svc.CalculateCostQuoted(tc.model, 1, 2, 1, 1); !ok || cost != tc.want.InputUSD+tc.want.OutputUSD {
+			t.Errorf("%s quoted cost = %g, ok=%v", tc.model, cost, ok)
+		}
+		if got := svc.CalculateCacheSavings(tc.model, 1); got != tc.savings {
+			t.Errorf("%s savings = %g, want %g", tc.model, got, tc.savings)
+		}
+	}
+	if got := svc.CalculateCost("mixed-rate", -1, -2, -1, -1); got != 0 {
+		t.Fatalf("cost with negative counts = %g, want 0", got)
+	}
+}
+
+func TestReconcileCostBreakdownInvalidValues(t *testing.T) {
+	for _, bad := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		cb := pricing.CostBreakdown{InputUSD: 1, OutputUSD: bad, CacheReadUSD: 3, CacheWriteUSD: bad}
+		want := pricing.CostBreakdown{InputUSD: 2, CacheReadUSD: 6}
+		if got := pricing.ReconcileCostBreakdown(cb, true, 8, false); got != want {
+			t.Errorf("reconcile with %g components = %+v, want %+v", bad, got, want)
+		}
+		if got := pricing.ReconcileCostBreakdown(want, true, bad, false); got != (pricing.CostBreakdown{}) {
+			t.Errorf("reconcile with total %g = %+v, want zero", bad, got)
+		}
+	}
+}
+
+func TestBackfillNilContextAndBatchedRollupDelta(t *testing.T) {
+	app, svc := newCostTestService(t)
+	// One archived row, 2,001 unpriced rows and one previously priced row share an hour.
+	if _, err := app.DB().NewQuery(`WITH RECURSIVE seq(n) AS (
+		VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2003
+	) INSERT INTO usage_records (id, dedup_key, device, owner, tool, model, recorded_at,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
+		SELECT printf('%015d', n), n, 'device', 'owner', 'tool', 'mixed-rate', '2025-01-01 10:05:00.000Z',
+			1, 2, 1, 1, CASE n WHEN 1 THEN 7 WHEN 2003 THEN 3 ELSE 0 END FROM seq`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`DELETE FROM usage_records WHERE dedup_key = '1'`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	checkHour := func(wantRaw float64) {
+		t.Helper()
+		var records, inputs int
+		var raw, total float64
+		if err := app.DB().NewQuery(`SELECT record_count, input_tokens, cost_usd,
+			(SELECT SUM(cost_usd) FROM usage_records) FROM usage_hourly_rollups
+			WHERE model = 'mixed-rate' AND bucket_hour = '2025-01-01 10:00:00Z'`).Row(&records, &inputs, &total, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if records != 2003 || inputs != 2003 || raw != wantRaw || total != wantRaw+7 {
+			t.Fatalf("hour records=%d inputs=%d raw=%g total=%g, want 2003/2003/%g/%g", records, inputs, raw, total, wantRaw, wantRaw+7)
+		}
+	}
+	checkHour(3)
+	if n, err := svc.BackfillZeroCosts(); err != nil || n != 2001 {
+		t.Fatalf("nil-context backfill = %d, %v, want 2001, nil", n, err)
+	}
+	checkHour(2004)
+	if n, err := svc.BackfillZeroCosts(); err != nil || n != 0 {
+		t.Fatalf("repeat backfill = %d, %v, want 0, nil", n, err)
+	}
+	checkHour(2004)
+	// Suppress unchanged writes so the first full batch affects zero rows.
+	if _, err := app.DB().NewQuery(`CREATE TRIGGER skip_unchanged BEFORE UPDATE OF cost_usd ON usage_records
+		WHEN NEW.cost_usd = OLD.cost_usd BEGIN SELECT RAISE(IGNORE); END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.RecalculateModelCosts("mixed-rate"); err != nil || n != 1 {
+		t.Fatalf("recalculation = %d, %v, want 1, nil", n, err)
+	}
+	checkHour(2002)
 }

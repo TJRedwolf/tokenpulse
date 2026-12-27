@@ -12,13 +12,10 @@ import (
 )
 
 func effectiveCacheReadRate(rate ModelRate) float64 {
-	if rate.CacheReadPriceSet || rate.CacheReadCostPerToken > 0 {
-		return rate.CacheReadCostPerToken
+	if rate.CacheReadPriceSet || rate.CacheReadCostPerToken != 0 {
+		return sanitizeCostRate(rate.CacheReadCostPerToken)
 	}
-	if rate.InputCostPerToken > 0 {
-		return rate.InputCostPerToken * 0.25
-	}
-	return 0
+	return sanitizeCostRate(rate.InputCostPerToken) * 0.25
 }
 
 // CostBreakdown holds estimated USD costs split by token category for a model.
@@ -36,18 +33,37 @@ func clampNonNegativeCost(v float64) float64 {
 	return v
 }
 
+func sanitizeCostRate(v float64) float64 {
+	if !isValidCost(v) {
+		return 0
+	}
+	return v
+}
+
+func sanitizeCostBreakdown(cb CostBreakdown) CostBreakdown {
+	return CostBreakdown{
+		InputUSD:      clampNonNegativeCost(cb.InputUSD),
+		OutputUSD:     clampNonNegativeCost(cb.OutputUSD),
+		CacheReadUSD:  clampNonNegativeCost(cb.CacheReadUSD),
+		CacheWriteUSD: clampNonNegativeCost(cb.CacheWriteUSD),
+	}
+}
+
 // CalculateCostBreakdown computes per-category estimated USD costs using the model's rate.
 func (s *Service) CalculateCostBreakdown(model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) (CostBreakdown, bool) {
 	rate, ok := s.LookupRate(model)
 	if !ok {
 		return CostBreakdown{}, false
 	}
+	inputRate := sanitizeCostRate(rate.InputCostPerToken)
+	outputRate := sanitizeCostRate(rate.OutputCostPerToken)
+	cacheWriteRate := sanitizeCostRate(rate.CacheWriteCostPerToken)
 	cacheReadRate := effectiveCacheReadRate(rate)
 	return CostBreakdown{
-		InputUSD:      clampNonNegativeCost(float64(inputTokens) * rate.InputCostPerToken),
-		OutputUSD:     clampNonNegativeCost(float64(outputTokens) * rate.OutputCostPerToken),
+		InputUSD:      clampNonNegativeCost(float64(inputTokens) * inputRate),
+		OutputUSD:     clampNonNegativeCost(float64(outputTokens) * outputRate),
 		CacheReadUSD:  clampNonNegativeCost(float64(cacheReadTokens) * cacheReadRate),
-		CacheWriteUSD: clampNonNegativeCost(float64(cacheWriteTokens) * rate.CacheWriteCostPerToken),
+		CacheWriteUSD: clampNonNegativeCost(float64(cacheWriteTokens) * cacheWriteRate),
 	}, true
 }
 
@@ -57,6 +73,7 @@ func ReconcileCostBreakdown(cb CostBreakdown, hasRate bool, actualCostUSD float6
 	if !hasRate || costUnavailable || actualCostUSD <= 0 || math.IsNaN(actualCostUSD) || math.IsInf(actualCostUSD, 0) {
 		return CostBreakdown{}
 	}
+	cb = sanitizeCostBreakdown(cb)
 	base := cb.InputUSD + cb.OutputUSD + cb.CacheReadUSD + cb.CacheWriteUSD
 	if base <= 0 || math.IsNaN(base) || math.IsInf(base, 0) {
 		return CostBreakdown{}
@@ -97,7 +114,7 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 	if !ok {
 		return 0
 	}
-	diff := rate.InputCostPerToken - effectiveCacheReadRate(rate)
+	diff := sanitizeCostRate(rate.InputCostPerToken) - effectiveCacheReadRate(rate)
 	if diff <= 0 {
 		return 0
 	}
@@ -113,6 +130,10 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	inRate = sanitizeCostRate(inRate)
+	outRate = sanitizeCostRate(outRate)
+	cacheReadRate = sanitizeCostRate(cacheReadRate)
+	cacheWriteRate = sanitizeCostRate(cacheWriteRate)
 	whereClause := "model = {:model}"
 	if onlyZeroCost {
 		whereClause += ` AND cost_usd <= 0 AND (
@@ -176,7 +197,7 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 			updParams[k] = r.ID
 		}
 
-		res, err := s.app.DB().NewQuery(`
+		updateSQL := `
 			UPDATE usage_records
 			SET cost_usd = MAX(0.0,
 				CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
@@ -185,7 +206,12 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
 			)
 			WHERE id IN (` + strings.Join(placeholders, ", ") + `)
-		`).WithContext(ctx).Bind(updParams).Execute()
+		`
+		if onlyZeroCost {
+			// Another writer may have priced a row since the batch was selected.
+			updateSQL += " AND cost_usd <= 0"
+		}
+		res, err := s.app.DB().NewQuery(updateSQL).WithContext(ctx).Bind(updParams).Execute()
 		if err != nil {
 			return totalAffected, fmt.Errorf("update cost batch for model %s: %w", model, err)
 		}
@@ -194,7 +220,7 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 			return totalAffected, fmt.Errorf("rows affected for model %s: %w", model, err)
 		}
 		totalAffected += int(affected)
-		if affected == 0 || len(rows) < costUpdateBatchSize {
+		if (onlyZeroCost && affected == 0) || len(rows) < costUpdateBatchSize {
 			break
 		}
 		select {
@@ -209,10 +235,13 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 
 // BackfillZeroCosts recomputes cost_usd for stored usage_records that currently have cost_usd <= 0.
 func (s *Service) BackfillZeroCosts() (int, error) {
-	return s.backfillZeroCosts(context.Background(), true)
+	return s.backfillZeroCosts(nil, true)
 }
 
 func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -237,10 +266,10 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 			continue
 		}
 		cacheReadRate := effectiveCacheReadRate(rate)
-		if rate.InputCostPerToken <= 0 &&
-			rate.OutputCostPerToken <= 0 &&
+		if sanitizeCostRate(rate.InputCostPerToken) <= 0 &&
+			sanitizeCostRate(rate.OutputCostPerToken) <= 0 &&
 			cacheReadRate <= 0 &&
-			rate.CacheWriteCostPerToken <= 0 {
+			sanitizeCostRate(rate.CacheWriteCostPerToken) <= 0 {
 			continue
 		}
 		affected, err := s.updateModelCostsBatched(ctx, model, rate.InputCostPerToken, rate.OutputCostPerToken, cacheReadRate, rate.CacheWriteCostPerToken, true)

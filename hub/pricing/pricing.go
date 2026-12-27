@@ -175,6 +175,18 @@ func (s *Service) SetSourceURL(url string) {
 	s.mu.Unlock()
 }
 
+// SetHTTPTransport overrides the LiteLLM HTTP transport (useful for testing).
+func (s *Service) SetHTTPTransport(transport http.RoundTripper) {
+	if transport == nil {
+		return
+	}
+	s.mu.Lock()
+	client := *s.httpClient
+	client.Transport = transport
+	s.httpClient = &client
+	s.mu.Unlock()
+}
+
 // SetMaxBodyBytes overrides the LiteLLM response size cap when positive (useful for testing).
 func (s *Service) SetMaxBodyBytes(limit int64) {
 	if limit > 0 {
