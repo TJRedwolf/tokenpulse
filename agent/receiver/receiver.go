@@ -3,6 +3,7 @@ package receiver
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -38,11 +39,11 @@ var errOTLPLimitExceeded = errors.New("otlp request exceeds cardinality limits")
 
 // Receiver is an optional local passive HTTP server for OTLP metrics/traces/logs and webhook hooks.
 type Receiver struct {
-	listenAddr string
-	deviceID   string
-	authToken  string
-	onRecords  func([]protocol.UsageRecordDTO)
-	seq        atomic.Uint64
+	listenAddr    string
+	deviceID      string
+	authTokenHash *[sha256.Size]byte
+	onRecords     func([]protocol.UsageRecordDTO)
+	seq           atomic.Uint64
 
 	cumMu    sync.Mutex
 	cumState map[string]store.TokenWatermark
@@ -72,7 +73,13 @@ func NewPersistent(listenAddr string, st *store.Store, onQueued func()) *Receive
 
 // SetAuthToken configures an optional shared Bearer/header token required for /hook and /v1/* endpoints.
 func (r *Receiver) SetAuthToken(token string) {
-	r.authToken = strings.TrimSpace(token)
+	token = strings.TrimSpace(token)
+	if token == "" {
+		r.authTokenHash = nil
+		return
+	}
+	hash := sha256.Sum256([]byte(token))
+	r.authTokenHash = &hash
 }
 
 func (r *Receiver) checkRequestSecurity(w http.ResponseWriter, req *http.Request) bool {
@@ -140,7 +147,7 @@ func checkContentType(w http.ResponseWriter, req *http.Request, allowed ...strin
 }
 
 func (r *Receiver) authorize(w http.ResponseWriter, req *http.Request) bool {
-	if r.authToken == "" {
+	if r.authTokenHash == nil {
 		return true
 	}
 	provided := strings.TrimSpace(req.Header.Get("X-TokenPulse-Token"))
@@ -149,7 +156,8 @@ func (r *Receiver) authorize(w http.ResponseWriter, req *http.Request) bool {
 			provided = strings.TrimSpace(auth[7:])
 		}
 	}
-	if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(r.authToken)) != 1 {
+	providedHash := sha256.Sum256([]byte(provided))
+	if subtle.ConstantTimeCompare(providedHash[:], r.authTokenHash[:]) != 1 {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
@@ -207,7 +215,7 @@ func (r *Receiver) Handler() http.Handler {
 
 // Start runs the HTTP server until ctx is cancelled.
 func (r *Receiver) Start(ctx context.Context) error {
-	if !isLoopbackListenAddr(r.listenAddr) && r.authToken == "" {
+	if !isLoopbackListenAddr(r.listenAddr) && r.authTokenHash == nil {
 		if !strings.EqualFold(strings.TrimSpace(os.Getenv("TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED")), "true") {
 			return fmt.Errorf("refusing to start passive receiver on non-loopback address %q without receiver token; configure TOKENPULSE_RECEIVER_TOKEN or set TOKENPULSE_RECEIVER_ALLOW_UNAUTHENTICATED=true", r.listenAddr)
 		}

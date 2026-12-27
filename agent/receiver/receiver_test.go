@@ -682,7 +682,8 @@ func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
 
 	// 5. OTLP Protobuf binary payload on /v1/metrics.
 	dp := appendProtoFixed64(nil, 3, 1765000002000000000)
-	dp = appendProtoFixed64(dp, 6, 333)
+	dp = appendProtoVarint(dp, uint64(6<<3|wireVarint))
+	dp = appendProtoVarint(dp, 333)
 	dp = appendProtoBytes(dp, 7, encodeProtoKV("gen_ai.response.model", "gemini-2.5-pro"))
 	dp = appendProtoBytes(dp, 7, encodeProtoKV("gen_ai.token.type", "output"))
 	sumMsg := appendProtoBytes(nil, 1, dp)
@@ -1341,5 +1342,156 @@ func TestOTLPMetricsRejectsTooManyRecordsInMemory(t *testing.T) {
 	New("127.0.0.1:4318", "dev-1", nil).Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("too many records: got status %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func TestOTLPProtoInt64VarintEndToEnd(t *testing.T) {
+	var got []protocol.UsageRecordDTO
+	recv := New("", "proto-varint", func(records []protocol.UsageRecordDTO) {
+		got = append(got, records...)
+	})
+
+	dataPoint := appendProtoFixed64(nil, 3, 1765000005000000000)
+	dataPoint = append(dataPoint, 0x30, 0xcd, 0x02) // Field 6, int64 varint 333.
+	dataPoint = appendProtoBytes(dataPoint, 7, encodeProtoKV("gen_ai.request.model", "model-varint"))
+	sum := appendProtoBytes(nil, 1, dataPoint)
+	// Standard OTLP NumberDataPoint.as_int is sfixed64.
+	fixed := appendProtoFixed64(nil, 3, 1765000005000000001)
+	fixed = appendProtoFixed64(fixed, 6, 257)
+	fixed = appendProtoBytes(fixed, 7, encodeProtoKV("model", "model-fixed"))
+	sum = appendProtoBytes(sum, 1, fixed)
+	sum = appendProtoVarint(sum, uint64(2<<3|wireVarint))
+	sum = appendProtoVarint(sum, 1)
+	metric := appendProtoBytes(nil, 1, []byte("gen_ai.client.token.usage"))
+	metric = appendProtoBytes(metric, 7, sum)
+	scope := appendProtoBytes(nil, 2, metric)
+	resource := appendProtoBytes(nil, 1, encodeProtoKV("service.name", "service-varint"))
+	resourceMetrics := appendProtoBytes(nil, 1, resource)
+	resourceMetrics = appendProtoBytes(resourceMetrics, 2, scope)
+	payload := appendProtoBytes(nil, 1, resourceMetrics)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	recv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("protobuf status=%d body=%s", w.Code, w.Body.String())
+	}
+	if len(got) != 2 || got[0].InputTokens != 333 || got[0].Model != "model-varint" ||
+		got[1].InputTokens != 257 || got[1].Model != "model-fixed" {
+		t.Fatalf("unexpected protobuf counts: %+v", got)
+	}
+	negative := appendProtoVarint([]byte{0x30}, ^uint64(0))
+	if dp, err := decodeOTLPNumberDataPoint(negative); err != nil || dp.AsInt != int64(-1) {
+		t.Fatalf("signed varint: got %v, err %v", dp.AsInt, err)
+	}
+	if _, err := decodeOTLPNumberDataPoint([]byte{0x30, 0x80}); err == nil {
+		t.Fatal("accepted truncated as_int varint")
+	}
+}
+
+func TestOTLPJSONRejectsNonIntegralAndMultipleValueMembers(t *testing.T) {
+	fraction := 1.5
+	integer := 2.0
+	for name, point := range map[string]otlpDataPoint{
+		"missing value":           {},
+		"rounded fraction":        {AsInt: json.Number("1.00000000000000001")},
+		"rounded string":          {AsInt: "1.00000000000000001"},
+		"negative exponent":       {AsInt: json.Number("123e-2")},
+		"underflow":               {AsInt: json.Number("1e-400")},
+		"overflow":                {AsInt: json.Number("1e400")},
+		"fractional asInt":        {AsInt: json.Number("1.5")},
+		"fractional asInt string": {AsInt: "1.5"},
+		"malformed asInt string":  {AsInt: "invalid"},
+		"invalid asInt type":      {AsInt: true},
+		"fractional asDouble":     {AsDouble: &fraction},
+		"multiple members":        {AsInt: json.Number("2"), AsDouble: &integer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := extractDataPointInt64(point); got != -1 {
+				t.Fatalf("extractDataPointInt64 = %d, want rejected value -1", got)
+			}
+		})
+	}
+
+	var got []protocol.UsageRecordDTO
+	recv := New("", "json-values", func(records []protocol.UsageRecordDTO) {
+		got = append(got, records...)
+	})
+	send := func(timestamp int64, point map[string]any) {
+		t.Helper()
+		point["timeUnixNano"] = timestamp
+		point["attributes"] = []any{
+			map[string]any{"key": "gen_ai.request.model", "value": map[string]any{"stringValue": "model-values"}},
+			map[string]any{"key": "gen_ai.token.type", "value": map[string]any{"stringValue": "input"}},
+		}
+		body := buildOTLPSumJSON("service-values", otlpTempCumulative, point)
+		w := httptest.NewRecorder()
+		recv.Handler().ServeHTTP(w, newJSONPostRequest("/v1/metrics", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("metrics status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+	send(1, map[string]any{"asInt": json.Number("1.0e1")})
+	send(2, map[string]any{"asInt": json.Number("1.5")})
+	send(3, map[string]any{"asInt": 0, "asDouble": 2})
+	send(4, map[string]any{"asDouble": 2.5})
+	send(5, map[string]any{"asInt": "invalid"})
+	send(6, map[string]any{})
+	send(7, map[string]any{"asDouble": 12.0})
+	send(8, map[string]any{"asInt": 0})
+	// Above the old total, so ignoring the explicit zero would yield only 1.
+	send(9, map[string]any{"asInt": json.Number("1300e-2")})
+	if len(got) != 3 || got[0].InputTokens != 10 || got[1].InputTokens != 2 ||
+		got[1].RecordedAt.UnixNano() != 7 || got[2].InputTokens != 13 {
+		t.Fatalf("unexpected accepted JSON values: %+v", got)
+	}
+}
+
+func TestOTLPCumulativeTimestampAndCounterRollbackIsIgnored(t *testing.T) {
+	recv := New("", "watermark-reset", nil)
+	const key = "otlp:rollback-test"
+	recv.cumMu.Lock()
+	defer recv.cumMu.Unlock()
+	_, watermark, ok := recv.computeCumulativeDelta(nil, key, 100, 200)
+	if !ok {
+		t.Fatal("initial cumulative sample was rejected")
+	}
+	recv.commitCumulativeWatermark(nil, key, watermark)
+	if _, _, ok := recv.computeCumulativeDelta(nil, key, 30, 100); ok {
+		t.Fatal("timestamp and counter rollback should be ignored for the same stream")
+	}
+	if delta, _, ok := recv.computeCumulativeDelta(nil, key, 110, 201); !ok || delta != 10 {
+		t.Fatalf("delta after stale sample = %d, accepted = %v", delta, ok)
+	}
+}
+
+func TestReceiverAuthAcceptsExactTokenAndRejectsDifferentLengths(t *testing.T) {
+	token := strings.Repeat("t", 48)
+	recv := New("", "auth-length", nil)
+	recv.SetAuthToken(token)
+	h := recv.Handler()
+	request := func(candidate string) int {
+		req := newJSONPostRequest("/hook", strings.NewReader(`{"model":"model-auth","input_tokens":1}`))
+		req.Header.Set("X-TokenPulse-Token", candidate)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	if got := request(token); got != http.StatusOK {
+		t.Fatalf("exact token status=%d, want %d", got, http.StatusOK)
+	}
+	if got := request(token[:len(token)-1]); got != http.StatusUnauthorized {
+		t.Fatalf("short token status=%d, want %d", got, http.StatusUnauthorized)
+	}
+	if got := request(token + "x"); got != http.StatusUnauthorized {
+		t.Fatalf("long token status=%d, want %d", got, http.StatusUnauthorized)
+	}
+	if got := request(token[1:] + "x"); got != http.StatusUnauthorized {
+		t.Fatalf("same-length mismatch status=%d, want %d", got, http.StatusUnauthorized)
+	}
+	recv.SetAuthToken(" ")
+	if got := request(""); got != http.StatusOK {
+		t.Fatalf("disabled auth status=%d, want %d", got, http.StatusOK)
 	}
 }

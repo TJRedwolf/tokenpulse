@@ -436,8 +436,14 @@ func decodeOTLPNumberDataPoint(data []byte) (otlpDataPoint, error) {
 			}
 			f := math.Float64frombits(v)
 			dp.AsDouble = &f
-		case field == 6 && wt == wireFixed64: // as_int (sfixed64)
+		case field == 6 && wt == wireFixed64: // OTLP as_int (sfixed64)
 			v, err := c.readFixed64()
+			if err != nil {
+				return dp, err
+			}
+			dp.AsInt = int64(v)
+		case field == 6 && wt == wireVarint: // Also accept exporters using int64.
+			v, err := c.readVarint()
 			if err != nil {
 				return dp, err
 			}

@@ -334,6 +334,9 @@ func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key stri
 	if checkpoint != nil {
 		prev, exists = checkpoint.GetWatermark(key)
 	}
+	// A new start time creates a separate stream. Within one stream, ignore
+	// duplicate or older timestamps even if the counter also fell. Only a
+	// fresh or untimestamped sample can reset the counter in place.
 	if exists && ts > 0 && ts <= prev.SampleUnixNano {
 		return 0, store.TokenWatermark{}, false
 	}
@@ -640,22 +643,20 @@ func attrsToMap(attrs []otlpAttribute) map[string]string {
 }
 
 func extractDataPointInt64(dp otlpDataPoint) int64 {
+	// Missing or conflicting values must never reset a cumulative stream to zero.
+	if (dp.AsInt == nil) == (dp.AsDouble == nil) {
+		return -1
+	}
 	switch v := dp.AsInt.(type) {
+	case nil:
+		return wholeTokenCount(*dp.AsDouble)
 	case json.Number:
 		if n, err := v.Int64(); err == nil {
 			return n
 		}
-		if f, err := v.Float64(); err == nil {
-			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(protocol.MaxTokenCount) {
-				return -1
-			}
-			return int64(f)
-		}
+		return decimalTokenCount(v)
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(protocol.MaxTokenCount) {
-			return -1
-		}
-		return int64(v)
+		return wholeTokenCount(v)
 	case int64:
 		return v
 	case string:
@@ -663,14 +664,44 @@ func extractDataPointInt64(dp otlpDataPoint) int64 {
 			return n
 		}
 	}
-	if dp.AsDouble != nil {
-		f := *dp.AsDouble
-		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(protocol.MaxTokenCount) {
+	return -1
+}
+
+// Accept integer-valued JSON decimals and exponents without rounding fractions
+// to the nearest float64. Only the JSON decoder's validated numbers reach here.
+func decimalTokenCount(v json.Number) int64 {
+	mantissa := v.String()
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.ParseInt(mantissa[i+1:], 10, 32)
+		if err != nil {
 			return -1
 		}
-		return int64(f)
+		mantissa = mantissa[:i]
 	}
-	return 0
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimRight(whole+fraction, "0")
+	if digits == "" || digits == "-" {
+		return 0
+	}
+	// After removing trailing zeros, a negative scale leaves a fraction.
+	zeros := exponent + int64(len(whole)-len(digits))
+	if zeros < 0 || zeros > 18 {
+		return -1
+	}
+	n, err := strconv.ParseInt(digits+strings.Repeat("0", int(zeros)), 10, 64)
+	if err != nil || n < 0 || n > protocol.MaxTokenCount {
+		return -1
+	}
+	return n
+}
+
+func wholeTokenCount(f float64) int64 {
+	if f < 0 || f > float64(protocol.MaxTokenCount) || f != math.Trunc(f) {
+		return -1
+	}
+	return int64(f)
 }
 
 func parseNano(v any) int64 {
