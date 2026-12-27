@@ -2218,6 +2218,9 @@ describe('core utility boundary regressions', () => {
     }
     assert.equal(formatPercent(Number.MAX_VALUE), '0.0%');
     assert.equal(formatTokens(-1500), '-1.5K');
+    assert.equal(formatTokens(-0.4), '0');
+    assert.equal(formatUSD(-0.0001), '-$0.0001');
+    assert.equal(formatUSD(-0.00001), '$0.00');
     assert.equal(formatPercent(1.25), '125.0%');
     assert.equal(formatRelativeTime('invalid', 'en'), 'Unknown');
     assert.equal(formatRelativeTime('2200-01-01T00:00:00Z', 'zh'), '0秒前');
@@ -2236,6 +2239,15 @@ describe('core utility boundary regressions', () => {
       assert.match(cards[0].html, /alt="TokenPulse badge"/);
       assert.doesNotMatch(cards[0].html, /<b>|metric=/);
       assert.doesNotMatch(cards[0].markdown, /<b>|metric=/);
+    }
+  });
+
+  it('rejects non-string profile usernames before building share links', () => {
+    const base = { enabled: true, username: 'abc', badge: true };
+    for (const username of [null, undefined, 123, '', 'ab', 'Aabc', 'abc/path', 'a'.repeat(33)]) {
+      assert.equal(profileShareLinks('https://example.com', { ...base, username }, {
+        locale: 'en', theme: 'light',
+      }), null);
     }
   });
 
@@ -2308,28 +2320,115 @@ describe('demo cards and management requests', async () => {
     assert.equal(save({ skin: '', accent: '' }).status, 200);
   });
 
-  it('validates budget fields on both create and update without partial writes', () => {
+  it('validates budget thresholds on both create and update without partial writes', () => {
     const state = { budgetsState: [] };
     const route = 'notify/budgets';
     const create = (body) => request(state, 'POST', route, body);
-    assert.equal(create({ limit: 0, thresholds: [0, 100] }).status, 200);
+    assert.equal(create({ limit: 10, thresholds: [200, 1, 101, 100] }).status, 200);
     const [budget] = state.budgetsState;
-    assert.equal(budget.limit, 0);
-    assert.deepEqual(budget.thresholds, [0, 100]);
+    assert.equal(budget.limit, 10);
+    assert.deepEqual(budget.thresholds, [1, 100, 101, 200]);
     const update = (body) => request(state, 'PATCH', `${route}/${budget.id}`, body);
     const saved = structuredClone(state.budgetsState);
     for (const body of [
       { scope: 'unknown' }, { metric: 'requests' }, { period: 'year' },
       { limit: -1 }, { limit: '10' }, { limit: Infinity },
-      { thresholds: [-1, 50] }, { thresholds: [50, 101] }, { thresholds: ['80'] },
+      { thresholds: [] }, { thresholds: [0, 100] }, { thresholds: [1, 201] },
+      { thresholds: [80.5] }, { thresholds: [1, 2, 3, 4, 5, 6] }, { thresholds: ['80'] },
       { channel_ids: [1] }, { enabled: 'false' },
     ]) {
-      assert.equal(create(body).status, 400);
+      assert.equal(create(body).status, 400, JSON.stringify(body));
       assert.equal(update({ ...body, name: 'changed' }).status, 400);
       assert.deepEqual(state.budgetsState, saved);
     }
+    assert.equal(update({ thresholds: [80, 120] }).status, 200);
+    assert.deepEqual(state.budgetsState[0].thresholds, [80, 120]);
     assert.equal(update({ limit: 10, enabled: false }).status, 200);
     assert.equal(state.budgetsState[0].limit, 10);
     assert.equal(state.budgetsState[0].enabled, false);
+  });
+
+  it('returns 404 for unknown device operations while preserving existing devices', () => {
+    const device = {
+      id: 'dev-known', name: 'known', online: true, disabled: false, lastSeenMinAgo: 1,
+      tools: ['claude-code'], group_name: '', tags: [], agent_version: 'v0.5.2',
+    };
+    const state = { devices: [device] };
+    const before = structuredClone(state.devices);
+    for (const [method, route] of [
+      ['GET', 'devices/missing'], ['GET', 'devices/missing/health'],
+      ['POST', 'devices/missing/update'], ['POST', 'devices/missing/rotate-token'],
+      ['PATCH', 'devices/missing'], ['DELETE', 'devices/missing'],
+    ]) {
+      assert.equal(request(state, method, route, {}).status, 404, `${method} ${route}`);
+      assert.deepEqual(state.devices, before);
+    }
+    assert.equal(request(state, 'GET', 'devices/dev-known', {}).status, 200);
+    assert.equal(request(state, 'GET', 'devices/dev-known/health', {}).status, 200);
+    assert.equal(request(state, 'POST', 'devices/dev-known/rotate-token', {}).status, 200);
+    assert.equal(request(state, 'PATCH', 'devices/dev-known/unknown', {}).status, 404);
+    assert.equal(request(state, 'DELETE', 'devices/dev-known/unknown', {}).status, 404);
+    assert.deepEqual(state.devices, before);
+  });
+
+  it('validates profile usernames and badge metrics before saving the demo page', () => {
+    const state = { publicPageState: {} };
+    const save = (body) => request(state, 'PUT', 'me/page', body);
+    assert.equal(save({ username: 'valid_user-1', badge_metrics: ['tokens', 'active'] }).status, 200);
+    const saved = structuredClone(state.publicPageState);
+    for (const body of [
+      { username: '' }, { username: 'ab' }, { username: 'Auser' }, { username: 'a'.repeat(33) },
+      { username: 'user/path' }, { username: null }, { username: 123 },
+      { badge_metrics: [['tokens']] }, { badge_metrics: [1] },
+    ]) {
+      assert.equal(save({ ...body, nickname: 'changed' }).status, 400, JSON.stringify(body));
+      assert.deepEqual(state.publicPageState, saved);
+    }
+    assert.equal(save({ username: 'abc', badge_metrics: ['tokens'] }).status, 200);
+  });
+
+  it('protects report and device alert DTO fields and rejects invalid values without writes', () => {
+    const state = { reportsState: [], deviceAlertsState: [] };
+    const reportCreate = request(state, 'POST', 'notify/reports', {
+      id: 'server-id', name: 'Digest', scope: 'personal', frequency: 'monthly', hour: 23,
+      weekday: 7, month_day: 28, tz: 'UTC', include_cost: true, locale: 'en', channel_ids: [], enabled: true,
+      last_error: 'client-field', unknown: 'ignored',
+    });
+    assert.equal(reportCreate.status, 200);
+    const report = state.reportsState[0];
+    assert.notEqual(report.id, 'server-id');
+    assert.equal(report.unknown, undefined);
+    assert.equal(report.last_error, undefined);
+    const reportsSaved = structuredClone(state.reportsState);
+    for (const body of [{ hour: 24 }, { weekday: 0 }, { month_day: 29 }, { hour: 1.5 }, { enabled: 'true' }, { channel_ids: Array.from({ length: 11 }, (_, i) => `ch-${i}`) }]) {
+      assert.equal(request(state, 'POST', 'notify/reports', body).status, 400);
+      assert.equal(request(state, 'PATCH', `notify/reports/${report.id}`, { ...body, name: 'changed' }).status, 400);
+      assert.deepEqual(state.reportsState, reportsSaved);
+    }
+    assert.equal(request(state, 'PATCH', `notify/reports/${report.id}`, { id: 'changed-id', hour: 0, unknown: 'ignored' }).status, 200);
+    assert.equal(state.reportsState[0].id, report.id);
+    assert.equal(state.reportsState[0].hour, 0);
+    assert.equal(state.reportsState[0].unknown, undefined);
+
+    const alertCreate = request(state, 'POST', 'notify/device-alerts', {
+      id: 'server-alert-id', name: 'Health', scope: 'personal', device_ids: [], offline_minutes: 1440,
+      notify_recovery: true, include_health_errors: false, tz: 'UTC', locale: 'zh', channel_ids: [], enabled: true,
+      last_error: 'client-field', unknown: 'ignored',
+    });
+    assert.equal(alertCreate.status, 200);
+    const alert = state.deviceAlertsState[0];
+    assert.notEqual(alert.id, 'server-alert-id');
+    assert.equal(alert.unknown, undefined);
+    assert.equal(alert.last_error, undefined);
+    const alertsSaved = structuredClone(state.deviceAlertsState);
+    for (const body of [{ offline_minutes: 4 }, { offline_minutes: 1441 }, { offline_minutes: 5.5 }, { device_ids: [1] }, { channel_ids: Array.from({ length: 11 }, (_, i) => `ch-${i}`) }]) {
+      assert.equal(request(state, 'POST', 'notify/device-alerts', body).status, 400);
+      assert.equal(request(state, 'PATCH', `notify/device-alerts/${alert.id}`, { ...body, name: 'changed' }).status, 400);
+      assert.deepEqual(state.deviceAlertsState, alertsSaved);
+    }
+    assert.equal(request(state, 'PATCH', `notify/device-alerts/${alert.id}`, { id: 'changed-id', offline_minutes: 5, unknown: 'ignored' }).status, 200);
+    assert.equal(state.deviceAlertsState[0].id, alert.id);
+    assert.equal(state.deviceAlertsState[0].offline_minutes, 5);
+    assert.equal(state.deviceAlertsState[0].unknown, undefined);
   });
 });

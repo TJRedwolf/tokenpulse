@@ -119,7 +119,7 @@ export function profileShareLinks(
   }: Pick<ProfileCardQuery, 'locale' | 'theme' | 'skin' | 'accent' | 'compact' | 'metric' | 'hide_border' | 'transparent_bg'>
 ) {
   const hasOwn = (key: PropertyKey) => Object.prototype.hasOwnProperty.call(page, key);
-  if (!hasOwn('enabled') || !page.enabled || !hasOwn('username') || !profileUsername.test(page.username)) return null;
+  if (!hasOwn('enabled') || !page.enabled || !hasOwn('username') || typeof page.username !== 'string' || !profileUsername.test(page.username)) return null;
   const kinds = profileCardKinds.filter((kind) => hasOwn(kind) && Boolean(page[kind]));
   if (!kinds.length) return null;
   let base: URL;
@@ -197,13 +197,20 @@ export function formatTokens(n: number | undefined | null): string {
   if (abs >= 999_995_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (abs >= 999_950) return `${(n / 1_000_000).toFixed(2)}M`;
   if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return Math.round(n).toLocaleString('en-US');
+  const rounded = Math.round(n);
+  return Object.is(rounded, -0) ? '0' : rounded.toLocaleString('en-US');
 }
 
 export function formatUSD(n: number | undefined | null): string {
   if (n === undefined || n === null || !Number.isFinite(n)) return '$0.00';
-  if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
-  return `$${n.toLocaleString('en-US', {
+  if (n === 0) return '$0.00';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs < 0.01) {
+    const precise = abs.toFixed(4);
+    return Number(precise) === 0 ? '$0.00' : `${sign}$${precise}`;
+  }
+  return `${sign}$${abs.toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;

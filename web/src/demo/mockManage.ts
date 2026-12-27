@@ -5,6 +5,8 @@ import type {
   NotificationChannelDTO,
   ReportScheduleDTO,
 } from '@/types/api';
+import { normalizeThresholds } from '../lib/budget';
+import { profileUsername } from '../lib/utils';
 import { computeBudgetStatuses, renderDemoCardSvg } from './mockAnalytics';
 import { BASE_PRICING, jsonResp, type DemoState, type DeviceDef } from './mockSeed';
 
@@ -22,6 +24,8 @@ const CHANNEL_TYPES = new Set(['webhook', 'telegram', 'feishu', 'wecom', 'dingta
 const NOTIFY_SCOPES = new Set(['personal', 'team', 'global']);
 const BUDGET_METRICS = new Set(['tokens', 'cost']);
 const BUDGET_PERIODS = new Set(['day', 'week', 'month']);
+const REPORT_FREQUENCIES = new Set(['daily', 'weekly', 'monthly']);
+const DEVICE_ALERT_SCOPES = new Set(['personal', 'global']);
 
 function hasOwn(value: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
@@ -47,8 +51,19 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
-function isNumberArrayBetween(value: unknown, min: number, max: number): value is number[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'number' && Number.isFinite(item) && item >= min && item <= max);
+function isStringArrayMax(value: unknown, max: number): value is string[] {
+  return isStringArray(value) && value.length <= max;
+}
+
+function isIntegerBetween(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function isBudgetThresholds(value: unknown): value is number[] {
+  return Array.isArray(value)
+    && value.length > 0
+    && value.every((item) => isIntegerBetween(item, 1, 200))
+    && new Set(value).size <= 5;
 }
 
 function isStringMap(value: unknown): value is Record<string, string> {
@@ -173,12 +188,14 @@ function handleDevicesRequest(
   const id = decodeURIComponent(devMatch[1]);
   const sub = devMatch[2] || '';
   const dev = devices.find((d) => d.id === id);
+  if (!dev) return jsonResp({ message: 'Device not found.' }, 404);
   if (sub === '/health') {
+    if (method !== 'GET') return jsonResp({ message: 'Device not found.' }, 404);
     const now = Date.now();
-    const mins = dev ? dev.lastSeenMinAgo : 1;
+    const mins = dev.lastSeenMinAgo;
     return jsonResp({
-      online: dev ? dev.online : true,
-      disabled: dev ? dev.disabled : false,
+      online: dev.online,
+      disabled: dev.disabled,
       historical: false,
       last_seen_at: new Date(now - mins * 60000).toISOString(),
       received_at: new Date(now - mins * 60000).toISOString(),
@@ -189,7 +206,7 @@ function handleDevicesRequest(
         last_upload_at: new Date(now - mins * 60000).toISOString(),
         pending_records: 0,
         upload_failures: 0,
-        tools: (dev ? dev.tools : ['claude-code']).map((tool) => ({
+        tools: dev.tools.map((tool) => ({
           tool,
           detected: true,
           readable: true,
@@ -197,19 +214,21 @@ function handleDevicesRequest(
           last_collected_at: new Date(now - (mins + 2) * 60000).toISOString(),
           read_errors: 0,
           parse_errors: 0,
-          status: dev && !dev.online ? 'idle' : 'ok',
+          status: !dev.online ? 'idle' : 'ok',
         })),
       },
     });
   }
   if (sub === '/rotate-token') {
+    if (method !== 'POST') return jsonResp({ message: 'Device not found.' }, 404);
     return jsonResp({ device_id: id, device_token: `tp_dev_demo_rotated_${Math.random().toString(36).slice(2, 10)}` });
   }
   if (sub === '/update') {
-    if (dev) dev.agent_version = 'v0.5.2';
+    if (method !== 'POST') return jsonResp({ message: 'Device not found.' }, 404);
+    dev.agent_version = 'v0.5.2';
     return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'pending' });
   }
-  if (method === 'PATCH' && dev) {
+  if (sub === '' && method === 'PATCH') {
     const invalid = validateFields(body, {
       name: isNonEmptyString,
       group_name: isString,
@@ -227,12 +246,13 @@ function handleDevicesRequest(
     }
     return jsonResp({ id: dev.id, name: dev.name, online: dev.online, disabled: dev.disabled });
   }
-  if (method === 'DELETE') {
+  if (sub === '' && method === 'DELETE') {
     const idx = devices.findIndex((d) => d.id === id);
     if (idx >= 0) devices.splice(idx, 1);
     return new Response(null, { status: 204 });
   }
-  return jsonResp({ id, name: dev ? dev.name : id, online: dev ? dev.online : true });
+  if (sub !== '' || method !== 'GET') return jsonResp({ message: 'Device not found.' }, 404);
+  return jsonResp({ id, name: dev.name, online: dev.online });
 }
 
 function handlePricingAndUpdatesRequest(
@@ -358,7 +378,7 @@ function handleProfileAndAuthRequest(
   if (pathname === '/api/tokenpulse/me/page') {
     if (method === 'PUT') {
       const invalid = validateFields(body, {
-        username: isNonEmptyString,
+        username: (value) => typeof value === 'string' && profileUsername.test(value),
         nickname: isString,
         bio: isString,
         website: isString,
@@ -370,7 +390,7 @@ function handleProfileAndAuthRequest(
         models: (value) => typeof value === 'boolean',
         trend: (value) => typeof value === 'boolean',
         badge: (value) => typeof value === 'boolean',
-        badge_metrics: (value) => Array.isArray(value) && value.every((item) => BADGE_METRICS.has(String(item))),
+        badge_metrics: (value) => isStringArray(value) && value.every((item) => BADGE_METRICS.has(item)),
         breakdown_range: isEnum(CARD_RANGES),
         show_cost: (value) => typeof value === 'boolean',
         theme: isEnum(CARD_THEMES),
@@ -436,10 +456,10 @@ function handleNotifyRequest(
         metric: isEnum(BUDGET_METRICS),
         period: isEnum(BUDGET_PERIODS),
         limit: isFiniteNonNegative,
-        thresholds: (value) => isNumberArrayBetween(value, 0, 100),
+        thresholds: isBudgetThresholds,
         tz: isNonEmptyString,
         locale: isEnum(new Set(['zh', 'en'])),
-        channel_ids: isStringArray,
+        channel_ids: (value) => isStringArrayMax(value, 10),
         enabled: (value) => typeof value === 'boolean',
       });
       if (invalid) return invalid;
@@ -456,7 +476,10 @@ function handleNotifyRequest(
         channel_ids: [],
         enabled: true,
       };
-      const created = copyAllowedFields(item, body, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
+      const budgetBody = isBudgetThresholds(body.thresholds)
+        ? { ...body, thresholds: normalizeThresholds(body.thresholds) }
+        : body;
+      const created = copyAllowedFields(item, budgetBody, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
       budgetsState.push(created);
       return jsonResp(created);
     }
@@ -473,14 +496,17 @@ function handleNotifyRequest(
         metric: isEnum(BUDGET_METRICS),
         period: isEnum(BUDGET_PERIODS),
         limit: isFiniteNonNegative,
-        thresholds: (value) => isNumberArrayBetween(value, 0, 100),
+        thresholds: isBudgetThresholds,
         tz: isNonEmptyString,
         locale: isEnum(new Set(['zh', 'en'])),
-        channel_ids: isStringArray,
+        channel_ids: (value) => isStringArrayMax(value, 10),
         enabled: (value) => typeof value === 'boolean',
       });
       if (invalid) return invalid;
-      budgetsState[idx] = copyAllowedFields(budgetsState[idx], body, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
+      const budgetBody = isBudgetThresholds(body.thresholds)
+        ? { ...body, thresholds: normalizeThresholds(body.thresholds) }
+        : body;
+      budgetsState[idx] = copyAllowedFields(budgetsState[idx], budgetBody, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
       return jsonResp(budgetsState[idx]);
     }
     if (method === 'DELETE') {
@@ -543,6 +569,21 @@ function handleNotifyRequest(
   if (pathname === '/api/tokenpulse/notify/reports') {
     if (method === 'GET') return jsonResp(reportsState);
     if (method === 'POST') {
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(NOTIFY_SCOPES),
+        team_group: isString,
+        frequency: isEnum(REPORT_FREQUENCIES),
+        hour: (value) => isIntegerBetween(value, 0, 23),
+        weekday: (value) => isIntegerBetween(value, 1, 7),
+        month_day: (value) => isIntegerBetween(value, 1, 28),
+        tz: isNonEmptyString,
+        include_cost: (value) => typeof value === 'boolean',
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: (value) => isStringArrayMax(value, 10),
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
       const item: ReportScheduleDTO = {
         id: `rep-${Math.random().toString(36).slice(2, 8)}`,
         name: 'Scheduled Digest',
@@ -555,10 +596,10 @@ function handleNotifyRequest(
         locale: 'zh',
         channel_ids: [],
         enabled: true,
-        ...(body as Partial<ReportScheduleDTO>),
       };
-      reportsState.push(item);
-      return jsonResp(item);
+      const created = copyAllowedFields(item, body, ['name', 'scope', 'team_group', 'frequency', 'hour', 'weekday', 'month_day', 'tz', 'include_cost', 'locale', 'channel_ids', 'enabled']);
+      reportsState.push(created);
+      return jsonResp(created);
     }
   }
   const repM = pathname.match(/^\/api\/tokenpulse\/notify\/reports\/([^/]+)(\/send)?$/);
@@ -567,7 +608,22 @@ function handleNotifyRequest(
     if (repM[2] === '/send') return jsonResp({ ok: true });
     const idx = reportsState.findIndex((r) => r.id === id);
     if (method === 'PATCH' && idx >= 0) {
-      reportsState[idx] = { ...reportsState[idx], ...(body as Partial<ReportScheduleDTO>) };
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(NOTIFY_SCOPES),
+        team_group: isString,
+        frequency: isEnum(REPORT_FREQUENCIES),
+        hour: (value) => isIntegerBetween(value, 0, 23),
+        weekday: (value) => isIntegerBetween(value, 1, 7),
+        month_day: (value) => isIntegerBetween(value, 1, 28),
+        tz: isNonEmptyString,
+        include_cost: (value) => typeof value === 'boolean',
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: (value) => isStringArrayMax(value, 10),
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
+      reportsState[idx] = copyAllowedFields(reportsState[idx], body, ['name', 'scope', 'team_group', 'frequency', 'hour', 'weekday', 'month_day', 'tz', 'include_cost', 'locale', 'channel_ids', 'enabled']);
       return jsonResp(reportsState[idx]);
     }
     if (method === 'DELETE') {
@@ -579,6 +635,19 @@ function handleNotifyRequest(
   if (pathname === '/api/tokenpulse/notify/device-alerts') {
     if (method === 'GET') return jsonResp(deviceAlertsState);
     if (method === 'POST') {
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(DEVICE_ALERT_SCOPES),
+        device_ids: (value) => isStringArray(value) && value.length <= 50,
+        offline_minutes: (value) => isIntegerBetween(value, 5, 1440),
+        notify_recovery: (value) => typeof value === 'boolean',
+        include_health_errors: (value) => typeof value === 'boolean',
+        tz: isNonEmptyString,
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: (value) => isStringArrayMax(value, 10),
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
       const item: DeviceAlertDTO = {
         id: `dalert-${Math.random().toString(36).slice(2, 8)}`,
         name: 'Device Health Alert',
@@ -591,10 +660,10 @@ function handleNotifyRequest(
         locale: 'zh',
         channel_ids: [],
         enabled: true,
-        ...(body as Partial<DeviceAlertDTO>),
       };
-      deviceAlertsState.push(item);
-      return jsonResp(item);
+      const created = copyAllowedFields(item, body, ['name', 'scope', 'device_ids', 'offline_minutes', 'notify_recovery', 'include_health_errors', 'tz', 'locale', 'channel_ids', 'enabled']);
+      deviceAlertsState.push(created);
+      return jsonResp(created);
     }
   }
   const daM = pathname.match(/^\/api\/tokenpulse\/notify\/device-alerts\/([^/]+)$/);
@@ -602,7 +671,20 @@ function handleNotifyRequest(
     const id = decodeURIComponent(daM[1]);
     const idx = deviceAlertsState.findIndex((a) => a.id === id);
     if (method === 'PATCH' && idx >= 0) {
-      deviceAlertsState[idx] = { ...deviceAlertsState[idx], ...(body as Partial<DeviceAlertDTO>) };
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(DEVICE_ALERT_SCOPES),
+        device_ids: (value) => isStringArray(value) && value.length <= 50,
+        offline_minutes: (value) => isIntegerBetween(value, 5, 1440),
+        notify_recovery: (value) => typeof value === 'boolean',
+        include_health_errors: (value) => typeof value === 'boolean',
+        tz: isNonEmptyString,
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: (value) => isStringArrayMax(value, 10),
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
+      deviceAlertsState[idx] = copyAllowedFields(deviceAlertsState[idx], body, ['name', 'scope', 'device_ids', 'offline_minutes', 'notify_recovery', 'include_health_errors', 'tz', 'locale', 'channel_ids', 'enabled']);
       return jsonResp(deviceAlertsState[idx]);
     }
     if (method === 'DELETE') {
