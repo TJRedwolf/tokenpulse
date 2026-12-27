@@ -118,8 +118,9 @@ export function profileShareLinks(
     transparent_bg,
   }: Pick<ProfileCardQuery, 'locale' | 'theme' | 'skin' | 'accent' | 'compact' | 'metric' | 'hide_border' | 'transparent_bg'>
 ) {
-  if (!page.enabled || !profileUsername.test(page.username)) return null;
-  const kinds = profileCardKinds.filter((kind) => Boolean(page[kind]));
+  const hasOwn = (key: PropertyKey) => Object.prototype.hasOwnProperty.call(page, key);
+  if (!hasOwn('enabled') || !page.enabled || !hasOwn('username') || !profileUsername.test(page.username)) return null;
+  const kinds = profileCardKinds.filter((kind) => hasOwn(kind) && Boolean(page[kind]));
   if (!kinds.length) return null;
   let base: URL;
   try {
@@ -129,7 +130,8 @@ export function profileShareLinks(
   }
   if (base.protocol !== 'https:' && base.protocol !== 'http:') return null;
   const address = `${base.origin}${base.pathname}`;
-  const activeSkin = skin && skin !== 'default' ? skin : undefined;
+  const activeSkin = skin && skin !== 'default' && profileCardSkins.includes(skin) ? skin : undefined;
+  const activeMetric = metric && profileBadgeMetrics.includes(metric) ? metric : undefined;
   const activeAccent = accent ? normalizeHexAccent(accent) : '';
   const pageParams = theme === 'auto'
     ? new URLSearchParams({ locale })
@@ -148,31 +150,32 @@ export function profileShareLinks(
     if (transparent_bg) params.set('bg', 'transparent');
     return `${address}/${kind}.svg?${params}`;
   };
-  const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const escapeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const buildSingleEmbed = (kind: string, badgeMetric?: string) => {
     const widthAttr = kind === 'badge' ? '' : ' width="100%"';
     const alt = kind === 'badge' && badgeMetric && badgeMetric !== 'tokens'
       ? `TokenPulse ${kind} ${badgeMetric}`
       : `TokenPulse ${kind}`;
+    const escapedAlt = escapeAttribute(alt);
     if (theme === 'auto') {
       const autoImage = buildCardUrl(kind, undefined, badgeMetric);
       const darkImage = buildCardUrl(kind, 'dark', badgeMetric);
       const lightImage = buildCardUrl(kind, 'light', badgeMetric);
       return {
         markdown: `[![${alt}](${autoImage})](${link})`,
-        html: `<a href="${escapeAttribute(link)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${escapeAttribute(darkImage)}"><source media="(prefers-color-scheme: light)" srcset="${escapeAttribute(lightImage)}"><img src="${escapeAttribute(autoImage)}" alt="${alt}"${widthAttr}></picture></a>`,
+        html: `<a href="${escapeAttribute(link)}"><picture><source media="(prefers-color-scheme: dark)" srcset="${escapeAttribute(darkImage)}"><source media="(prefers-color-scheme: light)" srcset="${escapeAttribute(lightImage)}"><img src="${escapeAttribute(autoImage)}" alt="${escapedAlt}"${widthAttr}></picture></a>`,
       };
     }
     const image = buildCardUrl(kind, theme, badgeMetric);
     return {
       markdown: `[![${alt}](${image})](${link})`,
-      html: `<a href="${escapeAttribute(link)}"><img src="${escapeAttribute(image)}" alt="${alt}"${widthAttr}></a>`,
+      html: `<a href="${escapeAttribute(link)}"><img src="${escapeAttribute(image)}" alt="${escapedAlt}"${widthAttr}></a>`,
     };
   };
   const cards = kinds.map((kind) => {
     if (kind === 'badge') {
-      const selectedMetrics = normalizeBadgeMetrics(page.badge_metrics);
-      if (selectedMetrics.length > 0 && !metric) {
+      const selectedMetrics = hasOwn('badge_metrics') ? normalizeBadgeMetrics(page.badge_metrics) : [];
+      if (selectedMetrics.length > 0 && !activeMetric) {
         const embeds = selectedMetrics.map((m) => buildSingleEmbed('badge', m));
         return {
           kind,
@@ -180,7 +183,7 @@ export function profileShareLinks(
           html: embeds.map((item) => item.html).join('\n'),
         };
       }
-      const fallbackMetric = metric ?? selectedMetrics[0] ?? 'tokens';
+      const fallbackMetric = activeMetric ?? selectedMetrics[0] ?? 'tokens';
       return { kind, ...buildSingleEmbed('badge', fallbackMetric) };
     }
     return { kind, ...buildSingleEmbed(kind) };
@@ -189,7 +192,7 @@ export function profileShareLinks(
 }
 
 export function formatTokens(n: number | undefined | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return '0';
+  if (n === undefined || n === null || !Number.isFinite(n)) return '0';
   const abs = Math.abs(n);
   if (abs >= 999_995_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (abs >= 999_950) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -198,7 +201,7 @@ export function formatTokens(n: number | undefined | null): string {
 }
 
 export function formatUSD(n: number | undefined | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return '$0.00';
+  if (n === undefined || n === null || !Number.isFinite(n)) return '$0.00';
   if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toLocaleString('en-US', {
     minimumFractionDigits: 2,
@@ -207,8 +210,8 @@ export function formatUSD(n: number | undefined | null): string {
 }
 
 export function formatPercent(n: number | undefined | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return '0.0%';
-  return `${(n * 100).toFixed(1)}%`;
+  const percent = typeof n === 'number' ? n * 100 : 0;
+  return Number.isFinite(percent) ? `${percent.toFixed(1)}%` : '0.0%';
 }
 
 export function canViewDeviceHealth(userId: string | undefined, owner: string | undefined, isAdmin?: boolean): boolean {

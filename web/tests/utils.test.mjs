@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runnerImport } from 'vite';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
 import {
   groupProjects,
@@ -2148,12 +2149,6 @@ describe('web audit regression guards', () => {
   });
 
   it('keeps demo API contracts aligned with Hub behavior', () => {
-    const cardBuilder = readSrc('demo/profileCardBuilder.ts');
-    assert.match(
-      cardBuilder,
-      /const denom = act\.inputTokens \+ act\.cacheReadTokens \+ act\.cacheWriteTokens;/
-    );
-
     const mockApi = readSrc('demo/mockApi.ts');
     const mockManage = readSrc('demo/mockManage.ts');
     assert.doesNotMatch(mockApi, /'ecb'/);
@@ -2175,5 +2170,166 @@ describe('web audit regression guards', () => {
     assert.match(addDev, /window\.clearTimeout\(copyTimerRef\.current\)/);
     const tmpfsMatches = addDev.match(/tmpfs:\n\s+- \/tmp/g) ?? [];
     assert.equal(tmpfsMatches.length, 2, 'both Docker Compose templates should mount /tmp tmpfs');
+  });
+});
+
+describe('core utility boundary regressions', () => {
+  it('counts distinct valid active days across leap day without scanning empty days', () => {
+    const rows = [
+      { date: '2024-03-01', total_tokens: Infinity },
+      { date: '2024-02-30', total_tokens: 1 },
+      { date: '2024-02-29T12:00:00Z', total_tokens: 2 },
+      { date: '2024-02-28', total_tokens: 1 },
+      { date: '2024-02-29', total_tokens: 1 },
+      { date: '2024-02-27', total_tokens: -1 },
+      { date: '2024-02-26', total_tokens: NaN },
+    ];
+    assert.deepEqual(computeHeatmapStreaks(rows, '2024-03-01', Number.MAX_SAFE_INTEGER), {
+      activeDays: 2, totalDays: Number.MAX_SAFE_INTEGER, currentStreak: 2, longestStreak: 2,
+    });
+    assert.equal(computeHeatmapStreaks(rows, '2024-02-30', 3).activeDays, 0);
+    for (const days of [NaN, Infinity, -1, 0, 1.5]) {
+      assert.equal(computeHeatmapStreaks(rows, '2024-03-01', days).totalDays, 0);
+    }
+  });
+
+  it('keeps period progress independent of invalid or overflowing usage', () => {
+    const start = '2025-01-01T00:00:00Z';
+    const end = '2025-01-11T00:00:00Z';
+    const mid = Date.parse('2025-01-06T00:00:00Z');
+    for (const used of [NaN, Infinity, -1, 0, Number.MAX_VALUE]) {
+      assert.deepEqual(computeBudgetProjection(used, start, end, mid), {
+        remainingDays: 5, projectedUsed: null, progressRatio: 0.5,
+      });
+    }
+    const empty = { remainingDays: 0, projectedUsed: null, progressRatio: 0 };
+    assert.deepEqual(computeBudgetProjection(10, start, start, mid), empty);
+    assert.deepEqual(computeBudgetProjection(10, start, end, NaN), empty);
+    assert.deepEqual(computeBudgetProjection(10, start, end, Date.parse(start) - 1), {
+      remainingDays: 10, projectedUsed: null, progressRatio: 0,
+    });
+  });
+
+  it('uses finite display fallbacks and preserves signed changes', () => {
+    for (const value of [NaN, Infinity, -Infinity]) {
+      assert.equal(formatTokens(value), '0');
+      assert.equal(formatUSD(value), '$0.00');
+      assert.equal(formatPercent(value), '0.0%');
+    }
+    assert.equal(formatPercent(Number.MAX_VALUE), '0.0%');
+    assert.equal(formatTokens(-1500), '-1.5K');
+    assert.equal(formatPercent(1.25), '125.0%');
+    assert.equal(formatRelativeTime('invalid', 'en'), 'Unknown');
+    assert.equal(formatRelativeTime('2200-01-01T00:00:00Z', 'zh'), '0秒前');
+  });
+
+  it('ignores inherited card settings and unlisted badge attributes', () => {
+    const page = Object.assign(Object.create({ overview: true, badge_metrics: ['active'] }), {
+      enabled: true, username: 'abc', badge: true,
+    });
+    for (const theme of ['auto', 'light']) {
+      const { link, cards } = profileShareLinks('https://example.com', page, {
+        locale: 'en', theme, skin: 'constructor', metric: 'x"><b>',
+      });
+      assert.doesNotMatch(link, /skin=/);
+      assert.deepEqual(cards.map((card) => card.kind), ['badge']);
+      assert.match(cards[0].html, /alt="TokenPulse badge"/);
+      assert.doesNotMatch(cards[0].html, /<b>|metric=/);
+      assert.doesNotMatch(cards[0].markdown, /<b>|metric=/);
+    }
+  });
+
+  it('strips bidi controls while keeping metacharacters literal in quoted arguments', () => {
+    const input = "\u061cA\u200e\u200f`$HOME'\"\r\nB\u0000";
+    assert.equal(quoteBashSingle(input), "'A`$HOME'\\''\" B'");
+    assert.equal(quotePowerShellSingle(input), "'A`$HOME''\" B'");
+    assert.equal(escapeYamlDoubleQuoted(input), "A`$$HOME'\\\"\\r\\nB");
+  });
+
+  it('rejects a non-leap February 29 and counts only today in a one-day window', () => {
+    const rows = [
+      { date: '2026-02-28', total_tokens: 1 },
+      { date: '2026-02-29', total_tokens: 1 },
+      { date: '2026-03-01', total_tokens: 1 },
+    ];
+    assert.deepEqual(computeHeatmapStreaks(rows, '2026-02-29', 1), {
+      activeDays: 0, totalDays: 1, currentStreak: 0, longestStreak: 0,
+    });
+    assert.deepEqual(computeHeatmapStreaks(rows, '2026-03-01', 1), {
+      activeDays: 1, totalDays: 1, currentStreak: 1, longestStreak: 1,
+    });
+  });
+});
+
+describe('demo cards and management requests', async () => {
+  // Load the actual demo modules with their TypeScript imports and @ alias.
+  async function loadDemo(name) {
+    const src = fileURLToPath(new URL('../src', import.meta.url));
+    const { module } = await runnerImport(path.join(src, 'demo', name), {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@': src } },
+    });
+    return module;
+  }
+
+  const { cacheHit } = await loadDemo('profileCardBuilder.ts');
+  const { handleManageRequest } = await loadDemo('mockManage.ts');
+
+  it('counts input, cache reads and writes but excludes output from the hit rate', () => {
+    const activity = { inputTokens: 1, cacheReadTokens: 4, cacheWriteTokens: 3, outputTokens: 100 };
+    assert.equal(cacheHit(activity), 0.5);
+    assert.equal(cacheHit({ ...activity, cacheReadTokens: 0 }), 0);
+    assert.equal(cacheHit({ ...activity, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
+  });
+
+  it('keeps the hit rate finite for huge counts and ignores invalid counts', () => {
+    const max = Number.MAX_VALUE;
+    assert.equal(cacheHit({ inputTokens: max, cacheReadTokens: max, cacheWriteTokens: max }), 1 / 3);
+    assert.equal(cacheHit({ inputTokens: NaN, cacheReadTokens: 8, cacheWriteTokens: -1 }), 1);
+    assert.equal(cacheHit({ inputTokens: 3, cacheReadTokens: -1, cacheWriteTokens: Infinity }), 0);
+    assert.equal(cacheHit({ inputTokens: -1, cacheReadTokens: NaN, cacheWriteTokens: Infinity }), null);
+  });
+
+  function request(state, method, route, body) {
+    return handleManageRequest(state, method, `/api/tokenpulse/${route}`, new URLSearchParams(), true, body);
+  }
+
+  it('rejects invalid profile skins and accents without changing the saved page', () => {
+    const state = { publicPageState: {} };
+    const save = (body) => request(state, 'PUT', 'me/page', body);
+    assert.equal(save({ skin: 'github', accent: 'Aa12fF' }).status, 200);
+    const saved = { skin: 'github', accent: 'Aa12fF', enabled: true };
+    assert.deepEqual(state.publicPageState, saved);
+    for (const body of [{ skin: 'unknown' }, { accent: '#123456' }, { accent: '12345g' }, { accent: 'abc' }]) {
+      assert.equal(save({ ...body, nickname: 'changed' }).status, 400);
+      assert.deepEqual(state.publicPageState, saved);
+    }
+    assert.equal(save({ skin: '', accent: '' }).status, 200);
+  });
+
+  it('validates budget fields on both create and update without partial writes', () => {
+    const state = { budgetsState: [] };
+    const route = 'notify/budgets';
+    const create = (body) => request(state, 'POST', route, body);
+    assert.equal(create({ limit: 0, thresholds: [0, 100] }).status, 200);
+    const [budget] = state.budgetsState;
+    assert.equal(budget.limit, 0);
+    assert.deepEqual(budget.thresholds, [0, 100]);
+    const update = (body) => request(state, 'PATCH', `${route}/${budget.id}`, body);
+    const saved = structuredClone(state.budgetsState);
+    for (const body of [
+      { scope: 'unknown' }, { metric: 'requests' }, { period: 'year' },
+      { limit: -1 }, { limit: '10' }, { limit: Infinity },
+      { thresholds: [-1, 50] }, { thresholds: [50, 101] }, { thresholds: ['80'] },
+      { channel_ids: [1] }, { enabled: 'false' },
+    ]) {
+      assert.equal(create(body).status, 400);
+      assert.equal(update({ ...body, name: 'changed' }).status, 400);
+      assert.deepEqual(state.budgetsState, saved);
+    }
+    assert.equal(update({ limit: 10, enabled: false }).status, 200);
+    assert.equal(state.budgetsState[0].limit, 10);
+    assert.equal(state.budgetsState[0].enabled, false);
   });
 });

@@ -97,6 +97,10 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
     const el = containerRef.current;
     if (!el) return;
 
+    const existingChart = echarts.getInstanceByDom(el);
+    if (existingChart && !existingChart.isDisposed()) {
+      existingChart.dispose();
+    }
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
 
@@ -106,37 +110,43 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
     chart.on('click', handleClick);
 
     const handleMouseLeave = () => {
+      if (chart.isDisposed()) return;
       chart.dispatchAction({ type: 'hideTip' });
       chart.dispatchAction({ type: 'updateAxisPointer', currTrigger: 'leave' });
     };
     el.addEventListener('mouseleave', handleMouseLeave);
 
     let rafId: number | null = null;
-    const ro = new ResizeObserver(() => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        chart.resize();
+    const ro = typeof ResizeObserver === 'undefined'
+      ? null
+      : new ResizeObserver(() => {
+        if (chart.isDisposed() || rafId !== null) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (!chart.isDisposed()) chart.resize();
+        });
       });
-    });
-    ro.observe(el);
+    ro?.observe(el);
 
     return () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
+        rafId = null;
       }
       el.removeEventListener('mouseleave', handleMouseLeave);
-      ro.disconnect();
-      chart.off('click', handleClick);
-      chart.dispose();
-      chartRef.current = null;
+      ro?.disconnect();
+      if (!chart.isDisposed()) {
+        chart.off('click', handleClick);
+        chart.dispose();
+      }
+      if (chartRef.current === chart) chartRef.current = null;
     };
   }, []);
 
   React.useEffect(() => {
     const chart = chartRef.current;
     const el = containerRef.current;
-    if (!chart) return;
+    if (!chart || chart.isDisposed()) return;
 
     const normalizedOption: EChartsOption = {
       animation: !reducedMotion,
@@ -157,8 +167,9 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
         : {}),
     };
 
+    if (chart.isDisposed()) return;
     chart.setOption(normalizedOption, { replaceMerge: ['series', 'yAxis'], lazyUpdate: true });
-    if (el && !el.matches(':hover')) {
+    if (!chart.isDisposed() && el && !el.matches(':hover')) {
       chart.dispatchAction({ type: 'hideTip' });
     }
   }, [option, reducedMotion]);

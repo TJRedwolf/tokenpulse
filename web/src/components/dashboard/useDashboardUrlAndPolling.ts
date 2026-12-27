@@ -91,9 +91,11 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     parseTabFromUrl(isAuthenticated)
   );
   const restoringUrl = React.useRef(true);
+  const urlTab = canAccessTab(activeTab, isAuthenticated) ? activeTab : 'overview';
 
   React.useEffect(() => {
     if (!canAccessTab(activeTab, isAuthenticated)) {
+      restoringUrl.current = true;
       setActiveTab('overview');
     }
   }, [activeTab, isAuthenticated]);
@@ -149,9 +151,9 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
   );
 
   React.useEffect(() => {
-    syncUrl(selection, activeTab, restoringUrl.current);
+    syncUrl(selection, urlTab, restoringUrl.current);
     restoringUrl.current = false;
-  }, [selection, activeTab]);
+  }, [selection, activeTab, urlTab]);
 
   React.useEffect(() => {
     try {
@@ -193,7 +195,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
         const res = await fetchAnalyticsConditional(query, controller.signal, {
           allowNotModified: silent && lastDataJsonRef.current !== null,
         });
-        if (controller.signal.aborted) return;
+        if (abortRef.current !== controller || controller.signal.aborted) return;
         if (!res.notModified) {
           const serialized = JSON.stringify(res.data);
           if (serialized !== lastDataJsonRef.current) {
@@ -205,7 +207,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
         setSyncError(null);
         setLastSyncedAt(new Date());
       } catch (err) {
-        if (controller.signal.aborted) {
+        if (abortRef.current !== controller || controller.signal.aborted) {
           return;
         }
         if (err instanceof ApiError && err.status === 401) {
@@ -256,7 +258,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     updatesAbortRef.current = controller;
     fetchUpdates(controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) {
+        if (updatesAbortRef.current === controller && !controller.signal.aborted) {
           setUpdatesInfo(res);
         }
       })
@@ -272,7 +274,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     };
   }, [isAuthenticated, loadUpdatesQuiet]);
 
-  const loadBudgetStatusQuiet = React.useCallback(() => {
+  const loadBudgetStatusQuiet = React.useCallback(async () => {
     budgetAbortRef.current?.abort();
     if (!isAuthenticated || !user?.id) {
       setBudgetStatuses([]);
@@ -280,15 +282,14 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     }
     const controller = new AbortController();
     budgetAbortRef.current = controller;
-    fetchBudgetStatus(controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setBudgetStatuses(res);
-        }
-      })
-      .catch(() => {
-        // non-blocking budget progress fetch
-      });
+    try {
+      const res = await fetchBudgetStatus(controller.signal);
+      if (budgetAbortRef.current === controller && !controller.signal.aborted) {
+        setBudgetStatuses(res);
+      }
+    } catch {
+      // non-blocking budget progress fetch
+    }
   }, [isAuthenticated, user?.id]);
 
   React.useEffect(() => {
@@ -345,14 +346,29 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
     paused,
   });
 
+  const pollingPaused = paused || refreshIntervalMs <= 0 || isManagementTab(activeTab);
+  const pollingPausedRef = React.useRef(pollingPaused);
+  pollingPausedRef.current = pollingPaused;
+  const pollingRefreshRef = React.useRef<Promise<void> | null>(null);
+  const refreshPollingData = React.useCallback(() => {
+    if (pollingPausedRef.current || pollingRefreshRef.current) return;
+    const refresh = Promise.all([
+      loadAnalytics({ silent: true }),
+      loadBudgetStatusQuiet(),
+    ]).then(() => undefined);
+    pollingRefreshRef.current = refresh;
+    void refresh.finally(() => {
+      if (pollingRefreshRef.current === refresh) {
+        pollingRefreshRef.current = null;
+      }
+    });
+  }, [loadAnalytics, loadBudgetStatusQuiet]);
+
   usePolling(
-    () => {
-      loadAnalytics({ silent: true });
-      loadBudgetStatusQuiet();
-    },
+    refreshPollingData,
     {
       intervalMs: refreshIntervalMs,
-      paused: paused || refreshIntervalMs <= 0 || isManagementTab(activeTab),
+      paused: pollingPaused,
       runOnVisible: true,
     }
   );

@@ -10,6 +10,23 @@ import {
   type DemoCardOptions,
 } from './profileCardThemes';
 
+function finiteOrZero(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
+function positiveFiniteOrZero(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function safeTokenParts(act: DemoCardActivity): [number, number, number, number] {
+  return [
+    positiveFiniteOrZero(act.inputTokens),
+    positiveFiniteOrZero(act.outputTokens),
+    positiveFiniteOrZero(act.cacheReadTokens),
+    positiveFiniteOrZero(act.cacheWriteTokens),
+  ];
+}
+
 export class SvgBuilder {
   private buf: string[] = [];
   pal: CardPalette;
@@ -21,16 +38,19 @@ export class SvgBuilder {
   transparentBg: boolean;
 
   constructor(opts: DemoCardOptions) {
-    const skin = Object.prototype.hasOwnProperty.call(PROFILE_SKINS, opts.skin)
-      ? PROFILE_SKINS[opts.skin]
+    const skinKey = typeof opts.skin === 'string' && Object.prototype.hasOwnProperty.call(PROFILE_SKINS, opts.skin)
+      ? opts.skin
       : PROFILE_SKINS.default;
-    this.lightPal = applyAccent(skin.light, opts.accent, false);
-    this.darkPal = applyAccent(skin.dark, opts.accent, true);
-    this.pal = opts.theme === 'dark' ? this.darkPal : this.lightPal;
+    const skin = typeof skinKey === 'string' ? PROFILE_SKINS[skinKey] : PROFILE_SKINS.default;
+    const theme = opts.theme === 'dark' || opts.theme === 'light' || opts.theme === 'auto' ? opts.theme : 'auto';
+    const accent = typeof opts.accent === 'string' && /^[0-9a-fA-F]{6}$/.test(opts.accent) ? opts.accent : '';
+    this.lightPal = applyAccent(skin.light, accent, false);
+    this.darkPal = applyAccent(skin.dark, accent, true);
+    this.pal = theme === 'dark' ? this.darkPal : this.lightPal;
     this.zh = opts.locale === 'zh';
-    this.auto = opts.theme === 'auto';
-    this.compact = opts.compact;
-    this.transparentBg = opts.transparentBg;
+    this.auto = theme === 'auto';
+    this.compact = opts.compact === true;
+    this.transparentBg = opts.transparentBg === true;
   }
 
   label(zh: string, en: string): string {
@@ -63,8 +83,10 @@ export class SvgBuilder {
     anchor: 'start' | 'middle' | 'end',
     value: string
   ): void {
+    const safeValue = typeof value === 'string' ? value : String(value ?? '');
+    const safeAnchor = anchor === 'middle' || anchor === 'end' ? anchor : 'start';
     this.write(
-      `<text x="${x}" y="${y}" font-size="${size}" font-weight="${weight}" fill="${color}"${this.cls(themeClass, numeric)} text-anchor="${anchor}">${esc(value)}</text>`
+      `<text x="${finiteOrZero(x)}" y="${finiteOrZero(y)}" font-size="${finiteOrZero(size)}" font-weight="${finiteOrZero(weight)}" fill="${color}"${this.cls(themeClass, numeric)} text-anchor="${safeAnchor}">${esc(safeValue)}</text>`
     );
   }
 
@@ -150,29 +172,35 @@ export class SvgBuilder {
   }
 
   renderCompositionBar(clipId: string, x: number, y: number, w: number, h: number, act: DemoCardActivity): void {
-    const rx = Math.floor(h / 2);
-    this.write(`<defs><clipPath id="${clipId}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}"/></clipPath></defs>`);
+    const safeX = finiteOrZero(x);
+    const safeY = finiteOrZero(y);
+    const safeW = positiveFiniteOrZero(w);
+    const safeH = positiveFiniteOrZero(h);
+    const rx = Math.floor(safeH / 2);
+    this.write(`<defs><clipPath id="${clipId}"><rect x="${safeX}" y="${safeY}" width="${safeW}" height="${safeH}" rx="${rx}"/></clipPath></defs>`);
     this.write(`<g clip-path="url(#${clipId})">`);
-    this.write(`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${this.pal.track}"${this.cls('track-fill')}/>`);
-    const parts = [act.inputTokens, act.outputTokens, act.cacheReadTokens, act.cacheWriteTokens];
-    const sum = parts.reduce((s, v) => s + (v > 0 ? v : 0), 0);
+    this.write(`<rect x="${safeX}" y="${safeY}" width="${safeW}" height="${safeH}" fill="${this.pal.track}"${this.cls('track-fill')}/>`);
+    const parts = safeTokenParts(act);
+    const maxPart = Math.max(...parts);
+    const scaledParts = maxPart > 0 ? parts.map((v) => v / maxPart) : parts;
+    const sum = scaledParts.reduce((s, v) => s + v, 0);
     const activeCount = parts.filter((v) => v > 0).length;
-    if (sum > 0) {
-      let cx = x;
+    if (sum > 0 && safeW > 0) {
+      let cx = safeX;
       let seen = 0;
-      parts.forEach((v, i) => {
+      scaledParts.forEach((v, i) => {
         if (v <= 0) return;
         seen++;
         let segW: number;
         if (seen === activeCount) {
-          segW = x + w - cx;
+          segW = safeX + safeW - cx;
         } else {
           const remaining = (activeCount - seen) * 3;
-          const maxAllowed = x + w - cx - remaining;
-          segW = Math.max(3, Math.min(maxAllowed, Math.round((v / sum) * w)));
+          const maxAllowed = safeX + safeW - cx - remaining;
+          segW = Math.max(3, Math.min(maxAllowed, Math.round((v / sum) * safeW)));
         }
         if (segW > 0) {
-          this.write(`<rect x="${cx}" y="${y}" width="${segW}" height="${h}" fill="${this.pal.composition[i]}"${this.cls(`m${i}`)}/>`);
+          this.write(`<rect x="${cx}" y="${safeY}" width="${segW}" height="${safeH}" fill="${this.pal.composition[i]}"${this.cls(`m${i}`)}/>`);
           cx += segW;
         }
       });
@@ -188,6 +216,9 @@ export class SvgBuilder {
 }
 
 export function cacheHit(act: DemoCardActivity): number | null {
-  const denom = act.inputTokens + act.cacheReadTokens + act.cacheWriteTokens;
-  return denom > 0 ? act.cacheReadTokens / denom : null;
+  const [input, , cacheRead, cacheWrite] = safeTokenParts(act);
+  const maxPart = Math.max(input, cacheRead, cacheWrite);
+  if (maxPart <= 0) return null;
+  const denom = input / maxPart + cacheRead / maxPart + cacheWrite / maxPart;
+  return denom > 0 ? (cacheRead / maxPart) / denom : null;
 }

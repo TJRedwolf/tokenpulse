@@ -5,11 +5,13 @@ export interface HeatmapStreaks {
   longestStreak: number;
 }
 
-function addDaysUTC(isoDate: string, delta: number): string {
-  const parts = isoDate.split('-').map(Number);
-  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return isoDate;
-  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + delta));
-  return d.toISOString().slice(0, 10);
+const DAY_MS = 86_400_000;
+
+function utcDayNumber(value: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== value) return NaN;
+  return timestamp / DAY_MS;
 }
 
 /**
@@ -21,40 +23,34 @@ export function computeHeatmapStreaks(
   todayIso: string,
   windowDays = 365
 ): HeatmapStreaks {
-  if (!todayIso || windowDays <= 0) {
-    return { activeDays: 0, totalDays: Math.max(0, windowDays), currentStreak: 0, longestStreak: 0 };
+  const totalDays = Number.isSafeInteger(windowDays) && windowDays > 0 ? windowDays : 0;
+  const today = utcDayNumber(todayIso);
+  if (!Number.isFinite(today) || !totalDays) {
+    return { activeDays: 0, totalDays, currentStreak: 0, longestStreak: 0 };
   }
-  const activeSet = new Set<string>();
-  const startIso = addDaysUTC(todayIso, -(windowDays - 1));
+  const activeSet = new Set<number>();
+  const start = today - (totalDays - 1);
   for (const row of data) {
-    const day = row.date.slice(0, 10);
-    if (row.total_tokens > 0 && day >= startIso && day <= todayIso) {
-      activeSet.add(day);
-    }
+    if (!Number.isFinite(row.total_tokens) || row.total_tokens <= 0 || typeof row.date !== 'string') continue;
+    const day = utcDayNumber(row.date.slice(0, 10));
+    if (day >= start && day <= today) activeSet.add(day);
   }
 
   let longest = 0;
-  let running = 0;
-  for (let i = 0; i < windowDays; i++) {
-    const day = addDaysUTC(startIso, i);
-    if (activeSet.has(day)) {
-      running++;
-      if (running > longest) longest = running;
-    } else {
-      running = 0;
-    }
-  }
-
   let current = 0;
-  let cursor = activeSet.has(todayIso) ? todayIso : addDaysUTC(todayIso, -1);
-  while (cursor >= startIso && activeSet.has(cursor)) {
-    current++;
-    cursor = addDaysUTC(cursor, -1);
+  // Visit each streak from its first active day, even for very sparse windows.
+  for (const day of activeSet) {
+    if (activeSet.has(day - 1)) continue;
+    let end = day;
+    while (activeSet.has(end + 1)) end++;
+    const length = end - day + 1;
+    longest = Math.max(longest, length);
+    if (end >= today - 1) current = length;
   }
 
   return {
     activeDays: activeSet.size,
-    totalDays: windowDays,
+    totalDays,
     currentStreak: current,
     longestStreak: longest,
   };
@@ -77,20 +73,20 @@ export function computeBudgetProjection(
 ): BudgetProjection {
   const startMs = Date.parse(periodStartIso);
   const endMs = Date.parse(periodEndIso);
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || !Number.isFinite(nowMs) || endMs <= startMs) {
     return { remainingDays: 0, projectedUsed: null, progressRatio: 0 };
   }
   const totalMs = endMs - startMs;
   const elapsedMs = Math.max(0, Math.min(totalMs, nowMs - startMs));
-  const remainingMs = Math.max(0, endMs - nowMs);
-  const remainingDays = Math.ceil(remainingMs / (24 * 60 * 60 * 1000));
+  const remainingDays = Math.ceil((totalMs - elapsedMs) / DAY_MS);
   const progressRatio = elapsedMs / totalMs;
-  if (used <= 0 || progressRatio < 0.05) {
+  if (!Number.isFinite(used) || used <= 0 || progressRatio < 0.05) {
     return { remainingDays, projectedUsed: null, progressRatio };
   }
+  const projectedUsed = used / progressRatio;
   return {
     remainingDays,
-    projectedUsed: used / progressRatio,
+    projectedUsed: Number.isFinite(projectedUsed) ? projectedUsed : null,
     progressRatio,
   };
 }

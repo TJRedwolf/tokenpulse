@@ -44,6 +44,40 @@ const HIDE_CACHE_STORAGE_KEY = 'tokenpulse_trend_hide_cache';
 const BREAKDOWN_METRIC_STORAGE_KEY = 'tokenpulse_trend_breakdown_metric';
 const OTHER_SERIES_KEY = '__other__';
 
+type ChartValue = number | '-';
+
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function safeNumber(value: unknown): number {
+  return finiteNonNegative(value) ?? 0;
+}
+
+function convertedChartValue(value: unknown, convertCost: (value: number) => number, unavailable = false): ChartValue {
+  if (unavailable) return '-';
+  const normalized = finiteNonNegative(value);
+  if (normalized === undefined) return '-';
+  const converted = convertCost(normalized);
+  return Number.isFinite(converted) ? Number(converted.toFixed(4)) : '-';
+}
+
+function getDataIndex(params: unknown, length: number): number | undefined {
+  if (!Array.isArray(params) || !params.length) return undefined;
+  const first = params[0];
+  if (!first || typeof first !== 'object') return undefined;
+  const index = (first as { dataIndex?: unknown }).dataIndex;
+  return typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < length ? index : undefined;
+}
+
+function getMetricValue(
+  point: TimeseriesPoint | undefined,
+  metric: 'total_tokens' | 'cost_usd'
+): number | undefined {
+  if (!point || (metric === 'cost_usd' && point.cost_unavailable)) return undefined;
+  return finiteNonNegative(point[metric]);
+}
+
 function getInitialBreakdownMetric(): DimensionMetric {
   try {
     if (typeof window !== 'undefined') {
@@ -149,28 +183,41 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
         trigger: 'axis',
         formatter: (params: unknown) => {
           if (!Array.isArray(params) || !params.length) return '';
-          const row = rows[params[0].dataIndex];
+          const index = getDataIndex(params, rows.length);
+          if (index === undefined) return '';
+          const row = rows[index];
           if (!row) return '';
           const lines: string[] = [];
           if (row.current) {
+            const value = getMetricValue(row.current.point, metric);
+            if (value !== undefined) {
             lines.push(
-              formatRow(t('chart.currentPeriod'), format(row.current.point[metric]), currentColor),
+              formatRow(t('chart.currentPeriod'), format(value), currentColor),
               `<div style="${subStyle}">${escapeHtml(row.current.tooltipLabel)}</div>`
             );
+            }
           }
           if (row.previous) {
+            const value = getMetricValue(row.previous.point, metric);
+            if (value !== undefined) {
             lines.push(
               formatRow(
                 t('chart.previousPeriod'),
-                format(row.previous.point[metric]),
+                format(value),
                 previousColor,
                 row.current ? ';margin-top:6px' : ''
               ),
               `<div style="${subStyle}">${escapeHtml(row.previous.tooltipLabel)}</div>`
             );
+            }
           }
           if (row.current && row.previous) {
-            const change = formatChange(row.current.point[metric], row.previous.point[metric], format);
+            const currentValue = getMetricValue(row.current.point, metric);
+            const previousValue = getMetricValue(row.previous.point, metric);
+            const change =
+              currentValue === undefined || previousValue === undefined
+                ? undefined
+                : formatChange(currentValue, previousValue, format);
             if (change) {
               lines.push(
                 formatRow(
@@ -203,9 +250,9 @@ function ComparisonTrend({ current, previous, range, allowCost }: {
         type: 'line',
         name: t(key === 'current' ? 'chart.currentPeriod' : 'chart.previousPeriod'),
         data: rows.map((row) => {
-          const raw = row[key]?.point[metric];
-          if (raw === undefined) return '-';
-          return metric === 'cost_usd' ? Number(convertCost(raw).toFixed(4)) : raw;
+          const value = getMetricValue(row[key]?.point, metric);
+          if (value === undefined) return '-';
+          return metric === 'cost_usd' ? convertedChartValue(value, convertCost) : value;
         }),
         lineStyle: { type: key === 'current' ? 'solid' : 'dashed', width: 2 },
         itemStyle: { color: key === 'current' ? currentColor : previousColor },
@@ -289,10 +336,11 @@ function StackedTrend({
     () =>
       buckets.some(
         (b) =>
-          (b.point.input_cost_usd ?? 0) +
-            (b.point.output_cost_usd ?? 0) +
-            (b.point.cache_read_cost_usd ?? 0) +
-            (b.point.cache_write_cost_usd ?? 0) >
+          !b.point.cost_unavailable &&
+          safeNumber(b.point.input_cost_usd) +
+            safeNumber(b.point.output_cost_usd) +
+            safeNumber(b.point.cache_read_cost_usd) +
+            safeNumber(b.point.cache_write_cost_usd) >
           0
       ),
     [buckets]
@@ -441,7 +489,7 @@ function StackedTrend({
           stack: 'cost_breakdown',
           barMaxWidth: 32,
           emphasis: { focus: 'series' },
-          data: seriesData.map((d) => Number(convertCost(d.output_cost_usd ?? 0).toFixed(4))),
+          data: seriesData.map((d) => convertedChartValue(d.output_cost_usd ?? 0, convertCost, d.cost_unavailable)),
           itemStyle: { color: palette.output },
         });
       }
@@ -452,7 +500,7 @@ function StackedTrend({
           stack: 'cost_breakdown',
           barMaxWidth: 32,
           emphasis: { focus: 'series' },
-          data: seriesData.map((d) => Number(convertCost(d.input_cost_usd ?? 0).toFixed(4))),
+          data: seriesData.map((d) => convertedChartValue(d.input_cost_usd ?? 0, convertCost, d.cost_unavailable)),
           itemStyle: { color: palette.input },
         });
       }
@@ -463,7 +511,7 @@ function StackedTrend({
           stack: 'cost_breakdown',
           barMaxWidth: 32,
           emphasis: { focus: 'series' },
-          data: seriesData.map((d) => Number(convertCost(d.cache_write_cost_usd ?? 0).toFixed(4))),
+          data: seriesData.map((d) => convertedChartValue(d.cache_write_cost_usd ?? 0, convertCost, d.cost_unavailable)),
           itemStyle: { color: palette.cacheWrite },
         });
       }
@@ -474,7 +522,7 @@ function StackedTrend({
           stack: 'cost_breakdown',
           barMaxWidth: 32,
           emphasis: { focus: 'series' },
-          data: seriesData.map((d) => Number(convertCost(d.cache_read_cost_usd ?? 0).toFixed(4))),
+          data: seriesData.map((d) => convertedChartValue(d.cache_read_cost_usd ?? 0, convertCost, d.cost_unavailable)),
           itemStyle: { color: palette.cacheRead },
         });
       }
@@ -532,9 +580,7 @@ function StackedTrend({
           symbol: 'circle',
           symbolSize: 4,
           emphasis: { focus: 'series' },
-          data: seriesData.map((point) =>
-            point.cost_unavailable ? '-' : Number(convertCost(point.cost_usd).toFixed(4))
-          ),
+          data: seriesData.map((point) => convertedChartValue(point.cost_usd, convertCost, point.cost_unavailable)),
           lineStyle: { color: palette.cost, width: 1.75 },
           itemStyle: { color: palette.cost },
         });
@@ -549,31 +595,39 @@ function StackedTrend({
         formatter: (params: unknown) => {
           const items = Array.isArray(params) ? params : [];
           if (!items.length) return '';
-          const idx = (items[0] as { dataIndex: number }).dataIndex;
+          const idx = getDataIndex(items, seriesData.length);
+          if (idx === undefined) return '';
           const pt = seriesData[idx];
           const display = buckets[idx];
           if (!pt || !display) return '';
-          const cacheDenom = pt.input_tokens + pt.cache_read_tokens + pt.cache_write_tokens;
-          const hasCache = pt.cache_read_tokens > 0 || pt.cache_write_tokens > 0;
+          const inputTokens = safeNumber(pt.input_tokens);
+          const outputTokens = safeNumber(pt.output_tokens);
+          const cacheReadTokens = safeNumber(pt.cache_read_tokens);
+          const cacheWriteTokens = safeNumber(pt.cache_write_tokens);
+          const cacheDenom = inputTokens + cacheReadTokens + cacheWriteTokens;
+          const hasCache = cacheReadTokens > 0 || cacheWriteTokens > 0;
           const makeDot = (color: string) =>
-            `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${color};margin-right:6px;flex-shrink:0"></span>`;
+            `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${escapeHtml(color)};margin-right:6px;flex-shrink:0"></span>`;
           const makeSeriesRow = (color: string, label: string, value: string, extraStyle = '') =>
             `<div style="${rowStyle}${extraStyle}"><span style="display:inline-flex;align-items:center">${makeDot(color)}${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`;
 
           if (effectiveBreakdownMetric === 'cost') {
-            const makeCostRow = (color: string, label: string, usd: number, tok: number) =>
-              `<div style="${rowStyle}"><span style="display:inline-flex;align-items:center">${makeDot(color)}${escapeHtml(label)}</span><span><b>${escapeHtml(formatCost(usd))}</b> <span style="opacity:0.65;font-size:11px">(${escapeHtml(formatTokens(tok))})</span></span></div>`;
-            const estTotal =
-              (pt.input_cost_usd ?? 0) +
-              (pt.output_cost_usd ?? 0) +
-              (pt.cache_read_cost_usd ?? 0) +
-              (pt.cache_write_cost_usd ?? 0);
+            const makeCostRow = (color: string, label: string, usd: number | undefined, tok: number) =>
+              `<div style="${rowStyle}"><span style="display:inline-flex;align-items:center">${makeDot(color)}${escapeHtml(label)}</span><span><b>${escapeHtml(usd === undefined ? '—' : formatCost(usd))}</b> <span style="opacity:0.65;font-size:11px">(${escapeHtml(formatTokens(tok))})</span></span></div>`;
+            const estTotal = pt.cost_unavailable
+              ? undefined
+              : safeNumber(pt.input_cost_usd) +
+                safeNumber(pt.output_cost_usd) +
+                safeNumber(pt.cache_read_cost_usd) +
+                safeNumber(pt.cache_write_cost_usd);
+            const costPart = (value: number | undefined) =>
+              pt.cost_unavailable ? undefined : safeNumber(value);
             const lines = [
               `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
-              makeCostRow(palette.output, t('chart.series.output'), pt.output_cost_usd ?? 0, pt.output_tokens),
-              makeCostRow(palette.input, t('chart.series.input'), pt.input_cost_usd ?? 0, pt.input_tokens),
-              makeCostRow(palette.cacheWrite, t('chart.series.cacheWrite'), pt.cache_write_cost_usd ?? 0, pt.cache_write_tokens),
-              makeCostRow(palette.cacheRead, t('chart.series.cacheRead'), pt.cache_read_cost_usd ?? 0, pt.cache_read_tokens),
+              makeCostRow(palette.output, t('chart.series.output'), costPart(pt.output_cost_usd), outputTokens),
+              makeCostRow(palette.input, t('chart.series.input'), costPart(pt.input_cost_usd), inputTokens),
+              makeCostRow(palette.cacheWrite, t('chart.series.cacheWrite'), costPart(pt.cache_write_cost_usd), cacheWriteTokens),
+              makeCostRow(palette.cacheRead, t('chart.series.cacheRead'), costPart(pt.cache_read_cost_usd), cacheReadTokens),
             ];
             if (cacheDenom > 0 && hasCache) {
               lines.push(
@@ -581,17 +635,17 @@ function StackedTrend({
               );
             }
             lines.push(
-              `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('chart.estimatedCostTotal'))}</span><b>${escapeHtml(formatCost(estTotal))}</b></div>`
+                `<div style="${rowStyle};margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px"><span>${escapeHtml(t('chart.estimatedCostTotal'))}</span><b>${escapeHtml(estTotal === undefined ? '—' : formatCost(estTotal))}</b></div>`
             );
             return lines.join('');
           }
 
           const lines = [
             `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
-            makeSeriesRow(palette.input, t('chart.series.input'), formatTokens(pt.input_tokens)),
-            makeSeriesRow(palette.output, t('chart.series.output'), formatTokens(pt.output_tokens)),
-            makeSeriesRow(palette.cacheRead, t('chart.series.cacheRead'), formatTokens(pt.cache_read_tokens)),
-            makeSeriesRow(palette.cacheWrite, t('chart.series.cacheWrite'), formatTokens(pt.cache_write_tokens)),
+            makeSeriesRow(palette.input, t('chart.series.input'), formatTokens(inputTokens)),
+            makeSeriesRow(palette.output, t('chart.series.output'), formatTokens(outputTokens)),
+            makeSeriesRow(palette.cacheRead, t('chart.series.cacheRead'), formatTokens(cacheReadTokens)),
+            makeSeriesRow(palette.cacheWrite, t('chart.series.cacheWrite'), formatTokens(cacheWriteTokens)),
           ];
           if (cacheDenom > 0 && hasCache) {
             lines.push(
@@ -602,7 +656,7 @@ function StackedTrend({
             makeSeriesRow(
               palette.cost,
               t('common.cost'),
-              pt.cost_unavailable ? '—' : formatCost(pt.cost_usd),
+              pt.cost_unavailable || finiteNonNegative(pt.cost_usd) === undefined ? '—' : formatCost(safeNumber(pt.cost_usd)),
               `;margin-top:4px;border-top:1px solid ${tooltipBorder};padding-top:4px`
             )
           );
@@ -683,8 +737,9 @@ function StackedTrend({
           let sum = 0;
           let anyUnavailable = false;
           for (const item of visibleItems) {
-            const val = item.series.values[idx] ?? 0;
-            const unavailable = Boolean(item.series.unavailable[idx]);
+            const rawVal = item.series.values[idx];
+            const val = safeNumber(rawVal);
+            const unavailable = Boolean(item.series.unavailable[idx]) || (dimMetric === 'cost' && finiteNonNegative(rawVal) === undefined);
             if (val > 0 || unavailable) {
               rows.push({ label: item.label, color: item.color, val, unavailable });
               sum += val;
@@ -696,7 +751,7 @@ function StackedTrend({
             `<div style="font-weight:600;margin-bottom:4px;font-family:var(--font-mono),monospace">${escapeHtml(display.tooltipLabel)}</div>`,
           ];
           for (const r of rows) {
-            const dot = `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${r.color};margin-right:6px"></span>`;
+            const dot = `<span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${escapeHtml(r.color)};margin-right:6px"></span>`;
             const valStr =
               dimMetric === 'tokens'
                 ? formatTokens(r.val)
@@ -750,8 +805,10 @@ function StackedTrend({
         barMaxWidth: 32,
         emphasis: { focus: 'series' },
         itemStyle: { color: item.color },
-        data: item.series.values.map((v) =>
-          dimMetric === 'tokens' ? v : Number(convertCost(v).toFixed(4))
+        data: labels.map((_, idx) =>
+          dimMetric === 'tokens'
+            ? (finiteNonNegative(item.series.values[idx]) ?? '-')
+            : convertedChartValue(item.series.values[idx], convertCost, item.series.unavailable[idx])
         ),
       })),
     };
@@ -772,7 +829,9 @@ function StackedTrend({
   const hasDimCost =
     mode === 'breakdown' ||
     dimMetric === 'tokens' ||
-    rawDimSeries.some((s) => s.points.some((pt) => !pt.cost_unavailable || pt.cost_usd > 0));
+    rawDimSeries.some((s) =>
+      s.points.some((pt) => !pt.cost_unavailable && finiteNonNegative(pt.cost_usd) !== undefined)
+    );
   const hasDimData = mode === 'breakdown' || alignedDim.length > 0;
 
   return (

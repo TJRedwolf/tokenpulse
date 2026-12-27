@@ -3,11 +3,89 @@ import type {
   DeviceAlertDTO,
   ModelPrice,
   NotificationChannelDTO,
-  ProfilePageSettings,
   ReportScheduleDTO,
 } from '@/types/api';
 import { computeBudgetStatuses, renderDemoCardSvg } from './mockAnalytics';
 import { BASE_PRICING, jsonResp, type DemoState, type DeviceDef } from './mockSeed';
+
+type FieldValidator = (value: unknown) => boolean;
+
+const PROFILE_PAGE_FIELDS = [
+  'username', 'nickname', 'bio', 'website', 'tz', 'overview', 'stats', 'heatmap', 'tools', 'models', 'trend', 'badge',
+  'badge_metrics', 'breakdown_range', 'show_cost', 'theme', 'skin', 'accent', 'compact', 'hide_border', 'transparent_bg',
+] as const;
+const PROFILE_SKINS = new Set(['default', 'github', 'tokyo', 'dracula', 'nord', 'catppuccin', '']);
+const CARD_RANGES = new Set(['all', '365d', '30d']);
+const CARD_THEMES = new Set(['auto', 'light', 'dark', '']);
+const BADGE_METRICS = new Set(['tokens', '30d', 'streak', 'active']);
+const CHANNEL_TYPES = new Set(['webhook', 'telegram', 'feishu', 'wecom', 'dingtalk', 'discord']);
+const NOTIFY_SCOPES = new Set(['personal', 'team', 'global']);
+const BUDGET_METRICS = new Set(['tokens', 'cost']);
+const BUDGET_PERIODS = new Set(['day', 'week', 'month']);
+
+function hasOwn(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return isString(value) && value.trim().length > 0;
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isNumberArrayBetween(value: unknown, min: number, max: number): value is number[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'number' && Number.isFinite(item) && item >= min && item <= max);
+}
+
+function isStringMap(value: unknown): value is Record<string, string> {
+  return isPlainObject(value) && Object.values(value).every((item) => typeof item === 'string');
+}
+
+function isEnum(set: Set<string>): FieldValidator {
+  return (value) => typeof value === 'string' && set.has(value);
+}
+
+function invalidField(field: string): Response {
+  return jsonResp({ message: `Invalid ${field}.` }, 400);
+}
+
+function validateFields(body: Record<string, unknown>, fields: Record<string, FieldValidator>): Response | null {
+  for (const [field, validator] of Object.entries(fields)) {
+    if (hasOwn(body, field) && !validator(body[field])) return invalidField(field);
+  }
+  return null;
+}
+
+function copyAllowedFields<T extends object>(current: T, body: Record<string, unknown>, fields: readonly string[]): T {
+  const next = { ...current } as T;
+  for (const field of fields) {
+    if (hasOwn(body, field)) {
+      const value = body[field];
+      (next as Record<string, unknown>)[field] = Array.isArray(value) ? [...value] : value;
+    }
+  }
+  return next;
+}
+
+function isValidAccent(value: unknown): boolean {
+  return value === '' || (typeof value === 'string' && /^[0-9a-fA-F]{6}$/.test(value));
+}
+
+const stringOrEmpty = (value: unknown, fallback: string): string => (typeof value === 'string' ? value.trim() : fallback);
 
 function getPricingList(state: DemoState): ModelPrice[] {
   return [...state.pricingState.entries()]
@@ -57,17 +135,23 @@ function handleDevicesRequest(
   }
 
   if (pathname === '/api/tokenpulse/devices' && method === 'POST') {
+    const invalid = validateFields(body, {
+      name: isNonEmptyString,
+      group_name: isString,
+      tags: isStringArray,
+    });
+    if (invalid) return invalid;
     const newId = `dev-${Math.random().toString(36).slice(2, 8)}`;
     const created: DeviceDef = {
       id: newId,
-      name: typeof body.name === 'string' && body.name ? body.name : 'new-device',
+      name: stringOrEmpty(body.name, 'new-device'),
       os: 'linux',
       arch: 'amd64',
       online: true,
       disabled: false,
       deploy_mode: 'binary',
-      group_name: typeof body.group_name === 'string' ? body.group_name : '',
-      tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+      group_name: typeof body.group_name === 'string' ? body.group_name.trim() : '',
+      tags: Array.isArray(body.tags) ? [...body.tags] : [],
       lastSeenMinAgo: 0,
       agent_version: 'v0.5.2',
       tools: ['claude-code'],
@@ -126,9 +210,16 @@ function handleDevicesRequest(
     return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'pending' });
   }
   if (method === 'PATCH' && dev) {
-    if (typeof body.name === 'string') dev.name = body.name;
-    if (typeof body.group_name === 'string') dev.group_name = body.group_name;
-    if (Array.isArray(body.tags)) dev.tags = body.tags.map(String);
+    const invalid = validateFields(body, {
+      name: isNonEmptyString,
+      group_name: isString,
+      tags: isStringArray,
+      disabled: (value) => typeof value === 'boolean',
+    });
+    if (invalid) return invalid;
+    if (typeof body.name === 'string') dev.name = body.name.trim();
+    if (typeof body.group_name === 'string') dev.group_name = body.group_name.trim();
+    if (Array.isArray(body.tags)) dev.tags = [...body.tags];
     if (typeof body.disabled === 'boolean') {
       dev.disabled = body.disabled;
       // A disabled device never reports as online; re-enabling reflects recent heartbeat freshness.
@@ -156,19 +247,33 @@ function handlePricingAndUpdatesRequest(
 
   if (pathname === '/api/tokenpulse/pricing') {
     if (method === 'GET') return jsonResp(getPricingList(state));
-    if (method === 'PUT' && typeof body.model === 'string' && body.model) {
-      const cacheReadPerM = Number(body.cache_read_cost_per_token || 0) * 1e6;
-      pricingState.set(body.model, {
-        input: Number(body.input_cost_per_token || 0) * 1e6,
-        output: Number(body.output_cost_per_token || 0) * 1e6,
+    if (method === 'PUT') {
+      const invalid = validateFields(body, {
+        model: isNonEmptyString,
+        input_cost_per_token: isFiniteNonNegative,
+        output_cost_per_token: isFiniteNonNegative,
+        cache_read_cost_per_token: isFiniteNonNegative,
+        cache_read_price_set: (value) => typeof value === 'boolean',
+        cache_write_cost_per_token: isFiniteNonNegative,
+      });
+      if (invalid || !isNonEmptyString(body.model)) return invalid ?? invalidField('model');
+      const model = body.model.trim();
+      const inputPerToken = typeof body.input_cost_per_token === 'number' ? body.input_cost_per_token : 0;
+      const outputPerToken = typeof body.output_cost_per_token === 'number' ? body.output_cost_per_token : 0;
+      const cacheReadPerToken = typeof body.cache_read_cost_per_token === 'number' ? body.cache_read_cost_per_token : 0;
+      const cacheWritePerToken = typeof body.cache_write_cost_per_token === 'number' ? body.cache_write_cost_per_token : 0;
+      const cacheReadPerM = cacheReadPerToken * 1e6;
+      pricingState.set(model, {
+        input: inputPerToken * 1e6,
+        output: outputPerToken * 1e6,
         cacheRead: cacheReadPerM,
         cacheReadPriceSet: Boolean(body.cache_read_price_set) || cacheReadPerM > 0,
-        cacheWrite: Number(body.cache_write_cost_per_token || 0) * 1e6,
+        cacheWrite: cacheWritePerToken * 1e6,
         source: 'manual',
         isOverride: true,
         updatedAt: new Date().toISOString(),
       });
-      return jsonResp(getPricingList(state).find((p) => p.model === body.model));
+      return jsonResp(getPricingList(state).find((p) => p.model === model));
     }
     if (method === 'DELETE') {
       const m = params.get('model');
@@ -237,18 +342,49 @@ function handleProfileAndAuthRequest(
 
   if (pathname === '/api/tokenpulse/me') {
     if (method === 'PATCH') {
-      if (typeof body.name === 'string') profileState.name = body.name;
+      const invalid = validateFields(body, {
+        name: isString,
+        share_team_view: (value) => typeof value === 'boolean',
+        project_aliases: isStringMap,
+      });
+      if (invalid) return invalid;
+      if (typeof body.name === 'string') profileState.name = body.name.trim();
       if (typeof body.share_team_view === 'boolean') profileState.share_team_view = body.share_team_view;
-      if (body.project_aliases && typeof body.project_aliases === 'object') {
-        profileState.project_aliases = body.project_aliases as Record<string, string>;
-      }
+      if (isStringMap(body.project_aliases)) profileState.project_aliases = { ...body.project_aliases };
     }
     return jsonResp(profileState);
   }
 
   if (pathname === '/api/tokenpulse/me/page') {
     if (method === 'PUT') {
-      state.publicPageState = { ...state.publicPageState, ...(body as Partial<ProfilePageSettings>), enabled: true };
+      const invalid = validateFields(body, {
+        username: isNonEmptyString,
+        nickname: isString,
+        bio: isString,
+        website: isString,
+        tz: isNonEmptyString,
+        overview: (value) => typeof value === 'boolean',
+        stats: (value) => typeof value === 'boolean',
+        heatmap: (value) => typeof value === 'boolean',
+        tools: (value) => typeof value === 'boolean',
+        models: (value) => typeof value === 'boolean',
+        trend: (value) => typeof value === 'boolean',
+        badge: (value) => typeof value === 'boolean',
+        badge_metrics: (value) => Array.isArray(value) && value.every((item) => BADGE_METRICS.has(String(item))),
+        breakdown_range: isEnum(CARD_RANGES),
+        show_cost: (value) => typeof value === 'boolean',
+        theme: isEnum(CARD_THEMES),
+        skin: isEnum(PROFILE_SKINS),
+        accent: isValidAccent,
+        compact: (value) => typeof value === 'boolean',
+        hide_border: (value) => typeof value === 'boolean',
+        transparent_bg: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
+      state.publicPageState = {
+        ...copyAllowedFields(state.publicPageState, body, PROFILE_PAGE_FIELDS),
+        enabled: true,
+      };
     } else if (method === 'DELETE') {
       state.publicPageState = { ...state.publicPageState, enabled: false };
     }
@@ -293,6 +429,20 @@ function handleNotifyRequest(
   if (pathname === '/api/tokenpulse/notify/budgets') {
     if (method === 'GET') return jsonResp(budgetsState);
     if (method === 'POST') {
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(NOTIFY_SCOPES),
+        team_group: isString,
+        metric: isEnum(BUDGET_METRICS),
+        period: isEnum(BUDGET_PERIODS),
+        limit: isFiniteNonNegative,
+        thresholds: (value) => isNumberArrayBetween(value, 0, 100),
+        tz: isNonEmptyString,
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: isStringArray,
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
       const item: BudgetDTO = {
         id: `bud-${Math.random().toString(36).slice(2, 8)}`,
         name: 'New Budget',
@@ -305,10 +455,10 @@ function handleNotifyRequest(
         locale: 'zh',
         channel_ids: [],
         enabled: true,
-        ...(body as Partial<BudgetDTO>),
       };
-      budgetsState.push(item);
-      return jsonResp(item);
+      const created = copyAllowedFields(item, body, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
+      budgetsState.push(created);
+      return jsonResp(created);
     }
   }
   const budM = pathname.match(/^\/api\/tokenpulse\/notify\/budgets\/([^/]+)$/);
@@ -316,7 +466,21 @@ function handleNotifyRequest(
     const id = decodeURIComponent(budM[1]);
     const idx = budgetsState.findIndex((b) => b.id === id);
     if (method === 'PATCH' && idx >= 0) {
-      budgetsState[idx] = { ...budgetsState[idx], ...(body as Partial<BudgetDTO>) };
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        scope: isEnum(NOTIFY_SCOPES),
+        team_group: isString,
+        metric: isEnum(BUDGET_METRICS),
+        period: isEnum(BUDGET_PERIODS),
+        limit: isFiniteNonNegative,
+        thresholds: (value) => isNumberArrayBetween(value, 0, 100),
+        tz: isNonEmptyString,
+        locale: isEnum(new Set(['zh', 'en'])),
+        channel_ids: isStringArray,
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
+      budgetsState[idx] = copyAllowedFields(budgetsState[idx], body, ['name', 'scope', 'team_group', 'metric', 'period', 'limit', 'thresholds', 'tz', 'locale', 'channel_ids', 'enabled']);
       return jsonResp(budgetsState[idx]);
     }
     if (method === 'DELETE') {
@@ -328,10 +492,19 @@ function handleNotifyRequest(
   if (pathname === '/api/tokenpulse/notify/channels') {
     if (method === 'GET') return jsonResp(notifyChannels);
     if (method === 'POST') {
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        type: isEnum(CHANNEL_TYPES),
+        url: isString,
+        chat_id: isString,
+        secret: isString,
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
       const item: NotificationChannelDTO = {
         id: `ch-${Math.random().toString(36).slice(2, 8)}`,
-        name: typeof body.name === 'string' && body.name ? body.name : 'New Channel',
-        type: (body.type as NotificationChannelDTO['type']) || 'webhook',
+        name: stringOrEmpty(body.name, 'New Channel'),
+        type: (typeof body.type === 'string' ? body.type : 'webhook') as NotificationChannelDTO['type'],
         url_masked: 'https://****/webhook',
         chat_id: typeof body.chat_id === 'string' ? body.chat_id : '',
         secret_set: Boolean(body.secret),
@@ -348,7 +521,17 @@ function handleNotifyRequest(
     if (chM[2] === '/test') return jsonResp({ ok: true });
     const idx = notifyChannels.findIndex((c) => c.id === id);
     if (method === 'PATCH' && idx >= 0) {
-      notifyChannels[idx] = { ...notifyChannels[idx], ...(body as Partial<NotificationChannelDTO>) };
+      const invalid = validateFields(body, {
+        name: isNonEmptyString,
+        type: isEnum(CHANNEL_TYPES),
+        url: isString,
+        chat_id: isString,
+        secret: isString,
+        enabled: (value) => typeof value === 'boolean',
+      });
+      if (invalid) return invalid;
+      notifyChannels[idx] = copyAllowedFields(notifyChannels[idx], body, ['name', 'type', 'chat_id', 'enabled']);
+      if (hasOwn(body, 'secret')) notifyChannels[idx].secret_set = true;
       return jsonResp(notifyChannels[idx]);
     }
     if (method === 'DELETE') {
