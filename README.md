@@ -329,7 +329,7 @@ tokenpulse/
 ├── web/                  # React 19 + Vite 8 + TypeScript + Tailwind CSS v4 + ECharts 6 看板
 ├── docker/               # Dockerfile.hub & Dockerfile.agent（多阶段构建极简镜像）
 ├── scripts/              # install.sh & install.ps1（自动识别架构并注册系统服务）
-└── .github/workflows/    # ci.yml、pr-lint.yml、security.yml 与 release.yml（多架构镜像 + GoReleaser）
+└── .github/workflows/    # ci.yml、pr-lint.yml、security.yml、pages.yml 与 release.yml（多架构镜像 + GoReleaser）
 ```
 
 </details>

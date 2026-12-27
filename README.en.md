@@ -328,7 +328,7 @@ tokenpulse/
 ├── web/                  # React 19 + Vite 8 + TypeScript + Tailwind CSS v4 + ECharts 6 dashboard
 ├── docker/               # Multi-stage Dockerfiles (Dockerfile.hub & Dockerfile.agent)
 ├── scripts/              # Cross-platform installers (install.sh & install.ps1)
-└── .github/workflows/    # ci.yml, pr-lint.yml, security.yml, and release.yml (GHCR + GoReleaser)
+└── .github/workflows/    # ci.yml, pr-lint.yml, security.yml, pages.yml, and release.yml (GHCR + GoReleaser)
 ```
 
 </details>
