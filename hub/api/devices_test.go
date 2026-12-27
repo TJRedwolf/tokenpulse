@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -1664,5 +1665,73 @@ func TestSecurityHardeningRollupSaturationDecompressCapDisabledRaceAndControlCha
 	if race2After.GetString("os") != "" || !race2After.GetDateTime("last_seen").Time().IsZero() {
 		t.Fatalf("concurrently disabled device must not be updated by heartbeat: os=%q last_seen=%v",
 			race2After.GetString("os"), race2After.GetDateTime("last_seen"))
+	}
+}
+
+func TestDeleteDeviceRevokesAndSurvivesCanceledRequestContext(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice-delctx@example.com", "member", "alpha", false)
+	dev := env.createDevice(t, aliceTok, "Cancelable Delete Dev")
+
+	env.ingestRecords(t, dev.DeviceToken, []protocol.UsageRecordDTO{
+		{DedupKey: "delctx-1", Tool: "codex", Model: "gpt-5", InputTokens: 500, OutputTokens: 100, RecordedAt: time.Now().UTC()},
+	})
+
+	// Simulate a client that disconnects immediately while DELETE is in progress.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodDelete, "/api/tokenpulse/devices/"+dev.DeviceID, nil).WithContext(canceledCtx)
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE with canceled request ctx: HTTP %d body=%s, want 204", rec.Code, rec.Body.String())
+	}
+
+	// Device and its usage_records must be completely gone.
+	if d, err := env.app.FindRecordById("devices", dev.DeviceID); err == nil && d != nil {
+		t.Fatalf("expected device %s to be deleted", dev.DeviceID)
+	}
+	var cnt int
+	if err := env.app.DB().NewQuery("SELECT COUNT(*) FROM usage_records WHERE device = {:d}").Bind(dbx.Params{"d": dev.DeviceID}).Row(&cnt); err != nil {
+		t.Fatalf("count usage_records: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected 0 remaining usage_records, got %d", cnt)
+	}
+}
+
+func TestHeartbeatSanitizesUpdateError(t *testing.T) {
+	env := newTestEnv(t)
+	_, aliceTok := env.createUser(t, "alice-hberr@example.com", "member", "alpha", false)
+	dev := env.createDevice(t, aliceTok, "Sanitize Err Dev")
+
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET desired_version = '0.9.0', update_status = 'applying' WHERE id = {:id}").
+		Bind(dbx.Params{"id": dev.DeviceID}).Execute(); err != nil {
+		t.Fatalf("seed desired_version: %v", err)
+	}
+
+	rawErr := `webhook POST https://admin:secret@10.0.0.5:8080/hook?token=abc failed with Bearer supersecrettok tp_dev_leak123 at /home/alice/.config/tokenpulse/config.yaml and C:\Users\alice\token.yaml`
+	hbResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		AgentVersion:        "0.8.0",
+		UpdateStatus:        protocol.UpdateStatusFailed,
+		UpdateTargetVersion: "0.9.0",
+		UpdateError:         rawErr,
+	})
+	if hbResp.Code != http.StatusOK {
+		t.Fatalf("heartbeat: HTTP %d %s", hbResp.Code, hbResp.Body.String())
+	}
+	updated, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("reload device: %v", err)
+	}
+	gotErr := updated.GetString("update_error")
+	if gotErr == "" {
+		t.Fatal("expected non-empty sanitized update_error")
+	}
+	for _, leaked := range []string{"10.0.0.5", "secret", "supersecrettok", "tp_dev_leak123", "/home/alice", `C:\Users\alice`, "https://"} {
+		if strings.Contains(gotErr, leaked) {
+			t.Fatalf("stored update_error leaked %q: %q", leaked, gotErr)
+		}
 	}
 }

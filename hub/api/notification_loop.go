@@ -51,14 +51,18 @@ func notificationInterval() time.Duration {
 }
 
 // StartNotificationLoop launches the background budget evaluation and scheduled report loop.
-func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricing.Service) {
+// It returns a wait function that blocks until the background goroutine has exited.
+func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricing.Service) func() {
 	if app == nil {
-		return
+		return func() {}
 	}
 	n := newNotifier(app, pricingSvc)
 	interval := notificationInterval()
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		initTimer := time.NewTimer(1 * time.Minute)
 		select {
 		case <-ctx.Done():
@@ -79,6 +83,7 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 			}
 		}
 	}()
+	return wg.Wait
 }
 
 type channelTickState struct {

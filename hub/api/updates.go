@@ -137,6 +137,7 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		}
 
 		now := time.Now().UTC()
+		timeoutCutoff := now.Add(-deviceUpdateTimeout).Format(sqliteTimeLayout)
 		triggered, skipped := 0, 0
 		if err := e.App.RunInTransaction(func(txApp core.App) error {
 			for _, d := range devices {
@@ -145,26 +146,43 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 					continue
 				}
 
+				disabled := d.GetBool("disabled")
 				online := isDeviceOnline(d, now)
 				dm := d.GetString("deploy_mode")
 				isSupported := dm == protocol.DeployModeBinary || dm == protocol.DeployModeDocker
 				canSelf := d.GetBool("can_self_update")
 				inProgress := isDeviceUpdateInProgress(d, now)
 
-				if online && isSupported && canSelf && !inProgress {
-					if _, err := txApp.DB().
-						NewQuery("UPDATE devices SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at} WHERE id = {:id}").
+				if !disabled && online && isSupported && canSelf && !inProgress {
+					res, err := txApp.DB().
+						NewQuery(`UPDATE devices
+							SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at}
+							WHERE id = {:id}
+							  AND disabled = 0
+							  AND NOT (
+								TRIM(COALESCE(desired_version, '')) != ''
+								AND update_status IN ({:st_dl}, {:st_app})
+								AND (COALESCE(update_started_at, '') = '' OR update_started_at >= {:cutoff})
+							  )`).
 						Bind(dbx.Params{
 							"desired":    normTarget,
 							"status":     protocol.UpdateStatusPending,
 							"err":        "",
 							"started_at": now.Format(sqliteTimeLayout),
 							"id":         d.Id,
+							"st_dl":      protocol.UpdateStatusDownloading,
+							"st_app":     protocol.UpdateStatusApplying,
+							"cutoff":     timeoutCutoff,
 						}).
-						Execute(); err != nil {
+						Execute()
+					if err != nil {
 						return err
 					}
-					triggered++
+					if affected, affErr := res.RowsAffected(); affErr == nil && affected > 0 {
+						triggered++
+					} else {
+						skipped++
+					}
 				} else {
 					skipped++
 				}

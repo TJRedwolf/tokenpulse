@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -246,27 +247,57 @@ func handleUpdateReportSchedule(e *core.RequestEvent) error {
 		return e.BadRequestError(err.Error(), nil)
 	}
 
-	rec.Set("name", dto.Name)
-	rec.Set("scope", dto.Scope)
-	rec.Set("team_group", dto.TeamGroup)
-	rec.Set("frequency", dto.Frequency)
-	rec.Set("hour", dto.Hour)
-	rec.Set("weekday", dto.Weekday)
-	rec.Set("month_day", dto.MonthDay)
-	rec.Set("tz", dto.TZ)
-	rec.Set("include_cost", dto.IncludeCost)
-	rec.Set("locale", dto.Locale)
-	rec.Set("channels", dto.ChannelIDs)
-	rec.Set("enabled", dto.Enabled)
-	if resetSchedule {
-		rec.Set("last_period", "")
-		rec.Set("last_error", "")
-	} else if clearErr {
-		rec.Set("last_error", "")
+	chIDsJSON, err := json.Marshal(nonNilStrings(dto.ChannelIDs))
+	if err != nil {
+		return e.InternalServerError("Failed to encode channels.", err)
 	}
 
-	if err := e.App.Save(rec); err != nil {
+	// Column-level UPDATE avoids clobbering concurrent scheduler state
+	// (last_period, last_sent_at, last_error) when not resetting.
+	setClauses := []string{
+		"name = {:name}",
+		"scope = {:scope}",
+		"team_group = {:team_group}",
+		"frequency = {:frequency}",
+		"hour = {:hour}",
+		"weekday = {:weekday}",
+		"month_day = {:month_day}",
+		"tz = {:tz}",
+		"include_cost = {:include_cost}",
+		"locale = {:locale}",
+		"channels = {:channels}",
+		"enabled = {:enabled}",
+	}
+	params := dbx.Params{
+		"id":           rec.Id,
+		"name":         dto.Name,
+		"scope":        dto.Scope,
+		"team_group":   dto.TeamGroup,
+		"frequency":    dto.Frequency,
+		"hour":         dto.Hour,
+		"weekday":      dto.Weekday,
+		"month_day":    dto.MonthDay,
+		"tz":           dto.TZ,
+		"include_cost": dto.IncludeCost,
+		"locale":       dto.Locale,
+		"channels":     string(chIDsJSON),
+		"enabled":      dto.Enabled,
+	}
+	if resetSchedule {
+		setClauses = append(setClauses, "last_period = {:last_period}", "last_error = {:last_error}")
+		params["last_period"] = ""
+		params["last_error"] = ""
+	} else if clearErr {
+		setClauses = append(setClauses, "last_error = {:last_error}")
+		params["last_error"] = ""
+	}
+
+	query := "UPDATE report_schedules SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+	if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
 		return e.InternalServerError("Failed to update report schedule.", err)
+	}
+	if refreshed, err := e.App.FindRecordById("report_schedules", rec.Id); err == nil && refreshed != nil {
+		rec = refreshed
 	}
 	return e.JSON(http.StatusOK, reportRecordToDTO(rec))
 }

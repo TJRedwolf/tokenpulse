@@ -814,3 +814,47 @@ func TestCheckRedirectStripsAuthAcrossHostsAndSanitizesUpdateError(t *testing.T)
 		}
 	}
 }
+
+func TestTriggerHubUpdateSyncErrorAndCheckErrorSanitized(t *testing.T) {
+	// 1. Synchronous error returned by TriggerHubUpdate within grace window must be sanitized.
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`upstream failed at http://10.0.0.9:9000/internal?token=wh-secret-99 /etc/tokenpulse/secret.env`))
+	}))
+	defer whSrv.Close()
+
+	svc := updates.NewService("0.2.0")
+	svc.SetDeployInfo(protocol.DeployModeDocker, false)
+	svc.SetWebhook(whSrv.URL+"/hook?key=wh-secret-99", "wh-bearer-99")
+	svc.SetWebhookGraceWindow(2 * time.Second)
+
+	_, err := svc.TriggerHubUpdate(context.Background(), "0.3.0")
+	if err == nil {
+		t.Fatal("expected synchronous TriggerHubUpdate error")
+	}
+	for _, leaked := range []string{"10.0.0.9", "wh-secret-99", "wh-bearer-99", "/etc/tokenpulse", "http://"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("synchronous TriggerHubUpdate error leaked %q: %q", leaked, err.Error())
+		}
+	}
+
+	// 2. CheckNow failure (recordCheckError) must sanitize CheckError.
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`proxy error talking to https://internal.corp/api Bearer gh_secret_tok /var/run/secrets/tok`))
+	}))
+	defer ghSrv.Close()
+
+	svc.SetAPIBaseURL(ghSrv.URL)
+	svc.SetCheckEnabled(true)
+	_ = svc.CheckNow(context.Background(), true)
+	checkErr := svc.GetUpdates(0).CheckError
+	if checkErr == "" {
+		t.Fatal("expected non-empty CheckError")
+	}
+	for _, leaked := range []string{"internal.corp", "gh_secret_tok", "/var/run/secrets", "https://"} {
+		if strings.Contains(checkErr, leaked) {
+			t.Fatalf("CheckError leaked %q: %q", leaked, checkErr)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pocketbase/dbx"
@@ -34,12 +35,16 @@ func RetentionDays() int {
 
 // StartRetentionLoop launches a background job that prunes expired raw usage_records
 // while preserving usage_hourly_rollups summaries whenever TOKENPULSE_RETENTION_DAYS > 0.
-func StartRetentionLoop(ctx context.Context, app core.App) {
+// It returns a wait function that blocks until the background goroutine has exited.
+func StartRetentionLoop(ctx context.Context, app core.App) func() {
 	days := RetentionDays()
 	if days <= 0 || app == nil {
-		return
+		return func() {}
 	}
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		runOnce := func() {
 			pruned, err := PruneExpiredUsageRecords(ctx, app, days)
 			if err != nil && ctx.Err() == nil {
@@ -71,6 +76,7 @@ func StartRetentionLoop(ctx context.Context, app core.App) {
 			}
 		}
 	}()
+	return wg.Wait
 }
 
 // PruneExpiredUsageRecords deletes raw usage_records older than retentionDays in bounded batches

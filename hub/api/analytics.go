@@ -268,10 +268,22 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			}
 		}
 	}
-	for _, u := range users {
-		if g := strings.TrimSpace(u.GetString("team_group")); g != "" {
-			groupSet[g] = struct{}{}
+	// Guests must never learn account-level team_group values: the group filter options
+	// and ?group= matching are restricted to device group_name for them.
+	if !isGuest {
+		for _, u := range users {
+			if g := strings.TrimSpace(u.GetString("team_group")); g != "" {
+				groupSet[g] = struct{}{}
+			}
 		}
+	}
+	// groupOwner returns the owner record used for group matching; nil for guests so that
+	// ?group= cannot isolate a single member via their team_group.
+	groupOwner := func(u *core.Record) *core.Record {
+		if isGuest {
+			return nil
+		}
+		return u
 	}
 
 	emptyWithFilters := func() protocol.AnalyticsResponse {
@@ -302,9 +314,11 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 				groupDeviceIDs = append(groupDeviceIDs, d.Id)
 			}
 		}
-		for _, u := range users {
-			if matchesAnyGroup(nil, u, groupFilters) {
-				groupOwnerIDs = append(groupOwnerIDs, u.Id)
+		if !isGuest {
+			for _, u := range users {
+				if matchesAnyGroup(nil, u, groupFilters) {
+					groupOwnerIDs = append(groupOwnerIDs, u.Id)
+				}
 			}
 		}
 		if len(groupDeviceIDs) == 0 && len(groupOwnerIDs) == 0 {
@@ -473,7 +487,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		if len(deviceFilters) > 0 && !containsString(deviceFilters, d.Id) {
 			continue
 		}
-		if len(groupFilters) > 0 && !matchesAnyGroup(d, ownerRec, groupFilters) {
+		if len(groupFilters) > 0 && !matchesAnyGroup(d, groupOwner(ownerRec), groupFilters) {
 			continue
 		}
 		if len(tagFilters) > 0 && !matchesAnyTagSlice(deviceTags[d.Id], tagFilters) {
@@ -887,7 +901,11 @@ func buildOwnerSummaries(
 		}
 		usage, hasUsage := usageByOwner[u.Id]
 		dc := devsByOwner[u.Id]
-		if len(groupFilters) > 0 && !matchesAnyGroup(nil, u, groupFilters) && !hasUsage && dc.total == 0 {
+		groupOwner := u
+		if isGuest {
+			groupOwner = nil
+		}
+		if len(groupFilters) > 0 && !matchesAnyGroup(nil, groupOwner, groupFilters) && !hasUsage && dc.total == 0 {
 			continue
 		}
 		if hasDeviceScopedFilter && !hasUsage && dc.total == 0 {

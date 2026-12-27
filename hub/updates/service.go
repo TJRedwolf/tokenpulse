@@ -432,11 +432,13 @@ func (s *Service) CheckNow(ctx context.Context, manual bool) error {
 }
 
 func (s *Service) recordCheckError(now time.Time, err error) {
+	// sanitizeUpdateError takes s.mu.RLock, so compute it before locking.
+	msg := s.sanitizeUpdateError(err)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastCheckAttempt = now
 	s.checkedAt = &now
-	s.checkError = err.Error()
+	s.checkError = msg
 }
 
 func buildChangelog(sortedDesc []protocol.ReleaseNoteDTO, currentVersion string, latest *protocol.ReleaseNoteDTO) []protocol.ReleaseNoteDTO {

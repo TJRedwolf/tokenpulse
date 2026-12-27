@@ -3130,3 +3130,80 @@ func TestUnifiedLiteLLMBillingReconciliationAndActivityScope(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestAnalyticsHidesTeamGroupAndBlocksTeamGroupFilter(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-gtg@example.com", "member", "SecretAlphaTeam", true)
+	_, bobTok := env.createUser(t, "bob-gtg@example.com", "member", "SoloSecretTeam", true)
+
+	// Alice has a device with a public group_name; Bob has a device with no group_name.
+	devAlice := env.createDevice(t, aliceTok, "Alice Dev")
+	env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+devAlice.DeviceID, aliceTok, map[string]any{"group_name": "PublicLab"})
+	devBob := env.createDevice(t, bobTok, "Bob Dev")
+
+	now := time.Now().UTC()
+	env.ingestRecords(t, devAlice.DeviceToken, []protocol.UsageRecordDTO{
+		{DedupKey: "gtg-a1", Tool: "codex", Model: "gpt-5", InputTokens: 1000, OutputTokens: 200, RecordedAt: now},
+	})
+	env.ingestRecords(t, devBob.DeviceToken, []protocol.UsageRecordDTO{
+		{DedupKey: "gtg-b1", Tool: "codex", Model: "gpt-5", InputTokens: 5000, OutputTokens: 500, RecordedAt: now},
+	})
+
+	// 1. Guest analytics must NOT expose team_group in Filters.Groups (only device group_name).
+	guestResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC", "", nil)
+	if guestResp.Code != http.StatusOK {
+		t.Fatalf("guest analytics: HTTP %d %s", guestResp.Code, guestResp.Body.String())
+	}
+	var guestData protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestResp.Body.Bytes(), &guestData); err != nil {
+		t.Fatalf("decode guest analytics: %v", err)
+	}
+	if !slices.Contains(guestData.Filters.Groups, "PublicLab") {
+		t.Fatalf("expected PublicLab in guest Filters.Groups, got %v", guestData.Filters.Groups)
+	}
+	for _, secret := range []string{"SecretAlphaTeam", "SoloSecretTeam"} {
+		if slices.Contains(guestData.Filters.Groups, secret) {
+			t.Fatalf("guest Filters.Groups leaked team_group %q: %v", secret, guestData.Filters.Groups)
+		}
+	}
+
+	// 2. Guest ?group=SoloSecretTeam must NOT match Bob's team_group.
+	guestFilterResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC&group=SoloSecretTeam", "", nil)
+	if guestFilterResp.Code != http.StatusOK {
+		t.Fatalf("guest ?group=SoloSecretTeam: HTTP %d %s", guestFilterResp.Code, guestFilterResp.Body.String())
+	}
+	var guestFilterData protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestFilterResp.Body.Bytes(), &guestFilterData); err != nil {
+		t.Fatalf("decode guest filtered analytics: %v", err)
+	}
+	if guestFilterData.KPI.TotalTokens != 0 || len(guestFilterData.ByDevice) != 0 {
+		t.Fatalf("guest ?group=SoloSecretTeam leaked Bob's usage: tokens=%d devices=%d",
+			guestFilterData.KPI.TotalTokens, len(guestFilterData.ByDevice))
+	}
+
+	// 3. Guest ?group=PublicLab still matches Alice's device.group_name.
+	guestDevGroupResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC&group=PublicLab", "", nil)
+	var guestDevGroupData protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestDevGroupResp.Body.Bytes(), &guestDevGroupData); err != nil {
+		t.Fatalf("decode guest device group analytics: %v", err)
+	}
+	if guestDevGroupData.KPI.TotalTokens != 1200 || len(guestDevGroupData.ByDevice) != 1 {
+		t.Fatalf("guest ?group=PublicLab got tokens=%d devices=%d, want 1200 / 1",
+			guestDevGroupData.KPI.TotalTokens, len(guestDevGroupData.ByDevice))
+	}
+
+	// 4. Logged-in user still sees and filters by team_group.
+	authedResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d&tz=UTC&group=SecretAlphaTeam", aliceTok, nil)
+	var authedData protocol.AnalyticsResponse
+	if err := json.Unmarshal(authedResp.Body.Bytes(), &authedData); err != nil {
+		t.Fatalf("decode authed analytics: %v", err)
+	}
+	if !slices.Contains(authedData.Filters.Groups, "SecretAlphaTeam") {
+		t.Fatalf("expected authed Filters.Groups to include SecretAlphaTeam, got %v", authedData.Filters.Groups)
+	}
+	if authedData.KPI.TotalTokens != 1200 {
+		t.Fatalf("authed ?group=SecretAlphaTeam tokens = %d, want 1200", authedData.KPI.TotalTokens)
+	}
+}

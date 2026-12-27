@@ -2,6 +2,7 @@ package migrations_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -817,4 +818,28 @@ func TestEnsureSchemaPocketBaseRateLimits(t *testing.T) {
 			t.Fatal("expected EnsureSchema not to re-enable admin-customized disabled RateLimits")
 		}
 	})
+}
+
+func TestStartRetentionLoopGracefulWait(t *testing.T) {
+	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	defer app.Cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := migrations.StartRetentionLoop(ctx, app)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartRetentionLoop wait did not return promptly after ctx cancel")
+	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
+	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -373,9 +375,27 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 		return e.ForbiddenError("You do not have permission to delete this device.", nil)
 	}
 
+	// Immediately revoke the device in a short transaction before out-of-transaction
+	// batched deletion so concurrent heartbeats or usage uploads cannot slip in or
+	// observe a half-deleted active device.
+	if err := e.App.RunInTransaction(func(txApp core.App) error {
+		_, err := txApp.DB().
+			NewQuery("UPDATE devices SET disabled = 1, token_hash = '', offline = 1 WHERE id = {:id}").
+			Bind(dbx.Params{"id": device.Id}).
+			Execute()
+		return err
+	}); err != nil {
+		return e.InternalServerError("Failed to revoke device before deletion.", err)
+	}
+
 	// Delete usage_records in bounded batches outside the final transaction to avoid long SQLite write locks.
-	const deleteBatchSize = 1000
-	ctx := e.Request.Context()
+	// Detach from HTTP request cancellation so a client disconnect cannot leave the device half-deleted.
+	const (
+		deleteBatchSize = 1000
+		deleteTimeout   = 5 * time.Minute
+	)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Request.Context()), deleteTimeout)
+	defer cancel()
 	for {
 		var ids []string
 		if err := e.App.DB().
@@ -426,6 +446,9 @@ func handleDeleteDevice(e *core.RequestEvent) error {
 			if _, err := txApp.DB().NewQuery(query).Bind(dbx.Params{"device": device.Id}).Execute(); err != nil {
 				return err
 			}
+		}
+		if err := migrations.RemoveDeletedDeviceFromAlerts(txApp, device.Id); err != nil {
+			return err
 		}
 		return txApp.Delete(device)
 	})

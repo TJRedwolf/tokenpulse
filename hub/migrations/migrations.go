@@ -1,6 +1,7 @@
 package migrations
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -61,8 +62,60 @@ func Register(app core.App) {
 				return fmt.Errorf("cleanup deleted device %s: %w", e.Record.Id, err)
 			}
 		}
+		if err := RemoveDeletedDeviceFromAlerts(e.App, e.Record.Id); err != nil {
+			return fmt.Errorf("cleanup device_alerts for deleted device %s: %w", e.Record.Id, err)
+		}
 		return e.Next()
 	})
+}
+
+// RemoveDeletedDeviceFromAlerts strips deviceID from every device_alerts.device_ids JSON array.
+func RemoveDeletedDeviceFromAlerts(app core.App, deviceID string) error {
+	if deviceID == "" {
+		return nil
+	}
+	if _, err := app.FindCollectionByNameOrId("device_alerts"); err != nil {
+		return nil
+	}
+	type alertRow struct {
+		ID        string `db:"id"`
+		DeviceIDs string `db:"device_ids"`
+	}
+	var rows []alertRow
+	if err := app.DB().
+		NewQuery("SELECT id, device_ids FROM device_alerts WHERE device_ids != '' AND device_ids != '[]' AND device_ids != 'null'").
+		All(&rows); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var ids []string
+		if err := json.Unmarshal([]byte(row.DeviceIDs), &ids); err != nil || len(ids) == 0 {
+			continue
+		}
+		filtered := make([]string, 0, len(ids))
+		changed := false
+		for _, id := range ids {
+			if strings.TrimSpace(id) == deviceID {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, id)
+		}
+		if !changed {
+			continue
+		}
+		encoded, err := json.Marshal(filtered)
+		if err != nil {
+			return err
+		}
+		if _, err := app.DB().
+			NewQuery("UPDATE device_alerts SET device_ids = {:device_ids} WHERE id = {:id}").
+			Bind(dbx.Params{"device_ids": string(encoded), "id": row.ID}).
+			Execute(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isAdminRecordRequest(e *core.RecordRequestEvent) bool {

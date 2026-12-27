@@ -130,6 +130,24 @@ func (e *testEnv) doJSON(t *testing.T, method, path, token string, body any) *ht
 	return rec
 }
 
+func (e *testEnv) createDevice(t *testing.T, token, name string) protocol.CreateDeviceResponse {
+	t.Helper()
+	resp := e.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: name})
+	var dev protocol.CreateDeviceResponse
+	if resp.Code != http.StatusCreated || json.Unmarshal(resp.Body.Bytes(), &dev) != nil {
+		t.Fatalf("create device %q: HTTP %d %s", name, resp.Code, resp.Body.String())
+	}
+	return dev
+}
+
+func (e *testEnv) ingestRecords(t *testing.T, deviceToken string, records []protocol.UsageRecordDTO) {
+	t.Helper()
+	resp := e.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", deviceToken, protocol.IngestBatchRequest{Records: records})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("ingest usage records: HTTP %d %s", resp.Code, resp.Body.String())
+	}
+}
+
 func (env *testEnv) addDeviceUsage(test *testing.T, token string, records ...protocol.UsageRecordDTO) protocol.CreateDeviceResponse {
 	test.Helper()
 	created := env.doJSON(test, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{Name: "fixture-host"})

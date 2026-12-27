@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -256,27 +257,60 @@ func handleUpdateBudget(e *core.RequestEvent) error {
 		return e.BadRequestError(err.Error(), nil)
 	}
 
-	rec.Set("name", dto.Name)
-	rec.Set("scope", dto.Scope)
-	rec.Set("team_group", dto.TeamGroup)
-	rec.Set("metric", dto.Metric)
-	rec.Set("period", dto.Period)
-	rec.Set("limit_value", dto.Limit)
-	rec.Set("thresholds", thresholds)
-	rec.Set("tz", dto.TZ)
-	rec.Set("locale", dto.Locale)
-	rec.Set("channels", dto.ChannelIDs)
-	rec.Set("enabled", dto.Enabled)
-	if resetAlert {
-		rec.Set("alert_period", "")
-		rec.Set("alert_level", 0)
-		rec.Set("last_error", "")
-	} else if clearErr {
-		rec.Set("last_error", "")
+	thresholdsJSON, err := json.Marshal(thresholds)
+	if err != nil {
+		return e.InternalServerError("Failed to encode budget thresholds.", err)
+	}
+	chIDsJSON, err := json.Marshal(nonNilStrings(dto.ChannelIDs))
+	if err != nil {
+		return e.InternalServerError("Failed to encode channels.", err)
 	}
 
-	if err := e.App.Save(rec); err != nil {
+	// Column-level UPDATE avoids clobbering concurrent evaluator watermark/state
+	// (alert_period, alert_level, last_evaluated_at, last_error) when not resetting.
+	setClauses := []string{
+		"name = {:name}",
+		"scope = {:scope}",
+		"team_group = {:team_group}",
+		"metric = {:metric}",
+		"period = {:period}",
+		"limit_value = {:limit_value}",
+		"thresholds = {:thresholds}",
+		"tz = {:tz}",
+		"locale = {:locale}",
+		"channels = {:channels}",
+		"enabled = {:enabled}",
+	}
+	params := dbx.Params{
+		"id":          rec.Id,
+		"name":        dto.Name,
+		"scope":       dto.Scope,
+		"team_group":  dto.TeamGroup,
+		"metric":      dto.Metric,
+		"period":      dto.Period,
+		"limit_value": dto.Limit,
+		"thresholds":  string(thresholdsJSON),
+		"tz":          dto.TZ,
+		"locale":      dto.Locale,
+		"channels":    string(chIDsJSON),
+		"enabled":     dto.Enabled,
+	}
+	if resetAlert {
+		setClauses = append(setClauses, "alert_period = {:alert_period}", "alert_level = {:alert_level}", "last_error = {:last_error}")
+		params["alert_period"] = ""
+		params["alert_level"] = 0
+		params["last_error"] = ""
+	} else if clearErr {
+		setClauses = append(setClauses, "last_error = {:last_error}")
+		params["last_error"] = ""
+	}
+
+	query := "UPDATE budgets SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+	if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
 		return e.InternalServerError("Failed to update budget.", err)
+	}
+	if refreshed, err := e.App.FindRecordById("budgets", rec.Id); err == nil && refreshed != nil {
+		rec = refreshed
 	}
 	return e.JSON(http.StatusOK, budgetRecordToDTO(rec))
 }

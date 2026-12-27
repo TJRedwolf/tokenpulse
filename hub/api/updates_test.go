@@ -14,6 +14,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 )
 
@@ -773,5 +774,61 @@ func TestUpdatesNonAdminRedactionAndTargetVersionGuards(t *testing.T) {
 	// Agent update triggers also reject prerelease targets with 400.
 	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0-rc.1"}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for agents prerelease target, got %d body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestTriggerAgentsUpdateSkipsDisabledAndInProgressAtomically(t *testing.T) {
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "admin-bulkupd@example.com", "admin", "core", true)
+
+	eligible := env.createDevice(t, adminTok, "Eligible Dev")
+	disabledDev := env.createDevice(t, adminTok, "Disabled Dev")
+	inProgDev := env.createDevice(t, adminTok, "InProgress Dev")
+
+	canSelf := true
+	for _, dev := range []protocol.CreateDeviceResponse{eligible, disabledDev, inProgDev} {
+		hb := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			AgentVersion:  "0.1.0",
+			OS:            "linux",
+			Arch:          "amd64",
+			DeployMode:    protocol.DeployModeBinary,
+			CanSelfUpdate: &canSelf,
+		})
+		if hb.Code != http.StatusOK {
+			t.Fatalf("heartbeat %s: HTTP %d %s", dev.DeviceID, hb.Code, hb.Body.String())
+		}
+	}
+
+	// Mark disabledDev disabled and inProgDev as already downloading 0.2.0.
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET disabled = 1 WHERE id = {:id}").
+		Bind(dbx.Params{"id": disabledDev.DeviceID}).Execute(); err != nil {
+		t.Fatalf("disable device: %v", err)
+	}
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET desired_version = '0.2.0', update_status = {:st}, update_started_at = {:ts} WHERE id = {:id}").
+		Bind(dbx.Params{"st": protocol.UpdateStatusDownloading, "ts": time.Now().UTC().Format(sqliteTimeLayout), "id": inProgDev.DeviceID}).Execute(); err != nil {
+		t.Fatalf("seed in-progress device: %v", err)
+	}
+
+	r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/updates/agents", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"})
+	if r.Code != http.StatusOK {
+		t.Fatalf("bulk trigger: HTTP %d %s", r.Code, r.Body.String())
+	}
+	var resp protocol.TriggerUpdateResponse
+	if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode bulk trigger response: %v", err)
+	}
+	if resp.Triggered != 1 || resp.Skipped != 2 {
+		t.Fatalf("bulk trigger counts = (triggered=%d, skipped=%d), want (1, 2)", resp.Triggered, resp.Skipped)
+	}
+
+	// Verify inProgDev was NOT overwritten and disabledDev was NOT scheduled.
+	inProgRec, _ := env.app.FindRecordById("devices", inProgDev.DeviceID)
+	if inProgRec.GetString("desired_version") != "0.2.0" || inProgRec.GetString("update_status") != protocol.UpdateStatusDownloading {
+		t.Fatalf("in-progress device was overwritten: desired=%q status=%q",
+			inProgRec.GetString("desired_version"), inProgRec.GetString("update_status"))
+	}
+	disabledRec, _ := env.app.FindRecordById("devices", disabledDev.DeviceID)
+	if disabledRec.GetString("desired_version") != "" {
+		t.Fatalf("disabled device should not be scheduled: desired=%q", disabledRec.GetString("desired_version"))
 	}
 }

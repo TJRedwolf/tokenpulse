@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/pocketbase/dbx"
 )
@@ -103,9 +104,15 @@ func (s *Service) CalculateCacheSavings(model string, cacheReadTokens int64) flo
 	return clampNonNegativeCost(float64(cacheReadTokens) * diff)
 }
 
-const costUpdateBatchSize = 2000
+const (
+	costUpdateBatchSize  = 2000
+	costUpdateBatchYield = 10 * time.Millisecond
+)
 
-func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheReadRate, cacheWriteRate float64, onlyZeroCost bool) (int, error) {
+func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inRate, outRate, cacheReadRate, cacheWriteRate float64, onlyZeroCost bool) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	whereClause := "model = {:model}"
 	if onlyZeroCost {
 		whereClause += ` AND cost_usd <= 0 AND (
@@ -123,6 +130,9 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 		ID    string `db:"id"`
 	}
 	for {
+		if ctx.Err() != nil {
+			return totalAffected, ctx.Err()
+		}
 		var rows []batchRow
 		selSQL := "SELECT rowid, id FROM usage_records WHERE " + whereClause
 		selParams := dbx.Params{
@@ -145,7 +155,7 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 			selSQL += " ORDER BY rowid ASC LIMIT {:limit}"
 		}
 
-		if err := s.app.DB().NewQuery(selSQL).Bind(selParams).All(&rows); err != nil {
+		if err := s.app.DB().NewQuery(selSQL).WithContext(ctx).Bind(selParams).All(&rows); err != nil {
 			return totalAffected, fmt.Errorf("select batch for model %s: %w", model, err)
 		}
 		if len(rows) == 0 {
@@ -175,7 +185,7 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 				CAST(COALESCE(cache_write_tokens, 0) AS REAL) * {:cacheWriteRate}
 			)
 			WHERE id IN (` + strings.Join(placeholders, ", ") + `)
-		`).Bind(updParams).Execute()
+		`).WithContext(ctx).Bind(updParams).Execute()
 		if err != nil {
 			return totalAffected, fmt.Errorf("update cost batch for model %s: %w", model, err)
 		}
@@ -186,6 +196,11 @@ func (s *Service) updateModelCostsBatched(model string, inRate, outRate, cacheRe
 		totalAffected += int(affected)
 		if affected == 0 || len(rows) < costUpdateBatchSize {
 			break
+		}
+		select {
+		case <-ctx.Done():
+			return totalAffected, ctx.Err()
+		case <-time.After(costUpdateBatchYield):
 		}
 	}
 
@@ -204,6 +219,7 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 	var models []string
 	if err := s.app.DB().
 		NewQuery("SELECT DISTINCT model FROM usage_records WHERE cost_usd <= 0").
+		WithContext(ctx).
 		Column(&models); err != nil {
 		return 0, fmt.Errorf("query zero-cost models: %w", err)
 	}
@@ -227,7 +243,7 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 			rate.CacheWriteCostPerToken <= 0 {
 			continue
 		}
-		affected, err := s.updateModelCostsBatched(model, rate.InputCostPerToken, rate.OutputCostPerToken, cacheReadRate, rate.CacheWriteCostPerToken, true)
+		affected, err := s.updateModelCostsBatched(ctx, model, rate.InputCostPerToken, rate.OutputCostPerToken, cacheReadRate, rate.CacheWriteCostPerToken, true)
 		if err != nil {
 			log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
 			return updated, err
@@ -240,7 +256,13 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 	return updated, nil
 }
 
-func (s *Service) resolveRecalculateTargetsBatch(models []string) ([]string, error) {
+func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if len(models) == 0 {
 		return nil, nil
 	}
@@ -248,7 +270,7 @@ func (s *Service) resolveRecalculateTargetsBatch(models []string) ([]string, err
 		Model string `db:"model"`
 	}
 	var distinctRows []modelRow
-	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows); err != nil {
+	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).WithContext(ctx).All(&distinctRows); err != nil {
 		return nil, fmt.Errorf("query usage models for recalculation: %w", err)
 	}
 	if len(distinctRows) == 0 {
@@ -301,12 +323,18 @@ func (s *Service) resolveRecalculateTargetsBatch(models []string) ([]string, err
 	return targets, nil
 }
 
-func (s *Service) resolveRecalculateTargets(model string) ([]string, error) {
+func (s *Service) resolveRecalculateTargets(ctx context.Context, model string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	type modelRow struct {
 		Model string `db:"model"`
 	}
 	var distinctRows []modelRow
-	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).All(&distinctRows); err != nil {
+	if err := s.app.DB().NewQuery(`SELECT DISTINCT model FROM usage_records WHERE model != ''`).WithContext(ctx).All(&distinctRows); err != nil {
 		return nil, fmt.Errorf("query usage models for recalculation: %w", err)
 	}
 
@@ -338,9 +366,15 @@ func (s *Service) resolveRecalculateTargets(model string) ([]string, error) {
 	return targets, nil
 }
 
-func (s *Service) recalculateTargetModels(targets []string) (int, error) {
+func (s *Service) recalculateTargetModels(ctx context.Context, targets []string) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var totalAffected int
 	for _, targetModel := range targets {
+		if ctx.Err() != nil {
+			return totalAffected, ctx.Err()
+		}
 		var inRate, outRate, cacheReadRate, cacheWriteRate float64
 		if rate, ok := s.LookupRate(targetModel); ok {
 			inRate = rate.InputCostPerToken
@@ -349,7 +383,7 @@ func (s *Service) recalculateTargetModels(targets []string) (int, error) {
 			cacheWriteRate = rate.CacheWriteCostPerToken
 		}
 
-		affected, err := s.updateModelCostsBatched(targetModel, inRate, outRate, cacheReadRate, cacheWriteRate, false)
+		affected, err := s.updateModelCostsBatched(ctx, targetModel, inRate, outRate, cacheReadRate, cacheWriteRate, false)
 		if err != nil {
 			return totalAffected, fmt.Errorf("recalculate usage_records for model %s: %w", targetModel, err)
 		}
@@ -361,9 +395,14 @@ func (s *Service) recalculateTargetModels(targets []string) (int, error) {
 // RecalculateModelCosts recomputes stored usage_records for a specific model (and any stored variants
 // whose normalized pricing lookup resolves to that model, e.g. after a manual price override).
 func (s *Service) RecalculateModelCosts(model string) (int, error) {
-	targets, err := s.resolveRecalculateTargets(model)
+	return s.RecalculateModelCostsContext(context.Background(), model)
+}
+
+// RecalculateModelCostsContext is the context-aware variant of RecalculateModelCosts.
+func (s *Service) RecalculateModelCostsContext(ctx context.Context, model string) (int, error) {
+	targets, err := s.resolveRecalculateTargets(ctx, model)
 	if err != nil {
 		return 0, err
 	}
-	return s.recalculateTargetModels(targets)
+	return s.recalculateTargetModels(ctx, targets)
 }

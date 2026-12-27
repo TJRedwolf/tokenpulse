@@ -1,6 +1,7 @@
 package pricing
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -401,7 +402,7 @@ func (s *Service) ResetManualOverride(model string) error {
 		return fmt.Errorf("model price not found")
 	}
 
-	preTargets, err := s.resolveRecalculateTargets(model)
+	preTargets, err := s.resolveRecalculateTargets(context.Background(), model)
 	if err != nil {
 		return fmt.Errorf("resolve affected models before reset for %s: %w", model, err)
 	}
@@ -445,7 +446,7 @@ func (s *Service) ResetManualOverride(model string) error {
 		s.mu.Unlock()
 	}
 
-	postTargets, err := s.resolveRecalculateTargets(model)
+	postTargets, err := s.resolveRecalculateTargets(context.Background(), model)
 	if err != nil {
 		return fmt.Errorf("resolve affected models after reset for %s: %w", model, err)
 	}
@@ -459,7 +460,7 @@ func (s *Service) ResetManualOverride(model string) error {
 			}
 		}
 	}
-	if _, err := s.recalculateTargetModels(targets); err != nil {
+	if _, err := s.recalculateTargetModels(context.Background(), targets); err != nil {
 		return fmt.Errorf("recalculate costs after reset for %s: %w", model, err)
 	}
 	s.notifyPricingChanged()

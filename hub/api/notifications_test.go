@@ -1229,3 +1229,216 @@ func TestDegradedChannelShortCircuitAndConcurrentDispatch(t *testing.T) {
 		t.Fatalf("expected dead channel to be retried once on next tick (total 2 hits), got %d", got)
 	}
 }
+
+func TestDeviceAlertPatchPrunesDeletedDevicesAndHookCleansRefs(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, adminTok := env.createUser(t, "admin-dap@example.com", "admin", "core", false)
+	_, bobTok := env.createUser(t, "bob-dap@example.com", "member", "core", false)
+
+	devA := env.createDevice(t, adminTok, "Admin Dev A")
+	devB := env.createDevice(t, adminTok, "Admin Dev B")
+	devBob := env.createDevice(t, bobTok, "Bob Dev")
+
+	chResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", adminTok, map[string]any{
+		"name":    "Alert Ch",
+		"type":    protocol.NotifyChannelWebhook,
+		"enabled": true,
+		"url":     "http://127.0.0.1:9999/hook",
+	})
+	if chResp.Code != http.StatusCreated {
+		t.Fatalf("create channel: HTTP %d %s", chResp.Code, chResp.Body.String())
+	}
+	var ch protocol.NotificationChannelDTO
+	_ = json.Unmarshal(chResp.Body.Bytes(), &ch)
+
+	alertResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", adminTok, map[string]any{
+		"name":            "Watch AB",
+		"scope":           protocol.NotifyScopeGlobal,
+		"device_ids":      []string{devA.DeviceID, devB.DeviceID, devBob.DeviceID},
+		"offline_minutes": 15,
+		"tz":              "UTC",
+		"locale":          "en",
+		"channel_ids":     []string{ch.ID},
+		"enabled":         true,
+	})
+	if alertResp.Code != http.StatusCreated {
+		t.Fatalf("create device alert: HTTP %d %s", alertResp.Code, alertResp.Body.String())
+	}
+	var alert protocol.DeviceAlertDTO
+	_ = json.Unmarshal(alertResp.Body.Bytes(), &alert)
+
+	// 1. Deleting devA via API triggers OnRecordAfterDeleteSuccess("devices") and cleans device_ids.
+	delResp := env.doJSON(t, http.MethodDelete, "/api/tokenpulse/devices/"+devA.DeviceID, adminTok, nil)
+	if delResp.Code != http.StatusNoContent {
+		t.Fatalf("delete devA: HTTP %d %s", delResp.Code, delResp.Body.String())
+	}
+	reloaded, err := env.app.FindRecordById("device_alerts", alert.ID)
+	if err != nil {
+		t.Fatalf("reload alert: %v", err)
+	}
+	afterDelIDs := decodeStringSlice(reloaded.Get("device_ids"))
+	if len(afterDelIDs) != 2 || afterDelIDs[0] != devB.DeviceID || afterDelIDs[1] != devBob.DeviceID {
+		t.Fatalf("expected devA removed by delete hook, got device_ids=%v", afterDelIDs)
+	}
+
+	// 2. Simulate a stale deleted device ID in DB and PATCH enabled=false without device_ids.
+	if _, err := env.app.DB().NewQuery("UPDATE device_alerts SET device_ids = {:ids} WHERE id = {:id}").
+		Bind(dbx.Params{"ids": `["stale-deleted-dev","` + devB.DeviceID + `","` + devBob.DeviceID + `"]`, "id": alert.ID}).
+		Execute(); err != nil {
+		t.Fatalf("seed stale device_ids: %v", err)
+	}
+	patchResp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+alert.ID, adminTok, map[string]any{
+		"enabled": false,
+	})
+	if patchResp.Code != http.StatusOK {
+		t.Fatalf("PATCH enabled=false with stale device_id: HTTP %d %s", patchResp.Code, patchResp.Body.String())
+	}
+	var patched protocol.DeviceAlertDTO
+	_ = json.Unmarshal(patchResp.Body.Bytes(), &patched)
+	if patched.Enabled {
+		t.Fatal("expected enabled=false")
+	}
+	if len(patched.DeviceIDs) != 2 || patched.DeviceIDs[0] != devB.DeviceID || patched.DeviceIDs[1] != devBob.DeviceID {
+		t.Fatalf("expected stale device ID pruned on PATCH, got %v", patched.DeviceIDs)
+	}
+
+	// 3. Narrowing scope global -> personal must still reject Bob's surviving device ID.
+	narrowResp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+alert.ID, adminTok, map[string]any{
+		"scope": protocol.NotifyScopePersonal,
+	})
+	if narrowResp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when narrowing global->personal with Bob's surviving device, got %d body=%s",
+			narrowResp.Code, narrowResp.Body.String())
+	}
+}
+
+func TestNotificationPatchPreservesConcurrentEvaluatorState(t *testing.T) {
+	t.Setenv("TOKENPULSE_NOTIFY_ALLOW_PRIVATE", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+
+	_, aliceTok := env.createUser(t, "alice-patchstate@example.com", "member", "core", false)
+	chResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/channels", aliceTok, map[string]any{
+		"name":    "State Ch",
+		"type":    protocol.NotifyChannelWebhook,
+		"enabled": true,
+		"url":     "http://127.0.0.1:9999/hook",
+	})
+	if chResp.Code != http.StatusCreated {
+		t.Fatalf("create state channel: HTTP %d %s", chResp.Code, chResp.Body.String())
+	}
+	var ch protocol.NotificationChannelDTO
+	_ = json.Unmarshal(chResp.Body.Bytes(), &ch)
+
+	// 1. Budget: PATCH name preserves alert_period, alert_level, last_error; PATCH limit resets watermark.
+	bResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/budgets", aliceTok, map[string]any{
+		"name":        "Monthly Cost",
+		"scope":       protocol.NotifyScopePersonal,
+		"metric":      protocol.BudgetMetricCost,
+		"period":      protocol.BudgetPeriodMonth,
+		"limit":       100,
+		"thresholds":  []int{80, 100},
+		"tz":          "UTC",
+		"locale":      "en",
+		"channel_ids": []string{ch.ID},
+		"enabled":     true,
+	})
+	var b protocol.BudgetDTO
+	_ = json.Unmarshal(bResp.Body.Bytes(), &b)
+
+	if _, err := env.app.DB().NewQuery("UPDATE budgets SET alert_period = '2026-04', alert_level = 80, last_error = 'temp err' WHERE id = {:id}").
+		Bind(dbx.Params{"id": b.ID}).Execute(); err != nil {
+		t.Fatalf("seed budget state: %v", err)
+	}
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/budgets/"+b.ID, aliceTok, map[string]any{"name": "Renamed Budget"}); r.Code != http.StatusOK {
+		t.Fatalf("patch budget name: HTTP %d %s", r.Code, r.Body.String())
+	}
+	bRec, _ := env.app.FindRecordById("budgets", b.ID)
+	if bRec.GetString("alert_period") != "2026-04" || bRec.GetInt("alert_level") != 80 || bRec.GetString("last_error") != "temp err" {
+		t.Fatalf("budget PATCH name clobbered evaluator state: period=%q level=%d err=%q",
+			bRec.GetString("alert_period"), bRec.GetInt("alert_level"), bRec.GetString("last_error"))
+	}
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/budgets/"+b.ID, aliceTok, map[string]any{"limit": 200}); r.Code != http.StatusOK {
+		t.Fatalf("patch budget limit: HTTP %d %s", r.Code, r.Body.String())
+	}
+	bRec, _ = env.app.FindRecordById("budgets", b.ID)
+	if bRec.GetString("alert_period") != "" || bRec.GetInt("alert_level") != 0 || bRec.GetString("last_error") != "" {
+		t.Fatalf("budget PATCH limit should reset watermark: period=%q level=%d err=%q",
+			bRec.GetString("alert_period"), bRec.GetInt("alert_level"), bRec.GetString("last_error"))
+	}
+
+	// 2. Report schedule: PATCH name preserves last_period, last_error; PATCH frequency resets last_period.
+	rResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/reports", aliceTok, map[string]any{
+		"name":         "Daily Digest",
+		"scope":        protocol.NotifyScopePersonal,
+		"frequency":    protocol.ReportFrequencyDaily,
+		"hour":         9,
+		"tz":           "UTC",
+		"include_cost": true,
+		"locale":       "en",
+		"channel_ids":  []string{ch.ID},
+		"enabled":      true,
+	})
+	var rpt protocol.ReportScheduleDTO
+	_ = json.Unmarshal(rResp.Body.Bytes(), &rpt)
+
+	if _, err := env.app.DB().NewQuery("UPDATE report_schedules SET last_period = '2026-04-01', last_error = 'temp err' WHERE id = {:id}").
+		Bind(dbx.Params{"id": rpt.ID}).Execute(); err != nil {
+		t.Fatalf("seed report state: %v", err)
+	}
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/reports/"+rpt.ID, aliceTok, map[string]any{"name": "Renamed Digest"}); r.Code != http.StatusOK {
+		t.Fatalf("patch report name: HTTP %d %s", r.Code, r.Body.String())
+	}
+	rRec, _ := env.app.FindRecordById("report_schedules", rpt.ID)
+	if rRec.GetString("last_period") != "2026-04-01" || rRec.GetString("last_error") != "temp err" {
+		t.Fatalf("report PATCH name clobbered state: last_period=%q last_error=%q",
+			rRec.GetString("last_period"), rRec.GetString("last_error"))
+	}
+
+	// 3. Device alert: PATCH name preserves device_states and last_error.
+	daResp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/notify/device-alerts", aliceTok, map[string]any{
+		"name":            "Offline Alert",
+		"scope":           protocol.NotifyScopePersonal,
+		"offline_minutes": 15,
+		"tz":              "UTC",
+		"locale":          "en",
+		"channel_ids":     []string{ch.ID},
+		"enabled":         true,
+	})
+	var da protocol.DeviceAlertDTO
+	_ = json.Unmarshal(daResp.Body.Bytes(), &da)
+
+	if _, err := env.app.DB().NewQuery("UPDATE device_alerts SET device_states = '{\"d1\":{\"offline_alerted\":true}}', last_error = 'temp err' WHERE id = {:id}").
+		Bind(dbx.Params{"id": da.ID}).Execute(); err != nil {
+		t.Fatalf("seed device_alert state: %v", err)
+	}
+	if r := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+da.ID, aliceTok, map[string]any{"name": "Renamed Alert"}); r.Code != http.StatusOK {
+		t.Fatalf("patch device_alert name: HTTP %d %s", r.Code, r.Body.String())
+	}
+	daRec, _ := env.app.FindRecordById("device_alerts", da.ID)
+	states := decodeDeviceAlertStates(daRec)
+	if !states["d1"].OfflineAlerted || daRec.GetString("last_error") != "temp err" {
+		t.Fatalf("device_alert PATCH name clobbered state: states=%+v last_error=%q", states, daRec.GetString("last_error"))
+	}
+}
+
+func TestStartNotificationLoopGracefulWait(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := StartNotificationLoop(ctx, env.app, env.pricingSvc)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartNotificationLoop wait did not return promptly after ctx cancel")
+	}
+}

@@ -1146,3 +1146,14 @@ func BenchmarkListPrices(b *testing.B) {
 		}
 	}
 }
+
+func TestRecalculateModelCostsRespectsContextCancellation(t *testing.T) {
+	_, svc := newPricingTestEnv(t, true)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := svc.RecalculateModelCostsContext(canceledCtx, "claude-sonnet-4-20250514"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RecalculateModelCostsContext(canceled) err = %v, want context.Canceled", err)
+	}
+}

@@ -64,11 +64,11 @@ func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
 	recalculated := 0
 	var recalcErr error
 	if len(changedModels) > 0 {
-		targets, err := s.resolveRecalculateTargetsBatch(changedModels)
+		targets, err := s.resolveRecalculateTargetsBatch(ctx, changedModels)
 		if err != nil {
 			recalcErr = err
 		} else if len(targets) > 0 && ctx.Err() == nil {
-			n, err := s.recalculateTargetModels(targets)
+			n, err := s.recalculateTargetModels(ctx, targets)
 			recalculated += n
 			if err != nil {
 				recalcErr = err

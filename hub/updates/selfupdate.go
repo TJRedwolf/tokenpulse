@@ -36,8 +36,32 @@ const (
 var (
 	updateURLRedactionRE      = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	updateWinPathRedactionRE  = regexp.MustCompile(`[A-Za-z]:\\[^\s"'<>]+`)
-	updateUnixPathRedactionRE = regexp.MustCompile(`(^|[\s"'(:])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)`)
+	updateUnixPathRedactionRE = regexp.MustCompile(`(^|[\s"'(:=])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)`)
+	updateBearerRedactionRE   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
+	updateDevTokenRedactionRE = regexp.MustCompile(`tp_dev_[A-Za-z0-9_-]+`)
+	updateSecretKVRedactionRE = regexp.MustCompile(`(?i)\b(token|api[_-]?key|secret|password|authorization)\s*[:=]\s*[^\s"',;)]+`)
 )
+
+// SanitizeErrorText redacts URLs, credentials, tokens, local filesystem paths, and optional
+// secret literals from an update error message, collapsing whitespace.
+func SanitizeErrorText(raw string, secrets ...string) string {
+	msg := strings.TrimSpace(raw)
+	if msg == "" {
+		return ""
+	}
+	for _, secret := range secrets {
+		if trimmed := strings.TrimSpace(secret); trimmed != "" {
+			msg = strings.ReplaceAll(msg, trimmed, "***")
+		}
+	}
+	msg = updateURLRedactionRE.ReplaceAllString(msg, "***")
+	msg = updateBearerRedactionRE.ReplaceAllString(msg, "${1} ***")
+	msg = updateDevTokenRedactionRE.ReplaceAllString(msg, "***")
+	msg = updateSecretKVRedactionRE.ReplaceAllString(msg, "${1}=***")
+	msg = updateWinPathRedactionRE.ReplaceAllString(msg, "***")
+	msg = updateUnixPathRedactionRE.ReplaceAllString(msg, "${1}***")
+	return strings.Join(strings.Fields(msg), " ")
+}
 
 func (s *Service) validateTargetVersion(normTarget string) error {
 	if !isSafeVersionString(normTarget) {
@@ -67,16 +91,7 @@ func (s *Service) sanitizeUpdateError(err error) string {
 	s.mu.RLock()
 	secrets := []string{s.webhookToken, s.githubToken, s.webhookURL}
 	s.mu.RUnlock()
-	for _, secret := range secrets {
-		if trimmed := strings.TrimSpace(secret); trimmed != "" {
-			msg = strings.ReplaceAll(msg, trimmed, "***")
-		}
-	}
-
-	msg = updateURLRedactionRE.ReplaceAllString(msg, "***")
-	msg = updateWinPathRedactionRE.ReplaceAllString(msg, "***")
-	msg = updateUnixPathRedactionRE.ReplaceAllString(msg, "${1}***")
-	msg = strings.Join(strings.Fields(msg), " ")
+	msg = SanitizeErrorText(msg, secrets...)
 	runes := []rune(msg)
 	if len(runes) > maxUpdateErrRunes {
 		msg = string(runes[:maxUpdateErrRunes])
@@ -114,11 +129,16 @@ func (s *Service) TriggerHubUpdate(ctx context.Context, targetVersion string) (p
 			defer cancel()
 
 			err := s.triggerWebhookUpdate(whCtx, normTarget)
+			if err != nil {
+				// Never surface the raw webhook error synchronously: it may embed the
+				// webhook URL, internal addresses or the upstream response body.
+				err = errors.New(s.sanitizeUpdateError(err))
+			}
 			s.selfMu.Lock()
 			s.updating = false
 			if err != nil {
 				s.updateStatus = protocol.UpdateStatusFailed
-				s.updateError = s.sanitizeUpdateError(err)
+				s.updateError = err.Error()
 			} else {
 				s.updateStatus = UpdateStatusRestarting
 				s.updateError = ""

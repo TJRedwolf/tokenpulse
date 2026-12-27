@@ -1,12 +1,14 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -254,8 +256,19 @@ func handleUpdateDeviceAlert(e *core.RequestEvent) error {
 		}
 		dto.DeviceIDs = devIDs
 	} else {
-		// Re-validate existing targeted device_ids if scope narrowed from global -> personal.
-		devIDs, err := validateTargetDeviceIDs(e.App, user.Id, dto.Scope, dto.DeviceIDs)
+		// Drop IDs of devices that were deleted since the rule was created, then
+		// re-validate surviving devices (preserving global -> personal scope enforcement).
+		surviving := make([]string, 0, len(dto.DeviceIDs))
+		for _, rawID := range dto.DeviceIDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				continue
+			}
+			if dev, err := e.App.FindRecordById("devices", id); err == nil && dev != nil {
+				surviving = append(surviving, id)
+			}
+		}
+		devIDs, err := validateTargetDeviceIDs(e.App, user.Id, dto.Scope, surviving)
 		if err != nil {
 			return e.BadRequestError(err.Error(), nil)
 		}
@@ -274,27 +287,66 @@ func handleUpdateDeviceAlert(e *core.RequestEvent) error {
 		return e.BadRequestError(err.Error(), nil)
 	}
 
-	rec.Set("name", dto.Name)
-	rec.Set("scope", dto.Scope)
-	rec.Set("device_ids", dto.DeviceIDs)
-	rec.Set("offline_minutes", dto.OfflineMinutes)
-	rec.Set("notify_recovery", dto.NotifyRecovery)
-	rec.Set("include_health_errors", dto.IncludeHealthErrors)
-	rec.Set("tz", dto.TZ)
-	rec.Set("locale", dto.Locale)
-	rec.Set("channels", dto.ChannelIDs)
-	rec.Set("enabled", dto.Enabled)
-	if resetStates {
-		rec.Set("device_states", map[string]any{})
-		rec.Set("last_error", "")
-	} else if clearErr {
-		rec.Set("last_error", "")
+	devIDsJSON, err := json.Marshal(nonNilStrings(dto.DeviceIDs))
+	if err != nil {
+		return e.InternalServerError("Failed to encode device IDs.", err)
+	}
+	chIDsJSON, err := json.Marshal(nonNilStrings(dto.ChannelIDs))
+	if err != nil {
+		return e.InternalServerError("Failed to encode channels.", err)
 	}
 
-	if err := e.App.Save(rec); err != nil {
+	// Column-level UPDATE avoids overwriting concurrent background evaluator state
+	// (device_states, last_triggered_at, last_error) when not explicitly resetting.
+	setClauses := []string{
+		"name = {:name}",
+		"scope = {:scope}",
+		"device_ids = {:device_ids}",
+		"offline_minutes = {:offline_minutes}",
+		"notify_recovery = {:notify_recovery}",
+		"include_health_errors = {:include_health_errors}",
+		"tz = {:tz}",
+		"locale = {:locale}",
+		"channels = {:channels}",
+		"enabled = {:enabled}",
+	}
+	params := dbx.Params{
+		"id":                    rec.Id,
+		"name":                  dto.Name,
+		"scope":                 dto.Scope,
+		"device_ids":            string(devIDsJSON),
+		"offline_minutes":       dto.OfflineMinutes,
+		"notify_recovery":       dto.NotifyRecovery,
+		"include_health_errors": dto.IncludeHealthErrors,
+		"tz":                    dto.TZ,
+		"locale":                dto.Locale,
+		"channels":              string(chIDsJSON),
+		"enabled":               dto.Enabled,
+	}
+	if resetStates {
+		setClauses = append(setClauses, "device_states = {:device_states}", "last_error = {:last_error}")
+		params["device_states"] = "{}"
+		params["last_error"] = ""
+	} else if clearErr {
+		setClauses = append(setClauses, "last_error = {:last_error}")
+		params["last_error"] = ""
+	}
+
+	query := "UPDATE device_alerts SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
+	if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
 		return e.InternalServerError("Failed to update device alert.", err)
 	}
+	if refreshed, err := e.App.FindRecordById("device_alerts", rec.Id); err == nil && refreshed != nil {
+		rec = refreshed
+	}
 	return e.JSON(http.StatusOK, deviceAlertRecordToDTO(rec))
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 func handleDeleteDeviceAlert(e *core.RequestEvent) error {

@@ -175,7 +175,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 						transitioned = true
 					case protocol.UpdateStatusFailed:
 						nextStatus = protocol.UpdateStatusFailed
-						nextError = clampUTF8Bytes(strings.TrimSpace(req.UpdateError), maxHeartbeatErrorLen)
+						nextError = clampUTF8Bytes(updates.SanitizeErrorText(req.UpdateError), maxHeartbeatErrorLen)
 						nextDesired = ""
 						nextStartedAt = ""
 						updateStartedAtSet = true
@@ -274,7 +274,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 							NewQuery("UPDATE devices SET desired_version = '', update_status = {:status}, update_error = {:err}, update_started_at = '' WHERE id = {:id} AND disabled = 0").
 							Bind(dbx.Params{
 								"status": protocol.UpdateStatusFailed,
-								"err":    clampUTF8Bytes(err.Error(), maxHeartbeatErrorLen),
+								"err":    clampUTF8Bytes(updates.SanitizeErrorText(err.Error()), maxHeartbeatErrorLen),
 								"id":     device.Id,
 							}).
 							Execute()

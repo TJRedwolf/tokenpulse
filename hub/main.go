@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -76,9 +77,35 @@ func setupApp(app core.App) error {
 	fxSvc := fx.NewService()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
+	var (
+		bgWaitMu      sync.Mutex
+		waitRetention func()
+		waitNotify    func()
+	)
+
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
 		cancel()
-		pricingSvc.WaitSyncLoop()
+		bgWaitMu.Lock()
+		wr := waitRetention
+		wn := waitNotify
+		bgWaitMu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pricingSvc.WaitSyncLoop()
+			if wr != nil {
+				wr()
+			}
+			if wn != nil {
+				wn()
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			app.Logger().Warn("timed out waiting for background loops to stop")
+		}
 		return e.Next()
 	})
 
@@ -89,8 +116,12 @@ func setupApp(app core.App) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
 		fxSvc.StartSyncLoop(ctx)
-		migrations.StartRetentionLoop(ctx, app)
-		api.StartNotificationLoop(ctx, app, pricingSvc)
+		wr := migrations.StartRetentionLoop(ctx, app)
+		wn := api.StartNotificationLoop(ctx, app, pricingSvc)
+		bgWaitMu.Lock()
+		waitRetention = wr
+		waitNotify = wn
+		bgWaitMu.Unlock()
 
 		api.Register(se.Router, pricingSvc, updatesSvc, fxSvc)
 
