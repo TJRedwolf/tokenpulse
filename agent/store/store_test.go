@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -335,6 +336,28 @@ func TestStoreCorruptedStateRecovery(t *testing.T) {
 	}
 }
 
+func TestStoreCorruptStateBackupFailurePreservesOriginal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filename length handling differs on Windows")
+	}
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, strings.Repeat("s", 240))
+	original := []byte("{invalid state")
+	if err := os.WriteFile(statePath, original, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := Open(statePath); err == nil {
+		t.Fatal("Open succeeded after corrupted-state backup failure")
+	}
+	got, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile original state: %v", err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("original state changed to %q", got)
+	}
+}
+
 func TestBindTargetPreservesStateThroughRotation(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.json")
@@ -620,6 +643,86 @@ func TestStoreOTLPWatermarkPartitionIsolationAndOffsetCap(t *testing.T) {
 	}
 }
 
+func TestStoreOffsetFingerprintCapacityConsistency(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	st.mu.Lock()
+	st.state.FileFingerprints = make(map[string]string)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < maxPersistedOffsets; i++ {
+		key := fmt.Sprintf("/tmp/tracked-%d.jsonl", i)
+		st.state.Offsets[key] = FileOffset{Offset: int64(i), UpdatedAt: base.Add(time.Duration(i) * time.Second)}
+		st.state.FileFingerprints[key] = fmt.Sprintf("fingerprint-%d", i)
+	}
+	st.state.FileFingerprints["/tmp/orphan.jsonl"] = "orphan"
+	st.mu.Unlock()
+	st.SetOffset("/tmp/newest.jsonl", 1)
+	st.SetFileFingerprint("/tmp/newest.jsonl", "newest")
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.state.FileFingerprints) != len(st.state.Offsets) {
+		t.Fatalf("offset count=%d, fingerprint count=%d", len(st.state.Offsets), len(st.state.FileFingerprints))
+	}
+	for key := range st.state.FileFingerprints {
+		if _, ok := st.state.Offsets[key]; !ok {
+			t.Fatalf("orphan fingerprint remains for %q", key)
+		}
+	}
+	if _, ok := st.state.FileFingerprints["/tmp/tracked-0.jsonl"]; ok {
+		t.Fatal("fingerprint for evicted offset remains")
+	}
+	if st.state.FileFingerprints["/tmp/newest.jsonl"] != "newest" {
+		t.Fatal("fingerprint for newest offset was not retained")
+	}
+}
+
+func TestStoreLoadedOrphanFingerprintsAreRemoved(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	state := persistedState{
+		DeviceID: "device",
+		Offsets: map[string]FileOffset{
+			"/tmp/live.jsonl": {Offset: 3, UpdatedAt: time.Now().UTC()},
+		},
+		FileFingerprints: map[string]string{
+			"/tmp/live.jsonl":   "live",
+			"/tmp/orphan.jsonl": "orphan",
+		},
+		Watermarks: make(map[string]TokenWatermark),
+		DailySent:  make(map[string]int64),
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if err := os.WriteFile(statePath, data, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if st.GetFileFingerprint("/tmp/live.jsonl") != "live" || st.GetFileFingerprint("/tmp/orphan.jsonl") != "" {
+		t.Fatal("loaded fingerprints do not match loaded offsets")
+	}
+	if !st.Dirty() {
+		t.Fatal("removing an orphan fingerprint did not mark the store dirty")
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.GetFileFingerprint("/tmp/orphan.jsonl") != "" {
+		t.Fatal("orphan fingerprint was persisted")
+	}
+}
+
 func BenchmarkStoreSaveConcurrent(b *testing.B) {
 	statePath := filepath.Join(b.TempDir(), "state.json")
 	st, err := Open(statePath)
@@ -818,7 +921,8 @@ func TestStoreSavePermissionsAndIdempotence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		got := info.Mode().Perm()
 		t.Fatalf("saved state mode=%#o, want 0600", got)
 	}
 

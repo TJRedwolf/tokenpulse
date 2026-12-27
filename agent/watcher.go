@@ -76,6 +76,11 @@ type dirWatcher struct {
 	addErrWarned bool
 }
 
+type watchRequirement struct {
+	path      string
+	recursive bool
+}
+
 func newDirWatcher(cap int) (*dirWatcher, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -151,6 +156,51 @@ func (dw *dirWatcher) pruneMissing(paths []string) {
 	}
 }
 
+func watchRequirements(roots []string) []watchRequirement {
+	requirements := make([]watchRequirement, 0, len(roots))
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(root)
+		info, err := os.Stat(cleanRoot)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			requirements = append(requirements, watchRequirement{path: cleanRoot, recursive: true})
+			continue
+		}
+		parent := filepath.Dir(cleanRoot)
+		if parent != "" && parent != cleanRoot {
+			requirements = append(requirements, watchRequirement{path: parent})
+		}
+	}
+	return requirements
+}
+
+func (dw *dirWatcher) pruneUnneeded(requirements []watchRequirement) {
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return
+	}
+	for path := range dw.watched {
+		needed := false
+		for _, requirement := range requirements {
+			if requirement.recursive {
+				needed = isCleanPathUnder(path, requirement.path)
+			} else {
+				needed = path == requirement.path
+			}
+			if needed {
+				break
+			}
+		}
+		if !needed {
+			_ = dw.watcher.Remove(path)
+			delete(dw.watched, path)
+		}
+	}
+}
+
 func watchRoots(results []adapters.DetectResult) (map[string][]string, []string) {
 	byTool := make(map[string][]string, len(results))
 	seen := make(map[string]map[string]bool)
@@ -176,6 +226,7 @@ func watchRoots(results []adapters.DetectResult) (map[string][]string, []string)
 
 func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
 	nextRoots, rootsToWatch := watchRoots(results)
+	requirements := watchRequirements(rootsToWatch)
 	dw.mu.Lock()
 	if dw.watcher == nil {
 		dw.mu.Unlock()
@@ -189,6 +240,7 @@ func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
 	dw.mu.Unlock()
 
 	dw.pruneMissing(watchedSnapshot)
+	dw.pruneUnneeded(requirements)
 
 	for _, root := range rootsToWatch {
 		dw.watchTree(root)

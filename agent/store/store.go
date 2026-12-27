@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -103,12 +104,11 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	if err == nil {
 		if len(data) > 0 {
 			if err := json.Unmarshal(data, &s.state); err != nil {
-				backupPath := fmt.Sprintf("%s.corrupt.%d", path, s.nowFn().UnixNano())
-				if renameErr := os.Rename(path, backupPath); renameErr != nil {
-					log.Printf("warning: corrupted state file %s (%v); failed to rename to %s: %v; initializing fresh state", path, err, backupPath, renameErr)
-				} else {
-					log.Printf("warning: corrupted state file %s (%v); backed up to %s and initializing fresh state", path, err, backupPath)
+				backupPath, renameErr := backupCorruptState(path, s.nowFn())
+				if renameErr != nil {
+					return nil, fmt.Errorf("backup corrupted state file %q: %w", path, renameErr)
 				}
+				log.Printf("warning: corrupted state file %s (%v); backed up to %s and initializing fresh state", path, err, backupPath)
 				s.state = persistedState{
 					Offsets:    make(map[string]FileOffset),
 					Watermarks: make(map[string]TokenWatermark),
@@ -130,6 +130,14 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	}
 	if s.state.DailySent == nil {
 		s.state.DailySent = make(map[string]int64)
+	}
+	if s.pruneOrphanFileFingerprintsLocked() {
+		s.version++
+		s.dirty = true
+	}
+	if s.pruneOffsetsCapLocked("") {
+		s.version++
+		s.dirty = true
 	}
 	if len(s.state.Queue) > s.maxQueueSize {
 		excess := len(s.state.Queue) - s.maxQueueSize
@@ -169,6 +177,26 @@ func generateDeviceID() string {
 		hex.EncodeToString(b[6:8]) + "-" +
 		hex.EncodeToString(b[8:10]) + "-" +
 		hex.EncodeToString(b[10:16])
+}
+
+func backupCorruptState(path string, now time.Time) (string, error) {
+	base := fmt.Sprintf("%s.corrupt.%d", path, now.Unix())
+	for suffix := 0; ; suffix++ {
+		backupPath := base
+		if suffix > 0 {
+			backupPath = fmt.Sprintf("%s.%d", base, suffix)
+		}
+		_, statErr := os.Lstat(backupPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			if err := os.Rename(path, backupPath); err != nil {
+				return "", err
+			}
+			return backupPath, nil
+		}
+		if statErr != nil {
+			return "", statErr
+		}
+	}
 }
 
 // DeviceID returns the persistent device identifier.
@@ -277,7 +305,21 @@ func (s *Store) SetFileFingerprint(path, fingerprint string) {
 }
 
 func (s *Store) setFileFingerprintLocked(path, fingerprint string) {
-	if path == "" || fingerprint == "" || s.state.FileFingerprints[path] == fingerprint {
+	if path == "" || fingerprint == "" {
+		return
+	}
+	if _, ok := s.state.Offsets[path]; !ok {
+		if _, exists := s.state.FileFingerprints[path]; exists {
+			delete(s.state.FileFingerprints, path)
+			if len(s.state.FileFingerprints) == 0 {
+				s.state.FileFingerprints = nil
+			}
+			s.version++
+			s.dirty = true
+		}
+		return
+	}
+	if s.state.FileFingerprints[path] == fingerprint {
 		return
 	}
 	if s.state.FileFingerprints == nil {
@@ -304,9 +346,10 @@ func (s *Store) setOffsetLocked(path string, offset int64) {
 	s.dirty = true
 }
 
-func (s *Store) pruneOffsetsCapLocked(keepKey string) {
+func (s *Store) pruneOffsetsCapLocked(keepKey string) bool {
+	changed := s.pruneOrphanFileFingerprintsLocked()
 	if len(s.state.Offsets) <= maxPersistedOffsets {
-		return
+		return changed
 	}
 	targetEvict := len(s.state.Offsets) - maxPersistedOffsets + maxPersistedOffsets/10
 	type offAge struct {
@@ -323,8 +366,31 @@ func (s *Store) pruneOffsetsCapLocked(keepKey string) {
 		return items[i].at.Before(items[j].at)
 	})
 	for i := 0; i < targetEvict && i < len(items); i++ {
-		delete(s.state.Offsets, items[i].key)
+		key := items[i].key
+		delete(s.state.Offsets, key)
+		if _, ok := s.state.FileFingerprints[key]; ok {
+			delete(s.state.FileFingerprints, key)
+			changed = true
+		}
 	}
+	if changed && len(s.state.FileFingerprints) == 0 {
+		s.state.FileFingerprints = nil
+	}
+	return changed
+}
+
+func (s *Store) pruneOrphanFileFingerprintsLocked() bool {
+	changed := false
+	for key := range s.state.FileFingerprints {
+		if _, ok := s.state.Offsets[key]; !ok {
+			delete(s.state.FileFingerprints, key)
+			changed = true
+		}
+	}
+	if changed && len(s.state.FileFingerprints) == 0 {
+		s.state.FileFingerprints = nil
+	}
+	return changed
 }
 
 // GetWatermark returns the persisted cumulative token watermark for a key.
@@ -533,19 +599,13 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 // Returns the number of pruned entries.
 func (s *Store) PruneMissingOffsets() int {
 	s.mu.Lock()
-	paths := make([]string, 0, len(s.state.Offsets))
-	for p := range s.state.Offsets {
+	offsetSnapshot := maps.Clone(s.state.Offsets)
+	paths := make([]string, 0, len(offsetSnapshot))
+	for p := range offsetSnapshot {
 		paths = append(paths, p)
 	}
-	if s.state.FileFingerprints != nil && len(s.state.FileFingerprints) == 0 {
-		s.state.FileFingerprints = nil
-		s.version++
-		s.dirty = true
-	}
-	wmSnapshot := make(map[string]time.Time, len(s.state.Watermarks))
-	for k, v := range s.state.Watermarks {
-		wmSnapshot[k] = v.UpdatedAt
-	}
+	fingerprintChanged := s.pruneOrphanFileFingerprintsLocked()
+	wmSnapshot := maps.Clone(s.state.Watermarks)
 	now := s.nowFn().UTC()
 	s.mu.Unlock()
 
@@ -558,44 +618,47 @@ func (s *Store) PruneMissingOffsets() int {
 	}
 
 	var staleWatermarks []string
-	for k, updatedAt := range wmSnapshot {
+	for k, watermark := range wmSnapshot {
 		if fp, ok := extractWatermarkFilePath(k); ok {
 			if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) {
 				staleWatermarks = append(staleWatermarks, k)
 			}
-		} else if !strings.HasPrefix(k, "cline-meta:") && !updatedAt.IsZero() && now.Sub(updatedAt) > watermarkTTL {
+		} else if !strings.HasPrefix(k, "cline-meta:") && !watermark.UpdatedAt.IsZero() && now.Sub(watermark.UpdatedAt) > watermarkTTL {
 			staleWatermarks = append(staleWatermarks, k)
 		}
 	}
 
-	if len(missingOffsets) == 0 && len(staleWatermarks) == 0 {
+	if len(missingOffsets) == 0 && len(staleWatermarks) == 0 && !fingerprintChanged {
 		return 0
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pruned := 0
-	fingerprintChanged := false
 	for _, p := range missingOffsets {
-		if _, ok := s.state.Offsets[p]; ok {
-			delete(s.state.Offsets, p)
-			pruned++
+		snapshot, snapshotOK := offsetSnapshot[p]
+		current, currentOK := s.state.Offsets[p]
+		if !snapshotOK || !currentOK || current != snapshot {
+			continue
 		}
+		delete(s.state.Offsets, p)
+		pruned++
 		if _, ok := s.state.FileFingerprints[p]; ok {
 			delete(s.state.FileFingerprints, p)
 			fingerprintChanged = true
 		}
 	}
+	for _, k := range staleWatermarks {
+		if cur, ok := s.state.Watermarks[k]; ok && cur == wmSnapshot[k] {
+			delete(s.state.Watermarks, k)
+			pruned++
+		}
+	}
+	if s.pruneOrphanFileFingerprintsLocked() {
+		fingerprintChanged = true
+	}
 	if fingerprintChanged && len(s.state.FileFingerprints) == 0 {
 		s.state.FileFingerprints = nil
-	}
-	for _, k := range staleWatermarks {
-		if cur, ok := s.state.Watermarks[k]; ok {
-			if _, isFile := extractWatermarkFilePath(k); isFile || cur.UpdatedAt.Equal(wmSnapshot[k]) {
-				delete(s.state.Watermarks, k)
-				pruned++
-			}
-		}
 	}
 	if pruned > 0 || fingerprintChanged {
 		s.version++
@@ -898,10 +961,29 @@ func (s *Store) Save() error {
 	if renameErr != nil {
 		return renameErr
 	}
+	if err := syncStateDir(dir); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	s.savedOnce = true
 	s.savedVersion = snapVersion
 	s.dirty = s.version != snapVersion
 	s.mu.Unlock()
 	return nil
+}
+
+func syncStateDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
