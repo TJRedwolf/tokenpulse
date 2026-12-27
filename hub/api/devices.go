@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,17 +231,17 @@ func maxDevicesPerUser() int {
 }
 
 func sanitizeDeviceTags(tags []string) ([]string, error) {
-	if len(tags) > maxDeviceTags {
-		return nil, fmt.Errorf("too many tags (max %d)", maxDeviceTags)
-	}
-	out := make([]string, 0, len(tags))
+	out := make([]string, 0, min(len(tags), maxDeviceTags))
 	for _, raw := range tags {
 		t, err := sanitizeDeviceText(raw, "Tag", maxDeviceTagLen, "")
 		if err != nil {
 			return nil, err
 		}
-		if t == "" {
+		if t == "" || slices.ContainsFunc(out, func(tag string) bool { return strings.EqualFold(tag, t) }) {
 			continue
+		}
+		if len(out) == maxDeviceTags {
+			return nil, fmt.Errorf("too many tags (max %d)", maxDeviceTags)
 		}
 		out = append(out, t)
 	}

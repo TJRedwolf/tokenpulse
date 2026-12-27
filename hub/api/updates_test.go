@@ -832,6 +832,37 @@ func TestTriggerAgentsUpdateSkipsDisabledAndInProgressAtomically(t *testing.T) {
 	if disabledRec.GetString("desired_version") != "" {
 		t.Fatalf("disabled device should not be scheduled: desired=%q", disabledRec.GetString("desired_version"))
 	}
+
+	// Simulate disabling a device after it was observed as eligible, before the
+	// single-device scheduling UPDATE runs.
+	racingDev := env.createDevice(t, adminTok, "Racing Disable Dev")
+	canSelf = true
+	hb := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", racingDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      racingDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.1.0",
+		DeployMode:    protocol.DeployModeBinary,
+		CanSelfUpdate: &canSelf,
+		Timestamp:     time.Now().UTC(),
+	})
+	if hb.Code != http.StatusOK {
+		t.Fatalf("heartbeat racing device: HTTP %d %s", hb.Code, hb.Body.String())
+	}
+	if _, err := env.app.FindRecordById("devices", racingDev.DeviceID); err != nil {
+		t.Fatalf("read device before concurrent disable: %v", err)
+	}
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET disabled = 1 WHERE id = {:id}").
+		Bind(dbx.Params{"id": racingDev.DeviceID}).Execute(); err != nil {
+		t.Fatalf("concurrently disable device: %v", err)
+	}
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/"+racingDev.DeviceID+"/update", adminTok, protocol.TriggerUpdateRequest{TargetVersion: "0.3.0"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("disabled single-device update returned HTTP %d body=%s", r.Code, r.Body.String())
+	}
+	racingRec, _ := env.app.FindRecordById("devices", racingDev.DeviceID)
+	if racingRec.GetString("desired_version") != "" || racingRec.GetString("update_status") != "" {
+		t.Fatalf("disabled device was scheduled by single-device update: desired=%q status=%q", racingRec.GetString("desired_version"), racingRec.GetString("update_status"))
+	}
 }
 
 type inMemoryUpdatesTransport func(*http.Request) (*http.Response, error)
@@ -880,7 +911,7 @@ func TestUpdatesGuestRedactionAndPayloadBoundaries(t *testing.T) {
 	if err := json.Unmarshal(adminResp.Body.Bytes(), &adminUpdates); err != nil {
 		t.Fatalf("decode admin updates: %v", err)
 	}
-	if adminUpdates.OutdatedDevices != 1 || adminUpdates.CheckedAt == nil {
+	if adminUpdates.OutdatedDevices != 1 || adminUpdates.CheckedAt == nil || !adminUpdates.CheckEnabled {
 		t.Fatalf("admin updates did not retain operational fields: %+v", adminUpdates)
 	}
 
@@ -893,24 +924,60 @@ func TestUpdatesGuestRedactionAndPayloadBoundaries(t *testing.T) {
 	if err := json.Unmarshal(guestResp.Body.Bytes(), &guestUpdates); err != nil {
 		t.Fatalf("decode guest updates: %v", err)
 	}
+	if guestUpdates.Hub.CurrentVersion != "0.2.0" || guestUpdates.Hub.LatestVersion != "0.3.0" || !guestUpdates.Hub.UpdateAvailable {
+		t.Fatalf("guest updates did not retain version availability fields: %+v", guestUpdates.Hub)
+	}
+	if guestUpdates.LatestRelease == nil || guestUpdates.LatestRelease.Version != "0.3.0" || len(guestUpdates.Changelog) == 0 {
+		t.Fatalf("guest updates did not retain release information: release=%+v changelog=%+v", guestUpdates.LatestRelease, guestUpdates.Changelog)
+	}
 	if guestUpdates.OutdatedDevices != 0 || guestUpdates.CheckedAt != nil || guestUpdates.CheckEnabled ||
 		guestUpdates.Hub.DeployMode != "" || guestUpdates.Hub.CanSelfUpdate || guestUpdates.Hub.WebhookEnabled ||
 		guestUpdates.Hub.UpdateStatus != "" || guestUpdates.Hub.UpdateError != "" || guestUpdates.CheckError != "" {
 		t.Fatalf("guest updates leaked operational fields: %+v", guestUpdates)
 	}
 
-	for _, path := range []string{
+	strictDev := env.createDevice(t, adminTok, "Strict JSON Device")
+	canSelfUpdate := true
+	hb = env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", strictDev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:      strictDev.DeviceID,
+		OS:            "linux",
+		Arch:          "amd64",
+		AgentVersion:  "0.1.0",
+		DeployMode:    protocol.DeployModeBinary,
+		CanSelfUpdate: &canSelfUpdate,
+		Timestamp:     time.Now().UTC(),
+	})
+	if hb.Code != http.StatusOK {
+		t.Fatalf("seed strict JSON device heartbeat: HTTP %d %s", hb.Code, hb.Body.String())
+	}
+
+	strictJSONBodies := []struct {
+		name string
+		body string
+	}{
+		{name: "unknown field", body: `{"target_version":"0.3.0","unexpected":true}`},
+		{name: "top-level null", body: `null`},
+		{name: "trailing JSON value", body: `{} {}`},
+		{name: "truncated JSON", body: `{"target_version":`},
+	}
+	strictJSONPaths := []string{
 		"/api/tokenpulse/updates/check",
 		"/api/tokenpulse/updates/hub",
 		"/api/tokenpulse/updates/agents",
-	} {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"target_version":`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+adminTok)
-		rec := httptest.NewRecorder()
-		env.handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("invalid JSON on %s returned HTTP %d body=%s", path, rec.Code, rec.Body.String())
+		"/api/tokenpulse/devices/" + strictDev.DeviceID + "/update",
+	}
+	for _, path := range strictJSONPaths {
+		for _, tc := range strictJSONBodies {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+adminTok)
+				rec := httptest.NewRecorder()
+				env.handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("invalid JSON on %s (%s) returned HTTP %d body=%s", path, tc.name, rec.Code, rec.Body.String())
+				}
+			})
 		}
 	}
 

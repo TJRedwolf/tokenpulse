@@ -3221,6 +3221,12 @@ func TestExportSecurityBoundaries(t *testing.T) {
 		{name: "tab", input: "\t=SUM(A1)", want: "'\t=SUM(A1)"},
 		{name: "carriage return", input: "\r=SUM(A1)", want: "'\r=SUM(A1)"},
 		{name: "line feed", input: "\n=SUM(A1)", want: "'\n=SUM(A1)"},
+		{name: "tab before text", input: "\treport", want: "'\treport"},
+		{name: "carriage return before text", input: "\rreport", want: "'\rreport"},
+		{name: "tab only", input: "\t", want: "'\t"},
+		{name: "carriage return only", input: "\r", want: "'\r"},
+		{name: "control followed by ordinary text", input: "\nordinary", want: "'\nordinary"},
+		{name: "control only", input: "\n", want: "'\n"},
 		{name: "space then formula", input: " =SUM(A1)", want: "' =SUM(A1)"},
 		{name: "unicode space formula", input: "\u00a0=SUM(A1)", want: "'\u00a0=SUM(A1)"},
 		{name: "BOM then formula", input: "\uFEFF=SUM(A1:A2)", want: "'\uFEFF=SUM(A1:A2)"},
@@ -3247,9 +3253,9 @@ func TestExportSecurityBoundaries(t *testing.T) {
 		}
 	}
 
-	stamp := time.Date(2026, time.December, 27, 12, 0, 0, 0, time.FixedZone("test", -5*60*60))
+	stamp := time.Date(2026, time.December, 27, 23, 59, 59, 0, time.FixedZone("test", -5*60*60))
 	header, ok := exportContentDisposition("csv", stamp)
-	if !ok || header != `attachment; filename="tokenpulse-report-2026-12-27.csv"` || strings.ContainsAny(header, "\r\n") {
+	if !ok || header != `attachment; filename="tokenpulse-report-2026-12-28.csv"` || strings.ContainsAny(header, "\r\n") {
 		t.Fatalf("exportContentDisposition = %q, %t", header, ok)
 	}
 
@@ -3300,6 +3306,89 @@ func TestExportSecurityBoundaries(t *testing.T) {
 	for _, device := range append(resp.ByDevice, resp.Filters.Devices...) {
 		if device.OS != "" || device.Arch != "" || device.AgentVersion != "" || device.Owner != "" || device.OwnerName != "" || device.DeployMode != "" || device.CanSelfUpdate || device.DesiredVersion != "" || device.UpdateStatus != "" || device.UpdateError != "" || device.HealthSummary != nil {
 			t.Fatalf("guest export device fields were not redacted: %+v", device)
+		}
+	}
+}
+
+func TestGuestJSONExportRedactsNonEmptySensitiveDimensions(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+	owner, ownerTok := env.createUser(t, "owner@example.com", "member", "team-a", true)
+	owner.Set("name", "fixture-member-label")
+	if err := env.app.Save(owner); err != nil {
+		t.Fatal(err)
+	}
+	projectHash := protocol.HashOneWay("project-fixture")
+	sessionHash := protocol.HashOneWay("session-fixture")
+	device := env.addDeviceUsage(t, ownerTok, protocol.UsageRecordDTO{
+		ProjectHash: projectHash,
+		SessionHash: sessionHash,
+		Tool:        "fixture-tool",
+		Model:       "fixture-model",
+		InputTokens: 42,
+		RecordedAt:  time.Now().UTC().Add(-time.Minute),
+	})
+	deviceRecord, err := env.app.FindRecordById("devices", device.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceRecord.Set("os", "linux")
+	deviceRecord.Set("arch", "amd64")
+	deviceRecord.Set("agent_version", "fixture-agent")
+	deviceRecord.Set("deploy_mode", "service")
+	deviceRecord.Set("can_self_update", true)
+	deviceRecord.Set("update_error", "fixture-update-detail")
+	deviceRecord.Set("desired_version", "fixture-next")
+	deviceRecord.Set("update_status", "pending")
+	if err := env.app.Save(deviceRecord); err != nil {
+		t.Fatal(err)
+	}
+
+	const path = "/api/tokenpulse/analytics/export?range=7d&tz=UTC&format=json"
+	full := env.doJSON(t, http.MethodGet, path, ownerTok, nil)
+	var member protocol.AnalyticsResponse
+	if full.Code != http.StatusOK || json.Unmarshal(full.Body.Bytes(), &member) != nil ||
+		len(member.ByProject) != 1 || member.ByProject[0].Key != projectHash ||
+		len(member.BySession) != 1 || member.BySession[0].Key != sessionHash ||
+		len(member.ByOwner) != 1 || member.ByOwner[0].OwnerID != owner.Id ||
+		member.ByOwner[0].Email != owner.GetString("email") || member.ByOwner[0].TeamGroup != owner.GetString("team_group") ||
+		len(member.Filters.Owners) != 1 || len(member.ByDevice) != 1 || len(member.Filters.Devices) != 1 ||
+		member.ByDevice[0].OwnerName != owner.GetString("name") || member.Filters.Devices[0].AgentVersion != "fixture-agent" {
+		t.Fatalf("authenticated export missing fixture data (HTTP %d)", full.Code)
+	}
+	response := env.doJSON(t, http.MethodGet, path, "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("guest JSON export status=%d", response.Code)
+	}
+	var exported protocol.AnalyticsResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &exported); err != nil {
+		t.Fatal(err)
+	}
+	if exported.KPI.TotalTokens != 42 || len(exported.ByOwner) != 1 || len(exported.ByDevice) != 1 || len(exported.Filters.Devices) != 1 || len(exported.Filters.Owners) != 0 {
+		t.Fatal("guest export lost aggregates or retained owner filters")
+	}
+	if len(exported.ByProject) != 0 || len(exported.BySession) != 0 || exported.Detail != nil {
+		t.Fatal("guest export included project or session details")
+	}
+	for _, value := range []string{projectHash, sessionHash, owner.Id, owner.GetString("name"), owner.GetString("email"), owner.GetString("team_group")} {
+		if strings.Contains(response.Body.String(), value) {
+			t.Fatal("guest JSON contains a private identifier")
+		}
+	}
+	summary := exported.ByOwner[0]
+	if summary.TotalTokens != 42 || summary.DeviceCount != 1 {
+		t.Fatal("guest export lost member usage or device count")
+	}
+	if summary.OwnerID != "" || summary.Email != "" || summary.TeamGroup != "" || summary.OwnerName != "Member" {
+		t.Fatal("guest export owner fields were not redacted")
+	}
+	for _, deviceSummary := range append(exported.ByDevice, exported.Filters.Devices...) {
+		if deviceSummary.DeviceID != device.DeviceID || deviceSummary.TotalTokens != 42 {
+			t.Fatal("guest export lost device usage")
+		}
+		if deviceSummary.OS != "" || deviceSummary.Arch != "" || deviceSummary.AgentVersion != "" || deviceSummary.Owner != "" || deviceSummary.OwnerName != "" || deviceSummary.DeployMode != "" || deviceSummary.CanSelfUpdate || deviceSummary.DesiredVersion != "" || deviceSummary.UpdateStatus != "" || deviceSummary.UpdateError != "" || deviceSummary.HealthSummary != nil {
+			t.Fatal("guest export device fields were not redacted")
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1504,6 +1505,50 @@ func (b *disableDeviceOnFirstReadBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func TestSanitizeDeviceTagsDeduplicatesAfterTrimming(t *testing.T) {
+	duplicates := make([]string, maxDeviceTags+1)
+	for i := range duplicates {
+		duplicates[i] = "prod"
+	}
+	unique := make([]string, maxDeviceTags+1)
+	for i := range unique {
+		unique[i] = "tag-" + strconv.Itoa(i)
+	}
+	cases := []struct {
+		name      string
+		input     []string
+		want      []string
+		wantError bool
+	}{
+		{name: "exact duplicate", input: []string{"prod", "prod"}, want: []string{"prod"}},
+		{name: "whitespace duplicate", input: []string{"prod", " prod ", "  prod  "}, want: []string{"prod"}},
+		{name: "case variant and order", input: []string{" Prod ", "GPU", "prod", "PROD", "gpu"}, want: []string{"Prod", "GPU"}},
+		{name: "Unicode case folding", input: []string{"Σ", "ς", "σ"}, want: []string{"Σ"}},
+		{name: "at limit with duplicates", input: append(unique[:maxDeviceTags:maxDeviceTags], " TAG-0 ", "", "tag-1"), want: unique[:maxDeviceTags]},
+		{name: "duplicate entries do not consume the limit", input: duplicates, want: []string{"prod"}},
+		{name: "unique entries exceed the limit", input: unique, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := sanitizeDeviceTags(tc.input)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("sanitizeDeviceTags(%v) = %v, want an error", tc.input, got)
+				}
+				return
+			}
+			if err != nil || len(got) != len(tc.want) {
+				t.Fatalf("sanitizeDeviceTags(%v) = %v, %v, want %v", tc.input, got, err, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("sanitizeDeviceTags(%v) = %v, want %v", tc.input, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestSecurityHardeningRollupSaturationDecompressCapDisabledRaceAndControlChars(t *testing.T) {
 	env := newTestEnv(t)
 	user, memberTok := env.createUser(t, "sec-member@example.com", "member", "", false)
@@ -1743,7 +1788,7 @@ func TestDeviceTextBoundaries(t *testing.T) {
 	name := strings.Repeat("界", 42) + "ab"
 	group := strings.Repeat("组", 21) + "a"
 	rec := env.doJSON(t, http.MethodPost, path, userAuth, protocol.CreateDeviceRequest{
-		Name: "  " + name + " ", GroupName: " " + group + " ", Tags: []string{" ", " " + group + " "},
+		Name: "  " + name + " ", GroupName: " " + group + " ", Tags: []string{" ", " " + group + " ", group, strings.ToUpper(group)},
 	})
 	var dev protocol.CreateDeviceResponse
 	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &dev) != nil ||
@@ -1778,6 +1823,17 @@ func TestDeviceTextBoundaries(t *testing.T) {
 	stored, err := env.app.FindRecordById("devices", dev.DeviceID)
 	if err != nil || stored.GetString("name") != name || stored.GetString("group_name") != group {
 		t.Fatalf("invalid patch changed metadata: %v", err)
+	}
+	if tags := decodeStringSlice(stored.Get("tags")); len(tags) != 1 || tags[0] != group {
+		t.Fatalf("stored tags after create and rejected patches = %v, want [%s]", tags, group)
+	}
+	rec = env.doJSON(t, http.MethodPatch, devicePath, userAuth, protocol.UpdateDeviceRequest{
+		Tags: []string{" GPU ", "prod", "gpu", " prod "},
+	})
+	var patched protocol.DeviceDTO
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &patched) != nil ||
+		len(patched.Tags) != 2 || patched.Tags[0] != "GPU" || patched.Tags[1] != "prod" {
+		t.Fatalf("patch tags: HTTP %d, got %v, want [GPU prod]", rec.Code, patched.Tags)
 	}
 	rec = env.doJSON(t, http.MethodPatch, devicePath, userAuth, map[string]any{
 		"name": "  新设备  ", "group_name": "　", "tags": []string{" "},

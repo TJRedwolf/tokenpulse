@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
@@ -58,7 +60,24 @@ type testEnv struct {
 	updatesSvc *updates.Service
 }
 
+type deviceQueryProbeApp struct {
+	*tests.TestApp
+	deviceQueries int
+}
+
+func (a *deviceQueryProbeApp) RecordQuery(collection any) *dbx.SelectQuery {
+	if collectionName, ok := collection.(string); ok && collectionName == "devices" {
+		a.deviceQueries++
+	}
+	return a.TestApp.RecordQuery(collection)
+}
+
 func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	return newTestEnvWithProbe(t, nil)
+}
+
+func newTestEnvWithProbe(t *testing.T, probe *deviceQueryProbeApp) *testEnv {
 	t.Helper()
 	app, err := tests.NewTestApp(templateDataDir)
 	if err != nil {
@@ -73,7 +92,12 @@ func newTestEnv(t *testing.T) *testEnv {
 	updatesSvc := updates.NewService("0.2.0")
 	updatesSvc.SetCheckEnabled(false)
 
-	r, err := apis.NewRouter(app)
+	var routerApp core.App = app
+	if probe != nil {
+		probe.TestApp = app
+		routerApp = probe
+	}
+	r, err := apis.NewRouter(routerApp)
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
@@ -233,6 +257,7 @@ func TestRouteRateLimitsAndNoStoreVaryHeaders(t *testing.T) {
 	t.Cleanup(func() { rateLimitNow = prevNow })
 
 	env := newTestEnv(t)
+	_, headerTok := env.createUser(t, "header@example.com", "member", "", false)
 	_, adminTok := env.createUser(t, "rl-admin@example.com", "admin", "", false)
 	_, memberTok := env.createUser(t, "rl-member@example.com", "member", "", false)
 
@@ -241,12 +266,12 @@ func TestRouteRateLimitsAndNoStoreVaryHeaders(t *testing.T) {
 		path  string
 		token string
 	}{
-		{"/api/tokenpulse/analytics?range=7d", memberTok},
-		{"/api/tokenpulse/analytics/export?range=7d&format=json", memberTok},
-		{"/api/tokenpulse/pricing", memberTok},
-		{"/api/tokenpulse/updates", memberTok},
-		{"/api/tokenpulse/devices", memberTok},
-		{"/api/tokenpulse/me", memberTok},
+		{"/api/tokenpulse/analytics?range=7d", headerTok},
+		{"/api/tokenpulse/analytics/export?range=7d&format=json", headerTok},
+		{"/api/tokenpulse/pricing", headerTok},
+		{"/api/tokenpulse/updates", headerTok},
+		{"/api/tokenpulse/devices", headerTok},
+		{"/api/tokenpulse/me", headerTok},
 	} {
 		rec := env.doJSON(t, http.MethodGet, tc.path, tc.token, nil)
 		if rec.Code != http.StatusOK {
@@ -260,48 +285,90 @@ func TestRouteRateLimitsAndNoStoreVaryHeaders(t *testing.T) {
 		}
 	}
 
-	// 2. M-2: Per-user rate limits on /analytics (burst 30), /analytics/export (burst 5),
-	// POST /devices (burst 10), and L-14 GET /notify/budgets/status (burst 10).
-	assertRateLimited := func(label, method, path, tok string, body any, maxCalls int) {
-		t.Helper()
-		hit429 := false
-		for i := 0; i < maxCalls; i++ {
-			rec := env.doJSON(t, method, path, tok, body)
-			if rec.Code == http.StatusTooManyRequests {
-				if rec.Header().Get("Retry-After") == "" {
-					t.Fatalf("%s 429 missing Retry-After header", label)
-				}
-				hit429 = true
-				break
-			}
-		}
-		if !hit429 {
-			t.Fatalf("expected %s to hit 429 within %d requests", label, maxCalls)
+	// The header checks above use a separate account.
+	const budgetPath = "/api/tokenpulse/notify/budgets/status"
+	for i := 1; i <= 10; i++ {
+		if rec := env.doJSON(t, http.MethodGet, budgetPath, memberTok, nil); rec.Code != http.StatusOK {
+			t.Fatalf("budget request %d: HTTP %d, want 200", i, rec.Code)
 		}
 	}
-
-	assertRateLimited("GET /analytics", http.MethodGet, "/api/tokenpulse/analytics?range=24h", adminTok, nil, 40)
-	assertRateLimited("GET /analytics/export", http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=csv", adminTok, nil, 10)
-	assertRateLimited("POST /devices", http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "rl-dev"}, 15)
-	assertRateLimited("GET /notify/budgets/status", http.MethodGet, "/api/tokenpulse/notify/budgets/status", memberTok, nil, 15)
+	if rec := env.doJSON(t, http.MethodGet, budgetPath, memberTok, nil); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("budget request 11: HTTP %d, want 429 with Retry-After 1", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodGet, budgetPath, adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("second user on same IP: budget status HTTP %d, want 200", rec.Code)
+	}
 
 	// 3. M-2: agentGroup IP rate limit triggers 429 BEFORE device auth lookup (burst 120).
-	hitAgent429 := false
-	for i := 0; i < 135; i++ {
-		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", "tp_dev_invalid_token", protocol.HeartbeatRequest{})
-		if rec.Code == http.StatusTooManyRequests {
-			if rec.Header().Get("Retry-After") == "" {
-				t.Fatal("agent IP 429 missing Retry-After header")
+	probe := &deviceQueryProbeApp{}
+	probeEnv := newTestEnvWithProbe(t, probe)
+	unregistered, _, err := auth.GenerateDeviceToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 121; i++ {
+		rec := probeEnv.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", unregistered, protocol.HeartbeatRequest{})
+		if i == 121 {
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" || probe.deviceQueries != 120 {
+				t.Fatalf("agent request 121: HTTP %d, Retry-After %q, device queries %d, want 429, 1, 120", rec.Code, rec.Header().Get("Retry-After"), probe.deviceQueries)
 			}
-			hitAgent429 = true
-			break
+			continue
 		}
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 before agent IP rate limit, got %d", rec.Code)
+		if rec.Code != http.StatusUnauthorized || probe.deviceQueries != i {
+			t.Fatalf("agent request %d: HTTP %d, device queries %d, want 401 and %d", i, rec.Code, probe.deviceQueries, i)
 		}
 	}
-	if !hitAgent429 {
-		t.Fatal("expected agentGroup IP rate limit to block invalid-token flood with 429")
+}
+
+func TestRouteRateLimitExactBurstBoundaries(t *testing.T) {
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "true")
+	prevNow := rateLimitNow
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	rateLimitNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { rateLimitNow = prevNow })
+
+	env := newTestEnv(t)
+	_, userATok := env.createUser(t, "user-a@example.com", "member", "", false)
+	_, userBTok := env.createUser(t, "user-b@example.com", "member", "", false)
+	_, adminTok := env.createUser(t, "admin@example.com", "admin", "", false)
+
+	for i := 0; i < 30; i++ {
+		response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", userATok, nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("analytics request %d returned %d body=%s, want 200", i+1, response.Code, response.Body.String())
+		}
+	}
+	if response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", userATok, nil); response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "1" {
+		t.Fatalf("analytics request 31 returned %d, want 429", response.Code)
+	}
+	if response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=24h", userBTok, nil); response.Code != http.StatusOK {
+		t.Fatalf("analytics user B request returned %d body=%s, want 200", response.Code, response.Body.String())
+	}
+
+	for i := 0; i < 5; i++ {
+		response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=json", userATok, nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("export request %d returned %d body=%s, want 200", i+1, response.Code, response.Body.String())
+		}
+	}
+	if response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=json", userATok, nil); response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "1" {
+		t.Fatalf("export request 6 returned %d, want 429", response.Code)
+	}
+	if response := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics/export?range=24h&format=json", userBTok, nil); response.Code != http.StatusOK {
+		t.Fatalf("second user on same IP: export HTTP %d, want 200", response.Code)
+	}
+
+	for i := 0; i < 10; i++ {
+		response := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "rate-device-" + strconv.Itoa(i)})
+		if response.Code != http.StatusCreated {
+			t.Fatalf("device request %d returned %d, want 201", i+1, response.Code)
+		}
+	}
+	if response := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", adminTok, protocol.CreateDeviceRequest{Name: "rate-device-over"}); response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "1" {
+		t.Fatalf("device request 11 returned %d, want 429", response.Code)
+	}
+	if response := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", userBTok, protocol.CreateDeviceRequest{Name: "other-device"}); response.Code != http.StatusCreated {
+		t.Fatalf("second user on same IP: device creation HTTP %d, want 201", response.Code)
 	}
 }
 
@@ -362,7 +429,7 @@ func TestRateLimiterBoundaryHardening(t *testing.T) {
 	})
 
 	t.Run("rounds and bounds Retry-After", func(t *testing.T) {
-		rl := newRateLimiterWithCap(0.5, 1, 4)
+		rl := newRateLimiterWithCap(0.75, 1, 4) // 4/3 seconds must round up to 2.
 		base := time.Unix(2_000, 0)
 		if allowed, _ := rl.allow("fractional", base); !allowed {
 			t.Fatal("first request should consume the burst token")
@@ -375,8 +442,9 @@ func TestRateLimiterBoundaryHardening(t *testing.T) {
 		if allowed, _ := rl.allow("tiny", base); !allowed {
 			t.Fatal("first request should consume the burst token")
 		}
-		if allowed, retryAfter := rl.allow("tiny", base); allowed || retryAfter <= 0 || retryAfter%time.Second != 0 {
-			t.Fatalf("tiny rate = allowed %v, Retry-After %s, want a positive whole-second duration", allowed, retryAfter)
+		want := time.Duration(math.MaxInt64).Truncate(time.Second)
+		if allowed, retryAfter := rl.allow("tiny", base); allowed || retryAfter != want {
+			t.Fatalf("tiny rate = allowed %v, Retry-After %s, want denied with %s", allowed, retryAfter, want)
 		}
 	})
 

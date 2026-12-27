@@ -267,6 +267,7 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 			NewQuery(`UPDATE devices
 				SET desired_version = {:desired}, update_status = {:status}, update_error = {:err}, update_started_at = {:started_at}
 				WHERE id = {:id}
+				  AND disabled = 0
 				  AND NOT (
 					TRIM(COALESCE(desired_version, '')) != ''
 					AND update_status IN ({:st_dl}, {:st_app})
@@ -286,7 +287,24 @@ func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 		if err != nil {
 			return e.InternalServerError("Failed to schedule device update.", err)
 		}
-		if affected, affErr := res.RowsAffected(); affErr == nil && affected == 0 {
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return e.InternalServerError("Failed to inspect device update scheduling result.", affErr)
+		}
+		if affected == 0 {
+			currentDevice, findErr := e.App.FindRecordById("devices", device.Id)
+			if findErr != nil || currentDevice == nil {
+				return e.NotFoundError("Device not found.", findErr)
+			}
+			if currentDevice.GetBool("disabled") {
+				return e.BadRequestError("Device is disabled.", nil)
+			}
+			if !isDeviceUpdateInProgress(currentDevice, time.Now().UTC()) {
+				return e.JSON(http.StatusConflict, map[string]any{
+					"code":    http.StatusConflict,
+					"message": "Device update could not be scheduled.",
+				})
+			}
 			return e.JSON(http.StatusConflict, map[string]any{
 				"code":    http.StatusConflict,
 				"message": "Device update is already in progress.",
