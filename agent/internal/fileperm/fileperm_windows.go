@@ -15,8 +15,8 @@ var (
 	procConvertStringSDToSDW      = advapi32DLL.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
 	procConvertSDToStringSDW      = advapi32DLL.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
 	procGetSecurityDescriptorDacl = advapi32DLL.NewProc("GetSecurityDescriptorDacl")
-	procSetNamedSecurityInfoW     = advapi32DLL.NewProc("SetNamedSecurityInfoW")
-	procGetNamedSecurityInfoW     = advapi32DLL.NewProc("GetNamedSecurityInfoW")
+	procSetSecurityInfo           = advapi32DLL.NewProc("SetSecurityInfo")
+	procGetSecurityInfo           = advapi32DLL.NewProc("GetSecurityInfo")
 )
 
 const (
@@ -24,6 +24,9 @@ const (
 	seFileObject                     = 1
 	daclSecurityInformation          = 0x00000004
 	protectedDaclSecurityInformation = 0x80000000
+	fileReadAttributes               = 0x00000080
+	readControl                      = 0x00020000
+	writeDAC                         = 0x00040000
 
 	winErrInvalidFunction syscall.Errno = 1
 	winErrNotSupported    syscall.Errno = 50
@@ -70,18 +73,25 @@ func buildOwnerOnlyDirSDDL(userSID string) string {
 	return b.String()
 }
 
-// RestrictOwnerOnly sets a protected NTFS DACL on f's file path disabling inheritance and
+// RestrictOwnerOnly sets a protected NTFS DACL on a regular file disabling inheritance and
 // granting full access exclusively to the current process user, SYSTEM, and Administrators.
 // On non-NTFS filesystems (e.g. FAT32/exFAT) where DACLs are unsupported, it degrades gracefully.
 func RestrictOwnerOnly(f *os.File) error {
 	if f == nil {
 		return fmt.Errorf("nil file")
 	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", f.Name())
+	}
 	userSID, err := currentUserSIDString()
 	if err != nil {
 		return err
 	}
-	return restrictPathWithSDDL(f.Name(), buildOwnerOnlySDDL(userSID))
+	return restrictPathWithSDDL(f.Name(), info, buildOwnerOnlySDDL(userSID))
 }
 
 // RestrictDirOwnerOnly sets a protected NTFS DACL on dir disabling inheritance and granting
@@ -102,10 +112,35 @@ func RestrictDirOwnerOnly(dir string) error {
 	if err != nil {
 		return err
 	}
-	return restrictPathWithSDDL(dir, buildOwnerOnlyDirSDDL(userSID))
+	return restrictPathWithSDDL(dir, info, buildOwnerOnlyDirSDDL(userSID))
 }
 
-func restrictPathWithSDDL(path, sddl string) error {
+// Ordinary file handles may lack WRITE_DAC. Reopen without following reparse
+// points and bind the ACL operation to the checked handle even across a rename.
+func openSecurityFile(path string, want os.FileInfo, access uint32) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(p, access|fileReadAttributes,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT|syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s for security info: %w", path, err)
+	}
+	f := os.NewFile(uintptr(h), path)
+	info, err := f.Stat()
+	if err == nil && (info.Mode().Type() != want.Mode().Type() || !os.SameFile(want, info)) {
+		err = fmt.Errorf("%s does not name the expected file", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func restrictPathWithSDDL(path string, info os.FileInfo, sddl string) error {
 	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
 	if err != nil {
 		return err
@@ -141,12 +176,13 @@ func restrictPathWithSDDL(path, sddl string) error {
 		return fmt.Errorf("constructed security descriptor has no DACL")
 	}
 
-	pathPtr, err := syscall.UTF16PtrFromString(path)
+	f, err := openSecurityFile(path, info, writeDAC)
 	if err != nil {
 		return err
 	}
-	ret, _, _ := procSetNamedSecurityInfoW.Call(
-		uintptr(unsafe.Pointer(pathPtr)),
+	defer f.Close()
+	ret, _, _ := procSetSecurityInfo.Call(
+		f.Fd(),
 		seFileObject,
 		daclSecurityInformation|protectedDaclSecurityInformation,
 		0,
@@ -167,13 +203,21 @@ func restrictPathWithSDDL(path, sddl string) error {
 
 // readDACLSDDL reads the on-disk NTFS DACL of path and converts it to an SDDL string.
 func readDACLSDDL(path string) (string, error) {
-	pathPtr, err := syscall.UTF16PtrFromString(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return "", err
 	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := openSecurityFile(path, info, readControl)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
 	var sd uintptr
-	ret, _, _ := procGetNamedSecurityInfoW.Call(
-		uintptr(unsafe.Pointer(pathPtr)),
+	ret, _, _ := procGetSecurityInfo.Call(
+		f.Fd(),
 		seFileObject,
 		daclSecurityInformation,
 		0,

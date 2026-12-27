@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
@@ -20,6 +22,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/agent/updater"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/fsnotify/fsnotify"
 )
 
 func makeTestUsageRecords(n int) []protocol.UsageRecordDTO {
@@ -780,5 +783,195 @@ func TestCleanPathUnderAndSidecarWindowsSemantics(t *testing.T) {
 	}
 	if cleanPathIsSidecar("/tmp/state.db-WAL", "/tmp/state.db", false) {
 		t.Fatal("expected POSIX SQLite sidecar matching to remain case-sensitive")
+	}
+}
+
+func TestWatchPathLimit(t *testing.T) {
+	paths := make(map[string]struct{})
+	for i := range maxDebouncedPaths {
+		if addWatchPath(paths, fmt.Sprint(i)) {
+			t.Fatalf("early overflow at %d", i)
+		}
+	}
+	for range 1000 {
+		if addWatchPath(paths, "0") || len(paths) != maxDebouncedPaths {
+			t.Fatal("duplicate at capacity triggered a full scan")
+		}
+	}
+	if !addWatchPath(paths, "new") || len(paths) != 0 {
+		t.Fatal("new path beyond capacity must clear the set and request a full scan")
+	}
+}
+
+func TestWatchRootsMerge(t *testing.T) {
+	byTool, roots := watchRoots([]adapters.DetectResult{
+		{Tool: "a", Paths: []string{"logs", "./logs"}},
+		{Tool: "b", Paths: []string{"logs"}},
+		{Tool: "a", Paths: []string{"more", "logs"}},
+	})
+	want := []string{"logs", "more"}
+	if !slices.Equal(roots, want) || !slices.Equal(byTool["a"], want) || !slices.Equal(byTool["b"], []string{"logs"}) {
+		t.Fatalf("watch roots %v, per tool %v", roots, byTool)
+	}
+}
+
+func TestWatchChannelsClose(t *testing.T) {
+	w := &fsnotify.Watcher{Events: make(chan fsnotify.Event), Errors: make(chan error)}
+	dw := &dirWatcher{watcher: w}
+	if events, errs := dw.channels(); events != w.Events || errs != w.Errors {
+		t.Fatal("missing live channels")
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 1000 {
+			events, errs := dw.channels()
+			if (events == nil) != (errs == nil) {
+				t.Error("inconsistent channel snapshot")
+				return
+			}
+		}
+	})
+	// Simulate close's pointer update without opening an OS watcher.
+	dw.mu.Lock()
+	dw.watcher = nil
+	dw.mu.Unlock()
+	wg.Wait()
+	if events, errs := dw.channels(); events != nil || errs != nil {
+		t.Fatal("closed watcher still selectable")
+	}
+}
+
+func TestWatchTimerCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var timers watchTimers
+		timers.reset()
+		debounce, maxWait := timers.debounceCh, timers.maxWaitCh
+		time.Sleep(time.Second)
+		timers.reset()
+		if debounce == nil || maxWait == nil || debounce != timers.debounceCh || maxWait != timers.maxWaitCh {
+			t.Fatal("reset replaced active timers")
+		}
+		timers.stop()
+		timers.stop()
+		if timers != (watchTimers{}) {
+			t.Fatal("stopped timers still referenced")
+		}
+		time.Sleep(11 * time.Second)
+		select {
+		case <-debounce:
+			t.Fatal("debounce fired after stop")
+		case <-maxWait:
+			t.Fatal("max wait fired after stop")
+		default:
+		}
+	})
+}
+
+type flushTestQueue struct {
+	records []protocol.UsageRecordDTO
+	sent    int
+	head    uint64
+}
+
+func newFlushTestQueue() *flushTestQueue {
+	return &flushTestQueue{records: []protocol.UsageRecordDTO{
+		{DedupKey: "first", Tool: "demo", Model: "demo", RecordedAt: time.Unix(1, 0)},
+		{DedupKey: "second", Tool: "demo", Model: "demo", RecordedAt: time.Unix(2, 0)},
+	}}
+}
+
+func (q *flushTestQueue) DeviceID() string { return "" }
+func (q *flushTestQueue) QueueLen() int    { return len(q.records) }
+func (q *flushTestQueue) RecordSent(n int) { q.sent += n }
+func (q *flushTestQueue) PeekBatchWithToken(n int) ([]protocol.UsageRecordDTO, uint64) {
+	return q.records[:min(n, len(q.records))], q.head
+}
+func (q *flushTestQueue) AckBatchToken(head uint64, n int) {
+	if head == q.head {
+		q.records = q.records[n:]
+		q.head += uint64(n)
+	}
+}
+
+func TestFlushBatchesRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		resp    protocol.IngestBatchResponse
+		healthy bool
+		cancel  bool
+	}{
+		{"all", protocol.IngestBatchResponse{Rejected: 2}, false, false},
+		{"partial", protocol.IngestBatchResponse{Accepted: 1, Rejected: 1}, true, false},
+		{"duplicate", protocol.IngestBatchResponse{Duplicates: 1, Rejected: 1}, true, false},
+		{"accepted_during_cancel", protocol.IngestBatchResponse{Accepted: 2}, true, true},
+		{"duplicates_during_cancel", protocol.IngestBatchResponse{Duplicates: 2}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			st := newFlushTestQueue()
+			var health []bool
+			flushBatches(ctx, st, func(_ context.Context, _ string, batch []protocol.UsageRecordDTO) (*protocol.IngestBatchResponse, error) {
+				if len(batch) != 2 || len(health) != 0 {
+					t.Fatal("unexpected batch or retry")
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return &tc.resp, nil
+			}, func(ok bool) { health = append(health, ok) })
+			if st.QueueLen() != 0 || st.sent != tc.resp.Accepted || !slices.Equal(health, []bool{tc.healthy}) {
+				t.Fatalf("queued=%d sent=%d health=%v", st.QueueLen(), st.sent, health)
+			}
+		})
+	}
+}
+
+func TestFlushBatchesSplitCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+		resp   *protocol.IngestBatchResponse
+	}{
+		{"active", false, nil},
+		{"cancel_status", true, nil},
+		{"cancel_rejected", true, &protocol.IngestBatchResponse{Rejected: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			st := newFlushTestQueue()
+			var health []bool
+			var sizes []int
+			flushBatches(ctx, st, func(ctx context.Context, _ string, batch []protocol.UsageRecordDTO) (*protocol.IngestBatchResponse, error) {
+				sizes = append(sizes, len(batch))
+				switch len(sizes) {
+				case 1:
+					return nil, &client.HTTPStatusError{StatusCode: http.StatusRequestEntityTooLarge}
+				case 2:
+					if tc.cancel {
+						go cancel()
+						<-ctx.Done()
+					}
+					if tc.resp != nil {
+						return tc.resp, nil
+					}
+					return nil, &client.HTTPStatusError{StatusCode: http.StatusUnprocessableEntity}
+				default:
+					if len(sizes) != 3 || batch[0].DedupKey != "second" {
+						t.Fatal("unexpected retry after single rejection")
+					}
+					return &protocol.IngestBatchResponse{Accepted: 1}, nil
+				}
+			}, func(ok bool) { health = append(health, ok) })
+			if tc.cancel {
+				left, _ := st.PeekBatchWithToken(2)
+				if len(left) != 2 || left[0].DedupKey != "first" || st.sent != 0 || len(health) != 0 || !slices.Equal(sizes, []int{2, 1}) {
+					t.Fatalf("canceled: queued=%d sent=%d health=%v batches=%v", len(left), st.sent, health, sizes)
+				}
+			} else if st.QueueLen() != 0 || st.sent != 1 || !slices.Equal(health, []bool{false, true}) || !slices.Equal(sizes, []int{2, 1, 1}) {
+				t.Fatalf("queued=%d sent=%d health=%v batches=%v", st.QueueLen(), st.sent, health, sizes)
+			}
+		})
 	}
 }

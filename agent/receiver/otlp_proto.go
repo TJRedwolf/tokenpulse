@@ -28,6 +28,9 @@ func (c *protoCursor) eof() bool {
 }
 
 func (c *protoCursor) readVarint() (uint64, error) {
+	if c.pos < 0 || c.pos > len(c.b) {
+		return 0, errors.New("invalid protobuf cursor position")
+	}
 	v, n := binary.Uvarint(c.b[c.pos:])
 	if n <= 0 {
 		return 0, errors.New("invalid protobuf varint")
@@ -37,7 +40,7 @@ func (c *protoCursor) readVarint() (uint64, error) {
 }
 
 func (c *protoCursor) readFixed64() (uint64, error) {
-	if c.pos+8 > len(c.b) {
+	if c.pos < 0 || c.pos > len(c.b) || len(c.b)-c.pos < 8 {
 		return 0, errors.New("truncated protobuf fixed64")
 	}
 	v := binary.LittleEndian.Uint64(c.b[c.pos : c.pos+8])
@@ -63,7 +66,11 @@ func (c *protoCursor) readTag() (fieldNum uint32, wireType uint8, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	return uint32(tag >> 3), uint8(tag & 0x7), nil
+	field := tag >> 3
+	if field == 0 || field > (1<<29)-1 {
+		return 0, 0, errors.New("invalid protobuf field number")
+	}
+	return uint32(field), uint8(tag & 0x7), nil
 }
 
 func (c *protoCursor) skip(wireType uint8) error {
@@ -78,7 +85,7 @@ func (c *protoCursor) skip(wireType uint8) error {
 		_, err := c.readBytes()
 		return err
 	case wireFixed32:
-		if c.pos+4 > len(c.b) {
+		if c.pos < 0 || c.pos > len(c.b) || len(c.b)-c.pos < 4 {
 			return errors.New("truncated protobuf fixed32")
 		}
 		c.pos += 4

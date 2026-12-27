@@ -22,7 +22,6 @@ func isRunningUnderServiceManager() bool {
 
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	oldPath := exePath + ".old"
-	_ = os.Remove(oldPath)
 
 	hadOld := false
 	if err := os.Rename(exePath, oldPath); err == nil {

@@ -3,6 +3,8 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -273,6 +275,48 @@ func canReadTrackedFile(state OffsetStore, path string) bool {
 	return true
 }
 
+type fileFingerprintStore interface {
+	GetFileFingerprint(path string) string
+	SetFileFingerprint(path, fingerprint string)
+}
+
+const fileFingerprintBytes = 4096
+
+func fileHeadFingerprint(path string, offset int64) (string, error) {
+	f, _, err := openRegularReadOnly(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	hash := sha256.New()
+	limit := int64(fileFingerprintBytes)
+	if offset < limit {
+		limit = offset
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if _, err := io.Copy(hash, io.LimitReader(f, limit)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func updateFileFingerprint(state OffsetStore, path string) {
+	store, ok := state.(fileFingerprintStore)
+	if !ok {
+		return
+	}
+	offset := state.GetOffset(path)
+	if offset <= 0 {
+		return
+	}
+	if fingerprint, err := fileHeadFingerprint(path, offset); err == nil {
+		store.SetFileFingerprint(path, fingerprint)
+	}
+}
+
 func claimTrackedFile(state OffsetStore, path string) {
 	if checkpoint, ok := state.(*store.Checkpoint); ok {
 		checkpoint.ClaimFile(path)
@@ -312,8 +356,21 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 	// Fast path: stat before open so unchanged historical JSONL files avoid open/close syscalls.
 	if state != nil {
 		if stInfo, stErr := statRegularFile(path); stErr == nil {
-			if off := state.GetOffset(path); off > 0 && off == stInfo.Size() {
-				return nil
+			if off := state.GetOffset(path); off > 0 && off <= stInfo.Size() {
+				if fingerprintStore, ok := state.(fileFingerprintStore); ok {
+					if current, fingerprintErr := fileHeadFingerprint(path, off); fingerprintErr == nil {
+						stored := fingerprintStore.GetFileFingerprint(path)
+						if stored == "" {
+							fingerprintStore.SetFileFingerprint(path, current)
+						} else if stored != current {
+							state.SetOffset(path, 0)
+							fingerprintStore.SetFileFingerprint(path, current)
+						}
+					}
+				}
+				if off = state.GetOffset(path); off > 0 && off == stInfo.Size() {
+					return nil
+				}
 			}
 		}
 	}
@@ -325,6 +382,7 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 
 	startOffset := resumeJSONLOffset(state, path, info.Size())
 	if startOffset == info.Size() {
+		updateFileFingerprint(state, path)
 		return nil
 	}
 
@@ -374,5 +432,6 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 	if state != nil && curOffset != startOffset {
 		state.SetOffset(path, curOffset)
 	}
+	updateFileFingerprint(state, path)
 	return nil
 }

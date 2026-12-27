@@ -31,6 +31,101 @@ type memOffsetStore struct {
 	offsets  map[string]int64
 }
 
+func TestCustomRulesValidationBoundaries(t *testing.T) {
+	ruleYAML := func(name, glob, format, model string) []byte {
+		return []byte(fmt.Sprintf("custom_rules:\n  - name: %s\n    glob: %s\n    format: %s\n    fields:\n      model: %s\n", name, glob, format, model))
+	}
+
+	parsed, err := ParseCustomRules(ruleYAML("my-tool", "logs/*.jsonl", "", "metadata.model"))
+	if err != nil {
+		t.Fatalf("valid custom rules: %v", err)
+	}
+	if len(parsed) != 1 || parsed[0].Format != "jsonl" {
+		t.Fatalf("parsed rules = %#v, want one jsonl rule", parsed)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "reserved tool", data: ruleYAML(protocol.ToolCodex, "logs/*.jsonl", "jsonl", "model")},
+		{name: "invalid tool", data: ruleYAML("bad name", "logs/*.jsonl", "jsonl", "model")},
+		{name: "duplicate tool", data: []byte("custom_rules:\n  - name: my-tool\n    glob: a.jsonl\n    fields:\n      model: model\n  - name: my-tool\n    glob: b.jsonl\n    fields:\n      model: model\n")},
+		{name: "invalid glob", data: ruleYAML("my-tool", "logs/[.jsonl", "jsonl", "model")},
+		{name: "invalid field path", data: ruleYAML("my-tool", "logs/*.jsonl", "jsonl", "metadata..model")},
+		{name: "sqlite format", data: ruleYAML("my-tool", "logs/*.db", "sqlite", "model")},
+	} {
+		if _, err := ParseCustomRules(tc.data); err == nil {
+			t.Errorf("%s: ParseCustomRules unexpectedly succeeded", tc.name)
+		}
+	}
+
+	if _, err := ParseCustomRules([]byte(strings.Repeat("x", maxCustomRulesFileBytes+1))); err == nil {
+		t.Fatal("oversized custom rules file unexpectedly succeeded")
+	}
+}
+
+func TestNewCustomRulesAdapterFiltersInvalidRules(t *testing.T) {
+	fields := config.CustomRuleFields{Model: "model", InputTokens: "input"}
+	adapter := NewCustomRulesAdapter([]config.CustomRule{
+		{Name: "my-tool", Glob: "*.jsonl", Fields: fields},
+		{Name: "my-tool", Glob: "other.jsonl", Fields: fields},
+		{Name: protocol.ToolCustom, Glob: "custom.jsonl", Fields: fields},
+		{Name: "bad/name", Glob: "bad.jsonl", Fields: fields},
+		{Name: "broken-path", Glob: "broken.jsonl", Fields: config.CustomRuleFields{Model: "model..name"}},
+	})
+	if len(adapter.Rules) != 1 || adapter.Rules[0].Name != "my-tool" {
+		t.Fatalf("filtered rules = %#v, want only my-tool", adapter.Rules)
+	}
+}
+
+func TestCustomRulesNumericAndFieldPathBoundaries(t *testing.T) {
+	if got := compileDotPath("metadata..model"); got != nil {
+		t.Fatalf("invalid dot path compiled as %#v", got)
+	}
+	if got := compileDotPath(" metadata.model "); len(got) != 2 || got[0] != "metadata" || got[1] != "model" {
+		t.Fatalf("valid dot path compiled as %#v", got)
+	}
+
+	fields := compileCustomFields(config.CustomRuleFields{
+		Model: "model", InputTokens: "input", OutputTokens: "output",
+		CacheReadTokens: "cache_read", CacheWriteTokens: "cache_write",
+	})
+	rec, ok := extractCustomRecord("device", "my-tool", "session.jsonl", "message", fields, map[string]any{
+		"model":       "model-a",
+		"input":       math.NaN(),
+		"output":      math.Inf(1),
+		"cache_read":  -1,
+		"cache_write": 3,
+	})
+	if !ok {
+		t.Fatal("numeric boundary record was rejected")
+	}
+	if rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.CacheReadTokens != 0 || rec.CacheWriteTokens != 3 {
+		t.Fatalf("numeric values = %#v, want invalid values zero and cache_write 3", rec)
+	}
+}
+
+func TestCustomRulesCollectsJSONLFromTemporaryRoot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	if err := os.WriteFile(path, []byte(`{"model":"model-a","input":4,"output":2}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewCustomRulesAdapter([]config.CustomRule{{
+		Name: "my-tool", Glob: "*.jsonl", Format: "jsonl",
+		Fields: config.CustomRuleFields{Model: "model", InputTokens: "input", OutputTokens: "output"},
+	}})
+	records, err := adapter.Collect(context.Background(), []string{dir}, nil)
+	if err != nil {
+		t.Fatalf("collect custom JSONL: %v", err)
+	}
+	if len(records) != 1 || records[0].Tool != "my-tool" || records[0].InputTokens != 4 || records[0].OutputTokens != 2 {
+		t.Fatalf("collected records = %#v, want one my-tool record", records)
+	}
+}
+
 func newMemStore() *memOffsetStore {
 	return &memOffsetStore{
 		deviceID: "test-device-1",
@@ -4641,4 +4736,303 @@ func TestAuditFixesRegressions(t *testing.T) {
 			t.Fatalf("catpaw should fall back to cached_tokens when cache_read_tokens==0, got recs=%+v err=%v", cpRecs, err)
 		}
 	})
+}
+
+func TestScanJSONLIncrementalTracksFileFingerprints(t *testing.T) {
+	scan := func(t *testing.T, path string, state *store.Store) []string {
+		t.Helper()
+		var lines []string
+		records := make([]protocol.UsageRecordDTO, 0)
+		err := scanJSONLIncremental(context.Background(), path, state, &records, func(line []byte, _ int64) error {
+			lines = append(lines, string(line))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scanJSONLIncremental: %v", err)
+		}
+		return lines
+	}
+
+	newStore := func(t *testing.T) *store.Store {
+		t.Helper()
+		state, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		return state
+	}
+
+	t.Run("append reads only new lines", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		initial := "{\"id\":\"one\"}\n"
+		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state := newStore(t)
+		if got := scan(t, path, state); strings.Join(got, "\n") != `{"id":"one"}` {
+			t.Fatalf("initial scan = %v", got)
+		}
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("{\"id\":\"two\"}\n"); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := scan(t, path, state)
+		if len(got) != 1 || got[0] != `{"id":"two"}` {
+			t.Fatalf("append scan = %v, want only new line", got)
+		}
+	})
+
+	t.Run("equal length replacement is rescanned", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		oldContent := "{\"id\":\"old-a\"}\n{\"id\":\"old-b\"}\n"
+		newContent := "{\"id\":\"new-a\"}\n{\"id\":\"new-b\"}\n"
+		if len(oldContent) != len(newContent) {
+			t.Fatal("replacement fixtures must have equal length")
+		}
+		if err := os.WriteFile(path, []byte(oldContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state := newStore(t)
+		if got := scan(t, path, state); len(got) != 2 {
+			t.Fatalf("initial scan = %v, want 2 lines", got)
+		}
+		if err := os.WriteFile(path, []byte(newContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := scan(t, path, state)
+		if len(got) != 2 || got[0] != `{"id":"new-a"}` || got[1] != `{"id":"new-b"}` {
+			t.Fatalf("replacement scan = %v, want both new lines", got)
+		}
+	})
+
+	t.Run("shorter rewrite starts from zero", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		oldContent := "{\"id\":\"long-a\"}\n{\"id\":\"long-b\"}\n"
+		newContent := "{\"id\":\"short\"}\n"
+		if err := os.WriteFile(path, []byte(oldContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state := newStore(t)
+		if got := scan(t, path, state); len(got) != 2 {
+			t.Fatalf("initial scan = %v, want 2 lines", got)
+		}
+		if err := os.WriteFile(path, []byte(newContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := scan(t, path, state)
+		if len(got) != 1 || got[0] != `{"id":"short"}` {
+			t.Fatalf("shorter rewrite scan = %v, want one new line", got)
+		}
+	})
+
+	t.Run("longer replacement is detected after restart", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "events.jsonl")
+		statePath := filepath.Join(dir, "state.json")
+		oldContent := "{\"id\":\"old\"}\n"
+		newContent := "{\"id\":\"new-a\"}\n{\"id\":\"new-b\"}\n"
+		if len(newContent) <= len(oldContent) {
+			t.Fatal("replacement fixture must be longer than the old offset")
+		}
+		if err := os.WriteFile(path, []byte(oldContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		state, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpoint := state.BeginCollection("codex", store.ToolRoots)
+		initialRecords := make([]protocol.UsageRecordDTO, 0)
+		if err := scanJSONLIncremental(context.Background(), path, checkpoint, &initialRecords, func([]byte, int64) error { return nil }); err != nil {
+			t.Fatalf("initial scan: %v", err)
+		}
+		checkpoint.Commit(initialRecords)
+		if err := state.Save(); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+
+		if err := os.WriteFile(path, []byte(newContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		restartedRecords := make([]protocol.UsageRecordDTO, 0)
+		restartedCheckpoint := restarted.BeginCollection("codex", store.ToolRoots)
+		if err := scanJSONLIncremental(context.Background(), path, restartedCheckpoint, &restartedRecords, func(line []byte, _ int64) error {
+			lines = append(lines, string(line))
+			return nil
+		}); err != nil {
+			t.Fatalf("restarted scan: %v", err)
+		}
+		if len(lines) != 2 || lines[0] != `{"id":"new-a"}` || lines[1] != `{"id":"new-b"}` {
+			t.Fatalf("restarted replacement scan = %v, want both new lines", lines)
+		}
+	})
+}
+
+func TestCustomRulesValidation(t *testing.T) {
+	for _, tc := range []struct {
+		label, name, glob, format, model, input string
+	}{
+		{"empty name", " ", "*.jsonl", "", "model", "in"},
+		{"uppercase", "MyTool", "*.jsonl", "", "model", "in"},
+		{"leading dash", "-tool", "*.jsonl", "", "model", "in"},
+		{"invalid separator", "my/tool", "*.jsonl", "", "model", "in"},
+		{"long name", strings.Repeat("a", protocol.MaxToolLen+1), "*.jsonl", "", "model", "in"},
+		{"reserved", " " + protocol.ToolCodex + " ", "*.jsonl", "", "model", "in"},
+		{"empty glob", "demo", " ", "", "model", "in"},
+		{"bad glob", "demo", "logs/**/[", "", "model", "in"},
+		{"bad suffix", "demo", "file*[", "", "model", "in"},
+		{"parent directory", "demo", "../*.jsonl", "", "model", "in"},
+		{"unsupported format", "demo", "*.jsonl", "csv", "model", "in"},
+		{"missing model", "demo", "*.jsonl", "", "", "in"},
+		{"empty segment", "demo", "*.jsonl", "", "meta..model", "in"},
+		{"blank segment", "demo", "*.jsonl", "", "model", "usage. .in"},
+		{"long field", "demo", "*.jsonl", "", "model", strings.Repeat("x", maxCustomRuleFieldPathBytes+1)},
+		{"deep field", "demo", "*.jsonl", "", "model", strings.Repeat("a.", maxCustomRuleFieldPathDepth) + "in"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			data := fmt.Sprintf(`[{"name":%q,"glob":%q,"format":%q,"fields":{"model":%q,"input_tokens":%q}}]`,
+				tc.name, tc.glob, tc.format, tc.model, tc.input)
+			if _, err := ParseCustomRules([]byte(data)); err == nil {
+				t.Fatal("invalid rule accepted")
+			}
+		})
+	}
+
+	rule := config.CustomRule{Name: " demo_2 ", Glob: " *.jsonl ", Fields: config.CustomRuleFields{Model: "model", InputTokens: "in"}}
+	duplicate := rule
+	duplicate.Name, duplicate.Glob = "demo_2", "*.json"
+	rules := []config.CustomRule{rule, duplicate}
+	for _, adapter := range DefaultAdapters() {
+		reserved := rule
+		reserved.Name = adapter.Name()
+		rules = append(rules, reserved)
+	}
+	for _, name := range []string{protocol.ToolRooCode, protocol.ToolCustom, protocol.ToolHook, protocol.ToolOTLP} {
+		reserved := rule
+		reserved.Name = name
+		rules = append(rules, reserved)
+	}
+	got := NewCustomRulesAdapter(rules).Rules
+	if len(got) != 1 || got[0].Name != "demo_2" || got[0].Glob != "*.jsonl" || got[0].Format != "jsonl" {
+		t.Fatal("constructor must keep only the first normalized non-reserved rule")
+	}
+	if _, err := ParseCustomRules([]byte(`custom_rules:
+  - {name: " demo_2 ", glob: "*.jsonl", fields: {model: model}}
+  - {name: demo_2, glob: "*.json", fields: {model: model}}`)); err == nil {
+		t.Fatal("duplicate normalized names accepted")
+	}
+}
+
+func TestCustomRulesLimits(t *testing.T) {
+	var rules []string
+	for i := 0; i < maxCustomRules; i++ {
+		rules = append(rules, fmt.Sprintf(`{"name":"demo%d","glob":"*.jsonl","fields":{"model":"model","input_tokens":"in"}}`, i))
+	}
+	data := "[" + strings.Join(rules, ",") + "]"
+	data += strings.Repeat(" ", maxCustomRulesFileBytes-len(data))
+	if parsed, err := ParseCustomRules([]byte(data)); err != nil || len(parsed) != maxCustomRules {
+		t.Fatalf("rule or file limit rejected at boundary: count=%d err=%v", len(parsed), err)
+	}
+	if _, err := ParseCustomRules([]byte(data + " ")); err == nil {
+		t.Fatal("oversized rules file accepted")
+	}
+	rules = append(rules, `{"name":"extra","glob":"*.jsonl","fields":{"model":"model","input_tokens":"in"}}`)
+	if _, err := ParseCustomRules([]byte("[" + strings.Join(rules, ",") + "]")); err == nil {
+		t.Fatal("too many rules accepted")
+	}
+}
+
+func TestCustomRulesCollection(t *testing.T) {
+	for _, format := range []string{"jsonl", "json"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			data := fmt.Sprintf(`custom_rules:
+  - name: " local-ai "
+    glob: "events.%s"
+    format: " %s "
+    fields:
+      model: meta.model
+      input_tokens: usage.in
+      output_tokens: usage.out
+      cache_read_tokens: usage.read
+      cache_write_tokens: usage.write
+      session_id: meta.session
+      project_path: meta.project
+      timestamp: ts`, format, strings.ToUpper(format))
+			rules, err := ParseCustomRules([]byte(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := []string{
+				`{"meta":{"model":"demo"},"usage":{"in":-1,"out":1.5}}`,
+				`{"meta":{"model":"demo"},"usage":{"in":1.00000000000000001}}`,
+				`{"meta":{"model":"demo"},"usage":{"in":true,"write":"9223372036854775808"}}`,
+				`{"meta":{"model":"demo"},"usage":{"in":0}}`,
+				fmt.Sprintf(`{"meta":{"model":"demo"},"usage":{"in":-1,"out":1,"read":%d,"write":"bad"}}`, protocol.MaxTokenCount+1),
+				fmt.Sprintf(`{"meta":{"model":"demo","session":"run-a","project":"project-a"},"usage":{"in":%d,"out":"12","read":3},"ts":"2026-01-02T03:04:05Z"}`, protocol.MaxTokenCount),
+			}
+			content := strings.Join(rows, "\n") + "\n"
+			if format == "json" {
+				content = "[" + strings.Join(rows, ",") + "]"
+			}
+			path := filepath.Join(dir, "events."+format)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			roots := []string{dir}
+			reserved := rules[0]
+			reserved.Name = protocol.ToolCodex
+			direct := &CustomRulesAdapter{Rules: []config.CustomRule{reserved}}
+			if direct.Detect(roots).Detected {
+				t.Fatal("directly supplied reserved rule detected a file")
+			}
+			if got, err := direct.Collect(context.Background(), roots, newMemStore()); err != nil || len(got) != 0 {
+				t.Fatal("directly supplied reserved rule was not skipped")
+			}
+			adapter := NewCustomRulesAdapter(rules)
+			state := newMemStore()
+			records, err := adapter.Collect(context.Background(), roots, state)
+			if err != nil || len(records) != 2 {
+				t.Fatalf("expected two records with usable counters, count=%d err=%v", len(records), err)
+			}
+			mixed := records[0]
+			if mixed.InputTokens != 0 || mixed.OutputTokens != 1 || mixed.CacheReadTokens != protocol.MaxTokenCount || mixed.CacheWriteTokens != 0 {
+				t.Fatal("invalid counters must not discard valid counters in the same record")
+			}
+			rec := records[1]
+			if rec.Tool != "local-ai" || rec.Model != "demo" || rec.InputTokens != protocol.MaxTokenCount ||
+				rec.OutputTokens != 12 || rec.CacheReadTokens != 3 || rec.CacheWriteTokens != 0 ||
+				!rec.RecordedAt.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) {
+				t.Fatal("incorrect declarative field mapping")
+			}
+			if rec.SessionHash != protocol.HashOneWay("run-a") || rec.ProjectHash != protocol.HashOneWay("project-a") {
+				t.Fatal("session and project must be hashed")
+			}
+			if err := protocol.ValidateUsageRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := adapter.Collect(context.Background(), roots, state); err != nil || len(again) != 0 {
+				t.Fatalf("unchanged input was re-emitted, count=%d err=%v", len(again), err)
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != content {
+				t.Fatal("collection changed the input file")
+			}
+		})
+	}
 }

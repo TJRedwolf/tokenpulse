@@ -255,14 +255,45 @@ func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 
 var receiverGzipReaderPool sync.Pool
 
+// limitedByteReader prevents gzip.Reader from buffering bytes past the first
+// member, so the existing first-member-only behavior has an exact compressed
+// byte limit.
+type limitedByteReader struct {
+	reader *io.LimitedReader
+}
+
+func (r *limitedByteReader) Read(p []byte) (int, error) {
+	return r.reader.Read(p)
+}
+
+func (r *limitedByteReader) ReadByte() (byte, error) {
+	var b [1]byte
+	n, err := r.reader.Read(b[:])
+	if n == 1 {
+		return b[0], nil
+	}
+	if err == nil {
+		return 0, io.ErrNoProgress
+	}
+	return 0, err
+}
+
+func recycleReceiverGzipReader(gr *gzip.Reader) {
+	_ = gr.Close()
+	// Reset with an empty reader to drop the request-scoped reader before pooling.
+	_ = gr.Reset(strings.NewReader(""))
+	receiverGzipReaderPool.Put(gr)
+}
+
 func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
 	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "gzip") {
 		limitedCompressed := &io.LimitedReader{R: req.Body, N: maxBytes + 1}
+		compressedReader := &limitedByteReader{reader: limitedCompressed}
 		var gr *gzip.Reader
 		if pooled := receiverGzipReaderPool.Get(); pooled != nil {
 			gr = pooled.(*gzip.Reader)
-			if err := gr.Reset(limitedCompressed); err != nil {
-				receiverGzipReaderPool.Put(gr)
+			if err := gr.Reset(compressedReader); err != nil {
+				recycleReceiverGzipReader(gr)
 				if limitedCompressed.N == 0 {
 					return nil, true, nil
 				}
@@ -270,7 +301,7 @@ func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
 			}
 		} else {
 			var err error
-			gr, err = gzip.NewReader(limitedCompressed)
+			gr, err = gzip.NewReader(compressedReader)
 			if err != nil {
 				if limitedCompressed.N == 0 {
 					return nil, true, nil
@@ -280,14 +311,19 @@ func readRequestBody(req *http.Request, maxBytes int64) ([]byte, bool, error) {
 		}
 		gr.Multistream(false)
 		defer func() {
-			_ = gr.Close()
-			receiverGzipReaderPool.Put(gr)
+			recycleReceiverGzipReader(gr)
 		}()
 		body, tooLarge, err := readLimitedBody(gr, maxBytes)
-		if limitedCompressed.N == 0 {
+		if err != nil {
+			if limitedCompressed.N == 0 {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		if tooLarge || limitedCompressed.N == 0 {
 			return nil, true, nil
 		}
-		return body, tooLarge, err
+		return body, false, nil
 	}
 	return readLimitedBody(req.Body, maxBytes)
 }

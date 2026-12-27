@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -236,5 +237,184 @@ func TestLoadAcceptsReadOnlyCredentialFilesWithoutWarning(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "WARNING") {
 		t.Fatalf("expected warning for 0640 token file, got %q", logBuf.String())
+	}
+}
+
+func TestConfigYAMLAndEnvNormalization(t *testing.T) {
+	for _, name := range []string{"TOKENPULSE_NAME", "TOKENPULSE_TOKEN", "TOKENPULSE_TOKEN_FILE", "TOKENPULSE_INTERVAL", "TOKENPULSE_PROXY_URL", "TOKENPULSE_DISABLED_TOOLS"} {
+		t.Setenv(name, "  ")
+	}
+	const input = `
+name: "  "
+device_name: " yaml-agent "
+token: " sample-dev-1 "
+proxy_url: " https://proxy.example.com:443 "
+disabled_tools: [" CODEX ", "", "Custom", "codex", "CUSTOM"]
+future_option: true
+`
+	load := func(opts LoadOptions) *Config {
+		t.Helper()
+		cfg := &Config{Interval: DefaultInterval}
+		if err := decodeConfig(strings.NewReader(input), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyOverrides(cfg, opts); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	cfg := load(LoadOptions{})
+	if cfg.DeviceName != "yaml-agent" || cfg.Token != "sample-dev-1" || cfg.ProxyURL != "https://proxy.example.com:443" || cfg.Interval != DefaultInterval {
+		t.Fatal("YAML trimming, legacy fallback or interval default failed")
+	}
+	if !slices.Equal(cfg.DisabledTools, []string{"codex", "custom"}) {
+		t.Fatal("YAML tool names were not normalized in first-seen order")
+	}
+
+	t.Setenv("TOKENPULSE_DISABLED_TOOLS", " Custom, , OTHER,custom, ")
+	t.Setenv("TOKENPULSE_INTERVAL", " 2m ")
+	t.Setenv("TOKENPULSE_TOKEN_FILE", "unused")
+	t.Setenv("TOKENPULSE_TOKEN", " sample-dev-2 ")
+	cfg = load(LoadOptions{})
+	if cfg.Token != "sample-dev-2" || cfg.Interval != 2*time.Minute || !slices.Equal(cfg.DisabledTools, []string{"custom", "other"}) {
+		t.Fatal("environment overrides were not normalized")
+	}
+
+	t.Setenv("TOKENPULSE_INTERVAL", "invalid")
+	t.Setenv("TOKENPULSE_TOKEN", "")
+	cfg = load(LoadOptions{Token: " sample-dev-3 ", Interval: time.Second})
+	if cfg.Token != "sample-dev-3" || cfg.Interval != time.Second {
+		t.Fatal("CLI overrides did not take precedence")
+	}
+}
+
+func TestInvalidIntervals(t *testing.T) {
+	t.Setenv("TOKENPULSE_TOKEN_FILE", "")
+	t.Setenv("TOKENPULSE_PROXY_URL", "")
+	for _, value := range []string{"0s", "-1s", "invalid"} {
+		t.Setenv("TOKENPULSE_INTERVAL", value)
+		if _, err := applyOverrides(&Config{Interval: DefaultInterval}, LoadOptions{}); err == nil {
+			t.Fatalf("accepted environment interval %q", value)
+		}
+		t.Setenv("TOKENPULSE_INTERVAL", "")
+		cfg := &Config{Interval: DefaultInterval}
+		if err := decodeConfig(strings.NewReader("interval: "+value), cfg); err == nil {
+			if _, err := applyOverrides(cfg, LoadOptions{}); err == nil {
+				t.Fatalf("accepted YAML interval %q", value)
+			}
+		}
+	}
+}
+
+func TestProxyURLValidation(t *testing.T) {
+	t.Setenv("TOKENPULSE_TOKEN_FILE", "")
+	t.Setenv("TOKENPULSE_INTERVAL", "")
+	for _, raw := range []string{"proxy.example.com", "ftp://proxy.example.com", "http://:80", "https://proxy.example.com:", "http://proxy.example.com:0", "http://proxy.example.com:65536", "http://proxy.example.com:bad"} {
+		t.Setenv("TOKENPULSE_PROXY_URL", raw)
+		_, err := applyOverrides(&Config{Interval: DefaultInterval}, LoadOptions{})
+		if err == nil || strings.Contains(err.Error(), raw) {
+			t.Fatal("expected a proxy error without the input URL")
+		}
+	}
+	t.Setenv("TOKENPULSE_PROXY_URL", " http://proxy.example.com:65535 ")
+	cfg, err := applyOverrides(&Config{Interval: DefaultInterval, ProxyURL: "invalid"}, LoadOptions{})
+	if err != nil || cfg.ProxyURL != "http://proxy.example.com:65535" {
+		t.Fatal("valid environment proxy did not override YAML")
+	}
+}
+
+func TestTokenReaderBoundaries(t *testing.T) {
+	for _, input := range []string{"", " \r\n", "a\nb", "a b", "a\x00b", strings.Repeat("a", maxTokenFileBytes+1)} {
+		if _, err := readToken(strings.NewReader(input)); err == nil {
+			t.Fatal("accepted invalid file contents")
+		}
+	}
+	input := "sample-dev-1" + strings.Repeat(" ", maxTokenFileBytes-len("sample-dev-1"))
+	if got, err := readToken(strings.NewReader(input)); err != nil || got != "sample-dev-1" {
+		t.Fatal("expected a trimmed value at the byte limit")
+	}
+}
+
+func TestConfigSizeAndSavePreflight(t *testing.T) {
+	input := "#" + strings.Repeat("a", maxConfigBytes-1)
+	if err := decodeConfig(strings.NewReader(input), &Config{}); err != nil {
+		t.Fatalf("config at size limit: %v", err)
+	}
+	if err := decodeConfig(strings.NewReader(input+"a"), &Config{}); err == nil {
+		t.Fatal("accepted oversized YAML")
+	}
+	for _, cfg := range []*Config{nil, {DeviceName: input}, {Interval: -time.Second}, {ProxyURL: "invalid"}} {
+		if _, err := encodeConfig(cfg); err == nil {
+			t.Fatal("invalid config passed save preflight")
+		}
+	}
+	cfg := &Config{DeviceName: "test-agent"}
+	data, err := encodeConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Config
+	if err := decodeConfig(bytes.NewReader(data), &saved); err != nil || saved.Interval != DefaultInterval || cfg.Interval != 0 {
+		t.Fatal("saving should default the interval without modifying the caller")
+	}
+}
+
+func TestLoadMissingAndNegativeYAMLInterval(t *testing.T) {
+	t.Setenv("TOKENPULSE_INTERVAL", "")
+	t.Setenv("TOKENPULSE_PROXY_URL", "")
+	t.Setenv("TOKENPULSE_TOKEN_FILE", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	opts := LoadOptions{ConfigPath: path}
+	if err := os.WriteFile(path, []byte("name: test-agent\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Interval != DefaultInterval {
+		t.Fatalf("omitted interval: got %v, want %v", cfg.Interval, DefaultInterval)
+	}
+	if err := os.WriteFile(path, []byte("interval: -5s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(opts); err == nil {
+		t.Fatal("Load accepted a negative YAML interval")
+	}
+}
+
+func TestSaveNilAndZeroInterval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(path, nil); err == nil {
+		t.Fatal("Save accepted a nil config")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected no file after saving nil, stat error: %v", err)
+	}
+	if err := Save(path, &Config{Interval: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fileperm.VerifyOwnerOnly(path); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("saved mode: got %04o, want 0600", info.Mode().Perm())
+	}
+	// Decode without Load's defaults so an omitted interval cannot pass.
+	var saved Config
+	if err := decodeConfig(f, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Interval != DefaultInterval {
+		t.Fatalf("saved interval: got %v, want %v", saved.Interval, DefaultInterval)
 	}
 }

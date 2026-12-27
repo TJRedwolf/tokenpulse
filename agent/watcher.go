@@ -8,12 +8,56 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
 	"github.com/fsnotify/fsnotify"
 )
 
-const maxWatchedDirs = 2048
+const (
+	maxWatchedDirs    = 2048
+	maxDebouncedPaths = 4096
+)
+
+// addWatchPath reports whether a new path overflowed the set and requires a full scan.
+func addWatchPath(paths map[string]struct{}, path string) bool {
+	if path == "" {
+		return false
+	}
+	if len(paths) >= maxDebouncedPaths {
+		if _, exists := paths[path]; exists {
+			return false
+		}
+		clear(paths)
+		return true
+	}
+	paths[path] = struct{}{}
+	return false
+}
+
+type watchTimers struct {
+	debounce, maxWait     *time.Timer
+	debounceCh, maxWaitCh <-chan time.Time
+}
+
+func (t *watchTimers) reset() {
+	const delay = 2 * time.Second
+	if t.debounce != nil {
+		t.debounce.Reset(delay)
+		return
+	}
+	t.debounce = time.NewTimer(delay)
+	t.maxWait = time.NewTimer(10 * time.Second)
+	t.debounceCh, t.maxWaitCh = t.debounce.C, t.maxWait.C
+}
+
+func (t *watchTimers) stop() {
+	if t.debounce != nil {
+		t.debounce.Stop()
+		t.maxWait.Stop()
+		*t = watchTimers{}
+	}
+}
 
 var skipWatchDirs = map[string]struct{}{
 	".git":         {},
@@ -43,6 +87,18 @@ func newDirWatcher(cap int) (*dirWatcher, error) {
 		toolRoots: make(map[string][]string),
 		cap:       cap,
 	}, nil
+}
+
+func (dw *dirWatcher) channels() (<-chan fsnotify.Event, <-chan error) {
+	if dw == nil {
+		return nil, nil
+	}
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	if dw.watcher == nil {
+		return nil, nil
+	}
+	return dw.watcher.Events, dw.watcher.Errors
 }
 
 func (dw *dirWatcher) close() error {
@@ -95,25 +151,35 @@ func (dw *dirWatcher) pruneMissing(paths []string) {
 	}
 }
 
+func watchRoots(results []adapters.DetectResult) (map[string][]string, []string) {
+	byTool := make(map[string][]string, len(results))
+	seen := make(map[string]map[string]bool)
+	var roots []string
+	for _, res := range results {
+		for _, r := range res.Paths {
+			if r == "" {
+				continue
+			}
+			root := filepath.Clean(r)
+			if seen[root] == nil {
+				seen[root] = make(map[string]bool)
+				roots = append(roots, root)
+			}
+			if !seen[root][res.Tool] {
+				seen[root][res.Tool] = true
+				byTool[res.Tool] = append(byTool[res.Tool], root)
+			}
+		}
+	}
+	return byTool, roots
+}
+
 func (dw *dirWatcher) refresh(results []adapters.DetectResult) {
+	nextRoots, rootsToWatch := watchRoots(results)
 	dw.mu.Lock()
 	if dw.watcher == nil {
 		dw.mu.Unlock()
 		return
-	}
-	nextRoots := make(map[string][]string, len(results))
-	var rootsToWatch []string
-	for _, res := range results {
-		if len(res.Paths) == 0 {
-			continue
-		}
-		cleaned := make([]string, 0, len(res.Paths))
-		for _, r := range res.Paths {
-			c := filepath.Clean(r)
-			cleaned = append(cleaned, c)
-			rootsToWatch = append(rootsToWatch, c)
-		}
-		nextRoots[res.Tool] = cleaned
 	}
 	dw.toolRoots = nextRoots
 	watchedSnapshot := make([]string, 0, len(dw.watched))

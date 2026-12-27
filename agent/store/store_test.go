@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -232,6 +233,8 @@ func TestStorePruneMissingOffsetsAndConcurrentSave(t *testing.T) {
 	}
 	st.SetOffset(existing, 10)
 	st.SetOffset(missing, 20)
+	st.SetFileFingerprint(existing, "existing-fingerprint")
+	st.SetFileFingerprint(missing, "missing-fingerprint")
 	if err := st.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -242,6 +245,9 @@ func TestStorePruneMissingOffsetsAndConcurrentSave(t *testing.T) {
 	}
 	if st.GetOffset(existing) != 10 || st.GetOffset(missing) != 0 {
 		t.Fatalf("unexpected offsets after prune: existing=%d missing=%d", st.GetOffset(existing), st.GetOffset(missing))
+	}
+	if st.GetFileFingerprint(existing) != "existing-fingerprint" || st.GetFileFingerprint(missing) != "" {
+		t.Fatalf("unexpected fingerprints after prune: existing=%q missing=%q", st.GetFileFingerprint(existing), st.GetFileFingerprint(missing))
 	}
 	if !st.Dirty() {
 		t.Fatalf("expected store dirty after pruning")
@@ -639,4 +645,194 @@ func BenchmarkStoreSaveConcurrent(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestStoreLargeBatchOverflowKeepsNewestRecords(t *testing.T) {
+	st, err := OpenWithMaxQueue(filepath.Join(t.TempDir(), "state.json"), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := make([]protocol.UsageRecordDTO, 8)
+	for i := range records {
+		records[i].InputTokens = int64(i)
+	}
+
+	st.Enqueue(records)
+	batch, token := st.PeekBatchWithToken(10)
+	if token != 5 || len(batch) != 3 {
+		t.Fatalf("unexpected queue snapshot token=%d len=%d", token, len(batch))
+	}
+	for i, record := range batch {
+		if record.InputTokens != int64(i+5) {
+			t.Fatalf("batch[%d].InputTokens=%d, want %d", i, record.InputTokens, i+5)
+		}
+	}
+	st.AckBatchToken(0, 3)
+	if got := st.QueueLen(); got != 3 {
+		t.Fatalf("stale token acknowledged records, queue len=%d", got)
+	}
+}
+
+func TestStoreLoadedStateBoundsQueueAndWatermarks(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	records := make([]protocol.UsageRecordDTO, 5)
+	for i := range records {
+		records[i].InputTokens = int64(i)
+	}
+	watermarks := make(map[string]TokenWatermark, maxPersistedLocalWatermarks+10)
+	for i := 0; i < maxPersistedLocalWatermarks+10; i++ {
+		watermarks[fmt.Sprintf("loaded-%d", i)] = TokenWatermark{Total: int64(i)}
+	}
+	data, err := json.Marshal(persistedState{
+		DeviceID:   "loaded-device",
+		Queue:      records,
+		Watermarks: watermarks,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := OpenWithMaxQueue(statePath, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.QueueLen(); got != 3 {
+		t.Fatalf("loaded queue len=%d, want 3", got)
+	}
+	if batch := st.PeekBatch(3); len(batch) != 3 || batch[0].InputTokens != 2 || batch[2].InputTokens != 4 {
+		t.Fatalf("loaded queue did not retain newest records: %+v", batch)
+	}
+	st.mu.Lock()
+	watermarkCount := len(st.state.Watermarks)
+	st.mu.Unlock()
+	if watermarkCount > maxPersistedLocalWatermarks {
+		t.Fatalf("loaded watermarks=%d, want <=%d", watermarkCount, maxPersistedLocalWatermarks)
+	}
+	if !st.Dirty() {
+		t.Fatal("expected bounded loaded state to be dirty for rewrite")
+	}
+}
+
+func TestStoreDailySentPrunesInvalidAndOutOfRangeDays(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	st.nowFn = func() time.Time { return now }
+	today := now.Format("2006-01-02")
+	cutoff := now.AddDate(0, 0, -maxDailyHistoryDays).Format("2006-01-02")
+	future := now.AddDate(0, 0, 1).Format("2006-01-02")
+	st.mu.Lock()
+	st.state.DailySent = map[string]int64{
+		today:        4,
+		cutoff:       2,
+		"2026-01-01": 1,
+		future:       9,
+		"invalid":    7,
+	}
+	st.mu.Unlock()
+
+	st.RecordSent(3)
+	st.mu.Lock()
+	_, hasToday := st.state.DailySent[today]
+	_, hasCutoff := st.state.DailySent[cutoff]
+	_, hasOld := st.state.DailySent["2026-01-01"]
+	_, hasFuture := st.state.DailySent[future]
+	_, hasInvalid := st.state.DailySent["invalid"]
+	todaySent := st.state.DailySent[today]
+	st.mu.Unlock()
+	if !hasToday || !hasCutoff || hasOld || hasFuture || hasInvalid || todaySent != 7 {
+		t.Fatalf("unexpected daily buckets: today=%v cutoff=%v old=%v future=%v invalid=%v total=%d", hasToday, hasCutoff, hasOld, hasFuture, hasInvalid, todaySent)
+	}
+}
+
+func TestStoreConcurrentInMemoryUpdates(t *testing.T) {
+	st, err := OpenWithMaxQueue(filepath.Join(t.TempDir(), "state.json"), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	st.nowFn = func() time.Time { return now }
+
+	const workers = 8
+	const iterations = 200
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				st.Enqueue([]protocol.UsageRecordDTO{{
+					DedupKey:    fmt.Sprintf("memory-%d-%d", worker, i),
+					InputTokens: int64(i),
+				}})
+				st.SetOffset(fmt.Sprintf("/memory/%d", worker), int64(i))
+				st.SetWatermark(fmt.Sprintf("memory-%d-%d", worker, i), TokenWatermark{Total: int64(i)})
+				st.RecordSent(1)
+				batch, token := st.PeekBatchWithToken(2)
+				if len(batch) > 0 {
+					st.AckBatchToken(token, len(batch))
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	if got, want := st.TodaySent(), int64(workers*iterations); got != want {
+		t.Fatalf("TodaySent=%d, want %d", got, want)
+	}
+	if got := st.QueueLen(); got > st.MaxQueueSize() {
+		t.Fatalf("queue len=%d exceeds max=%d", got, st.MaxQueueSize())
+	}
+	st.mu.Lock()
+	watermarkCount := len(st.state.Watermarks)
+	offsetCount := len(st.state.Offsets)
+	version := st.version
+	st.mu.Unlock()
+	if watermarkCount > maxPersistedLocalWatermarks || offsetCount > maxPersistedOffsets || version == 0 {
+		t.Fatalf("unexpected in-memory state watermark=%d offset=%d version=%d", watermarkCount, offsetCount, version)
+	}
+}
+
+func TestStoreSavePermissionsAndIdempotence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetOffset("/memory/save-check", 42)
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if st.Dirty() {
+		t.Fatal("store remained dirty after successful Save")
+	}
+	if err := fileperm.VerifyOwnerOnly(statePath); err != nil {
+		t.Fatalf("saved state permissions: %v", err)
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("saved state mode=%#o, want 0600", got)
+	}
+
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if st.Dirty() {
+		t.Fatal("idempotent Save marked a clean store dirty")
+	}
+	reloaded, err := Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.GetOffset("/memory/save-check"); got != 42 {
+		t.Fatalf("reloaded offset=%d, want 42", got)
+	}
 }

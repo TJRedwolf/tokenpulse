@@ -333,3 +333,243 @@ func TestClientSecurityHardening(t *testing.T) {
 		}
 	}
 }
+
+type clientTestRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f clientTestRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type clientTestReadCloser struct {
+	reader    io.Reader
+	readBytes atomic.Int64
+	closed    atomic.Bool
+}
+
+func (b *clientTestReadCloser) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	b.readBytes.Add(int64(n))
+	return n, err
+}
+
+func (b *clientTestReadCloser) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestClientRoundTripperRetryAfterAndBodyClose(t *testing.T) {
+	cli, err := NewWithOptions("http://localhost", "client-credential-value", Options{})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	var attempts atomic.Int32
+	var firstBody *clientTestReadCloser
+	var slept time.Duration
+	cli.baseDelay = time.Millisecond
+	cli.sleepFunc = func(_ context.Context, d time.Duration) error {
+		slept = d
+		return nil
+	}
+	cli.httpClient.Transport = clientTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			firstBody = &clientTestReadCloser{reader: strings.NewReader("busy")}
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     http.Header{"Retry-After": []string{"2"}},
+				Body:       firstBody,
+				Request:    req,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+			Request:    req,
+		}, nil
+	})
+
+	var out struct {
+		Accepted int `json:"accepted"`
+	}
+	if err := cli.postJSONWithRetry(context.Background(), "/api/tokenpulse/ingest", map[string]string{"value": "x"}, &out); err != nil {
+		t.Fatalf("postJSONWithRetry: %v", err)
+	}
+	if attempts.Load() != 2 || out.Accepted != 1 {
+		t.Fatalf("unexpected retry outcome: attempts=%d out=%+v", attempts.Load(), out)
+	}
+	if slept < 2*time.Second || slept > maxRetryAfter {
+		t.Fatalf("unexpected Retry-After wait: %v", slept)
+	}
+	if firstBody == nil || !firstBody.closed.Load() {
+		t.Fatal("retry response body was not closed")
+	}
+}
+
+func TestClientRoundTripperStopsRetryAfterContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cli, err := NewWithOptions("http://localhost", "client-credential-value", Options{})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	cli.maxRetries = 3
+	cli.sleepFunc = func(_ context.Context, _ time.Duration) error {
+		t.Fatal("sleep should not run after context cancellation")
+		return nil
+	}
+	var calls atomic.Int32
+	cli.httpClient.Transport = clientTestRoundTripper(func(_ *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		cancel()
+		return nil, errors.New("transport failure")
+	})
+
+	err = cli.postJSONWithRetry(ctx, "/api/tokenpulse/heartbeat", map[string]string{"value": "x"}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected one transport call after cancellation, got %d", calls.Load())
+	}
+}
+
+func TestClientRoundTripperBoundsErrorBodyAndClosesBody(t *testing.T) {
+	credential := "client-credential-value"
+	body := &clientTestReadCloser{
+		reader: strings.NewReader(credential + "\x00" + strings.Repeat("x", maxResponseBodyBytes+64)),
+	}
+	cli, err := NewWithOptions("http://localhost", credential, Options{})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	cli.httpClient.Transport = clientTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Body:       body,
+			Request:    req,
+		}, nil
+	})
+
+	err = cli.postJSONWithRetry(context.Background(), "/api/tokenpulse/ingest", map[string]string{"value": "x"}, nil)
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("expected *HTTPStatusError, got %v", err)
+	}
+	if len(statusErr.Body) > maxErrorBodyBytes {
+		t.Fatalf("error body length %d exceeds %d", len(statusErr.Body), maxErrorBodyBytes)
+	}
+	if strings.Contains(statusErr.Body, credential) || strings.Contains(err.Error(), credential) {
+		t.Fatalf("credential leaked in HTTP error: %v", err)
+	}
+	for _, r := range statusErr.Body {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("control character remained in HTTP error body: %q", r)
+		}
+	}
+	if body.readBytes.Load() > maxResponseBodyBytes+1 {
+		t.Fatalf("response read exceeded limit: %d", body.readBytes.Load())
+	}
+	if !body.closed.Load() {
+		t.Fatal("HTTP error response body was not closed")
+	}
+}
+
+func TestClientRoundTripperGzipBoundary(t *testing.T) {
+	var encodings []string
+	var wireBodies [][]byte
+	cli, err := NewWithOptions("http://localhost", "client-credential-value", Options{EnableGzip: true})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	cli.httpClient.Transport = clientTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		wireBody, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		encodings = append(encodings, req.Header.Get("Content-Encoding"))
+		wireBodies = append(wireBodies, wireBody)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+			Request:    req,
+		}, nil
+	})
+
+	if err := cli.postJSONWithRetry(context.Background(), "/api/tokenpulse/ingest", map[string]string{"value": "small"}, nil); err != nil {
+		t.Fatalf("small postJSONWithRetry: %v", err)
+	}
+	largeValue := strings.Repeat("a", gzipCompressMinSize)
+	if err := cli.postJSONWithRetry(context.Background(), "/api/tokenpulse/ingest", map[string]string{"value": largeValue}, nil); err != nil {
+		t.Fatalf("large postJSONWithRetry: %v", err)
+	}
+	if len(encodings) != 2 || encodings[0] != "" || encodings[1] != "gzip" {
+		t.Fatalf("unexpected content encodings: %q", encodings)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(wireBodies[1]))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decoded, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		t.Fatalf("decode gzip body: %v", err)
+	}
+	if payload["value"] != largeValue {
+		t.Fatal("gzip body did not preserve the original payload")
+	}
+}
+
+func TestParseRetryAfterBounds(t *testing.T) {
+	if got := parseRetryAfter("2"); got != 2*time.Second {
+		t.Fatalf("parseRetryAfter seconds = %v, want 2s", got)
+	}
+	future := time.Now().UTC().Add(45 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(future); got < 30*time.Second || got > 60*time.Second {
+		t.Fatalf("parseRetryAfter HTTP date = %v, want about 45s", got)
+	}
+	if got := parseRetryAfter(time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC).Format(http.TimeFormat)); got != maxRetryAfter {
+		t.Fatalf("parseRetryAfter distant HTTP date = %v, want %v", got, maxRetryAfter)
+	}
+	if got := parseRetryAfter("999999999999999999999999"); got != maxRetryAfter {
+		t.Fatalf("parseRetryAfter oversized seconds = %v, want %v", got, maxRetryAfter)
+	}
+	for _, raw := range []string{"-1", "-999999999999999999999999", "not-a-duration"} {
+		if got := parseRetryAfter(raw); got != 0 {
+			t.Errorf("parseRetryAfter(%q) = %v, want 0", raw, got)
+		}
+	}
+}
+
+func TestClientRoundTripperRejectsOversizeSuccessWithoutRetry(t *testing.T) {
+	body := &clientTestReadCloser{reader: strings.NewReader(strings.Repeat("x", maxResponseBodyBytes+1))}
+	cli, err := NewWithOptions("http://localhost", "client-credential-value", Options{})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	var attempts atomic.Int32
+	cli.httpClient.Transport = clientTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       body,
+			Request:    req,
+		}, nil
+	})
+
+	err = cli.postJSONWithRetry(context.Background(), "/api/tokenpulse/heartbeat", map[string]string{"value": "x"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "response body exceeds size limit") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("oversized 2xx response triggered retries: %d", attempts.Load())
+	}
+	if body.readBytes.Load() > maxResponseBodyBytes+1 {
+		t.Fatalf("response read exceeded limit: %d", body.readBytes.Load())
+	}
+	if !body.closed.Load() {
+		t.Fatal("oversized response body was not closed")
+	}
+}

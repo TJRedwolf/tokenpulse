@@ -1,14 +1,18 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/TJRedwolf/tokenpulse/agent/internal/fileperm"
 	"gopkg.in/yaml.v3"
@@ -18,6 +22,7 @@ const (
 	// DefaultInterval is the default polling/scan interval for the agent.
 	DefaultInterval   = 30 * time.Second
 	maxTokenFileBytes = 4096
+	maxConfigBytes    = 1 << 20
 )
 
 // ReceiverConfig configures the optional local passive HTTP receiver.
@@ -168,6 +173,38 @@ func ParseScanRoots(raw string) ScanRootsConfig {
 	return cfg
 }
 
+func decodeConfig(r io.Reader, cfg *Config) error {
+	data, err := io.ReadAll(io.LimitReader(r, maxConfigBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxConfigBytes {
+		return fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
+	// Keep legacy aliases and tolerate fields added by newer agents.
+	var file struct {
+		Config      `yaml:",inline"`
+		LegacyURL   string `yaml:"hub_url"`
+		LegacyToken string `yaml:"device_token"`
+		LegacyName  string `yaml:"device_name"`
+	}
+	file.Config = *cfg
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return err
+	}
+	*cfg = file.Config
+	cfg.HubURL = cmp.Or(strings.TrimSpace(cfg.HubURL), strings.TrimSpace(file.LegacyURL))
+	cfg.Token = cmp.Or(strings.TrimSpace(cfg.Token), strings.TrimSpace(file.LegacyToken))
+	cfg.DeviceName = cmp.Or(strings.TrimSpace(cfg.DeviceName), strings.TrimSpace(file.LegacyName))
+	cfg.Receiver.Listen = strings.TrimSpace(cfg.Receiver.Listen)
+	cfg.Receiver.Token = strings.TrimSpace(cfg.Receiver.Token)
+	cfg.StatePath = strings.TrimSpace(cfg.StatePath)
+	cfg.TLSCAFile = strings.TrimSpace(cfg.TLSCAFile)
+	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
+	cfg.LogLevel = strings.TrimSpace(cfg.LogLevel)
+	return nil
+}
+
 // Load reads configuration from YAML (if present), then applies environment variables
 // and CLI flag overrides in order of precedence: CLI flags > env vars > YAML > defaults.
 func Load(opts LoadOptions) (*Config, error) {
@@ -184,26 +221,11 @@ func Load(opts LoadOptions) (*Config, error) {
 		cfgPath = DefaultConfigPath()
 	}
 
-	data, err := os.ReadFile(cfgPath)
+	f, err := os.Open(cfgPath)
 	if err == nil {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
+		defer f.Close()
+		if err := decodeConfig(f, cfg); err != nil {
 			return nil, err
-		}
-		var aliases struct {
-			LegacyURL   string `yaml:"hub_url"`
-			LegacyToken string `yaml:"device_token"`
-			LegacyName  string `yaml:"device_name"`
-		}
-		if err := yaml.Unmarshal(data, &aliases); err == nil {
-			if cfg.HubURL == "" && aliases.LegacyURL != "" {
-				cfg.HubURL = aliases.LegacyURL
-			}
-			if cfg.Token == "" && aliases.LegacyToken != "" {
-				cfg.Token = aliases.LegacyToken
-			}
-			if cfg.DeviceName == "" && aliases.LegacyName != "" {
-				cfg.DeviceName = aliases.LegacyName
-			}
 		}
 		if cfg.Token != "" || cfg.Receiver.Token != "" {
 			if permErr := fileperm.VerifyOwnerOnlyReadable(cfgPath); permErr != nil {
@@ -214,31 +236,41 @@ func Load(opts LoadOptions) (*Config, error) {
 		return nil, err
 	}
 
+	return applyOverrides(cfg, opts)
+}
+
+func applyOverrides(cfg *Config, opts LoadOptions) (*Config, error) {
+	// Resolve precedence before opening a file that may be overridden.
+	value, path := strings.TrimSpace(opts.Token), strings.TrimSpace(opts.TokenFile)
+	source := "--token-file"
+	if value == "" && path == "" {
+		value = strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN"))
+		path = strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN_FILE"))
+		source = "TOKENPULSE_TOKEN_FILE"
+	}
+	if value != "" {
+		cfg.Token = value
+	} else if path != "" {
+		tok, err := readTokenFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", source, err)
+		}
+		cfg.Token = tok
+	}
+
 	// Environment variable overrides.
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_URL")); v != "" {
 		cfg.HubURL = v
 	}
-	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN_FILE")); v != "" {
-		tok, err := readTokenFile(v)
-		if err != nil {
-			return nil, fmt.Errorf("read TOKENPULSE_TOKEN_FILE: %w", err)
-		}
-		cfg.Token = tok
-	}
-	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TOKEN")); v != "" {
-		cfg.Token = v
-	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_NAME")); v != "" {
 		cfg.DeviceName = v
 	}
-	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_INTERVAL")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_INTERVAL")); v != "" && opts.Interval == 0 {
 		d, err := time.ParseDuration(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid TOKENPULSE_INTERVAL %q: %w", v, err)
+		if err != nil || d <= 0 {
+			return nil, errors.New("TOKENPULSE_INTERVAL must be a positive duration")
 		}
-		if d > 0 {
-			cfg.Interval = d
-		}
+		cfg.Interval = d
 	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_LISTEN")); v != "" {
 		cfg.Receiver.Listen = v
@@ -250,13 +282,7 @@ func Load(opts LoadOptions) (*Config, error) {
 		cfg.StatePath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_DISABLED_TOOLS")); v != "" {
-		var disabled []string
-		for _, part := range strings.Split(v, ",") {
-			if name := strings.ToLower(strings.TrimSpace(part)); name != "" {
-				disabled = append(disabled, name)
-			}
-		}
-		cfg.DisabledTools = disabled
+		cfg.DisabledTools = strings.Split(v, ",")
 	}
 	if v := strings.TrimSpace(os.Getenv("TOKENPULSE_TLS_CA_FILE")); v != "" {
 		cfg.TLSCAFile = v
@@ -289,17 +315,7 @@ func Load(opts LoadOptions) (*Config, error) {
 	if strings.TrimSpace(opts.URL) != "" {
 		cfg.HubURL = strings.TrimSpace(opts.URL)
 	}
-	if tf := strings.TrimSpace(opts.TokenFile); tf != "" {
-		tok, err := readTokenFile(tf)
-		if err != nil {
-			return nil, fmt.Errorf("read --token-file: %w", err)
-		}
-		cfg.Token = tok
-	}
-	if strings.TrimSpace(opts.Token) != "" {
-		cfg.Token = strings.TrimSpace(opts.Token)
-	}
-	if opts.Interval > 0 {
+	if opts.Interval != 0 {
 		cfg.Interval = opts.Interval
 	}
 	if strings.TrimSpace(opts.Listen) != "" {
@@ -308,9 +324,19 @@ func Load(opts LoadOptions) (*Config, error) {
 
 	// Normalize and apply fallbacks.
 	cfg.HubURL = strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
-	if cfg.Interval <= 0 {
-		cfg.Interval = DefaultInterval
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
+	seen := make(map[string]bool)
+	var disabled []string
+	for _, tool := range cfg.DisabledTools {
+		name := strings.ToLower(strings.TrimSpace(tool))
+		if name != "" && !seen[name] {
+			seen[name] = true
+			disabled = append(disabled, name)
+		}
+	}
+	cfg.DisabledTools = disabled
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultStatePath()
 	}
@@ -323,6 +349,31 @@ func Load(opts LoadOptions) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func (cfg *Config) validate() error {
+	if cfg.Interval <= 0 {
+		return errors.New("interval must be positive")
+	}
+	if cfg.ProxyURL == "" {
+		return nil
+	}
+	// Parse errors can contain proxy credentials. Never echo the input.
+	u, err := url.Parse(cfg.ProxyURL)
+	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return errors.New("invalid proxy_url")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return errors.New("unsupported proxy_url scheme")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return errors.New("invalid proxy_url port")
+		}
+	}
+	return nil
 }
 
 func readTokenFile(path string) (string, error) {
@@ -338,22 +389,55 @@ func readTokenFile(path string) (string, error) {
 		}
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	return readToken(f)
+}
+
+func readToken(r io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxTokenFileBytes+1))
 	if err != nil {
 		return "", err
 	}
 	if len(raw) > maxTokenFileBytes {
-		return "", fmt.Errorf("token file %q exceeds %d bytes", path, maxTokenFileBytes)
+		return "", fmt.Errorf("token file exceeds %d bytes", maxTokenFileBytes)
 	}
 	tok := strings.TrimSpace(string(raw))
 	if tok == "" {
-		return "", fmt.Errorf("token file %q is empty", path)
+		return "", errors.New("token file is empty")
+	}
+	if strings.IndexFunc(tok, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", errors.New("token file contains embedded whitespace or control characters")
 	}
 	return tok, nil
 }
 
+func encodeConfig(cfg *Config) ([]byte, error) {
+	if cfg == nil {
+		return nil, errors.New("cannot save nil config")
+	}
+	out := *cfg
+	if out.Interval == 0 {
+		out.Interval = DefaultInterval
+	}
+	out.ProxyURL = strings.TrimSpace(out.ProxyURL)
+	if err := out.validate(); err != nil {
+		return nil, err
+	}
+	data, err := yaml.Marshal(&out)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
+	return data, nil
+}
+
 // Save writes the configuration to path in YAML format with 0600 file permissions.
 func Save(path string, cfg *Config) error {
+	data, err := encodeConfig(cfg)
+	if err != nil {
+		return err
+	}
 	if path == "" {
 		path = DefaultConfigPath()
 	}
@@ -362,10 +446,6 @@ func Save(path string, cfg *Config) error {
 		return err
 	}
 	if err := fileperm.RestrictDirOwnerOnly(dir); err != nil {
-		return err
-	}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "config-*.yaml.tmp")

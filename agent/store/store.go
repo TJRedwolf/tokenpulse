@@ -51,13 +51,14 @@ type TokenWatermark struct {
 }
 
 type persistedState struct {
-	DeviceID      string                    `json:"device_id"`
-	TargetHash    string                    `json:"target_hash,omitempty"`
-	HubDeviceHash string                    `json:"hub_device_hash,omitempty"`
-	Offsets       map[string]FileOffset     `json:"offsets,omitempty"`
-	Watermarks    map[string]TokenWatermark `json:"watermarks,omitempty"`
-	Queue         []protocol.UsageRecordDTO `json:"queue,omitempty"`
-	DailySent     map[string]int64          `json:"daily_sent,omitempty"`
+	DeviceID         string                    `json:"device_id"`
+	TargetHash       string                    `json:"target_hash,omitempty"`
+	HubDeviceHash    string                    `json:"hub_device_hash,omitempty"`
+	Offsets          map[string]FileOffset     `json:"offsets,omitempty"`
+	FileFingerprints map[string]string         `json:"file_fingerprints,omitempty"`
+	Watermarks       map[string]TokenWatermark `json:"watermarks,omitempty"`
+	Queue            []protocol.UsageRecordDTO `json:"queue,omitempty"`
+	DailySent        map[string]int64          `json:"daily_sent,omitempty"`
 }
 
 // Store is a thread-safe, atomic local JSON state store for incremental file offsets,
@@ -102,7 +103,7 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	if err == nil {
 		if len(data) > 0 {
 			if err := json.Unmarshal(data, &s.state); err != nil {
-				backupPath := fmt.Sprintf("%s.corrupt.%d", path, s.nowFn().Unix())
+				backupPath := fmt.Sprintf("%s.corrupt.%d", path, s.nowFn().UnixNano())
 				if renameErr := os.Rename(path, backupPath); renameErr != nil {
 					log.Printf("warning: corrupted state file %s (%v); failed to rename to %s: %v; initializing fresh state", path, err, backupPath, renameErr)
 				} else {
@@ -129,6 +130,23 @@ func OpenWithMaxQueue(path string, maxQueue int) (*Store, error) {
 	}
 	if s.state.DailySent == nil {
 		s.state.DailySent = make(map[string]int64)
+	}
+	if len(s.state.Queue) > s.maxQueueSize {
+		excess := len(s.state.Queue) - s.maxQueueSize
+		trimmed := make([]protocol.UsageRecordDTO, s.maxQueueSize)
+		copy(trimmed, s.state.Queue[excess:])
+		s.state.Queue = trimmed
+		s.version++
+		s.dirty = true
+		log.Printf("warning: loaded offline queue exceeded max size (%d), dropped %d oldest records", s.maxQueueSize, excess)
+	}
+	if s.pruneWatermarksCapLocked("") {
+		s.version++
+		s.dirty = true
+	}
+	if s.pruneDailySentLocked(s.nowFn().UTC()) {
+		s.version++
+		s.dirty = true
 	}
 	if s.state.DeviceID == "" {
 		s.state.DeviceID = generateDeviceID()
@@ -246,6 +264,30 @@ func (s *Store) SetOffset(path string, offset int64) {
 	s.setOffsetLocked(path, offset)
 }
 
+func (s *Store) GetFileFingerprint(path string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.FileFingerprints[path]
+}
+
+func (s *Store) SetFileFingerprint(path, fingerprint string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setFileFingerprintLocked(path, fingerprint)
+}
+
+func (s *Store) setFileFingerprintLocked(path, fingerprint string) {
+	if path == "" || fingerprint == "" || s.state.FileFingerprints[path] == fingerprint {
+		return
+	}
+	if s.state.FileFingerprints == nil {
+		s.state.FileFingerprints = make(map[string]string)
+	}
+	s.state.FileFingerprints[path] = fingerprint
+	s.version++
+	s.dirty = true
+}
+
 func (s *Store) setOffsetLocked(path string, offset int64) {
 	if offset < 0 {
 		offset = 0
@@ -309,28 +351,37 @@ func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 	}
 	wm.UpdatedAt = s.nowFn().UTC()
 	s.state.Watermarks[key] = wm
+	s.pruneWatermarksCapLocked(key)
+	s.version++
+	s.dirty = true
+}
 
-	isOTLP := strings.HasPrefix(key, "otlp:")
-	capLimit := maxPersistedLocalWatermarks
-	if isOTLP {
-		capLimit = maxPersistedOTLPWatermarks
-	}
-	partCount := 0
-	for k := range s.state.Watermarks {
-		if strings.HasPrefix(k, "otlp:") == isOTLP {
-			partCount++
+func (s *Store) pruneWatermarksCapLocked(keepKey string) bool {
+	changed := false
+	for _, isOTLP := range []bool{false, true} {
+		capLimit := maxPersistedLocalWatermarks
+		if isOTLP {
+			capLimit = maxPersistedOTLPWatermarks
 		}
-	}
-	if partCount > capLimit {
+		partCount := 0
+		for k := range s.state.Watermarks {
+			if strings.HasPrefix(k, "otlp:") == isOTLP {
+				partCount++
+			}
+		}
+		if partCount <= capLimit {
+			continue
+		}
+
 		// Evict the oldest 10% within the same partition so OTLP can never evict local adapter watermarks.
 		targetEvict := partCount - capLimit + capLimit/10
 		type wmAge struct {
 			key string
 			at  time.Time
 		}
-		items := make([]wmAge, 0, partCount-1)
+		items := make([]wmAge, 0, partCount)
 		for k, v := range s.state.Watermarks {
-			if k != key && strings.HasPrefix(k, "otlp:") == isOTLP {
+			if k != keepKey && strings.HasPrefix(k, "otlp:") == isOTLP {
 				items = append(items, wmAge{key: k, at: v.UpdatedAt})
 			}
 		}
@@ -339,10 +390,10 @@ func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 		})
 		for i := 0; i < targetEvict && i < len(items); i++ {
 			delete(s.state.Watermarks, items[i].key)
+			changed = true
 		}
 	}
-	s.version++
-	s.dirty = true
+	return changed
 }
 
 // ScanScope determines how a collector resumes legacy files and handles shared roots.
@@ -357,16 +408,17 @@ const (
 // Checkpoint stages one collector's progress until its records are queued.
 // A checkpoint belongs to a single collection pass.
 type Checkpoint struct {
-	store      *Store
-	tool       string
-	scope      ScanScope
-	claimed    map[string]bool
-	offsets    map[string]int64
-	watermarks map[string]TokenWatermark
+	store        *Store
+	tool         string
+	scope        ScanScope
+	claimed      map[string]bool
+	offsets      map[string]int64
+	fingerprints map[string]string
+	watermarks   map[string]TokenWatermark
 }
 
 func (s *Store) BeginCollection(tool string, scope ScanScope) *Checkpoint {
-	return &Checkpoint{store: s, tool: tool, scope: scope, offsets: make(map[string]int64), watermarks: make(map[string]TokenWatermark)}
+	return &Checkpoint{store: s, tool: tool, scope: scope, offsets: make(map[string]int64), fingerprints: make(map[string]string), watermarks: make(map[string]TokenWatermark)}
 }
 
 // CanReadFile lets the first built-in parser that actually found usage own a shared file.
@@ -418,6 +470,25 @@ func (c *Checkpoint) GetOffset(path string) int64 {
 
 func (c *Checkpoint) SetOffset(path string, offset int64) { c.offsets[path] = offset }
 
+func (c *Checkpoint) GetFileFingerprint(path string) string {
+	if fingerprint, ok := c.fingerprints[path]; ok {
+		return fingerprint
+	}
+	c.store.mu.Lock()
+	defer c.store.mu.Unlock()
+	fingerprint, ok := c.store.state.FileFingerprints[c.tool+"\x00"+path]
+	if !ok && c.scope == DefaultRoots {
+		fingerprint = c.store.state.FileFingerprints[path]
+	}
+	return fingerprint
+}
+
+func (c *Checkpoint) SetFileFingerprint(path, fingerprint string) {
+	if path != "" && fingerprint != "" {
+		c.fingerprints[path] = fingerprint
+	}
+}
+
 func (c *Checkpoint) GetWatermark(key string) (TokenWatermark, bool) {
 	if wm, ok := c.watermarks[key]; ok {
 		return wm, true
@@ -438,6 +509,9 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 	s.enqueueLocked(records)
 	for path, offset := range c.offsets {
 		s.setOffsetLocked(c.tool+"\x00"+path, offset)
+	}
+	for path, fingerprint := range c.fingerprints {
+		s.setFileFingerprintLocked(c.tool+"\x00"+path, fingerprint)
 	}
 	for path := range c.claimed {
 		entry := s.state.Offsets[path]
@@ -462,6 +536,11 @@ func (s *Store) PruneMissingOffsets() int {
 	paths := make([]string, 0, len(s.state.Offsets))
 	for p := range s.state.Offsets {
 		paths = append(paths, p)
+	}
+	if s.state.FileFingerprints != nil && len(s.state.FileFingerprints) == 0 {
+		s.state.FileFingerprints = nil
+		s.version++
+		s.dirty = true
 	}
 	wmSnapshot := make(map[string]time.Time, len(s.state.Watermarks))
 	for k, v := range s.state.Watermarks {
@@ -496,11 +575,19 @@ func (s *Store) PruneMissingOffsets() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pruned := 0
+	fingerprintChanged := false
 	for _, p := range missingOffsets {
 		if _, ok := s.state.Offsets[p]; ok {
 			delete(s.state.Offsets, p)
 			pruned++
 		}
+		if _, ok := s.state.FileFingerprints[p]; ok {
+			delete(s.state.FileFingerprints, p)
+			fingerprintChanged = true
+		}
+	}
+	if fingerprintChanged && len(s.state.FileFingerprints) == 0 {
+		s.state.FileFingerprints = nil
 	}
 	for _, k := range staleWatermarks {
 		if cur, ok := s.state.Watermarks[k]; ok {
@@ -510,7 +597,7 @@ func (s *Store) PruneMissingOffsets() int {
 			}
 		}
 	}
-	if pruned > 0 {
+	if pruned > 0 || fingerprintChanged {
 		s.version++
 		s.dirty = true
 	}
@@ -561,19 +648,23 @@ func (s *Store) enqueueLocked(records []protocol.UsageRecordDTO) {
 		return
 	}
 
-	if len(records) > cap(s.state.Queue)-len(s.state.Queue) {
-		s.ackedPrefix = 0 // append will allocate new storage
-	}
-	s.state.Queue = append(s.state.Queue, records...)
-	if len(s.state.Queue) > s.maxQueueSize {
-		excess := len(s.state.Queue) - s.maxQueueSize
-		// Copy into a new slice so dropped backing array memory can be reclaimed.
+	total := len(s.state.Queue) + len(records)
+	if total > s.maxQueueSize {
+		keepIncoming := min(len(records), s.maxQueueSize)
+		keepQueued := s.maxQueueSize - keepIncoming
 		trimmed := make([]protocol.UsageRecordDTO, s.maxQueueSize)
-		copy(trimmed, s.state.Queue[excess:])
+		copy(trimmed[:keepQueued], s.state.Queue[len(s.state.Queue)-keepQueued:])
+		copy(trimmed[keepQueued:], records[len(records)-keepIncoming:])
 		s.state.Queue = trimmed
 		s.ackedPrefix = 0
+		excess := total - s.maxQueueSize
 		s.headSeq += uint64(excess)
 		log.Printf("warning: offline queue exceeded max size (%d), dropped %d oldest records", s.maxQueueSize, excess)
+	} else {
+		if len(records) > cap(s.state.Queue)-len(s.state.Queue) {
+			s.ackedPrefix = 0 // append will allocate new storage
+		}
+		s.state.Queue = append(s.state.Queue, records...)
 	}
 	s.version++
 	s.dirty = true
@@ -681,17 +772,32 @@ func (s *Store) RecordSent(count int) {
 	defer s.mu.Unlock()
 
 	now := s.nowFn().UTC()
+	if s.state.DailySent == nil {
+		s.state.DailySent = make(map[string]int64)
+	}
 	today := now.Format("2006-01-02")
 	s.state.DailySent[today] += int64(count)
-
-	cutoff := now.AddDate(0, 0, -maxDailyHistoryDays).Format("2006-01-02")
-	for day := range s.state.DailySent {
-		if day < cutoff {
-			delete(s.state.DailySent, day)
-		}
-	}
+	s.pruneDailySentLocked(now)
 	s.version++
 	s.dirty = true
+}
+
+func (s *Store) pruneDailySentLocked(now time.Time) bool {
+	if len(s.state.DailySent) == 0 {
+		return false
+	}
+	now = now.UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	cutoff := today.AddDate(0, 0, -maxDailyHistoryDays)
+	changed := false
+	for day := range s.state.DailySent {
+		parsed, err := time.ParseInLocation("2006-01-02", day, time.UTC)
+		if err != nil || parsed.Before(cutoff) || parsed.After(today) {
+			delete(s.state.DailySent, day)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // TodaySent returns the number of records uploaded today (UTC).
@@ -711,6 +817,9 @@ func (s *Store) cloneStateLocked() persistedState {
 	if len(s.state.Offsets) > 0 {
 		snap.Offsets = maps.Clone(s.state.Offsets)
 	}
+	if len(s.state.FileFingerprints) > 0 {
+		snap.FileFingerprints = maps.Clone(s.state.FileFingerprints)
+	}
 	if len(s.state.Watermarks) > 0 {
 		snap.Watermarks = maps.Clone(s.state.Watermarks)
 	}
@@ -727,15 +836,11 @@ func (s *Store) cloneStateLocked() persistedState {
 // JSON streaming happens outside s.mu so large offline queues do not stall collectors or receivers.
 // Concurrent callers coalesce via version-based group commit while still guaranteeing durability before returning.
 func (s *Store) Save() error {
-	s.mu.Lock()
-	targetVersion := s.version
-	s.mu.Unlock()
-
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 
 	s.mu.Lock()
-	if s.savedOnce && targetVersion > 0 && s.savedVersion >= targetVersion {
+	if s.savedOnce && !s.dirty && s.savedVersion == s.version {
 		s.mu.Unlock()
 		return nil
 	}
@@ -796,7 +901,7 @@ func (s *Store) Save() error {
 	s.mu.Lock()
 	s.savedOnce = true
 	s.savedVersion = snapVersion
-	s.dirty = s.version != s.savedVersion
+	s.dirty = s.version != snapVersion
 	s.mu.Unlock()
 	return nil
 }

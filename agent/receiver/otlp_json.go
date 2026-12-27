@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -83,6 +84,22 @@ type otlpAttribute struct {
 	} `json:"value"`
 }
 
+func decodeOTLPJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple json values")
+		}
+		return err
+	}
+	return nil
+}
+
 func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -119,9 +136,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	} else {
-		dec := json.NewDecoder(bytes.NewReader(body))
-		dec.UseNumber()
-		if err := dec.Decode(&payload); err != nil {
+		if err := decodeOTLPJSON(body, &payload); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid otlp json")
 			return
 		}
@@ -171,6 +186,11 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 							writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
 							return
 						}
+						startNano, startOK := parseNanoValue(point.StartTimeUnixNano)
+						tsNano, tsOK := parseNanoValue(point.TimeUnixNano)
+						if !startOK || !tsOK {
+							continue
+						}
 						value := extractDataPointInt64(point)
 						if value < 0 || value > protocol.MaxTokenCount || (value == 0 && !cumulative) {
 							continue
@@ -185,7 +205,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 						projectPath := firstNonEmpty(attrs["project.path"], attrs["cwd"])
 						tokenType := strings.ToLower(firstNonEmpty(attrs["gen_ai.token.type"], attrs["token_type"], attrs["type"]))
 						bucket := normalizeTokenBucket(tokenType)
-						identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(parseNano(point.StartTimeUnixNano), 10)}
+						identity := []string{resAttrs["service.instance.id"], metric.Name, tool, model, sessionID, projectPath, bucket, strconv.FormatInt(startNano, 10)}
 						if tokenType != "" && tokenType != bucket {
 							identity = append(identity, "token_type", tokenType)
 						}
@@ -208,7 +228,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 							projectPath: projectPath,
 							bucket:      bucket,
 							streamKey:   "otlp:" + protocol.HashOneWay(string(stream)),
-							tsNano:      parseNano(point.TimeUnixNano),
+							tsNano:      tsNano,
 						})
 						if len(prepared) > maxOTLPRecordsPerRequest {
 							writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
@@ -422,10 +442,10 @@ func parseAttrInt64(attrs map[string]string, keys ...string) int64 {
 		if raw == "" {
 			continue
 		}
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= protocol.MaxTokenCount {
 			return n
 		}
-		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f <= float64(protocol.MaxTokenCount) {
 			return int64(f)
 		}
 	}
@@ -472,9 +492,7 @@ func (r *Receiver) handleOTLPTraces(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var payload otlpTracesRequest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&payload); err != nil {
+	if err := decodeOTLPJSON(body, &payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid otlp traces json")
 		return
 	}
@@ -498,9 +516,15 @@ func (r *Receiver) handleOTLPTraces(w http.ResponseWriter, req *http.Request) {
 					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
 					return
 				}
-				tsNano := parseNano(sp.EndTimeUnixNano)
-				if tsNano <= 0 {
-					tsNano = parseNano(sp.StartTimeUnixNano)
+				tsNano, tsOK := parseNanoValue(sp.EndTimeUnixNano)
+				if !tsOK || tsNano < 0 {
+					continue
+				}
+				if tsNano == 0 {
+					tsNano, tsOK = parseNanoValue(sp.StartTimeUnixNano)
+					if !tsOK || tsNano < 0 {
+						continue
+					}
 				}
 				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(sp.Attributes), sp.SpanID, tsNano); ok {
 					records = append(records, rec)
@@ -554,9 +578,7 @@ func (r *Receiver) handleOTLPLogs(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var payload otlpLogsRequest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&payload); err != nil {
+	if err := decodeOTLPJSON(body, &payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid otlp logs json")
 		return
 	}
@@ -580,9 +602,15 @@ func (r *Receiver) handleOTLPLogs(w http.ResponseWriter, req *http.Request) {
 					writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
 					return
 				}
-				tsNano := parseNano(lr.TimeUnixNano)
-				if tsNano <= 0 {
-					tsNano = parseNano(lr.ObservedTimeUnixNano)
+				tsNano, tsOK := parseNanoValue(lr.TimeUnixNano)
+				if !tsOK || tsNano < 0 {
+					continue
+				}
+				if tsNano == 0 {
+					tsNano, tsOK = parseNanoValue(lr.ObservedTimeUnixNano)
+					if !tsOK || tsNano < 0 {
+						continue
+					}
 				}
 				if rec, ok := r.recordFromOTLPAttributes(resAttrs, attrsToMap(lr.Attributes), "", tsNano); ok {
 					records = append(records, rec)
@@ -646,19 +674,29 @@ func extractDataPointInt64(dp otlpDataPoint) int64 {
 }
 
 func parseNano(v any) int64 {
+	parsed, _ := parseNanoValue(v)
+	return parsed
+}
+
+func parseNanoValue(v any) (int64, bool) {
 	switch n := v.(type) {
+	case nil:
+		return 0, true
 	case json.Number:
 		if parsed, err := n.Int64(); err == nil {
-			return parsed
+			return parsed, true
 		}
 	case float64:
-		return int64(n)
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < -1<<63 || n >= 1<<63 || n != math.Trunc(n) {
+			return 0, false
+		}
+		return int64(n), true
 	case int64:
-		return n
+		return n, true
 	case string:
-		if parsed, err := strconv.ParseInt(n, 10, 64); err == nil {
-			return parsed
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return parsed, true
 		}
 	}
-	return 0
+	return 0, false
 }

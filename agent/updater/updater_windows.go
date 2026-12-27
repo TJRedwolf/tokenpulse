@@ -63,7 +63,6 @@ func buildRestartCommand(exePath string) *exec.Cmd {
 
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	oldPath := exePath + ".old"
-	_ = os.Remove(oldPath)
 
 	if err := os.Rename(exePath, oldPath); err != nil {
 		return ApplyResult{}, err

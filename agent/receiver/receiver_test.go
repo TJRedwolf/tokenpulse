@@ -1138,3 +1138,208 @@ func TestReceiverHostAllowsOnlyActualBoundLoopbackIP(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiverRejectsMalformedGzipAndReusesReaderSafely(t *testing.T) {
+	gzipMember := func(payload []byte) []byte {
+		var compressed bytes.Buffer
+		zw := gzip.NewWriter(&compressed)
+		if _, err := zw.Write(payload); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		return compressed.Bytes()
+	}
+
+	payload := []byte(`{"model":"gpt-4o","input_tokens":1}`)
+	h := New("127.0.0.1:4318", "dev-1", nil).Handler()
+
+	malformed := gzipMember(payload)
+	malformed = malformed[:len(malformed)-1]
+	request := newJSONPostRequest("/hook", bytes.NewReader(malformed))
+	request.Header.Set("Content-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("truncated gzip: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+
+	request = newJSONPostRequest("/hook", bytes.NewReader(gzipMember(payload)))
+	request.Header.Set("Content-Encoding", "gzip")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, request)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid gzip after failures: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestReceiverRejectsGzipAfterDecompressionLimit(t *testing.T) {
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write(bytes.Repeat([]byte("x"), maxBodyBytes+1)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	request := newJSONPostRequest("/hook", bytes.NewReader(compressed.Bytes()))
+	request.Header.Set("Content-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	New("127.0.0.1:4318", "dev-1", nil).Handler().ServeHTTP(w, request)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("decompressed body: expected 413, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCumulativeWatermarkCapacityAndConcurrentAccess(t *testing.T) {
+	recv := New("127.0.0.1:4318", "dev-1", nil)
+	const workers = maxCumulativeEntries + 64
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recv.cumMu.Lock()
+			defer recv.cumMu.Unlock()
+			_, wm, ok := recv.computeCumulativeDelta(nil, fmt.Sprintf("otlp:test-%d", i), 1, int64(i+1))
+			if !ok {
+				t.Errorf("watermark %d was unexpectedly rejected", i)
+				return
+			}
+			recv.commitCumulativeWatermark(nil, fmt.Sprintf("otlp:test-%d", i), wm)
+		}()
+	}
+	wg.Wait()
+
+	recv.cumMu.Lock()
+	got := len(recv.cumState)
+	recv.cumMu.Unlock()
+	if got > maxCumulativeEntries {
+		t.Fatalf("cumulative watermark map exceeded cap: got %d, cap %d", got, maxCumulativeEntries)
+	}
+
+	recv.cumMu.Lock()
+	_, wm, ok := recv.computeCumulativeDelta(nil, "otlp:rollback", 100, 1)
+	if !ok {
+		recv.cumMu.Unlock()
+		t.Fatal("initial cumulative watermark was rejected")
+	}
+	recv.commitCumulativeWatermark(nil, "otlp:rollback", wm)
+	delta, wm, ok := recv.computeCumulativeDelta(nil, "otlp:rollback", 25, 2)
+	recv.commitCumulativeWatermark(nil, "otlp:rollback", wm)
+	recv.cumMu.Unlock()
+	if !ok || delta != 25 {
+		t.Fatalf("counter rollback should reset watermark: delta=%d ok=%v", delta, ok)
+	}
+}
+
+func TestReadRequestBodyGzipHeaderLimit(t *testing.T) {
+	const gzipHeaderSize = 10
+	const headerLimit = 512
+	header := make([]byte, gzipHeaderSize+headerLimit+1+1)
+	header[0] = 0x1f
+	header[1] = 0x8b
+	header[2] = 0x08
+	header[3] = 0x10 // FCOMMENT
+	header[9] = 0xff
+	for i := gzipHeaderSize; i < len(header)-1; i++ {
+		header[i] = 'a'
+	}
+
+	source := bytes.NewReader(header)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/hook", source)
+	req.Header.Set("Content-Encoding", "gzip")
+	body, tooLarge, err := readRequestBody(req, headerLimit)
+	if err != nil {
+		t.Fatalf("oversized gzip header: unexpected error: %v, remaining=%d", err, source.Len())
+	}
+	if !tooLarge || body != nil {
+		t.Fatalf("oversized gzip header: body=%v tooLarge=%v, want nil and true", body, tooLarge)
+	}
+}
+
+func TestOTLPParserRejectsInvalidTimestampsAndValues(t *testing.T) {
+	zero := 0.0
+	one := 1.0
+	for name, value := range map[string]any{
+		"overflow": json.Number("9223372036854775808"),
+		"nan":      zero / zero,
+		"infinity": one / zero,
+		"fraction": json.Number("1.5"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, ok := parseNanoValue(value); ok || got != 0 {
+				t.Fatalf("parseNanoValue(%v) = (%d, %v), want (0, false)", value, got, ok)
+			}
+		})
+	}
+
+	if got := extractDataPointInt64(otlpDataPoint{AsInt: json.Number("9223372036854775807")}); got != 9223372036854775807 {
+		t.Fatalf("large asInt lost precision: got %d", got)
+	}
+	if got := extractDataPointInt64(otlpDataPoint{AsInt: json.Number("-1")}); got != -1 {
+		t.Fatalf("negative asInt = %d, want -1", got)
+	}
+	inf := one / zero
+	if got := extractDataPointInt64(otlpDataPoint{AsDouble: &inf}); got != -1 {
+		t.Fatalf("infinite asDouble = %d, want -1", got)
+	}
+}
+
+func TestOTLPProtoRejectsMalformedTagsAndVarints(t *testing.T) {
+	cases := [][]byte{
+		{0},
+		{0x80},
+		bytes.Repeat([]byte{0x80}, 11),
+	}
+	for i, data := range cases {
+		if _, err := decodeOTLPMetricsProto(data); err == nil {
+			t.Fatalf("case %d: malformed protobuf was accepted", i)
+		}
+	}
+}
+
+func TestOTLPMetricsRejectsTooManyRecordsInMemory(t *testing.T) {
+	points := make([]any, maxOTLPRecordsPerRequest+1)
+	for i := range points {
+		points[i] = map[string]any{
+			"timeUnixNano": "0",
+			"asInt":        "1",
+			"attributes": []any{
+				map[string]any{
+					"key":   "gen_ai.request.model",
+					"value": map[string]any{"stringValue": "model"},
+				},
+			},
+		}
+	}
+	payload := map[string]any{
+		"resourceMetrics": []any{
+			map[string]any{
+				"scopeMetrics": []any{
+					map[string]any{
+						"metrics": []any{
+							map[string]any{
+								"name":  "token_usage",
+								"gauge": map[string]any{"dataPoints": points},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	req := newJSONPostRequest("/v1/metrics", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	New("127.0.0.1:4318", "dev-1", nil).Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many records: got status %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
+	}
+}

@@ -26,11 +26,12 @@ import (
 )
 
 const (
-	defaultBatchSize    = 500
-	defaultMaxRetries   = 3
-	maxRetryAfter       = 5 * time.Minute
-	gzipCompressMinSize = 2048
-	maxErrorBodyBytes   = 512
+	defaultBatchSize     = 500
+	defaultMaxRetries    = 3
+	maxRetryAfter        = 5 * time.Minute
+	gzipCompressMinSize  = 2048
+	maxResponseBodyBytes = 1 << 20
+	maxErrorBodyBytes    = 512
 )
 
 // Options configures optional HTTP transport features for the Hub API client.
@@ -52,10 +53,15 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("hub %s returned status %d: %s", e.Path, e.StatusCode, sanitizeErrorBody(e.Body))
 }
 
-func sanitizeErrorBody(s string) string {
+func sanitizeErrorBody(s string, secrets ...string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
 	}
 	var b strings.Builder
 	b.Grow(min(len(s), maxErrorBodyBytes))
@@ -286,8 +292,15 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 	if delay <= 0 {
 		delay = 500 * time.Millisecond
 	}
+	if delay > maxRetryAfter {
+		delay = maxRetryAfter
+	}
+	maxRetries := c.maxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
 
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -296,7 +309,10 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 			return nil
 		}
 		lastErr = err
-		if !retryable || attempt == c.maxRetries {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if !retryable || attempt == maxRetries {
 			break
 		}
 
@@ -306,6 +322,9 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 		}
 		if retryAfter > wait {
 			wait = retryAfter
+		}
+		if wait > maxRetryAfter {
+			wait = maxRetryAfter
 		}
 
 		if c.sleepFunc != nil {
@@ -321,9 +340,24 @@ func (c *Client) postJSONWithRetry(ctx context.Context, path string, payload any
 			case <-timer.C:
 			}
 		}
-		delay *= 2
+		if delay > maxRetryAfter/2 {
+			delay = maxRetryAfter
+		} else {
+			delay *= 2
+		}
 	}
 	return lastErr
+}
+
+func readResponseBody(body io.Reader, maxBytes int) ([]byte, bool, error) {
+	respBody, err := io.ReadAll(io.LimitReader(body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(respBody) > maxBytes {
+		return respBody[:maxBytes], true, nil
+	}
+	return respBody, false, nil
 }
 
 func (c *Client) doPost(ctx context.Context, path string, payload []byte, compressed bool, out any) (bool, time.Duration, error) {
@@ -348,12 +382,15 @@ func (c *Client) doPost(ctx context.Context, path string, payload []byte, compre
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, truncated, err := readResponseBody(resp.Body, maxResponseBodyBytes)
 	if err != nil {
 		return true, 0, err
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if truncated {
+			return false, 0, errors.New("hub response body exceeds size limit")
+		}
 		if out != nil && len(respBody) > 0 {
 			if err := json.Unmarshal(respBody, out); err != nil {
 				return false, 0, err
@@ -363,14 +400,14 @@ func (c *Client) doPost(ctx context.Context, path string, payload []byte, compre
 	}
 
 	var retryAfter time.Duration
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	if httpErr := (&HTTPStatusError{StatusCode: resp.StatusCode}); httpErr.Retryable() {
 		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 	}
 
 	httpErr := &HTTPStatusError{
 		Path:       path,
 		StatusCode: resp.StatusCode,
-		Body:       strings.TrimSpace(string(respBody)),
+		Body:       sanitizeErrorBody(string(respBody), c.token),
 	}
 	return httpErr.Retryable(), retryAfter, httpErr
 }

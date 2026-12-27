@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -161,7 +162,7 @@ func ValidateDownloadURL(rawURL, hubBaseURL string) error {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("invalid download url: %w", err)
+		return errors.New("invalid download url")
 	}
 	if u.Scheme == "" || u.Host == "" {
 		return errors.New("download url must include scheme and host")
@@ -195,7 +196,7 @@ func ValidateDownloadURL(rawURL, hubBaseURL string) error {
 		}
 	}
 
-	return fmt.Errorf("disallowed download url: %s", rawURL)
+	return errors.New("disallowed download url")
 }
 
 func validateRedirectURL(u *url.URL, hubBaseURL string) error {
@@ -210,7 +211,7 @@ func validateRedirectURL(u *url.URL, hubBaseURL string) error {
 		}
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
-		return fmt.Errorf("redirect to non-https url %q rejected", u.String())
+		return errors.New("redirect to non-https url rejected")
 	}
 	if _, ok := allowedGitHubRedirectHosts[strings.ToLower(u.Host)]; !ok {
 		return fmt.Errorf("redirect to untrusted host %q rejected", u.Host)
@@ -310,7 +311,7 @@ func (u *Updater) Prepare(ctx context.Context, cmd protocol.AgentUpdateCommand) 
 func (u *Updater) resolveExpectedSHA256(ctx context.Context, cmd protocol.AgentUpdateCommand, archiveName string) (string, error) {
 	if raw := strings.ToLower(strings.TrimSpace(cmd.SHA256)); raw != "" {
 		if !isHexSHA256(raw) {
-			return "", fmt.Errorf("invalid sha256 value: %q", cmd.SHA256)
+			return "", errors.New("invalid sha256 value")
 		}
 		return raw, nil
 	}
@@ -331,7 +332,7 @@ func (u *Updater) resolveExpectedSHA256(ctx context.Context, cmd protocol.AgentU
 	req.Header.Set("Pragma", "no-cache")
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("fetch checksums: %w", err)
+		return "", fmt.Errorf("fetch checksums: %w", sanitizedHTTPError{err})
 	}
 	defer resp.Body.Close()
 
@@ -339,11 +340,20 @@ func (u *Updater) resolveExpectedSHA256(ctx context.Context, cmd protocol.AgentU
 		return "", fmt.Errorf("fetch checksums returned status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumSize+1))
 	if err != nil {
 		return "", fmt.Errorf("read checksums: %w", err)
 	}
+	if len(body) > maxChecksumSize {
+		return "", fmt.Errorf("checksums exceed %d byte limit", maxChecksumSize)
+	}
 	return parseChecksums(body, archiveName)
+}
+
+// Check the full relative path before matching a release file by basename.
+func matchesArchiveEntry(name, target string) bool {
+	name = strings.TrimPrefix(strings.ReplaceAll(name, "\\", "/"), "./")
+	return fs.ValidPath(name) && !strings.ContainsAny(name, ":\x00") && path.Base(name) == target
 }
 
 func parseChecksums(data []byte, archiveName string) (string, error) {
@@ -353,16 +363,14 @@ func parseChecksums(data []byte, archiveName string) (string, error) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) != 2 {
 			continue
 		}
 		sum := strings.ToLower(fields[0])
 		if !isHexSHA256(sum) {
 			continue
 		}
-		name := strings.TrimPrefix(fields[1], "*")
-		name = path.Base(strings.ReplaceAll(name, "\\", "/"))
-		if name == archiveName {
+		if matchesArchiveEntry(strings.TrimPrefix(fields[1], "*"), archiveName) {
 			return sum, nil
 		}
 	}
@@ -455,7 +463,7 @@ func (u *Updater) downloadArchive(ctx context.Context, rawURL string) (string, s
 	req.Header.Set("Pragma", "no-cache")
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("download archive: %w", err)
+		return "", "", fmt.Errorf("download archive: %w", sanitizedHTTPError{err})
 	}
 	defer resp.Body.Close()
 
@@ -508,21 +516,27 @@ func extractFromTarGz(archivePath, targetName, destDir string) (string, error) {
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
+	// Bound decompression while Next skips entries preceding the binary.
+	scan := &io.LimitedReader{R: gzr, N: maxArchiveSize}
+	tr := tar.NewReader(scan)
 	for {
 		hdr, err := tr.Next()
+		if err != nil && scan.N == 0 {
+			return "", fmt.Errorf("tar scan exceeds %d byte limit", maxArchiveSize)
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return "", fmt.Errorf("read tar: %w", err)
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if hdr.Typeflag != tar.TypeReg || !matchesArchiveEntry(hdr.Name, targetName) {
 			continue
 		}
-		if path.Base(filepath.ToSlash(hdr.Name)) != targetName {
-			continue
+		if hdr.Size > maxArchiveSize {
+			return "", fmt.Errorf("extracted binary exceeds %d byte limit", maxArchiveSize)
 		}
+		scan.N = hdr.Size
 		return writeTempBinary(destDir, tr)
 	}
 	return "", fmt.Errorf("binary %q not found in tar.gz archive", targetName)
@@ -530,17 +544,19 @@ func extractFromTarGz(archivePath, targetName, destDir string) (string, error) {
 
 func extractFromZip(archivePath, targetName, destDir string) (string, error) {
 	zr, err := zip.OpenReader(archivePath)
+	if zr != nil {
+		defer zr.Close() // OpenReader can return a reader alongside ErrInsecurePath.
+	}
 	if err != nil {
 		return "", fmt.Errorf("open zip: %w", err)
 	}
-	defer zr.Close()
 
 	for _, zf := range zr.File {
-		if !zf.Mode().IsRegular() {
+		if !zf.Mode().IsRegular() || !matchesArchiveEntry(zf.Name, targetName) {
 			continue
 		}
-		if path.Base(filepath.ToSlash(zf.Name)) != targetName {
-			continue
+		if zf.UncompressedSize64 > maxArchiveSize {
+			return "", fmt.Errorf("extracted binary exceeds %d byte limit", maxArchiveSize)
 		}
 		rc, err := zf.Open()
 		if err != nil {
@@ -570,6 +586,9 @@ func writeTempBinary(destDir string, r io.Reader) (string, error) {
 	n, err := io.Copy(tmpFile, io.LimitReader(r, maxArchiveSize+1))
 	if err != nil {
 		return "", fmt.Errorf("extract binary: %w", err)
+	}
+	if n == 0 {
+		return "", errors.New("extracted binary is empty")
 	}
 	if n > maxArchiveSize {
 		return "", fmt.Errorf("extracted binary exceeds %d byte limit", maxArchiveSize)
@@ -665,7 +684,7 @@ func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook request failed: %w", err)
+		return fmt.Errorf("webhook request failed: %w", sanitizedHTTPError{err})
 	}
 	defer resp.Body.Close()
 
@@ -676,6 +695,12 @@ func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client
 	}
 	return nil
 }
+
+// Keep errors.Is/As working without printing the request's query or user info.
+type sanitizedHTTPError struct{ error }
+
+func (e sanitizedHTTPError) Error() string { return SanitizeError(e.error) }
+func (e sanitizedHTTPError) Unwrap() error { return e.error }
 
 const maxSanitizedErrorRunes = 256
 

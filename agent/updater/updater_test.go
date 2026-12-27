@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -927,5 +928,219 @@ func TestSanitizeErrorStripsSecretsAndPaths(t *testing.T) {
 	longErr := errors.New(strings.Repeat("a", maxSanitizedErrorRunes+50))
 	if got := SanitizeError(longErr); len(got) != maxSanitizedErrorRunes {
 		t.Fatalf("SanitizeError length = %d, want %d", len(got), maxSanitizedErrorRunes)
+	}
+}
+
+func TestUpdaterBoundaryChecksums(t *testing.T) {
+	sum := strings.Repeat("aB", 32)
+	for _, name := range []string{"agent.zip", "*./dist/agent.zip", `dist\agent.zip`} {
+		got, err := parseChecksums([]byte(sum+"  "+name+"\r\n"), "agent.zip")
+		if err != nil || got != strings.ToLower(sum) {
+			t.Fatalf("valid entry %q: got %q, %v", name, got, err)
+		}
+	}
+	for _, name := range []string{"../agent.zip", `dist\..\agent.zip`, "/agent.zip", `C:\agent.zip`, "agent.zip/", "agent.zip extra"} {
+		if _, err := parseChecksums([]byte(sum+"  "+name), "agent.zip"); err == nil {
+			t.Errorf("accepted entry %q", name)
+		}
+	}
+	for _, invalid := range []string{sum[1:], "g" + sum[1:], sum + "0"} {
+		if _, err := parseChecksums([]byte(invalid+"  agent.zip"), "agent.zip"); err == nil {
+			t.Error("accepted invalid digest")
+		}
+	}
+}
+
+type boundaryTransport func(*http.Request) (*http.Response, error)
+
+func (f boundaryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpdaterBoundaryHTTP(t *testing.T) {
+	const base = "https://example.org"
+	cmd := protocol.AgentUpdateCommand{ChecksumURL: base + "/downloads/checksums?view=compact"}
+	client := &http.Client{}
+	u := Updater{hubBaseURL: base, httpClient: client}
+	for _, size := range []int{maxChecksumSize, maxChecksumSize + 1} {
+		line := strings.Repeat("a", 64) + "  agent.zip\n#"
+		body := line + strings.Repeat("x", size-len(line))
+		client.Transport = boundaryTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), ContentLength: -1}, nil
+		})
+		_, err := u.resolveExpectedSHA256(t.Context(), cmd, "agent.zip")
+		if (err == nil) != (size == maxChecksumSize) {
+			t.Errorf("checksum body of %d bytes: %v", size, err)
+		}
+	}
+
+	client.Transport = boundaryTransport(func(*http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})
+	_, checksumErr := u.resolveExpectedSHA256(t.Context(), cmd, "agent.zip")
+	_, _, archiveErr := u.downloadArchive(t.Context(), base+"/downloads/agent.zip?view=compact")
+	for _, err := range []error{checksumErr, archiveErr} {
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "compact") {
+			t.Errorf("expected timeout without request query, got %v", err)
+		}
+	}
+
+	client.Transport = boundaryTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader("upstream detail"))}, nil
+	})
+	_, _, err := u.downloadArchive(t.Context(), base+"/downloads/agent.zip")
+	if err == nil || !strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), "upstream detail") {
+		t.Errorf("expected only the upstream status, got %v", err)
+	}
+}
+
+func TestUpdaterBoundaryArchives(t *testing.T) {
+	for _, format := range []string{"tar.gz", "zip"} {
+		t.Run(format, func(t *testing.T) {
+			var buf bytes.Buffer
+			names := []string{"../agent", "/agent", "dist/agent"}
+			extract := extractFromTarGz
+			if format == "zip" {
+				extract = extractFromZip
+				zw := zip.NewWriter(&buf)
+				for _, name := range names {
+					w, err := zw.Create(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.WriteString(w, name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := zw.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tgz := gzip.NewWriter(&buf)
+				tw := tar.NewWriter(tgz)
+				for _, name := range names {
+					if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(name))}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.WriteString(tw, name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := errors.Join(tw.Close(), tgz.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			archive := filepath.Join(dir, "update."+format)
+			if err := os.WriteFile(archive, buf.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tmp, err := extract(archive, "agent", dir)
+			// Strict Go archive readers reject the entire archive before extraction.
+			if tmp == "" && (errors.Is(err, tar.ErrInsecurePath) || errors.Is(err, zip.ErrInsecurePath)) {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(tmp); err != nil || string(got) != "dist/agent" {
+				t.Fatalf("wrong binary: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestUpdaterBoundaryTarSize(t *testing.T) {
+	// A header alone should be enough to reject an oversized binary.
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "agent", Size: maxArchiveSize + 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "update.tar.gz")
+	if err := os.WriteFile(archive, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractFromTarGz(archive, "agent", dir); err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+}
+
+func TestUpdaterBoundaryCleanup(t *testing.T) {
+	dir := t.TempDir()
+	partial := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	for _, r := range []io.Reader{strings.NewReader(""), partial} {
+		if _, err := writeTempBinary(dir, r); err == nil {
+			t.Error("accepted empty or incomplete binary")
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("temporary files remaining: %d, %v", len(entries), err)
+		}
+	}
+}
+
+func TestUpdaterBoundaryRollback(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "agent")
+	for _, original := range []string{exe, exe + ".old"} {
+		if err := os.WriteFile(original, []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyAndRestart(filepath.Join(dir, "missing"), exe); err == nil {
+			t.Fatal("replacement with missing file succeeded")
+		}
+		if got, err := os.ReadFile(original); err != nil || string(got) != "original" {
+			t.Fatalf("lost original binary: %v", err)
+		}
+		if err := os.Remove(original); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUpdaterBoundaryExistingBackup(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, platformBinaryName)
+	backup := exe + ".old"
+	staged := filepath.Join(dir, "staged")
+	write := func(path, version string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(version), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s: got %q, want %q, err=%v", filepath.Base(path), got, want, err)
+		}
+	}
+
+	write(backup, "v1")
+	write(exe, "v2")
+	current := "v2"
+	// Only Unix can complete a successful update without launching a process.
+	if runtime.GOOS != "windows" {
+		t.Setenv("INVOCATION_ID", "1")
+		write(staged, "v3")
+		result, err := applyAndRestart(staged, exe)
+		if err != nil || !result.RestartViaExit {
+			t.Fatalf("replace with existing backup: result=%+v, err=%v", result, err)
+		}
+		check(backup, "v2")
+		current = "v3"
+		check(exe, current)
+	}
+
+	// A missing staged file forces rollback after the existing backup was replaced.
+	if _, err := applyAndRestart(staged, exe); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing staged file, got %v", err)
+	}
+	check(exe, current)
+	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected rollback to move the backup back into place, got %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -19,10 +20,28 @@ import (
 )
 
 const (
-	maxCustomRules         = 64
-	maxCustomRuleWalkDepth = 32
-	maxCustomRuleFiles     = 10000
+	maxCustomRules              = 64
+	maxCustomRulesFileBytes     = 1 << 20
+	maxCustomRuleFieldPathBytes = 256
+	maxCustomRuleFieldPathDepth = 32
+	maxCustomRuleWalkDepth      = 32
+	maxCustomRuleFiles          = 10000
 )
+
+var reservedCustomToolNames = map[string]struct{}{
+	protocol.ToolClaudeCode: {}, protocol.ToolCodex: {}, protocol.ToolGeminiCLI: {},
+	protocol.ToolOpenCode: {}, protocol.ToolCline: {}, protocol.ToolRooCode: {},
+	protocol.ToolAntigravity: {}, protocol.ToolPi: {}, protocol.ToolHermes: {},
+	protocol.ToolCursor: {}, protocol.ToolKiloCode: {}, protocol.ToolOpenClaw: {},
+	protocol.ToolCopilot: {}, protocol.ToolKimi: {}, protocol.ToolCodeBuddy: {},
+	protocol.ToolWorkBuddy: {}, protocol.ToolDeepSeekHarness: {}, protocol.ToolCodeFuse: {},
+	protocol.ToolQoder: {}, protocol.ToolGrok: {}, protocol.ToolZed: {}, protocol.ToolGoose: {},
+	protocol.ToolZCode: {}, protocol.ToolKiro: {}, protocol.ToolOMP: {}, protocol.ToolCraft: {},
+	protocol.ToolDroid: {}, protocol.ToolDevin: {}, protocol.ToolMiniMaxCode: {}, protocol.ToolRaft: {},
+	protocol.ToolCindy: {}, protocol.ToolStepCode: {}, protocol.ToolAlma: {}, protocol.ToolCatPaw: {},
+	protocol.ToolDim: {}, protocol.ToolLiveAgent: {}, protocol.ToolOpenMausBot: {},
+	protocol.ToolCustom: {}, protocol.ToolOTLP: {}, protocol.ToolHook: {},
+}
 
 // CustomRulesAdapter executes user-defined YAML/JSON log parsing rules in read-only mode.
 type CustomRulesAdapter struct {
@@ -42,22 +61,142 @@ func (s ruleOffsets) SetOffset(path string, off int64) { s.OffsetStore.SetOffset
 
 // NewCustomRulesAdapter constructs an adapter for the given declarative rules.
 func NewCustomRulesAdapter(rules []config.CustomRule) *CustomRulesAdapter {
-	return &CustomRulesAdapter{Rules: rules}
+	return &CustomRulesAdapter{Rules: validCustomRules(rules)}
+}
+
+// Rules is exported, so also filter rules supplied directly to the adapter.
+func validCustomRules(rules []config.CustomRule) []config.CustomRule {
+	if len(rules) > maxCustomRules {
+		rules = rules[:maxCustomRules]
+	}
+	valid := make([]config.CustomRule, 0, len(rules))
+	seen := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		normalized, err := normalizeCustomRule(rule)
+		if err != nil {
+			continue
+		}
+		if _, ok := seen[normalized.Name]; ok {
+			continue
+		}
+		seen[normalized.Name] = struct{}{}
+		valid = append(valid, normalized)
+	}
+	return valid
 }
 
 // ParseCustomRules parses custom rules from YAML or JSON bytes.
 func ParseCustomRules(data []byte) ([]config.CustomRule, error) {
+	if len(data) > maxCustomRulesFileBytes {
+		return nil, fmt.Errorf("custom rules file exceeds %d bytes", maxCustomRulesFileBytes)
+	}
 	var wrapper struct {
 		CustomRules []config.CustomRule `yaml:"custom_rules" json:"custom_rules"`
 	}
-	if err := yaml.Unmarshal(data, &wrapper); err == nil && len(wrapper.CustomRules) > 0 {
-		return wrapper.CustomRules, nil
+	if err := yaml.Unmarshal(data, &wrapper); err == nil && wrapper.CustomRules != nil {
+		return normalizeParsedCustomRules(wrapper.CustomRules)
 	}
 	var list []config.CustomRule
 	if err := yaml.Unmarshal(data, &list); err != nil {
 		return nil, err
 	}
-	return list, nil
+	return normalizeParsedCustomRules(list)
+}
+
+func normalizeParsedCustomRules(rules []config.CustomRule) ([]config.CustomRule, error) {
+	if len(rules) > maxCustomRules {
+		return nil, fmt.Errorf("custom rules exceed maximum of %d", maxCustomRules)
+	}
+	valid := make([]config.CustomRule, 0, len(rules))
+	seen := make(map[string]struct{}, len(rules))
+	for i, rule := range rules {
+		normalized, err := normalizeCustomRule(rule)
+		if err != nil {
+			return nil, fmt.Errorf("custom rule %d: %w", i+1, err)
+		}
+		if _, ok := seen[normalized.Name]; ok {
+			return nil, fmt.Errorf("custom rule %d: duplicate tool name", i+1)
+		}
+		seen[normalized.Name] = struct{}{}
+		valid = append(valid, normalized)
+	}
+	return valid, nil
+}
+
+func normalizeCustomRule(rule config.CustomRule) (config.CustomRule, error) {
+	rule.Name = strings.TrimSpace(rule.Name)
+	if !isValidCustomToolName(rule.Name) {
+		return config.CustomRule{}, fmt.Errorf("invalid tool name")
+	}
+	if _, reserved := reservedCustomToolNames[rule.Name]; reserved {
+		return config.CustomRule{}, fmt.Errorf("reserved tool name")
+	}
+
+	rule.Glob = strings.TrimSpace(rule.Glob)
+	if rule.Glob == "" || hasParentTraversal(rule.Glob) {
+		return config.CustomRule{}, fmt.Errorf("invalid glob")
+	}
+	// path.Match checks the remaining pattern even after a prefix mismatch.
+	if _, err := path.Match(filepath.ToSlash(rule.Glob), ""); err != nil {
+		return config.CustomRule{}, fmt.Errorf("invalid glob")
+	}
+
+	rule.Format = strings.ToLower(strings.TrimSpace(rule.Format))
+	if rule.Format == "" {
+		rule.Format = "jsonl"
+	}
+	if rule.Format != "json" && rule.Format != "jsonl" {
+		return config.CustomRule{}, fmt.Errorf("unsupported format")
+	}
+
+	fields := []string{
+		rule.Fields.Model, rule.Fields.InputTokens, rule.Fields.OutputTokens,
+		rule.Fields.CacheReadTokens, rule.Fields.CacheWriteTokens, rule.Fields.SessionID,
+		rule.Fields.MessageID, rule.Fields.ProjectPath, rule.Fields.Timestamp,
+	}
+	for _, field := range fields {
+		if field != "" && !isValidCustomFieldPath(field) {
+			return config.CustomRule{}, fmt.Errorf("invalid field path")
+		}
+	}
+	if !isValidCustomFieldPath(rule.Fields.Model) {
+		return config.CustomRule{}, fmt.Errorf("model field path is required")
+	}
+	return rule, nil
+}
+
+func isValidCustomToolName(name string) bool {
+	if name == "" || len(name) > protocol.MaxToolLen {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			if i == 0 && (c == '-' || c == '_') {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isValidCustomFieldPath(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" || len(path) > maxCustomRuleFieldPathBytes {
+		return false
+	}
+	parts := strings.Split(path, ".")
+	if len(parts) > maxCustomRuleFieldPathDepth {
+		return false
+	}
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *CustomRulesAdapter) Name() string {
@@ -85,11 +224,7 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 		}
 	}
 
-	rules := a.Rules
-	if len(rules) > maxCustomRules {
-		rules = rules[:maxCustomRules]
-	}
-	for _, rule := range rules {
+	for _, rule := range validCustomRules(a.Rules) {
 		for _, p := range expandRulePatterns(rule.Glob, roots) {
 			addPath(globBaseDir(p))
 		}
@@ -113,13 +248,9 @@ func (a *CustomRulesAdapter) Detect(roots []string) DetectResult {
 }
 
 func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
-	if len(a.Rules) == 0 {
+	rules := validCustomRules(a.Rules)
+	if len(rules) == 0 {
 		return nil, nil
-	}
-
-	rules := a.Rules
-	if len(rules) > maxCustomRules {
-		rules = rules[:maxCustomRules]
 	}
 
 	deviceID := deviceIDFromStore(state)
@@ -141,14 +272,6 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		if ctx.Err() != nil {
 			break
 		}
-		format := strings.ToLower(strings.TrimSpace(rule.Format))
-		if format == "" {
-			format = "jsonl"
-		}
-		toolName := strings.TrimSpace(rule.Name)
-		if toolName == "" {
-			toolName = protocol.ToolCustom
-		}
 		compiledFields := compileCustomFields(rule.Fields)
 		var scoped OffsetStore
 
@@ -164,7 +287,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				}
 				readerState = scoped
 			}
-			switch format {
+			switch rule.Format {
 			case "json":
 				sigKey := path
 				if scoped != nil {
@@ -192,7 +315,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				a.mu.Lock()
 				prevEmitted := a.msgStates[sigKey]
 				a.mu.Unlock()
-				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, toolName, path, compiledFields, data, prevEmitted)
+				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, rule.Name, path, compiledFields, data, prevEmitted)
 				if !valid {
 					continue
 				}
@@ -219,10 +342,10 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 			default: // "jsonl"
 				_ = scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
 					var obj map[string]any
-					if err := json.Unmarshal(line, &obj); err != nil {
+					if !decodeCustomJSON(line, &obj) {
 						return nil
 					}
-					if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("off-%d", lineOffset), compiledFields, obj); ok {
+					if rec, ok := extractCustomRecord(deviceID, rule.Name, path, fmt.Sprintf("off-%d", lineOffset), compiledFields, obj); ok {
 						records = append(records, rec)
 					}
 					return nil
@@ -263,7 +386,7 @@ type compiledCustomFields struct {
 
 func compileDotPath(dotPath string) []string {
 	dotPath = strings.TrimSpace(dotPath)
-	if dotPath == "" {
+	if !isValidCustomFieldPath(dotPath) {
 		return nil
 	}
 	return strings.Split(dotPath, ".")
@@ -283,6 +406,13 @@ func compileCustomFields(f config.CustomRuleFields) compiledCustomFields {
 	}
 }
 
+// Keep the original numeric literals so rounding cannot turn a fraction into an integer.
+func decodeCustomJSON(data []byte, dst any) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst) == nil && len(bytes.TrimSpace(data[dec.InputOffset():])) == 0
+}
+
 func extractCustomJSON(deviceID, toolName, path string, fields compiledCustomFields, data []byte) ([]protocol.UsageRecordDTO, bool) {
 	recs, valid, _ := extractCustomJSONIncremental(deviceID, toolName, path, fields, data, nil)
 	return recs, valid
@@ -295,7 +425,7 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 	}
 	if trimmed[0] == '[' {
 		var items []map[string]any
-		if err := json.Unmarshal(trimmed, &items); err != nil {
+		if !decodeCustomJSON(trimmed, &items) {
 			return nil, false, nil
 		}
 		emitted := make(map[int]struct{})
@@ -318,7 +448,7 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 	}
 
 	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
+	if !decodeCustomJSON(trimmed, &obj) {
 		return nil, false, nil
 	}
 	if rec, ok := extractCustomRecord(deviceID, toolName, path, filepath.Base(path), fields, obj); ok {

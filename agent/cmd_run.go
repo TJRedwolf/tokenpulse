@@ -127,8 +127,6 @@ func runAgent(parent context.Context, args []string) error {
 		}
 	}
 
-	const maxDebouncedPaths = 4096
-
 	var pendingMu sync.Mutex
 	var pendingFull bool
 	pendingPaths := make(map[string]struct{})
@@ -140,13 +138,9 @@ func runAgent(parent context.Context, args []string) error {
 			clear(pendingPaths)
 		} else if !pendingFull {
 			for _, p := range paths {
-				if p != "" {
-					if len(pendingPaths) >= maxDebouncedPaths {
-						pendingFull = true
-						clear(pendingPaths)
-						break
-					}
-					pendingPaths[p] = struct{}{}
+				if addWatchPath(pendingPaths, p) {
+					pendingFull = true
+					break
 				}
 			}
 		}
@@ -384,34 +378,14 @@ func runAgent(parent context.Context, args []string) error {
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	defer pruneTicker.Stop()
 
-	const (
-		watchDebounceDelay = 2 * time.Second
-		watchMaxWaitDelay  = 10 * time.Second
-		shutdownWaitLimit  = 5 * time.Second
-	)
-
-	var debounceTimer *time.Timer
-	var debounceCh <-chan time.Time
-	var maxWaitTimer *time.Timer
-	var maxWaitCh <-chan time.Time
+	const shutdownWaitLimit = 5 * time.Second
+	var timers watchTimers
+	defer timers.stop()
 	debouncedPaths := make(map[string]struct{})
 	debouncedOverflow := false
 
-	stopDebounceTimers := func() {
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-			debounceTimer = nil
-		}
-		debounceCh = nil
-		if maxWaitTimer != nil {
-			maxWaitTimer.Stop()
-			maxWaitTimer = nil
-		}
-		maxWaitCh = nil
-	}
-
 	flushDebounced := func() {
-		stopDebounceTimers()
+		timers.stop()
 		if debouncedOverflow {
 			debouncedOverflow = false
 			clear(debouncedPaths)
@@ -429,21 +403,16 @@ func runAgent(parent context.Context, args []string) error {
 	}
 
 	for {
-		var watchEvents <-chan fsnotify.Event
-		var watchErrors <-chan error
-		if dw != nil && dw.watcher != nil {
-			watchEvents = dw.watcher.Events
-			watchErrors = dw.watcher.Errors
-		}
+		watchEvents, watchErrors := dw.channels()
 
 		select {
 		case upd := <-rc.applyUpdateCh:
-			done, err := rc.applyStagedUpdate(upd, stopDebounceTimers, releaseLock, &wg, shutdownWaitLimit)
+			done, err := rc.applyStagedUpdate(upd, timers.stop, releaseLock, &wg, shutdownWaitLimit)
 			if done {
 				return err
 			}
 		case <-ctx.Done():
-			return rc.shutdown(&wg, stopDebounceTimers, shutdownWaitLimit)
+			return rc.shutdown(&wg, timers.stop, shutdownWaitLimit)
 		case <-ticker.C:
 			periodic()
 		case <-pruneTicker.C:
@@ -467,21 +436,9 @@ func runAgent(parent context.Context, args []string) error {
 				}
 			}
 			if !debouncedOverflow {
-				if len(debouncedPaths) >= maxDebouncedPaths {
-					clear(debouncedPaths)
-					debouncedOverflow = true
-				} else {
-					debouncedPaths[ev.Name] = struct{}{}
-				}
+				debouncedOverflow = addWatchPath(debouncedPaths, ev.Name)
 			}
-			if debounceTimer == nil {
-				debounceTimer = time.NewTimer(watchDebounceDelay)
-				debounceCh = debounceTimer.C
-				maxWaitTimer = time.NewTimer(watchMaxWaitDelay)
-				maxWaitCh = maxWaitTimer.C
-			} else {
-				debounceTimer.Reset(watchDebounceDelay)
-			}
+			timers.reset()
 		case err, ok := <-watchErrors:
 			if !ok {
 				if dw != nil {
@@ -492,9 +449,9 @@ func runAgent(parent context.Context, args []string) error {
 			if err != nil {
 				log.Printf("fsnotify error: %v", err)
 			}
-		case <-debounceCh:
+		case <-timers.debounceCh:
 			flushDebounced()
-		case <-maxWaitCh:
+		case <-timers.maxWaitCh:
 			flushDebounced()
 		}
 	}
@@ -576,6 +533,23 @@ func enqueueCollected(
 }
 
 func flushQueue(ctx context.Context, cli *client.Client, st *store.Store, monitor *collectionMonitor) {
+	flushBatches(ctx, st, cli.Ingest, monitor.uploaded)
+}
+
+type uploadQueue interface {
+	DeviceID() string
+	QueueLen() int
+	PeekBatchWithToken(int) ([]protocol.UsageRecordDTO, uint64)
+	AckBatchToken(uint64, int)
+	RecordSent(int)
+}
+
+func flushBatches(
+	ctx context.Context,
+	st uploadQueue,
+	ingest func(context.Context, string, []protocol.UsageRecordDTO) (*protocol.IngestBatchResponse, error),
+	uploaded func(bool),
+) {
 	const batchLimit = 500
 	limit := batchLimit
 	for {
@@ -586,13 +560,17 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store, monito
 		if len(batch) == 0 {
 			return
 		}
-		resp, err := cli.Ingest(ctx, st.DeviceID(), batch)
+		resp, err := ingest(ctx, st.DeviceID(), batch)
 		if err != nil {
+			// A canceled request must not turn a status error into a permanent drop.
+			if ctx.Err() != nil {
+				return
+			}
 			var statusErr *client.HTTPStatusError
 			if errors.As(err, &statusErr) {
 				switch statusErr.StatusCode {
 				case http.StatusUnauthorized, http.StatusForbidden:
-					monitor.uploaded(false)
+					uploaded(false)
 					log.Printf("ingest unauthorized (%d), keeping queue intact (queued=%d): %v",
 						statusErr.StatusCode, st.QueueLen(), err)
 					return
@@ -605,25 +583,27 @@ func flushQueue(ctx context.Context, cli *client.Client, st *store.Store, monito
 					}
 					log.Printf("dropping non-retryable poison-pill record (status=%d): %v",
 						statusErr.StatusCode, err)
-					monitor.uploaded(false)
+					uploaded(false)
 					st.AckBatchToken(token, len(batch))
 					limit = batchLimit
 					continue
 				}
 			}
-			if ctx.Err() == nil {
-				monitor.uploaded(false)
-			}
+			uploaded(false)
 			log.Printf("ingest batch failed (queued=%d): %v", st.QueueLen(), err)
 			return
 		}
-		monitor.uploaded(resp.Accepted > 0 || resp.Duplicates > 0)
+		confirmed := resp.Accepted > 0 || resp.Duplicates > 0
+		if !confirmed && ctx.Err() != nil {
+			return
+		}
+		uploaded(confirmed)
 		if resp.Rejected > 0 {
-			sample := strings.Join(resp.Errors, "; ")
+			sample := strings.Join(resp.Errors[:min(3, len(resp.Errors))], "; ")
 			if len(resp.Errors) > 3 {
-				sample = strings.Join(resp.Errors[:3], "; ") + fmt.Sprintf(" (+%d more)", len(resp.Errors)-3)
+				sample += fmt.Sprintf(" (+%d more)", len(resp.Errors)-3)
 			}
-			log.Printf("ingest batch partially rejected: accepted=%d duplicates=%d rejected=%d errors=[%s]",
+			log.Printf("ingest batch response: accepted=%d duplicates=%d rejected=%d errors=[%s]",
 				resp.Accepted, resp.Duplicates, resp.Rejected, sample)
 		}
 		st.AckBatchToken(token, len(batch))
