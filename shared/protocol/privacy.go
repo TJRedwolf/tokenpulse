@@ -75,6 +75,9 @@ func ValidateUsageRecord(r UsageRecordDTO) error {
 	if len(r.DedupKey) > MaxDedupKeyLen {
 		return fmt.Errorf("dedup_key exceeds max length %d", MaxDedupKeyLen)
 	}
+	if hasControlOrInvalidUTF8(r.DedupKey) {
+		return errors.New("dedup_key must be valid UTF-8 without control characters")
+	}
 
 	if strings.TrimSpace(r.Tool) == "" {
 		return errors.New("tool must not be empty")
@@ -175,6 +178,9 @@ func ValidateProjectAliases(aliases map[string]string) (map[string]string, error
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
+		}
+		if !utf8.ValidString(trimmed) {
+			return nil, fmt.Errorf("project alias for %q must be valid UTF-8", hash)
 		}
 		for _, r := range trimmed {
 			if r < 0x20 || r == 0x7f {

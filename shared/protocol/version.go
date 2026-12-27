@@ -30,10 +30,16 @@ func parseSemver(v string) (semver, bool) {
 
 	// Build metadata (+...) does not affect version precedence per SemVer 2.0.0.
 	if idx := strings.IndexByte(s, '+'); idx >= 0 {
-		s = s[:idx]
-		if s == "" {
+		build := s[idx+1:]
+		if build == "" {
 			return semver{}, false
 		}
+		for _, part := range strings.Split(build, ".") {
+			if !isSemverIdentifier(part) {
+				return semver{}, false
+			}
+		}
+		s = s[:idx]
 	}
 
 	s, gitCommits := stripGitDescribeSuffix(s)
@@ -47,7 +53,7 @@ func parseSemver(v string) (semver, bool) {
 		}
 		preParts = strings.Split(preStr, ".")
 		for _, p := range preParts {
-			if p == "" {
+			if !isSemverIdentifier(p) || (isDecimalDigits(p) && len(p) > 1 && p[0] == '0') {
 				return semver{}, false
 			}
 		}
@@ -58,15 +64,15 @@ func parseSemver(v string) (semver, bool) {
 		return semver{}, false
 	}
 
-	major, ok := parseDigits(core[0])
+	major, ok := parseSemverNumber(core[0])
 	if !ok {
 		return semver{}, false
 	}
-	minor, ok := parseDigits(core[1])
+	minor, ok := parseSemverNumber(core[1])
 	if !ok {
 		return semver{}, false
 	}
-	patch, ok := parseDigits(core[2])
+	patch, ok := parseSemverNumber(core[2])
 	if !ok {
 		return semver{}, false
 	}
@@ -124,6 +130,38 @@ func isHexString(s string) bool {
 	return true
 }
 
+func isSemverIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSemverNumber(s string) (int, bool) {
+	if !isDecimalDigits(s) || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	return parseDigits(s)
+}
+
 func parseDigits(s string) (int, bool) {
 	if s == "" {
 		return 0, false
@@ -160,14 +198,13 @@ func comparePrerelease(a, b []string) int {
 		if a[i] == b[i] {
 			continue
 		}
-		aNum, aIsNum := parseDigits(a[i])
-		bNum, bIsNum := parseDigits(b[i])
+		aIsNum := isDecimalDigits(a[i])
+		bIsNum := isDecimalDigits(b[i])
 		switch {
 		case aIsNum && bIsNum:
-			if aNum < bNum {
-				return -1
+			if cmp := compareNumericIdentifiers(a[i], b[i]); cmp != 0 {
+				return cmp
 			}
-			return 1
 		case aIsNum && !bIsNum:
 			// Numeric identifiers always have lower precedence than non-numeric.
 			return -1
@@ -185,6 +222,22 @@ func comparePrerelease(a, b []string) int {
 		return -1
 	}
 	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func compareNumericIdentifiers(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
 		return 1
 	}
 	return 0

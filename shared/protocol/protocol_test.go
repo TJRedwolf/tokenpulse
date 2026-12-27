@@ -544,3 +544,92 @@ func BenchmarkMakeDedupKey(b *testing.B) {
 		_ = MakeDedupKey("dev-0123456789ab", ToolClaudeCode, "session-abcdef-123456", "msg-000012345")
 	}
 }
+
+func TestProtocolBoundaryValidation(t *testing.T) {
+	record := UsageRecordDTO{
+		DedupKey:   MakeDedupKey("device", ToolCodex, "session", "message"),
+		Tool:       ToolCodex,
+		Model:      "model",
+		RecordedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	for _, key := range []string{"bad\nkey", "bad\x00key", string([]byte{'b', 'a', 'd', 0xff})} {
+		record.DedupKey = key
+		if err := ValidateUsageRecord(record); err == nil {
+			t.Errorf("ValidateUsageRecord accepted invalid dedup key %q", key)
+		}
+	}
+
+	if _, err := ValidateProjectAliases(map[string]string{"0123456789abcdef": string([]byte{'p', 'r', 'o', 'j', 0xff})}); err == nil {
+		t.Fatal("ValidateProjectAliases accepted invalid UTF-8")
+	}
+}
+
+func TestValidateCollectionHealthRejectsOutOfRangeTimes(t *testing.T) {
+	base := CollectionHealth{
+		StartedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Tools:     []ToolHealth{{Tool: ToolCodex, Status: HealthOK}},
+	}
+	for name, stamp := range map[string]time.Time{
+		"before lower bound": time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC),
+		"after upper bound":  time.Date(2201, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		health := base
+		health.StartedAt = stamp
+		if err := ValidateCollectionHealth(&health); err == nil {
+			t.Errorf("ValidateCollectionHealth accepted %s", name)
+		}
+	}
+	for name, stamp := range map[string]time.Time{
+		"last upload before lower bound": time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC),
+		"last upload after upper bound":  time.Date(2201, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		health := base
+		health.LastUploadAt = &stamp
+		if err := ValidateCollectionHealth(&health); err == nil {
+			t.Errorf("ValidateCollectionHealth accepted %s", name)
+		}
+	}
+	for _, stamp := range []time.Time{
+		time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2200, 12, 31, 23, 59, 59, 0, time.UTC),
+	} {
+		lastUpload := stamp
+		health := base
+		health.StartedAt = stamp
+		health.LastUploadAt = &lastUpload
+		if err := ValidateCollectionHealth(&health); err != nil {
+			t.Errorf("ValidateCollectionHealth rejected boundary time %s: %v", stamp, err)
+		}
+	}
+}
+
+func TestCompareVersionsStrictSemverBoundaries(t *testing.T) {
+	for _, invalid := range []string{
+		"01.2.3",
+		"1.02.3",
+		"1.2.03",
+		"1.2.3-alpha.01",
+		"1.2.3-alpha_beta",
+		"1.2.3+build+extra",
+	} {
+		if got := CompareVersions(invalid, "1.2.3"); got >= 0 {
+			t.Errorf("CompareVersions(%q, valid version) = %d, want lower", invalid, got)
+		}
+	}
+
+	if got := CompareVersions("1.2.3-999999999999999999999", "1.2.3-alpha"); got >= 0 {
+		t.Fatalf("numeric prerelease identifier compared as non-numeric: got %d", got)
+	}
+	if got := CompareVersions("1.2.3-999999999999999999999", "1.2.3-1000000000000000000000"); got >= 0 {
+		t.Fatalf("larger numeric prerelease identifier sorted before smaller one: got %d", got)
+	}
+	if got := CompareVersions("1.2.3-1000000000000000000000", "1.2.3-999999999999999999999"); got <= 0 {
+		t.Fatalf("numeric prerelease comparison is not symmetric: got %d", got)
+	}
+	if got := CompareVersions("1.2.3+build.1", "1.2.3+build.2"); got != 0 {
+		t.Fatalf("build metadata affected precedence: got %d", got)
+	}
+	if got := CompareVersions("1.2.3-alpha+001", "1.2.3-alpha"); got != 0 {
+		t.Fatalf("valid build metadata changed precedence: got %d", got)
+	}
+}

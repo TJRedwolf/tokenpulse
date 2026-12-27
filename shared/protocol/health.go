@@ -60,8 +60,17 @@ func knownHealthTool(tool string) bool {
 
 func ValidateCollectionHealth(health *CollectionHealth) error {
 	validCount := func(count int) bool { return count >= 0 && count <= math.MaxInt32 }
-	validTime := func(stamp *time.Time) bool { return stamp == nil || !stamp.IsZero() }
-	if health == nil || health.StartedAt.IsZero() || !validTime(health.LastUploadAt) ||
+	validTime := func(stamp *time.Time) bool {
+		if stamp == nil {
+			return true
+		}
+		if stamp.IsZero() {
+			return false
+		}
+		year := stamp.UTC().Year()
+		return year >= 1970 && year <= 2200
+	}
+	if health == nil || !validTime(&health.StartedAt) || !validTime(health.LastUploadAt) ||
 		health.HeartbeatIntervalMS < 0 || health.HeartbeatIntervalMS > math.MaxInt64/int64(3*time.Millisecond) ||
 		!validCount(health.PendingRecords) || !validCount(health.UploadFailures) ||
 		health.Tools == nil || len(health.Tools) > 64 {
