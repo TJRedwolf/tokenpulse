@@ -30,7 +30,10 @@ function Uninstall-TokenPulseAgent {
     } catch {
         # Ignore if the task does not exist.
     }
-    Get-Process -Name "tokenpulse-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $TargetExe = Join-Path $env:LOCALAPPDATA "Programs\tokenpulse\tokenpulse-agent.exe"
+    Get-Process -Name "tokenpulse-agent" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $TargetExe
+    } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
     [Environment]::SetEnvironmentVariable("TOKENPULSE_WINDOWS_TASK_NAME", $null, "User")
     $paths = @(
@@ -129,6 +132,9 @@ function Install-TokenPulseAgent {
     if ($Version -eq "latest") {
         $GitHubBaseUrl = "https://github.com/$Repo/releases/latest/download"
     } else {
+        if ($Version -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+            throw "Invalid -Version '$Version' (expected 'latest' or semver tag like v0.5.2)."
+        }
         if (-not $Version.StartsWith("v")) {
             $Version = "v$Version"
         }
@@ -269,6 +275,9 @@ function Install-TokenPulseAgent {
         try {
             $dirAcl = Get-Acl -Path $ConfigDir
             $dirAcl.SetAccessRuleProtection($true, $false)
+            foreach ($existingRule in @($dirAcl.Access)) {
+                [void]$dirAcl.RemoveAccessRuleSpecific($existingRule)
+            }
             $dirRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
                 $currentUser,
                 "FullControl",
@@ -283,17 +292,22 @@ function Install-TokenPulseAgent {
         }
 
         $ConfigFile = Join-Path $ConfigDir "config.yaml"
-        if (-not (Test-Path $ConfigFile)) {
-            New-Item -ItemType File -Path $ConfigFile -Force | Out-Null
-        }
-        try {
-            $acl = Get-Acl -Path $ConfigFile
-            $acl.SetAccessRuleProtection($true, $false)
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
-            $acl.SetAccessRule($rule)
-            Set-Acl -Path $ConfigFile -AclObject $acl
-        } catch {
-            throw "Failed to restrict ACLs on ${ConfigFile}: $_"
+        if (Test-Path $ConfigFile) {
+            $BackupFile = "$ConfigFile.bak"
+            Copy-Item -Path $ConfigFile -Destination $BackupFile -Force
+            try {
+                $bakAcl = Get-Acl -Path $BackupFile
+                $bakAcl.SetAccessRuleProtection($true, $false)
+                foreach ($existingRule in @($bakAcl.Access)) {
+                    [void]$bakAcl.RemoveAccessRuleSpecific($existingRule)
+                }
+                $bakRule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
+                $bakAcl.SetAccessRule($bakRule)
+                Set-Acl -Path $BackupFile -AclObject $bakAcl
+            } catch {
+                # Non-fatal if backup ACL adjustment fails; primary config ACL is strictly enforced below.
+            }
+            Write-Host "Backed up existing configuration to $BackupFile"
         }
 
         $ConfigContent = @"
@@ -301,7 +315,25 @@ url: "$YamlUrl"
 token: "$YamlToken"
 name: "$YamlName"
 "@
-        [System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, (New-Object System.Text.UTF8Encoding($false)))
+        $ConfigTmp = Join-Path $ConfigDir (".config.yaml.tmp." + [System.Guid]::NewGuid().ToString("N"))
+        try {
+            New-Item -ItemType File -Path $ConfigTmp -Force | Out-Null
+            $acl = Get-Acl -Path $ConfigTmp
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($existingRule in @($acl.Access)) {
+                [void]$acl.RemoveAccessRuleSpecific($existingRule)
+            }
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", "Allow")
+            $acl.SetAccessRule($rule)
+            Set-Acl -Path $ConfigTmp -AclObject $acl
+            [System.IO.File]::WriteAllText($ConfigTmp, $ConfigContent, (New-Object System.Text.UTF8Encoding($false)))
+            Move-Item -Path $ConfigTmp -Destination $ConfigFile -Force
+        } catch {
+            if (Test-Path $ConfigTmp) {
+                Remove-Item -Path $ConfigTmp -Force -ErrorAction SilentlyContinue
+            }
+            throw "Failed to write restricted configuration to ${ConfigFile}: $_"
+        }
         Write-Host "Wrote configuration to $ConfigFile (owner-only ACL)"
 
         # Register Scheduled Task via conhost.exe --headless (bypasses Windows Terminal popup and avoids VBScript)
@@ -329,4 +361,6 @@ if ($Uninstall) {
     Uninstall-TokenPulseAgent
 } elseif (-not [string]::IsNullOrWhiteSpace($Url) -and -not [string]::IsNullOrWhiteSpace($Token)) {
     Install-TokenPulseAgent -Url $Url -Token $Token -Name $Name -Version $Version -SkipChecksum:$SkipChecksum
+} elseif (-not [string]::IsNullOrWhiteSpace($Url) -or -not [string]::IsNullOrWhiteSpace($Token)) {
+    throw "Both -Url and -Token are required when running install.ps1 directly."
 }

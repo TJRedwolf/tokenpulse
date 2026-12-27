@@ -156,36 +156,76 @@ detect_arch() {
 }
 
 uninstall_agent() {
-  local os target_home
+  local os target_home target_user target_uid
   os="$(detect_os)"
   target_home="$HOME"
+  target_user=""
+  target_uid="$(id -u)"
   if [[ "$(id -u)" -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]] && [[ "${SUDO_USER}" != "root" ]]; then
     local sudo_home
+    target_user="$SUDO_USER"
+    target_uid="$(id -u "$SUDO_USER" 2>/dev/null || id -u)"
     sudo_home="$(resolve_user_home "$SUDO_USER")"
     if [[ -n "$sudo_home" ]]; then
       target_home="$sudo_home"
     fi
   fi
 
+  local user_unit_file="${target_home}/.config/systemd/user/tokenpulse-agent.service"
+  local had_user_unit="false"
+  if [[ -f "$user_unit_file" ]]; then
+    had_user_unit="true"
+  fi
+
   if [[ "$os" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now tokenpulse-agent.service >/dev/null 2>&1 || true
     if [[ "$(id -u)" -eq 0 ]]; then
+      if [[ -n "$target_user" ]] && [[ "$had_user_unit" == "true" ]]; then
+        local runtime_dir="/run/user/${target_uid}"
+        local stopped_user_unit="false"
+        if [[ -d "$runtime_dir" ]]; then
+          if command -v runuser >/dev/null 2>&1; then
+            if runuser -u "$target_user" -- env XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" systemctl --user disable --now tokenpulse-agent.service >/dev/null 2>&1; then
+              stopped_user_unit="true"
+            fi
+          elif command -v su >/dev/null 2>&1; then
+            if su -s /bin/sh "$target_user" -c "XDG_RUNTIME_DIR='${runtime_dir}' DBUS_SESSION_BUS_ADDRESS='unix:path=${runtime_dir}/bus' systemctl --user disable --now tokenpulse-agent.service" >/dev/null 2>&1; then
+              stopped_user_unit="true"
+            fi
+          fi
+        fi
+        if [[ "$stopped_user_unit" != "true" ]]; then
+          echo "Note: could not stop user systemd service for ${target_user} via sudo; run 'systemctl --user disable --now tokenpulse-agent.service' as ${target_user} if it is still running." >&2
+        fi
+      fi
       systemctl disable --now tokenpulse-agent.service >/dev/null 2>&1 || true
-    elif [[ -f "/etc/systemd/system/tokenpulse-agent.service" ]]; then
-      echo "Note: system service /etc/systemd/system/tokenpulse-agent.service detected; re-run with sudo to remove it." >&2
+    else
+      systemctl --user disable --now tokenpulse-agent.service >/dev/null 2>&1 || true
+      if [[ -f "/etc/systemd/system/tokenpulse-agent.service" ]]; then
+        echo "Note: system service /etc/systemd/system/tokenpulse-agent.service detected; re-run with sudo to remove it." >&2
+      fi
     fi
   elif [[ "$os" == "darwin" ]] && command -v launchctl >/dev/null 2>&1; then
-    local uid
-    uid="$(id -u)"
-    launchctl bootout "gui/${uid}/com.tjredwolf.tokenpulse-agent" >/dev/null 2>&1 || true
-    launchctl bootout "gui/${uid}/com.tokenpulse.agent" >/dev/null 2>&1 || true
+    launchctl bootout "gui/${target_uid}/com.tjredwolf.tokenpulse-agent" >/dev/null 2>&1 || true
+    launchctl bootout "gui/${target_uid}/com.tokenpulse.agent" >/dev/null 2>&1 || true
     launchctl unload "${target_home}/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist" >/dev/null 2>&1 || true
     launchctl unload "${target_home}/Library/LaunchAgents/com.tokenpulse.agent.plist" >/dev/null 2>&1 || true
   fi
 
-  rm -f "${target_home}/.config/systemd/user/tokenpulse-agent.service"
+  rm -f "$user_unit_file"
+  if [[ "$os" == "linux" ]] && [[ "$had_user_unit" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    if [[ "$(id -u)" -ne 0 ]]; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    elif [[ -n "$target_user" ]] && [[ -d "/run/user/${target_uid}" ]]; then
+      if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$target_user" -- env XDG_RUNTIME_DIR="/run/user/${target_uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" systemctl --user daemon-reload >/dev/null 2>&1 || true
+      elif command -v su >/dev/null 2>&1; then
+        su -s /bin/sh "$target_user" -c "XDG_RUNTIME_DIR='/run/user/${target_uid}' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${target_uid}/bus' systemctl --user daemon-reload" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
   rm -f "${target_home}/Library/LaunchAgents/com.tjredwolf.tokenpulse-agent.plist"
   rm -f "${target_home}/Library/LaunchAgents/com.tokenpulse.agent.plist"
+  rm -rf "${target_home}/Library/Logs/tokenpulse"
   rm -f "${target_home}/.local/bin/${BINARY_NAME}" "${target_home}/.local/bin/${BINARY_NAME}.old"
   if [[ "$(id -u)" -eq 0 ]] || [[ -w "/etc/systemd/system" ]]; then
     if [[ -f "/etc/systemd/system/tokenpulse-agent.service" ]]; then
@@ -245,6 +285,10 @@ ARCHIVE="${BINARY_NAME}_${OS}_${ARCH}.tar.gz"
 if [[ "$VERSION" == "latest" ]]; then
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
+  if ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+    echo "Error: invalid --version '${VERSION}' (expected 'latest' or semver tag like v0.5.2)." >&2
+    exit 1
+  fi
   if [[ "$VERSION" != v* ]]; then
     VERSION="v${VERSION}"
   fi
@@ -252,7 +296,9 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_PATH=""
+CONFIG_TMP=""
+trap 'rm -rf "$TMP_DIR"; rm -f "${STAGE_PATH:-}" "${CONFIG_TMP:-}"' EXIT
 
 cache_bust_token() {
   printf '%s-%s' "$(date +%s)" "$$"
@@ -381,6 +427,7 @@ STAGE_PATH="${INSTALL_DIR}/.${BINARY_NAME}.tmp.$$"
 cp "${TMP_DIR}/${BINARY_NAME}" "$STAGE_PATH"
 chmod 0755 "$STAGE_PATH"
 mv -f "$STAGE_PATH" "$BIN_PATH"
+STAGE_PATH=""
 echo "Installed binary to ${BIN_PATH}"
 
 TARGET_USER=""
@@ -395,25 +442,48 @@ if [[ "$(id -u)" -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]] && [[ "${SUDO_USER}" != "
   fi
 fi
 
-# Write config with 0600 permissions without umask race window
+# Write config atomically with 0600 permissions and without following symlinks
 CONFIG_DIR="${TARGET_HOME}/.config/tokenpulse"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
+if [[ -L "$CONFIG_DIR" ]]; then
+  echo "Error: refusing to write configuration into symlink directory ${CONFIG_DIR}." >&2
+  exit 1
+fi
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
+
+if [[ -L "$CONFIG_FILE" ]]; then
+  echo "Error: refusing to overwrite symlink configuration file ${CONFIG_FILE}." >&2
+  exit 1
+fi
+if [[ -f "$CONFIG_FILE" ]]; then
+  BACKUP_FILE="${CONFIG_FILE}.bak"
+  if [[ ! -L "$BACKUP_FILE" ]]; then
+    (
+      umask 077
+      cp "$CONFIG_FILE" "$BACKUP_FILE"
+    )
+    chmod 600 "$BACKUP_FILE"
+    echo "Backed up existing configuration to ${BACKUP_FILE}"
+  fi
+fi
 
 YAML_URL="$(yaml_escape "$HUB_URL")"
 YAML_TOKEN="$(yaml_escape "$DEVICE_TOKEN")"
 YAML_NAME="$(yaml_escape "$DEVICE_NAME")"
 
-(
-  umask 077
-  cat > "$CONFIG_FILE" <<EOF
+CONFIG_TMP="$(umask 077 && mktemp "${CONFIG_DIR}/.config.yaml.tmp.XXXXXX")"
+cat > "$CONFIG_TMP" <<EOF
 url: "${YAML_URL}"
 token: "${YAML_TOKEN}"
 name: "${YAML_NAME}"
 EOF
-)
-chmod 600 "$CONFIG_FILE"
+chmod 600 "$CONFIG_TMP"
+if [[ -n "$TARGET_USER" ]]; then
+  chown "${TARGET_USER}:${TARGET_GROUP}" "$CONFIG_TMP"
+fi
+mv -f "$CONFIG_TMP" "$CONFIG_FILE"
+CONFIG_TMP=""
 if [[ -n "$TARGET_USER" ]]; then
   chown -R "${TARGET_USER}:${TARGET_GROUP}" "$CONFIG_DIR"
 fi
@@ -431,9 +501,12 @@ if [[ "$OS" == "linux" ]]; then
     SERVICE_FILE="/etc/systemd/system/tokenpulse-agent.service"
     USER_LINE=""
     GROUP_LINE=""
+    READ_WRITE_PATHS="\"${CONFIG_DIR}\" \"${STATE_DIR}\""
     if [[ -n "$TARGET_USER" ]]; then
       USER_LINE="User=${TARGET_USER}"
       GROUP_LINE="Group=${TARGET_GROUP}"
+    else
+      READ_WRITE_PATHS="\"${CONFIG_DIR}\" \"${STATE_DIR}\" \"${INSTALL_DIR}\""
     fi
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
@@ -451,7 +524,7 @@ RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths="${CONFIG_DIR}" "${STATE_DIR}" "${INSTALL_DIR}"
+ReadWritePaths=${READ_WRITE_PATHS}
 
 [Install]
 WantedBy=multi-user.target
@@ -493,9 +566,9 @@ EOF
     echo "Warning: systemd not available; run manually with: \"${BIN_PATH}\" run --config \"${CONFIG_FILE}\""
   fi
 elif [[ "$OS" == "darwin" ]]; then
-  LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
+  LAUNCH_AGENTS_DIR="${TARGET_HOME}/Library/LaunchAgents"
   PLIST_FILE="${LAUNCH_AGENTS_DIR}/com.tjredwolf.tokenpulse-agent.plist"
-  LOG_DIR="${HOME}/Library/Logs/tokenpulse"
+  LOG_DIR="${TARGET_HOME}/Library/Logs/tokenpulse"
   mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
 
   XML_BIN_PATH="$(xml_escape "$BIN_PATH")"
@@ -529,9 +602,18 @@ elif [[ "$OS" == "darwin" ]]; then
 EOF
 
   MAC_UID="$(id -u)"
+  if [[ -n "$TARGET_USER" ]]; then
+    chown "${TARGET_USER}:${TARGET_GROUP}" "$PLIST_FILE"
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "$LOG_DIR"
+    MAC_UID="$(id -u "$TARGET_USER" 2>/dev/null || id -u)"
+  fi
   launchctl bootout "gui/${MAC_UID}/com.tjredwolf.tokenpulse-agent" >/dev/null 2>&1 || launchctl unload "$PLIST_FILE" >/dev/null 2>&1 || true
   if ! launchctl bootstrap "gui/${MAC_UID}" "$PLIST_FILE" >/dev/null 2>&1; then
-    launchctl load -w "$PLIST_FILE"
+    if [[ -n "$TARGET_USER" ]]; then
+      echo "Warning: could not bootstrap LaunchAgent into gui/${MAC_UID} under sudo; run 'launchctl bootstrap gui/${MAC_UID} \"${PLIST_FILE}\"' as ${TARGET_USER} (or re-run install.sh without sudo)." >&2
+    else
+      launchctl load -w "$PLIST_FILE"
+    fi
   fi
   echo "Registered and started launchd agent: ${PLIST_FILE}"
 fi
