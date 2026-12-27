@@ -107,7 +107,7 @@ jobs:
           }
 
           echo "go=$(match '^(go\.mod$|go\.sum$|shared/|hub/|agent/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
-          echo "agent=$(match '^(go\.mod$|go\.sum$|shared/|agent/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "agent=$(match '^(go\.mod$|go\.sum$|shared/|agent/|hub/updates/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
           echo "web=$(match '^(web/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
           echo "scripts=$(match '^(scripts/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
           echo "ps1=$(match '^(scripts/install\.ps1$|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
@@ -166,8 +166,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run agent tests
-        run: go test -count=1 ./agent/...
+      - name: Run cross-platform Go tests
+        run: go test -count=1 ./agent/... ./hub/updates/...
 
   ps1-check:
     name: PowerShell Script Check (PS 5.1)
