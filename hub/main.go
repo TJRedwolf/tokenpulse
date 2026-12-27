@@ -138,12 +138,14 @@ func setupApp(app core.App) error {
 			registerSPAStaticRoutes(se.Router, fsys)
 		}
 
-		cleanupOldBinaryOnce.Do(func() {
-			fn := cleanupOldBinary
-			go fn()
-		})
+		if err := se.Next(); err != nil {
+			return err
+		}
 
-		return se.Next()
+		cleanupOldBinaryOnce.Do(func() {
+			cleanupOldBinary()
+		})
+		return nil
 	})
 
 	return nil

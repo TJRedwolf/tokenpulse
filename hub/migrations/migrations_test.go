@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -843,6 +844,63 @@ func TestStartRetentionLoopGracefulWait(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("StartRetentionLoop wait did not return promptly after ctx cancel")
+	}
+}
+
+type retentionLoopGateContext struct {
+	context.Context
+	ready    chan struct{}
+	release  chan struct{}
+	canceled chan struct{}
+	once     sync.Once
+}
+
+func (c *retentionLoopGateContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.ready) })
+	<-c.release
+	return c.canceled
+}
+
+func (c *retentionLoopGateContext) Err() error {
+	select {
+	case <-c.canceled:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestStartRetentionLoopReentryAfterFirstContextCancelWaitsForExistingLoop(t *testing.T) {
+	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
+	app := &retentionTestApp{}
+	ctx := &retentionLoopGateContext{
+		Context:  context.Background(),
+		ready:    make(chan struct{}),
+		release:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	waitFirst := migrations.StartRetentionLoop(ctx, app)
+	<-ctx.ready
+	close(ctx.canceled)
+	waitSecond := migrations.StartRetentionLoop(ctx, app)
+
+	secondReturned := make(chan struct{})
+	go func() {
+		waitSecond()
+		close(secondReturned)
+	}()
+	select {
+	case <-secondReturned:
+		t.Fatal("reentrant wait returned before the existing loop exited")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(ctx.release)
+	waitFirst()
+	select {
+	case <-secondReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reentrant wait did not return after the existing loop exited")
 	}
 }
 

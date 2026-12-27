@@ -730,9 +730,17 @@ func TestSetupAppDoesNotCleanOldBinaryBeforeServe(t *testing.T) {
 
 func TestSetupAppCleansOldBinaryOnceOnServe(t *testing.T) {
 	called := make(chan struct{}, 2)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
 	previous := cleanupOldBinary
-	cleanupOldBinary = func() { called <- struct{}{} }
+	cleanupOldBinary = func() {
+		close(started)
+		<-release
+		called <- struct{}{}
+	}
 	t.Cleanup(func() { cleanupOldBinary = previous })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
 	app, err := tests.NewTestApp(mainTemplateDir)
 	if err != nil {
@@ -753,13 +761,31 @@ func TestSetupAppCleansOldBinaryOnceOnServe(t *testing.T) {
 		return app.OnServe().Trigger(&core.ServeEvent{App: app, Router: r})
 	}
 
-	if err := serve(); err != nil {
-		t.Fatalf("first OnServe: %v", err)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- serve() }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not start after OnServe")
+	}
+	select {
+	case err := <-serveDone:
+		t.Fatalf("OnServe returned before cleanup completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("first OnServe: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnServe did not return after cleanup completed")
 	}
 	select {
 	case <-called:
 	case <-time.After(time.Second):
-		t.Fatal("cleanup was not called after OnServe")
+		t.Fatal("cleanup did not finish after OnServe returned")
 	}
 
 	if err := serve(); err != nil {
@@ -797,6 +823,42 @@ func TestSetupAppDoesNotCleanOldBinaryWhenOnServePreHookFails(t *testing.T) {
 	select {
 	case <-called:
 		t.Fatal("cleanup called after failed OnServe pre-hook")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSetupAppDoesNotCleanOldBinaryWhenOnServePostHookFails(t *testing.T) {
+	called := make(chan struct{}, 1)
+	previous := cleanupOldBinary
+	cleanupOldBinary = func() { called <- struct{}{} }
+	t.Cleanup(func() { cleanupOldBinary = previous })
+
+	app, err := tests.NewTestApp(mainTemplateDir)
+	if err != nil {
+		t.Fatalf("NewTestApp: %v", err)
+	}
+	t.Cleanup(app.Cleanup)
+	t.Cleanup(func() {
+		_ = app.OnTerminate().Trigger(&core.TerminateEvent{App: app})
+	})
+	if err := setupApp(app); err != nil {
+		t.Fatalf("setupApp: %v", err)
+	}
+	r, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	app.OnServe().BindFunc(func(*core.ServeEvent) error {
+		return errors.New("serve post-hook failed")
+	})
+
+	err = app.OnServe().Trigger(&core.ServeEvent{App: app, Router: r})
+	if err == nil {
+		t.Fatal("OnServe succeeded, want post-hook error")
+	}
+	select {
+	case <-called:
+		t.Fatal("cleanup called after failed OnServe post-hook")
 	case <-time.After(100 * time.Millisecond):
 	}
 }

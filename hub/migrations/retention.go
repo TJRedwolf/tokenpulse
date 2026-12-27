@@ -43,10 +43,6 @@ func RetentionDays() int {
 // The first caller's context controls the loop. Repeated calls for the same app
 // wait for that same loop to exit.
 func StartRetentionLoop(ctx context.Context, app core.App) func() {
-	days := RetentionDays()
-	if days <= 0 || app == nil || ctx == nil || ctx.Err() != nil {
-		return func() {}
-	}
 	retentionLoopState.Lock()
 	if retentionLoopState.running == nil {
 		retentionLoopState.running = make(map[core.App]chan struct{})
@@ -54,6 +50,11 @@ func StartRetentionLoop(ctx context.Context, app core.App) func() {
 	if done, exists := retentionLoopState.running[app]; exists {
 		retentionLoopState.Unlock()
 		return func() { <-done }
+	}
+	days := RetentionDays()
+	if days <= 0 || app == nil || ctx == nil || ctx.Err() != nil {
+		retentionLoopState.Unlock()
+		return func() {}
 	}
 	done := make(chan struct{})
 	retentionLoopState.running[app] = done
