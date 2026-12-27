@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ManagementPageShell } from '@/components/ui/management-page-shell';
+import { useAuth } from '@/contexts/AuthContext';
 import { useI18n } from '@/contexts/I18nContext';
 import {
   ApiError,
@@ -36,6 +37,7 @@ export function UpdatesPage({
   onUpdatesChange,
   onRefreshAnalytics,
 }: UpdatesPageProps) {
+  const { isAuthenticated } = useAuth();
   const { t } = useI18n();
   // Keep the latest callbacks/translator in refs so effects (mount load, 3s polling,
   // Hub reconnect polling) do not restart when a parent re-renders or the language changes.
@@ -346,7 +348,7 @@ export function UpdatesPage({
           </div>
         )}
 
-        {updatesInfo && !updatesInfo.check_enabled && (
+        {updatesInfo && isAuthenticated && !updatesInfo.check_enabled && (
           <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             {t('updates.checkDisabled')}
           </div>

@@ -35,9 +35,12 @@ const REFRESH_STORAGE_KEY = 'tokenpulse_refresh_interval_ms';
 function getInitialRefreshInterval(): number {
   try {
     if (typeof window !== 'undefined') {
-      const saved = Number(localStorage.getItem(REFRESH_STORAGE_KEY));
-      if ((REFRESH_INTERVALS as readonly number[]).includes(saved)) {
-        return saved;
+      const raw = localStorage.getItem(REFRESH_STORAGE_KEY);
+      if (raw !== null && raw !== '') {
+        const saved = Number(raw);
+        if ((REFRESH_INTERVALS as readonly number[]).includes(saved)) {
+          return saved;
+        }
       }
     }
   } catch {
@@ -329,6 +332,7 @@ export function useDashboardUrlAndPolling({ paused }: UseDashboardUrlAndPollingO
             // Keep merged aliases locally if one-time cloud migration fails transiently
           }
         }
+        if (controller.signal.aborted || syncVersion !== projectAliasVersionRef.current) return;
         setProjectAliases(finalAliases);
         writeProjectAliases(userId, finalAliases);
       } catch {
