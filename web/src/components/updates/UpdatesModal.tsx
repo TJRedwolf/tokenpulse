@@ -37,6 +37,16 @@ export function UpdatesPage({
   onRefreshAnalytics,
 }: UpdatesPageProps) {
   const { t } = useI18n();
+  // Keep the latest callbacks/translator in refs so effects (mount load, 3s polling,
+  // Hub reconnect polling) do not restart when a parent re-renders or the language changes.
+  const tRef = React.useRef(t);
+  const onUpdatesChangeRef = React.useRef(onUpdatesChange);
+  const onRefreshAnalyticsRef = React.useRef(onRefreshAnalytics);
+  React.useEffect(() => {
+    tRef.current = t;
+    onUpdatesChangeRef.current = onUpdatesChange;
+    onRefreshAnalyticsRef.current = onRefreshAnalytics;
+  });
   const [loading, setLoading] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -71,13 +81,13 @@ export function UpdatesPage({
     setError(null);
     try {
       const res = await fetchUpdates();
-      onUpdatesChange(res);
+      onUpdatesChangeRef.current(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('updates.loadFailed'));
+      setError(err instanceof Error ? err.message : tRef.current('updates.loadFailed'));
     } finally {
       setLoading(false);
     }
-  }, [onUpdatesChange, t]);
+  }, []);
 
   React.useEffect(() => {
     setConfirmHubOpen(false);
@@ -105,19 +115,19 @@ export function UpdatesPage({
       activeController = controller;
       void fetchUpdates(controller.signal)
         .then((res) => {
-          if (!cancelled && !controller.signal.aborted) onUpdatesChange(res);
+          if (!cancelled && !controller.signal.aborted) onUpdatesChangeRef.current(res);
         })
         .catch(() => {
           // ignore transient polling errors during live progress refresh
         });
-      onRefreshAnalytics?.();
+      onRefreshAnalyticsRef.current?.();
     }, 3000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       activeController?.abort();
     };
-  }, [hasActiveUpdate, reconnecting, onUpdatesChange, onRefreshAnalytics]);
+  }, [hasActiveUpdate, reconnecting]);
 
   async function handleCheckNow() {
     setChecking(true);
@@ -125,24 +135,24 @@ export function UpdatesPage({
     setActionMsg(null);
     try {
       const res = await checkUpdates();
-      onUpdatesChange(res);
+      onUpdatesChangeRef.current(res);
       if (!res.check_error) {
         if (res.hub.update_available && res.hub.latest_version) {
           setActionMsg(
-            t('updates.checkResultAvailable', {
+            tRef.current('updates.checkResultAvailable', {
               version: formatVersionLabel(res.hub.latest_version),
             })
           );
         } else {
           setActionMsg(
-            t('updates.checkResultUpToDate', {
+            tRef.current('updates.checkResultUpToDate', {
               version: formatVersionLabel(res.hub.current_version),
             })
           );
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('updates.checkFailed'));
+      setError(err instanceof Error ? err.message : tRef.current('updates.checkFailed'));
     } finally {
       setChecking(false);
     }
@@ -169,9 +179,9 @@ export function UpdatesPage({
           if (sawDisconnect || versionChanged) {
             stopPolling();
             setReconnecting(false);
-            setActionMsg(t('updates.reconnected'));
+            setActionMsg(tRef.current('updates.reconnected'));
             await loadUpdates();
-            onRefreshAnalytics?.();
+            onRefreshAnalyticsRef.current?.();
             window.setTimeout(() => {
               window.location.reload();
             }, 1500);
@@ -180,11 +190,11 @@ export function UpdatesPage({
           try {
             const upd = await fetchUpdates();
             if (pollSessionRef.current !== sessionId) return;
-            onUpdatesChange(upd);
+            onUpdatesChangeRef.current(upd);
             if (upd.hub.update_status === 'failed') {
               stopPolling();
               setReconnecting(false);
-              setError(upd.hub.update_error || t('updates.hubTriggerFailed'));
+              setError(upd.hub.update_error || tRef.current('updates.hubTriggerFailed'));
               return;
             }
           } catch {
@@ -198,7 +208,7 @@ export function UpdatesPage({
         if (attempts >= maxAttempts) {
           stopPolling();
           setReconnecting(false);
-          setError(t('updates.reconnectTimeout'));
+          setError(tRef.current('updates.reconnectTimeout'));
           return;
         }
         scheduleNext();
@@ -228,7 +238,7 @@ export function UpdatesPage({
         setConfirmHubOpen(false);
         startReconnectPolling(prevVersion, true);
       } else {
-        setError(err instanceof Error ? err.message : t('updates.hubTriggerFailed'));
+        setError(err instanceof Error ? err.message : tRef.current('updates.hubTriggerFailed'));
       }
     } finally {
       setHubUpdating(false);
@@ -242,10 +252,10 @@ export function UpdatesPage({
     setActionMsg(null);
     try {
       await triggerDeviceUpdate(deviceId, targetVersion);
-      onRefreshAnalytics?.();
+      onRefreshAnalyticsRef.current?.();
       void loadUpdates();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('updates.agentTriggerFailed'));
+      setError(err instanceof Error ? err.message : tRef.current('updates.agentTriggerFailed'));
     } finally {
       setUpdatingDeviceIds((prev) => ({ ...prev, [deviceId]: false }));
     }
@@ -259,15 +269,15 @@ export function UpdatesPage({
     try {
       const res = await triggerAllAgentsUpdate(targetVersion);
       setActionMsg(
-        t('updates.agentsBatchResult', {
+        tRef.current('updates.agentsBatchResult', {
           triggered: res.triggered,
           skipped: res.skipped,
         })
       );
-      onRefreshAnalytics?.();
+      onRefreshAnalyticsRef.current?.();
       void loadUpdates();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('updates.agentTriggerFailed'));
+      setError(err instanceof Error ? err.message : tRef.current('updates.agentTriggerFailed'));
     } finally {
       setUpdatingAllAgents(false);
     }

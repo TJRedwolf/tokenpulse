@@ -99,7 +99,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
     () => computeHeatmapStreaks(data, todayIso, 365),
     [data, todayIso]
   );
-  const { option, emptyCell, scaleColors, thresholds, summary } = React.useMemo(() => {
+  const { option, emptyCell, scaleColors, thresholds, peakTokens } = React.useMemo(() => {
     const end = new Date(todayMs);
     const start = new Date(end);
     start.setUTCDate(end.getUTCDate() - 364);
@@ -128,13 +128,11 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
     const seriesData: Array<
       [string, number] | { value: [string, number]; itemStyle: { borderColor: string; borderWidth: number } }
     > = [];
-    let activeDays = 0;
     const cursor = new Date(start);
     while (cursor <= end) {
       const key = fmtDate(cursor);
       const entry = dayMap.get(key);
       const val = entry?.total_tokens ?? 0;
-      if (val > 0) activeDays += 1;
       if (key === todayKey) {
         seriesData.push({
           value: [key, val],
@@ -144,22 +142,6 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
         seriesData.push([key, val]);
       }
       cursor.setUTCDate(cursor.getUTCDate() + 1);
-    }
-
-    // Compute current consecutive active streak ending today or yesterday
-    let currentStreak = 0;
-    const streakCursor = new Date(end);
-    if ((dayMap.get(fmtDate(streakCursor))?.total_tokens ?? 0) <= 0) {
-      streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
-    }
-    while (streakCursor >= start) {
-      const val = dayMap.get(fmtDate(streakCursor))?.total_tokens ?? 0;
-      if (val > 0) {
-        currentStreak += 1;
-        streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
-      } else {
-        break;
-      }
     }
 
     const effectiveMax = Math.max(maxTokens, 4);
@@ -288,7 +270,7 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
       emptyCell: empty,
       scaleColors: colors,
       thresholds: [t1, t2, t3] as const,
-      summary: { activeDays, currentStreak, peakTokens: maxTokens },
+      peakTokens: maxTokens,
     };
   }, [data, todayMs, isDark, locale, t, cellSize, cellGap, cellRadius, formatCost]);
 
@@ -317,9 +299,9 @@ export function ActivityHeatmap({ data, tz, hasActiveFilters = false }: Activity
         <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1.5 md:justify-end">
           <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
             {t('chart.heatmapSummary', {
-              active: summary.activeDays,
-              streak: summary.currentStreak,
-              peak: formatTokens(summary.peakTokens),
+              active: streaks.activeDays,
+              streak: streaks.currentStreak,
+              peak: formatTokens(peakTokens),
             })}
           </span>
 

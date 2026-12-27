@@ -5,6 +5,7 @@ import {
   fetchPublicConfig,
   loginWithPassword,
   refreshAuth,
+  safeStorage,
 } from '@/lib/api';
 import { projectAliasKey } from '@/lib/projectAliases';
 import type { UserRecord } from '@/types/api';
@@ -32,9 +33,9 @@ interface AuthContextValue {
 const AuthContext = React.createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [token, setToken] = React.useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
+  const [token, setToken] = React.useState<string | null>(() => safeStorage.getItem(TOKEN_KEY));
   const [user, setUser] = React.useState<UserRecord | null>(() => {
-    const raw = localStorage.getItem(USER_KEY);
+    const raw = safeStorage.getItem(USER_KEY);
     if (!raw) return null;
     try {
       return JSON.parse(raw) as UserRecord;
@@ -61,8 +62,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const res = await loginWithPassword(identity, password);
     if (sessionGeneration.current !== generation) return;
     clearAnalyticsEtagCache();
-    localStorage.setItem(TOKEN_KEY, res.token);
-    localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+    safeStorage.setItem(TOKEN_KEY, res.token);
+    safeStorage.setItem(USER_KEY, JSON.stringify(res.record));
     userIdRef.current = res.record.id;
     setToken(res.token);
     setUser(res.record);
@@ -75,7 +76,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (userIdRef.current) {
       userIds.add(userIdRef.current);
     }
-    const rawUser = localStorage.getItem(USER_KEY);
+    const rawUser = safeStorage.getItem(USER_KEY);
     if (rawUser) {
       try {
         const parsed = JSON.parse(rawUser) as { id?: unknown };
@@ -87,10 +88,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
     for (const id of userIds) {
-      localStorage.removeItem(projectAliasKey(id));
+      safeStorage.removeItem(projectAliasKey(id));
     }
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_KEY);
+    safeStorage.removeItem(TOKEN_KEY);
+    safeStorage.removeItem(USER_KEY);
     userIdRef.current = null;
     setToken(null);
     setUser(null);
@@ -100,7 +101,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser((prev) => {
       if (!prev) return prev;
       const next = { ...prev, ...patch };
-      localStorage.setItem(USER_KEY, JSON.stringify(next));
+      safeStorage.setItem(USER_KEY, JSON.stringify(next));
       return next;
     });
   }, []);
@@ -132,20 +133,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
-    const originalToken = localStorage.getItem(TOKEN_KEY);
+    const originalToken = safeStorage.getItem(TOKEN_KEY);
     if (!originalToken) return;
     const generation = sessionGeneration.current;
     let cancelled = false;
     const isCurrent = () => !cancelled && generation === sessionGeneration.current &&
-      localStorage.getItem(TOKEN_KEY) === originalToken;
+      safeStorage.getItem(TOKEN_KEY) === originalToken;
     refreshAuth()
       .then((res) => {
         if (!isCurrent()) return;
         if (res.token !== originalToken) {
           clearAnalyticsEtagCache();
         }
-        localStorage.setItem(TOKEN_KEY, res.token);
-        localStorage.setItem(USER_KEY, JSON.stringify(res.record));
+        safeStorage.setItem(TOKEN_KEY, res.token);
+        safeStorage.setItem(USER_KEY, JSON.stringify(res.record));
         userIdRef.current = res.record.id;
         setToken(res.token);
         setUser(res.record);

@@ -1774,6 +1774,21 @@ describe('dashboardNav & dashboardMetrics', () => {
     assert.equal(streaks.longestStreak, 4);
   });
 
+  it('normalizes full ISO timestamps in computeHeatmapStreaks', () => {
+    const streaks = computeHeatmapStreaks(
+      [
+        { date: '2026-12-20T00:00:00Z', total_tokens: 100 },
+        { date: '2026-12-21T12:30:00+08:00', total_tokens: 200 },
+        { date: '2026-12-22T01:00:00Z', total_tokens: 50 },
+      ],
+      '2026-12-22',
+      365
+    );
+    assert.equal(streaks.activeDays, 3);
+    assert.equal(streaks.currentStreak, 3);
+    assert.equal(streaks.longestStreak, 3);
+  });
+
   it('computes linear budget projections safely', () => {
     const start = '2026-12-01T00:00:00Z';
     const end = '2026-12-31T00:00:00Z';
@@ -2075,5 +2090,90 @@ describe('docker hub url resolution', () => {
       url: 'not a url',
       usesHostGateway: false,
     });
+  });
+});
+
+describe('web audit regression guards', () => {
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+  const readSrc = (relPath) => fs.readFileSync(path.join(srcDir, relPath), 'utf8');
+
+  it('calls selectedOwners useMemo before conditional return in TeamBreakdown', () => {
+    const src = readSrc('components/dashboard/TeamBreakdown.tsx');
+    const memoIdx = src.indexOf('const selectedOwners = React.useMemo(');
+    const guardIdx = src.indexOf('if (owners.length <= 1 && !selectedOwner)');
+    assert.ok(memoIdx > 0 && guardIdx > 0);
+    assert.ok(memoIdx < guardIdx, 'selectedOwners hook must run before early return');
+  });
+
+  it('keeps UpdatesPage polling and reconnect effects stable across re-renders and locale switches', () => {
+    const dash = readSrc('components/dashboard/Dashboard.tsx');
+    assert.match(dash, /loadAnalytics\(\{\s*silent:\s*true\s*\}\)/);
+    assert.doesNotMatch(dash, /onRefreshAnalytics=\{\(\)\s*=>\s*loadAnalytics\(\)\}/);
+
+    const modal = readSrc('components/updates/UpdatesModal.tsx');
+    assert.match(modal, /const tRef = React\.useRef\(t\);/);
+    assert.match(modal, /const onUpdatesChangeRef = React\.useRef\(onUpdatesChange\);/);
+    assert.match(modal, /const onRefreshAnalyticsRef = React\.useRef\(onRefreshAnalytics\);/);
+    assert.match(modal, /\}, \[\]\);/);
+    assert.match(modal, /\}, \[hasActiveUpdate, reconnecting\]\);/);
+  });
+
+  it('guards localStorage access via safeStorage and routes exports through request()', () => {
+    const auth = readSrc('contexts/AuthContext.tsx');
+    assert.doesNotMatch(auth, /\blocalStorage\./);
+    assert.match(auth, /\bsafeStorage\./);
+
+    const api = readSrc('lib/api.ts');
+    assert.match(api, /export const safeStorage = \{/);
+    const exportStart = api.indexOf('export async function downloadAnalyticsExport(');
+    const exportEnd = api.indexOf('export async function fetchDevices(');
+    const exportFn = api.slice(exportStart, exportEnd);
+    assert.match(exportFn, /await request<Blob>\(/);
+    assert.match(exportFn, /timeoutMs:\s*60000/);
+    assert.match(exportFn, /window\.setTimeout\(\(\)\s*=>\s*URL\.revokeObjectURL\(url\),\s*1000\)/);
+  });
+
+  it('reuses parseNonNegative for custom model pricing and streaks in ActivityHeatmap', () => {
+    const pricing = readSrc('components/pricing/PricingModal.tsx');
+    const addStart = pricing.indexOf('async function handleAddCustomModel(');
+    const addEnd = pricing.indexOf('async function handleSync(');
+    const addFn = pricing.slice(addStart, addEnd);
+    assert.match(addFn, /parseNonNegative\(newInPerM\)/);
+    assert.match(addFn, /parseNonNegative\(newOutPerM\)/);
+
+    const heatmap = readSrc('components/dashboard/ActivityHeatmap.tsx');
+    assert.match(heatmap, /active:\s*streaks\.activeDays/);
+    assert.match(heatmap, /streak:\s*streaks\.currentStreak/);
+    assert.doesNotMatch(heatmap, /let currentStreak = 0;/);
+  });
+
+  it('keeps demo API contracts aligned with Hub behavior', () => {
+    const cardBuilder = readSrc('demo/profileCardBuilder.ts');
+    assert.match(
+      cardBuilder,
+      /const denom = act\.inputTokens \+ act\.cacheReadTokens \+ act\.cacheWriteTokens;/
+    );
+
+    const mockApi = readSrc('demo/mockApi.ts');
+    const mockManage = readSrc('demo/mockManage.ts');
+    assert.doesNotMatch(mockApi, /'ecb'/);
+    assert.doesNotMatch(mockManage, /'ecb'/);
+    assert.doesNotMatch(mockManage, /status:\s*'queued'/);
+    assert.match(mockManage, /status:\s*'pending'/);
+    assert.match(mockManage, /deploy_mode:\s*isAuthed \? 'docker' : ''/);
+    assert.match(mockManage, /webhook_enabled:\s*isAuthed/);
+    assert.match(mockManage, /dev\.online = !body\.disabled/);
+  });
+
+  it('handles Escape and aria-label in MobileBottomNav and timer cleanup + tmpfs in AddDeviceModal', () => {
+    const nav = readSrc('components/dashboard/MobileBottomNav.tsx');
+    assert.match(nav, /e\.key === 'Escape'/);
+    assert.match(nav, /aria-label=\{t\('nav\.more'\)\}/);
+
+    const addDev = readSrc('components/devices/AddDeviceModal.tsx');
+    assert.match(addDev, /copyTimerRef/);
+    assert.match(addDev, /window\.clearTimeout\(copyTimerRef\.current\)/);
+    const tmpfsMatches = addDev.match(/tmpfs:\n\s+- \/tmp/g) ?? [];
+    assert.equal(tmpfsMatches.length, 2, 'both Docker Compose templates should mount /tmp tmpfs');
   });
 });

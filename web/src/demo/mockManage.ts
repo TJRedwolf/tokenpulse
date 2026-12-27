@@ -123,13 +123,17 @@ function handleDevicesRequest(
   }
   if (sub === '/update') {
     if (dev) dev.agent_version = 'v0.5.2';
-    return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'queued' });
+    return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'pending' });
   }
   if (method === 'PATCH' && dev) {
     if (typeof body.name === 'string') dev.name = body.name;
     if (typeof body.group_name === 'string') dev.group_name = body.group_name;
     if (Array.isArray(body.tags)) dev.tags = body.tags.map(String);
-    if (typeof body.disabled === 'boolean') dev.disabled = body.disabled;
+    if (typeof body.disabled === 'boolean') {
+      dev.disabled = body.disabled;
+      // A disabled device never reports as online; re-enabling reflects recent heartbeat freshness.
+      dev.online = !body.disabled && dev.lastSeenMinAgo <= 5;
+    }
     return jsonResp({ id: dev.id, name: dev.name, online: dev.online, disabled: dev.disabled });
   }
   if (method === 'DELETE') {
@@ -145,6 +149,7 @@ function handlePricingAndUpdatesRequest(
   method: string,
   pathname: string,
   params: URLSearchParams,
+  isAuthed: boolean,
   body: Record<string, unknown>
 ): Response | null {
   const { pricingState, devices } = state;
@@ -178,15 +183,16 @@ function handlePricingAndUpdatesRequest(
   }
 
   if (pathname === '/api/tokenpulse/updates' || pathname === '/api/tokenpulse/updates/check') {
-    const outdated = devices.filter((d) => d.agent_version !== 'v0.5.2').length;
+    // Guests get the redacted view the Hub serves: no deploy/webhook details, no device counts.
+    const outdated = isAuthed ? devices.filter((d) => d.agent_version !== 'v0.5.2').length : 0;
     return jsonResp({
       hub: {
         current_version: 'v0.5.2',
         latest_version: 'v0.5.2',
         update_available: false,
-        deploy_mode: 'docker',
+        deploy_mode: isAuthed ? 'docker' : '',
         can_self_update: false,
-        webhook_enabled: true,
+        webhook_enabled: isAuthed,
       },
       latest_release: {
         version: 'v0.5.2',
@@ -204,13 +210,13 @@ function handlePricingAndUpdatesRequest(
 
   if (pathname.startsWith('/api/tokenpulse/updates/')) {
     for (const d of devices) d.agent_version = 'v0.5.2';
-    return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'queued' });
+    return jsonResp({ ok: true, triggered: 1, skipped: 0, status: 'pending' });
   }
 
   if (pathname === '/api/tokenpulse/fx/sync') {
     return jsonResp({
       fx_rates: { CNY: 7.22, EUR: 0.92, JPY: 153.4, GBP: 0.79, HKD: 7.78, TWD: 32.4 },
-      fx_sources: { CNY: 'ecb', EUR: 'ecb', JPY: 'ecb', GBP: 'ecb', HKD: 'ecb', TWD: 'ecb' },
+      fx_sources: { CNY: 'live', EUR: 'live', JPY: 'live', GBP: 'live', HKD: 'live', TWD: 'live' },
       fx_updated_at: new Date().toISOString(),
       fx_sync_enabled: true,
     });
@@ -435,7 +441,7 @@ export function handleManageRequest(
 ): Response | null {
   return (
     handleDevicesRequest(state, method, pathname, body) ??
-    handlePricingAndUpdatesRequest(state, method, pathname, params, body) ??
+    handlePricingAndUpdatesRequest(state, method, pathname, params, isAuthed, body) ??
     handleProfileAndAuthRequest(state, method, pathname, params, isAuthed, body) ??
     handleNotifyRequest(state, method, pathname, isAuthed, body)
   );

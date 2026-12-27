@@ -38,6 +38,15 @@ function CopyBlock({ code }: { code: string }) {
   const [copied, setCopied] = React.useState(false);
   const [canScrollRight, setCanScrollRight] = React.useState(false);
   const preRef = React.useRef<HTMLPreElement | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const updateScrollCue = React.useCallback(() => {
     const el = preRef.current;
@@ -63,8 +72,14 @@ function CopyBlock({ code }: { code: string }) {
 
   async function handleCopy() {
     if (await copyTextToClipboard(code)) {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     }
   }
 
@@ -185,6 +200,8 @@ export function AddDeviceModal({ open, onOpenChange, onCreated }: AddDeviceModal
     container_name: tokenpulse-agent
 ${hostGatewayLines}    restart: unless-stopped
     read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -228,6 +245,8 @@ volumes:
     container_name: tokenpulse-agent
 ${hostGatewayLines}    restart: unless-stopped
     read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:

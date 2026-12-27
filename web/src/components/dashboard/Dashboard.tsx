@@ -160,6 +160,10 @@ export function Dashboard() {
     loadBudgetStatusQuiet,
   } = useDashboardUrlAndPolling({ paused: anyModalOpen });
 
+  const refreshAnalyticsSilently = React.useCallback(() => {
+    void loadAnalytics({ silent: true });
+  }, [loadAnalytics]);
+
   const activeHealthDevice =
     healthDevice && canOpenHealthDevice
       ? data?.by_device.find((device) => device.device_id === healthDevice.device_id) ?? healthDevice
@@ -603,7 +607,7 @@ export function Dashboard() {
                       currentUserId={user?.id}
                       updatesInfo={updatesInfo}
                       onUpdatesChange={setUpdatesInfo}
-                      onRefreshAnalytics={() => loadAnalytics()}
+                      onRefreshAnalytics={refreshAnalyticsSilently}
                     />
                   )}
 

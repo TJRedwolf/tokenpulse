@@ -27,8 +27,9 @@ export function computeHeatmapStreaks(
   const activeSet = new Set<string>();
   const startIso = addDaysUTC(todayIso, -(windowDays - 1));
   for (const row of data) {
-    if (row.total_tokens > 0 && row.date >= startIso && row.date <= todayIso) {
-      activeSet.add(row.date);
+    const day = row.date.slice(0, 10);
+    if (row.total_tokens > 0 && day >= startIso && day <= todayIso) {
+      activeSet.add(day);
     }
   }
 

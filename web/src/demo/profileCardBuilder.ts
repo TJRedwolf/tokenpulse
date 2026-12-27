@@ -188,6 +188,6 @@ export class SvgBuilder {
 }
 
 export function cacheHit(act: DemoCardActivity): number | null {
-  const denom = act.inputTokens + act.cacheReadTokens;
+  const denom = act.inputTokens + act.cacheReadTokens + act.cacheWriteTokens;
   return denom > 0 ? act.cacheReadTokens / denom : null;
 }

@@ -115,6 +115,17 @@ export function MobileBottomNav({
   const [moreOpen, setMoreOpen] = React.useState(false);
   const [togglingTeamShare, setTogglingTeamShare] = React.useState(false);
 
+  React.useEffect(() => {
+    if (!moreOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [moreOpen]);
+
   const manageItems = [
     { id: 'notifications' as const, label: t('notify.menuItem'), icon: Bell },
     { id: 'pricing' as const, label: t('app.pricing'), icon: Tags },
@@ -186,7 +197,12 @@ export function MobileBottomNav({
 
       {/* Mobile More Bottom Sheet */}
       {moreOpen && (
-        <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 md:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('nav.more')}
+        >
           <div
             className="fixed inset-0 bg-black/65 backdrop-blur-xs"
             onClick={() => setMoreOpen(false)}

@@ -43,14 +43,14 @@ export function TeamBreakdown({ owners, selectedOwner, onSelectOwner }: TeamBrea
     [sorted, metric]
   );
 
-  if (owners.length <= 1 && !selectedOwner) {
-    return null;
-  }
-
   const selectedOwners = React.useMemo(
     () => new Set(splitDimensionValues(selectedOwner)),
     [selectedOwner]
   );
+
+  if (owners.length <= 1 && !selectedOwner) {
+    return null;
+  }
 
   const palette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
 

@@ -43,8 +43,37 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * localStorage wrapper that never throws (storage disabled, quota exceeded,
+ * sandboxed iframes, Safari private mode, ...). Reads fall back to null and
+ * writes/removals become no-ops.
+ */
+export const safeStorage = {
+  getItem(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem(key: string, value: string): void {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // storage unavailable: keep session in memory only
+    }
+  },
+  removeItem(key: string): void {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // storage unavailable
+    }
+  },
+};
+
 export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  return safeStorage.getItem(TOKEN_KEY);
 }
 
 type RequestOptions = RequestInit & {
@@ -233,16 +262,11 @@ export async function downloadAnalyticsExport(
 ): Promise<void> {
   const params = buildAnalyticsParams(query, 'export');
   params.set('format', format);
-  const headers = new Headers();
-  const token = getStoredToken();
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-  const res = await fetch(`/api/tokenpulse/analytics/export?${params.toString()}`, { headers });
-  if (!res.ok) {
-    throw new ApiError(res.status, `Export failed (${res.status})`);
-  }
-  const blob = await res.blob();
+  const blob = await request<Blob>(
+    `/api/tokenpulse/analytics/export?${params.toString()}`,
+    { timeoutMs: 60000 },
+    (res) => res.blob()
+  );
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   const stamp = new Date().toISOString().slice(0, 10);
@@ -251,7 +275,7 @@ export async function downloadAnalyticsExport(
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function fetchDevices(signal?: AbortSignal): Promise<DeviceRecord[]> {

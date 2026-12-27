@@ -91,12 +91,13 @@ export function PricingPage({
     setCacheWritePerM(perMillion(p.cache_write_cost_per_token));
   }
 
+  const parseNonNegative = (raw: string): number => {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    return Number(trimmed);
+  };
+
   async function saveEdit(model: string) {
-    const parseNonNegative = (raw: string): number => {
-      const trimmed = raw.trim();
-      if (!trimmed) return NaN;
-      return Number(trimmed);
-    };
     const parsedIn = parseNonNegative(inPerM);
     const parsedOut = parseNonNegative(outPerM);
     const hasCachePrice = cacheReadPerM.trim() !== '';
@@ -174,11 +175,12 @@ export function PricingPage({
       setError(t('pricing.invalidPrice'));
       return;
     }
-    const parsedIn = Number(newInPerM.trim());
-    const parsedOut = Number(newOutPerM.trim());
+    const parsedIn = parseNonNegative(newInPerM);
+    const parsedOut = parseNonNegative(newOutPerM);
     const hasCachePrice = newCacheReadPerM.trim() !== '';
-    const parsedCacheRead = hasCachePrice ? Number(newCacheReadPerM.trim()) : 0;
-    const parsedCacheWrite = newCacheWritePerM.trim() === '' ? 0 : Number(newCacheWritePerM.trim());
+    const parsedCacheRead = hasCachePrice ? parseNonNegative(newCacheReadPerM) : 0;
+    const parsedCacheWrite =
+      newCacheWritePerM.trim() === '' ? 0 : parseNonNegative(newCacheWritePerM);
     if (
       ![parsedIn, parsedOut, parsedCacheRead, parsedCacheWrite].every(
         (v) => Number.isFinite(v) && v >= 0

@@ -18,7 +18,7 @@ function handleApi(
       hub_version: 'v0.5.2',
       versioned_downloads: true,
       fx_rates: { CNY: 7.22, EUR: 0.92, JPY: 153.4, GBP: 0.79, HKD: 7.78, TWD: 32.4 },
-      fx_sources: { CNY: 'ecb', EUR: 'ecb', JPY: 'ecb', GBP: 'ecb', HKD: 'ecb', TWD: 'ecb' },
+      fx_sources: { CNY: 'live', EUR: 'live', JPY: 'live', GBP: 'live', HKD: 'live', TWD: 'live' },
       fx_updated_at: new Date().toISOString(),
       fx_sync_enabled: true,
     });
