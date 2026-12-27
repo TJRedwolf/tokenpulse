@@ -18,12 +18,11 @@ import (
 )
 
 func validateWebhookURL(raw string, allowPrivate bool) (*url.URL, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > maxURLLen || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+	if !validChannelText(raw, maxURLLen) {
 		return nil, fmt.Errorf("valid webhook URL is required")
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" || parsed.User != nil {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.User != nil || !validURLHost(parsed) {
 		return nil, fmt.Errorf("invalid webhook URL")
 	}
 	switch strings.ToLower(parsed.Scheme) {

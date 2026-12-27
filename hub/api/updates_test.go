@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -830,5 +831,94 @@ func TestTriggerAgentsUpdateSkipsDisabledAndInProgressAtomically(t *testing.T) {
 	disabledRec, _ := env.app.FindRecordById("devices", disabledDev.DeviceID)
 	if disabledRec.GetString("desired_version") != "" {
 		t.Fatalf("disabled device should not be scheduled: desired=%q", disabledRec.GetString("desired_version"))
+	}
+}
+
+type inMemoryUpdatesTransport func(*http.Request) (*http.Response, error)
+
+func (fn inMemoryUpdatesTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestUpdatesGuestRedactionAndPayloadBoundaries(t *testing.T) {
+	env := newTestEnv(t)
+	_, adminTok := env.createUser(t, "admin@example.invalid", "admin", "core", true)
+
+	env.updatesSvc.SetAPIBaseURL("https://updates.example.invalid")
+	env.updatesSvc.SetHTTPClient(&http.Client{Transport: inMemoryUpdatesTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`[{
+				"tag_name":"v0.3.0","name":"v0.3.0","body":"notes",
+				"html_url":"https://example.invalid/release","published_at":"2026-04-01T00:00:00Z"
+			}]`)),
+			Request: req,
+		}, nil
+	})})
+	env.updatesSvc.SetCheckEnabled(true)
+	env.updatesSvc.SetDeployInfo(protocol.DeployModeDocker, true)
+	env.updatesSvc.SetWebhook("https://updates.example.invalid/hook", "fixture")
+	if err := env.updatesSvc.CheckNow(context.Background(), false); err != nil {
+		t.Fatalf("in-memory update check: %v", err)
+	}
+
+	dev := env.createDevice(t, adminTok, "Outdated Device")
+	hb := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:     dev.DeviceID,
+		AgentVersion: "0.1.0",
+		OS:           "linux",
+		Arch:         "amd64",
+		Timestamp:    time.Now().UTC(),
+	})
+	if hb.Code != http.StatusOK {
+		t.Fatalf("seed outdated device heartbeat: HTTP %d %s", hb.Code, hb.Body.String())
+	}
+
+	adminResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", adminTok, nil)
+	var adminUpdates protocol.UpdatesResponse
+	if err := json.Unmarshal(adminResp.Body.Bytes(), &adminUpdates); err != nil {
+		t.Fatalf("decode admin updates: %v", err)
+	}
+	if adminUpdates.OutdatedDevices != 1 || adminUpdates.CheckedAt == nil {
+		t.Fatalf("admin updates did not retain operational fields: %+v", adminUpdates)
+	}
+
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	guestResp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/updates", "", nil)
+	if guestResp.Code != http.StatusOK {
+		t.Fatalf("guest updates status=%d body=%s", guestResp.Code, guestResp.Body.String())
+	}
+	var guestUpdates protocol.UpdatesResponse
+	if err := json.Unmarshal(guestResp.Body.Bytes(), &guestUpdates); err != nil {
+		t.Fatalf("decode guest updates: %v", err)
+	}
+	if guestUpdates.OutdatedDevices != 0 || guestUpdates.CheckedAt != nil || guestUpdates.CheckEnabled ||
+		guestUpdates.Hub.DeployMode != "" || guestUpdates.Hub.CanSelfUpdate || guestUpdates.Hub.WebhookEnabled ||
+		guestUpdates.Hub.UpdateStatus != "" || guestUpdates.Hub.UpdateError != "" || guestUpdates.CheckError != "" {
+		t.Fatalf("guest updates leaked operational fields: %+v", guestUpdates)
+	}
+
+	for _, path := range []string{
+		"/api/tokenpulse/updates/check",
+		"/api/tokenpulse/updates/hub",
+		"/api/tokenpulse/updates/agents",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"target_version":`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid JSON on %s returned HTTP %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	if r := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices/!/update", adminTok, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("invalid device ID returned HTTP %d body=%s", r.Code, r.Body.String())
+	}
+	if len(dev.DeviceID) != 15 || !isValidDeviceID(dev.DeviceID) || isValidDeviceID("") ||
+		isValidDeviceID("bad/id") || isValidDeviceID(strings.Repeat("a", 16)) || !isValidDeviceID("Abc_12345678901") {
+		t.Fatal("device ID boundary validation is incorrect")
 	}
 }

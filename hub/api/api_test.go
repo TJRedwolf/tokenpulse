@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -329,5 +331,139 @@ func TestSanitizeCSVCell(t *testing.T) {
 		if got := sanitizeCSVCell(tc.in); got != tc.want {
 			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestRateLimiterBoundaryHardening(t *testing.T) {
+	t.Run("normalizes non-finite rates", func(t *testing.T) {
+		for _, rate := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+			rl := newRateLimiterWithCap(rate, 1, 4)
+			if rl.ratePerSec != 1 {
+				t.Fatalf("ratePerSec(%v) = %v, want 1", rate, rl.ratePerSec)
+			}
+		}
+	})
+
+	t.Run("does not refill from a rolled back clock", func(t *testing.T) {
+		rl := newRateLimiterWithCap(1, 1, 4)
+		base := time.Unix(1_000, 0)
+		if allowed, _ := rl.allow("rollback", base); !allowed {
+			t.Fatal("first request should consume the burst token")
+		}
+		if allowed, retryAfter := rl.allow("rollback", base.Add(-10*time.Minute)); allowed || retryAfter != time.Second {
+			t.Fatalf("rollback request = allowed %v, Retry-After %s, want denied with 1s", allowed, retryAfter)
+		}
+		if allowed, _ := rl.allow("rollback", base.Add(-9*time.Minute)); allowed {
+			t.Fatal("rolled-back time must not refill the bucket")
+		}
+		if allowed, _ := rl.allow("rollback", base.Add(time.Second)); !allowed {
+			t.Fatal("bucket should refill after the clock catches up")
+		}
+	})
+
+	t.Run("rounds and bounds Retry-After", func(t *testing.T) {
+		rl := newRateLimiterWithCap(0.5, 1, 4)
+		base := time.Unix(2_000, 0)
+		if allowed, _ := rl.allow("fractional", base); !allowed {
+			t.Fatal("first request should consume the burst token")
+		}
+		if allowed, retryAfter := rl.allow("fractional", base); allowed || retryAfter != 2*time.Second {
+			t.Fatalf("fractional rate = allowed %v, Retry-After %s, want denied with 2s", allowed, retryAfter)
+		}
+
+		rl = newRateLimiterWithCap(1e-300, 1, 4)
+		if allowed, _ := rl.allow("tiny", base); !allowed {
+			t.Fatal("first request should consume the burst token")
+		}
+		if allowed, retryAfter := rl.allow("tiny", base); allowed || retryAfter <= 0 || retryAfter%time.Second != 0 {
+			t.Fatalf("tiny rate = allowed %v, Retry-After %s, want a positive whole-second duration", allowed, retryAfter)
+		}
+	})
+
+	t.Run("rejects empty client IP keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			prefix string
+			ip     string
+		}{
+			{prefix: "ip:", ip: ""},
+			{prefix: "guest:", ip: "   "},
+		} {
+			if key, ok := rateLimitIPKey(tc.prefix, tc.ip); ok || key != "" {
+				t.Fatalf("rateLimitIPKey(%q, %q) = %q, %v, want empty key and false", tc.prefix, tc.ip, key, ok)
+			}
+		}
+		if key, ok := rateLimitIPKey("ip:", " 192.0.2.1 "); !ok || key != "ip:192.0.2.1" {
+			t.Fatalf("rateLimitIPKey with a valid address = %q, %v", key, ok)
+		}
+	})
+}
+
+func TestRateLimiterConcurrentCap(t *testing.T) {
+	const (
+		workers       = 16
+		requestsEach  = 512
+		maxBuckets    = 32
+		requestSecond = int64(10_000)
+	)
+
+	rl := newRateLimiterWithCap(1, 1, maxBuckets)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func(worker int) {
+			defer wg.Done()
+			for request := 0; request < requestsEach; request++ {
+				key := fmt.Sprintf("ip:%d:%d", worker, request)
+				rl.allow(key, time.Unix(requestSecond+int64(request), 0))
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.buckets) > maxBuckets || len(rl.buckets) != rl.lru.Len() {
+		t.Fatalf("buckets/lru invariant broken: map=%d list=%d cap=%d", len(rl.buckets), rl.lru.Len(), maxBuckets)
+	}
+	for key, elem := range rl.buckets {
+		bucket, ok := elem.Value.(*tokenBucket)
+		if !ok || bucket.key != key {
+			t.Fatalf("bucket index mismatch for key %q", key)
+		}
+	}
+}
+
+func TestRateLimiterRecoveryAndHotKey(t *testing.T) {
+	base := time.Unix(3_000, 0)
+	recovery := newRateLimiterWithCap(1, 1, 4)
+	if allowed, _ := recovery.allow("recovery", base); !allowed {
+		t.Fatal("first request should be allowed")
+	}
+	if allowed, retryAfter := recovery.allow("recovery", base); allowed || retryAfter != time.Second {
+		t.Fatalf("second request = allowed %v, Retry-After %s, want a 1s denial window", allowed, retryAfter)
+	}
+	if allowed, _ := recovery.allow("recovery", base.Add(time.Second)); !allowed {
+		t.Fatal("request should be allowed after the Retry-After window")
+	}
+
+	hotKey := "hot"
+	full := newRateLimiterWithCap(1, 1, maxRateLimitBuckets)
+	if allowed, _ := full.allow(hotKey, base); !allowed {
+		t.Fatal("hot key should be allowed initially")
+	}
+	for i := 0; i < maxRateLimitBuckets-1; i++ {
+		full.allow(fmt.Sprintf("cold:%d", i), base)
+	}
+	full.allow(hotKey, base) // refresh the hot key's LRU position while it is empty.
+	full.allow("overflow", base)
+
+	full.mu.Lock()
+	_, hotKeyPresent := full.buckets[hotKey]
+	full.mu.Unlock()
+	if !hotKeyPresent {
+		t.Fatal("hot key was evicted during the overflow cleanup")
+	}
+	if allowed, _ := full.allow(hotKey, base.Add(time.Second)); !allowed {
+		t.Fatal("hot key should recover after the eviction pass")
 	}
 }

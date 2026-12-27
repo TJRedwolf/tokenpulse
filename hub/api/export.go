@@ -9,15 +9,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/hub/updates"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/pocketbase/core"
 )
 
 func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
+		format, ok := parseAnalyticsExportFormat(e.Request.URL.Query().Get("format"))
+		if !ok {
+			return e.BadRequestError("Unsupported export format (supported: csv, json).", nil)
+		}
+
 		resp, statusCode, errMsg, err := computeAnalytics(e, pricingSvc, updatesSvc, true)
 		if err != nil {
 			switch statusCode {
@@ -30,7 +37,11 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 			}
 		}
 
-		isAuthenticatedUser := !auth.IsGuest(e) && e.Auth != nil
+		isGuest := auth.IsGuest(e)
+		if isGuest {
+			redactGuestAnalyticsExport(&resp)
+		}
+		isAuthenticatedUser := !isGuest && e.Auth != nil
 		var projectAliases map[string]string
 		aliasCounts := make(map[string]int)
 		if isAuthenticatedUser && len(resp.ByProject) > 0 {
@@ -51,11 +62,10 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 			}
 		}
 
-		format := strings.ToLower(strings.TrimSpace(e.Request.URL.Query().Get("format")))
-		if format == "" {
-			format = "csv"
+		contentDisposition, ok := exportContentDisposition(format, time.Now().UTC())
+		if !ok {
+			return e.BadRequestError("Unsupported export format (supported: csv, json).", nil)
 		}
-		stamp := time.Now().UTC().Format("2006-01-02")
 
 		switch format {
 		case "json":
@@ -63,7 +73,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 			if err != nil {
 				return e.InternalServerError("Failed to marshal export JSON.", err)
 			}
-			e.Response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="tokenpulse-report-%s.json"`, stamp))
+			e.Response.Header().Set("Content-Disposition", contentDisposition)
 			return e.Blob(http.StatusOK, "application/json; charset=utf-8", data)
 
 		case "csv":
@@ -80,7 +90,7 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 				if err := cw.Error(); err != nil {
 					return e.InternalServerError("Failed to generate CSV report.", err)
 				}
-				e.Response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="tokenpulse-report-%s.csv"`, stamp))
+				e.Response.Header().Set("Content-Disposition", contentDisposition)
 				return e.Blob(http.StatusOK, "text/csv; charset=utf-8", buf.Bytes())
 			}
 			if resp.Detail != nil && resp.Detail.Archived && !resp.Period.Approximate {
@@ -202,22 +212,87 @@ func handleAnalyticsExport(pricingSvc *pricing.Service, updatesSvc *updates.Serv
 	}
 }
 
+func parseAnalyticsExportFormat(raw string) (string, bool) {
+	format := strings.ToLower(strings.TrimSpace(raw))
+	if format == "" {
+		return "csv", true
+	}
+	if format != "csv" && format != "json" {
+		return "", false
+	}
+	return format, true
+}
+
+func exportContentDisposition(format string, stamp time.Time) (string, bool) {
+	if format != "csv" && format != "json" {
+		return "", false
+	}
+	filename := "tokenpulse-report-" + stamp.UTC().Format(time.DateOnly) + "." + format
+	return fmt.Sprintf(`attachment; filename="%s"`, filename), true
+}
+
+func redactGuestAnalyticsExport(resp *protocol.AnalyticsResponse) {
+	resp.ByProject = nil
+	resp.BySession = nil
+	for i := range resp.ByOwner {
+		resp.ByOwner[i].OwnerID = ""
+		resp.ByOwner[i].OwnerName = "Member"
+		resp.ByOwner[i].Email = ""
+		resp.ByOwner[i].TeamGroup = ""
+	}
+	resp.Filters.Owners = []protocol.OwnerFilterOption{}
+	redactDevice := func(device *protocol.DeviceSummary) {
+		device.OS = ""
+		device.Arch = ""
+		device.AgentVersion = ""
+		device.Owner = ""
+		device.OwnerName = ""
+		device.DeployMode = ""
+		device.CanSelfUpdate = false
+		device.DesiredVersion = ""
+		device.UpdateStatus = ""
+		device.UpdateError = ""
+		device.HealthSummary = nil
+	}
+	for i := range resp.ByDevice {
+		redactDevice(&resp.ByDevice[i])
+	}
+	for i := range resp.Filters.Devices {
+		redactDevice(&resp.Filters.Devices[i])
+	}
+}
+
+func isCSVFormulaTrigger(r rune) bool {
+	switch r {
+	case '=', '+', '-', '@':
+		return true
+	default:
+		return false
+	}
+}
+
+func firstRune(s string) rune {
+	for _, r := range s {
+		return r
+	}
+	return 0
+}
+
 // sanitizeCSVCell prefixes spreadsheet formula triggers (=, +, -, @, tab, CR, LF,
 // or leading whitespace followed by a formula trigger) with a single quote.
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return ""
 	}
-	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r', '\n':
+	first := firstRune(s)
+	if isCSVFormulaTrigger(first) || first == '\t' || first == '\r' || first == '\n' {
 		return "'" + s
 	}
-	trimmed := strings.TrimLeft(s, " \t\r\n")
-	if trimmed != "" {
-		switch trimmed[0] {
-		case '=', '+', '-', '@':
-			return "'" + s
-		}
+	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\uFEFF'
+	})
+	if trimmed != s && isCSVFormulaTrigger(firstRune(trimmed)) {
+		return "'" + s
 	}
 	return s
 }

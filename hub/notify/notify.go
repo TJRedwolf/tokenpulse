@@ -14,9 +14,11 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
@@ -276,6 +278,12 @@ func isBlockedAddr(addr netip.Addr) bool {
 	return false
 }
 
+func validChannelText(raw string, limit int) bool {
+	s := strings.TrimSpace(raw)
+	return s != "" && len(s) <= limit && strings.IndexFunc(raw, unicode.IsControl) < 0 &&
+		strings.IndexFunc(s, unicode.IsSpace) < 0
+}
+
 // ValidateChannel verifies channel destination and credential syntax before saving or sending.
 func ValidateChannel(ch Channel, allowPrivate bool) error {
 	switch ch.Type {
@@ -288,12 +296,10 @@ func ValidateChannel(ch Channel, allowPrivate bool) error {
 		}
 		return nil
 	case protocol.NotifyChannelTelegram:
-		chatID := strings.TrimSpace(ch.ChatID)
-		if chatID == "" || len(chatID) > maxChatIDLen || strings.ContainsAny(chatID, " \t\r\n\x00") {
+		if !validChannelText(ch.ChatID, maxChatIDLen) {
 			return fmt.Errorf("valid telegram chat_id is required")
 		}
-		token := strings.TrimSpace(ch.Secret)
-		if token == "" || len(token) > maxSecretLen || strings.ContainsAny(token, " \t\r\n\x00/?#\\") {
+		if !validChannelText(ch.Secret, maxSecretLen) || strings.ContainsAny(ch.Secret, "/?#\\") {
 			return fmt.Errorf("valid telegram bot token is required")
 		}
 		return nil
@@ -416,16 +422,34 @@ func renderProgressBar(pct float64) string {
 	return strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
 }
 
+// Check syntax separately from the destination policy for each kind of link.
+func validURLHost(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is6()
+	}
+	return !strings.ContainsAny(host, "[]:")
+}
+
 // SanitizeDashboardLink validates an optional dashboard URL for notification links.
 // It rejects PocketBase's default localhost/loopback URLs and single-label hostnames
 // (which Telegram's HTML parser strips into unclickable plain text).
 func SanitizeDashboardLink(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if !validChannelText(raw, maxURLLen) {
 		return ""
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.User != nil || parsed.Host == "" {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.User != nil || !validURLHost(parsed) {
 		return ""
 	}
 	scheme := strings.ToLower(parsed.Scheme)
@@ -437,6 +461,9 @@ func SanitizeDashboardLink(raw string) string {
 		return ""
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return ""
+		}
 		addr = addr.Unmap()
 		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
 			return ""
@@ -449,6 +476,13 @@ func SanitizeDashboardLink(raw string) string {
 
 func safeHTTPURL(raw string) string {
 	return SanitizeDashboardLink(raw)
+}
+
+// url.URL.String leaves Markdown delimiters intact, especially in RawQuery.
+var markdownLinkEscaper = strings.NewReplacer("(", "%28", ")", "%29", "\\", "%5C")
+
+func safeMarkdownURL(raw string) string {
+	return markdownLinkEscaper.Replace(safeHTTPURL(raw))
 }
 
 func dashboardLinkLabel(locale string) string {

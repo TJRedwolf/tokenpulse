@@ -131,25 +131,33 @@ type redactedHealthIssue struct {
 	uploadFailures int
 }
 
-// extractDeviceHealthAnomaly inspects a device's fresh collection_health snapshot and returns a
-// deterministic redacted signature plus human-readable issue list (never paths or raw error strings).
-func extractDeviceHealthAnomaly(d *core.Record, now time.Time) (string, []redactedHealthIssue) {
+type deviceHealthStatus uint8
+
+const (
+	deviceHealthUnknown deviceHealthStatus = iota
+	deviceHealthHealthy
+	deviceHealthAnomalous
+)
+
+// Only a valid, fresh snapshot can confirm recovery. Anomalies also carry a
+// deterministic redacted signature and issue list (never paths or raw errors).
+func extractDeviceHealthAnomaly(d *core.Record, now time.Time) (deviceHealthStatus, string, []redactedHealthIssue) {
 	if d == nil {
-		return "", nil
+		return deviceHealthUnknown, "", nil
 	}
 	var snapshot storedCollectionHealth
 	if err := d.UnmarshalJSONField("collection_health", &snapshot); err != nil {
-		return "", nil
+		return deviceHealthUnknown, "", nil
 	}
 	if snapshot.ReceivedAt.IsZero() || snapshot.Health == nil || protocol.ValidateCollectionHealth(snapshot.Health) != nil {
-		return "", nil
+		return deviceHealthUnknown, "", nil
 	}
 	freshFor := 3 * 30 * time.Second
 	if snapshot.Health.HeartbeatIntervalMS > 0 {
 		freshFor = 3 * time.Duration(snapshot.Health.HeartbeatIntervalMS) * time.Millisecond
 	}
 	if now.Sub(snapshot.ReceivedAt) > freshFor {
-		return "", nil
+		return deviceHealthUnknown, "", nil
 	}
 
 	var sigParts []string
@@ -200,12 +208,19 @@ func extractDeviceHealthAnomaly(d *core.Record, now time.Time) (string, []redact
 		})
 	}
 	if len(sigParts) == 0 {
-		return "", nil
+		return deviceHealthHealthy, "", nil
 	}
-	return strings.Join(sigParts, "|"), issues
+	return deviceHealthAnomalous, strings.Join(sigParts, "|"), issues
 }
 
 func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) error {
+	return n.evaluateDeviceAlertWithDispatch(ctx, rec, n.dispatchToChannels)
+}
+
+func (n *notifier) evaluateDeviceAlertWithDispatch(
+	ctx context.Context, rec *core.Record,
+	dispatch func(context.Context, string, []string, notify.Message) (attempted, succeeded int, firstErr string),
+) error {
 	now := n.now().UTC()
 	ownerID := rec.GetString("owner")
 	scope := rec.GetString("scope")
@@ -298,7 +313,7 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 			if now.Sub(lastSeen) >= offlineThreshold && !st.OfflineAlerted {
 				if len(channelIDs) > 0 {
 					msg := n.buildDeviceOfflineMessage(rec, d, lastSeen, now, loc)
-					attempted, succeeded, firstErr := n.dispatchToChannels(ctx, ownerID, channelIDs, msg)
+					attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
 					if succeeded > 0 {
 						st.OfflineAlerted = true
 						st.OfflineSince = lastSeen.Format(time.RFC3339)
@@ -320,7 +335,7 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 						offlineSince, _ = time.Parse(time.RFC3339, st.OfflineSince)
 					}
 					msg := n.buildDeviceRecoveredMessage(rec, d, offlineSince, now, loc)
-					attempted, succeeded, firstErr := n.dispatchToChannels(ctx, ownerID, channelIDs, msg)
+					attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
 					if succeeded > 0 {
 						st.OfflineAlerted = false
 						st.OfflineSince = ""
@@ -339,8 +354,8 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 			}
 
 			if includeHealth {
-				sig, issues := extractDeviceHealthAnomaly(d, now)
-				if sig != "" {
+				status, sig, issues := extractDeviceHealthAnomaly(d, now)
+				if status == deviceHealthAnomalous {
 					if st.HealthSig == sig {
 						st.HealthSeenCount++
 					} else {
@@ -350,7 +365,7 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 					}
 					if st.HealthSeenCount >= 2 && !st.HealthAlerted && len(channelIDs) > 0 {
 						msg := n.buildDeviceHealthErrorMessage(rec, d, issues, now, loc)
-						attempted, succeeded, firstErr := n.dispatchToChannels(ctx, ownerID, channelIDs, msg)
+						attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
 						if succeeded > 0 {
 							st.HealthAlerted = true
 							markTriggered()
@@ -362,10 +377,10 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 							lastErr = firstErr
 						}
 					}
-				} else if st.HealthAlerted {
+				} else if status == deviceHealthHealthy && st.HealthAlerted {
 					if notifyRecovery && len(channelIDs) > 0 {
 						msg := n.buildDeviceHealthRecoveredMessage(rec, d, now, loc)
-						attempted, succeeded, firstErr := n.dispatchToChannels(ctx, ownerID, channelIDs, msg)
+						attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
 						if succeeded > 0 {
 							st.HealthSig = ""
 							st.HealthSeenCount = 0
@@ -383,7 +398,8 @@ func (n *notifier) evaluateDeviceAlert(ctx context.Context, rec *core.Record) er
 						st.HealthSeenCount = 0
 						st.HealthAlerted = false
 					}
-				} else if st.HealthSig != "" || st.HealthSeenCount != 0 {
+				} else if !st.HealthAlerted && (st.HealthSig != "" || st.HealthSeenCount != 0) {
+					// Unknown snapshots break a pending streak but leave active alerts intact.
 					st.HealthSig = ""
 					st.HealthSeenCount = 0
 				}

@@ -3207,3 +3207,99 @@ func TestGuestAnalyticsHidesTeamGroupAndBlocksTeamGroupFilter(t *testing.T) {
 		t.Fatalf("authed ?group=SecretAlphaTeam tokens = %d, want 1200", authedData.KPI.TotalTokens)
 	}
 }
+
+func TestExportSecurityBoundaries(t *testing.T) {
+	formulaCases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "equals", input: "=SUM(A1)", want: "'=SUM(A1)"},
+		{name: "plus", input: "+SUM(A1)", want: "'+SUM(A1)"},
+		{name: "minus", input: "-SUM(A1)", want: "'-SUM(A1)"},
+		{name: "at", input: "@SUM(A1)", want: "'@SUM(A1)"},
+		{name: "tab", input: "\t=SUM(A1)", want: "'\t=SUM(A1)"},
+		{name: "carriage return", input: "\r=SUM(A1)", want: "'\r=SUM(A1)"},
+		{name: "line feed", input: "\n=SUM(A1)", want: "'\n=SUM(A1)"},
+		{name: "space then formula", input: " =SUM(A1)", want: "' =SUM(A1)"},
+		{name: "unicode space formula", input: "\u00a0=SUM(A1)", want: "'\u00a0=SUM(A1)"},
+		{name: "BOM then formula", input: "\uFEFF=SUM(A1:A2)", want: "'\uFEFF=SUM(A1:A2)"},
+		{name: "safe text", input: " report", want: " report"},
+		{name: "safe model", input: "gpt-6.3", want: "gpt-6.3"},
+		{name: "safe Chinese", input: "正常中文", want: "正常中文"},
+	}
+	for _, tc := range formulaCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeCSVCell(tc.input); got != tc.want {
+				t.Fatalf("sanitizeCSVCell(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+
+	for raw, want := range map[string]string{"": "csv", " CSV ": "csv", "json": "json"} {
+		if got, ok := parseAnalyticsExportFormat(raw); !ok || got != want {
+			t.Fatalf("parseAnalyticsExportFormat(%q) = %q, %t, want %q, true", raw, got, ok, want)
+		}
+	}
+	for _, raw := range []string{"xml", "csv\r\nfilename=unsafe"} {
+		if got, ok := parseAnalyticsExportFormat(raw); ok || got != "" {
+			t.Fatalf("parseAnalyticsExportFormat(%q) = %q, %t, want empty, false", raw, got, ok)
+		}
+	}
+
+	stamp := time.Date(2026, time.December, 27, 12, 0, 0, 0, time.FixedZone("test", -5*60*60))
+	header, ok := exportContentDisposition("csv", stamp)
+	if !ok || header != `attachment; filename="tokenpulse-report-2026-12-27.csv"` || strings.ContainsAny(header, "\r\n") {
+		t.Fatalf("exportContentDisposition = %q, %t", header, ok)
+	}
+
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+	for _, format := range []string{"", "csv", "json"} {
+		path := "/api/tokenpulse/analytics/export?range=7d"
+		wantFormat := format
+		if format != "" {
+			path += "&format=" + format
+		} else {
+			wantFormat = "csv"
+		}
+		export := env.doJSON(t, http.MethodGet, path, "", nil)
+		if export.Code != http.StatusOK {
+			t.Fatalf("empty %s export returned HTTP %d: %s", wantFormat, export.Code, export.Body.String())
+		}
+		disposition := export.Header().Get("Content-Disposition")
+		if strings.ContainsAny(disposition, "\r\n") || !strings.HasPrefix(disposition, `attachment; filename="tokenpulse-report-`) || !strings.HasSuffix(disposition, "."+wantFormat+`"`) {
+			t.Fatalf("empty %s export has unsafe Content-Disposition %q", wantFormat, disposition)
+		}
+	}
+
+	resp := protocol.AnalyticsResponse{
+		ByProject: []protocol.BreakdownItem{{Key: "project-hash"}},
+		BySession: []protocol.SessionUsage{{Key: "session-hash"}},
+		ByOwner: []protocol.OwnerSummary{{
+			OwnerID: "owner-id", OwnerName: "member-name", Email: "hidden-email", TeamGroup: "hidden-group",
+		}},
+		ByDevice: []protocol.DeviceSummary{{
+			OS: "linux", Arch: "amd64", AgentVersion: "1.0.0", Owner: "owner-id", OwnerName: "member-name",
+			DeployMode: "service", CanSelfUpdate: true, DesiredVersion: "2.0.0", UpdateStatus: "pending",
+			UpdateError: "internal detail", HealthSummary: &protocol.DeviceHealthSummary{Status: "error"},
+		}},
+		Filters: protocol.FilterOptions{
+			Owners:  []protocol.OwnerFilterOption{{ID: "owner-id", Email: "hidden-email", TeamGroup: "hidden-group"}},
+			Devices: []protocol.DeviceSummary{{OS: "linux", Owner: "owner-id", DeployMode: "service"}},
+		},
+	}
+	redactGuestAnalyticsExport(&resp)
+	if len(resp.ByProject) != 0 || len(resp.BySession) != 0 || len(resp.Filters.Owners) != 0 {
+		t.Fatalf("guest export retained private project/session/owner filters: %+v", resp)
+	}
+	if len(resp.ByOwner) != 1 || resp.ByOwner[0].OwnerID != "" || resp.ByOwner[0].OwnerName != "Member" || resp.ByOwner[0].Email != "" || resp.ByOwner[0].TeamGroup != "" {
+		t.Fatalf("guest export owner fields were not redacted: %+v", resp.ByOwner)
+	}
+	for _, device := range append(resp.ByDevice, resp.Filters.Devices...) {
+		if device.OS != "" || device.Arch != "" || device.AgentVersion != "" || device.Owner != "" || device.OwnerName != "" || device.DeployMode != "" || device.CanSelfUpdate || device.DesiredVersion != "" || device.UpdateStatus != "" || device.UpdateError != "" || device.HealthSummary != nil {
+			t.Fatalf("guest export device fields were not redacted: %+v", device)
+		}
+	}
+}

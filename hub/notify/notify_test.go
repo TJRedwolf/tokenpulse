@@ -808,3 +808,107 @@ func TestSSRFBlocksRFC6890PrefixesAndZones(t *testing.T) {
 		}
 	}
 }
+
+func TestNotificationRenderingBoundaries(t *testing.T) {
+	msg := Message{
+		CardTitle: `<A&B> "标题"`,
+		Fields:    []MessageField{{Label: "[x]*", Value: "</code>&`", Code: true}},
+		Link:      "https://example.com/view?a=1&b=(x)",
+	}
+	html := renderTelegramHTML(msg)
+	for _, want := range []string{
+		"<b>&lt;A&amp;B&gt; &#34;标题&#34;</b>",
+		"[x]*：<code>&lt;/code&gt;&amp;`</code>",
+		`href="https://example.com/view?a=1&amp;b=(x)"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing Telegram fragment %q", want)
+		}
+	}
+	msg.CardTitle = "标题\r\n# [x]*"
+	for _, render := range []func(Message) string{renderDingTalkMarkdown, renderWeComMarkdown} {
+		md := render(msg)
+		for _, want := range []string{`标题 # \[x\]\*`, `**\[x\]\***`, "(https://example.com/view?a=1&b=%28x%29)"} {
+			if !strings.Contains(md, want) {
+				t.Errorf("missing Markdown fragment %q", want)
+			}
+		}
+	}
+}
+
+func TestTelegramLongHTML(t *testing.T) {
+	msg := Message{
+		Event: "test", Title: "中文",
+		Fields: []MessageField{{Label: "值", Value: strings.Repeat("中&🚀", 2000), Code: true}},
+		Note:   "end", Link: "https://example.com",
+	}
+	// The prefix takes 10 UTF-16 units. Each repeated group takes four.
+	want := "✅ <b>中文</b>\n\n• 值：<code>" + strings.Repeat("中&amp;🚀", 1021) + "中…</code>"
+	if got := renderTelegramHTML(msg); got != want {
+		t.Errorf("unexpected Telegram truncation, got %d bytes, want %d", len(got), len(want))
+	}
+
+	// Escaped entities count as one visible character, including at the limit.
+	msg = Message{Event: "test", Title: strings.Repeat("&", 4094)}
+	if got := renderTelegramHTML(msg); got != "✅ <b>"+strings.Repeat("&amp;", 4094)+"</b>" {
+		t.Error("truncated an exact-limit title")
+	}
+	msg.Title += "中"
+	if got := renderTelegramHTML(msg); got != "✅ <b>"+strings.Repeat("&amp;", 4093)+"…</b>" {
+		t.Error("failed to truncate at an entity boundary")
+	}
+}
+
+func TestNotificationURLBoundaries(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.com:", "https://example.com:0", "https://example.com:65536",
+		"https://[example.com]/", "https://[2001:db8::1]:65536/",
+		"ftp://example.invalid/", "\nhttps://example.com/", "https://example.com/\u0085x",
+		"https://example.com/" + strings.Repeat("x", maxURLLen),
+	} {
+		ch := Channel{Type: protocol.NotifyChannelWebhook, URL: raw}
+		if ValidateChannel(ch, true) == nil || SanitizeDashboardLink(raw) != "" {
+			t.Errorf("accepted malformed URL %q", raw)
+		}
+	}
+	for _, raw := range []string{"https://example.com:65535", "https://[2001:db8::1]:443"} {
+		ch := Channel{Type: protocol.NotifyChannelWebhook, URL: raw}
+		if ValidateChannel(ch, true) != nil || SanitizeDashboardLink(raw) != raw {
+			t.Errorf("rejected valid URL %q", raw)
+		}
+	}
+	ch := Channel{Type: protocol.NotifyChannelWebhook, URL: "https://[2001:db8::1]:443"}
+	if !errors.Is(ValidateChannel(ch, false), ErrBlockedDestination) {
+		t.Error("default policy must still block the IPv6 documentation range")
+	}
+	if SanitizeDashboardLink("https://[2001:db8::1%25zone]/") != "" {
+		t.Error("accepted a scoped IPv6 dashboard link")
+	}
+}
+
+func TestSignWebhookRawBytes(t *testing.T) {
+	for _, body := range [][]byte{nil, []byte("中.\x00\r\n")} {
+		mac := hmac.New(sha256.New, nil)
+		mac.Write(append([]byte("123."), body...))
+		if SignWebhook("", "123", body) != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			t.Error("webhook signature did not cover the exact body")
+		}
+	}
+}
+
+func TestTelegramShortMessageAndValidHost(t *testing.T) {
+	msg := Message{
+		Event: "test", Title: "用量报告 🚀",
+		Lines: []string{"同步完成 🎉"}, Link: "https://example.com",
+	}
+	want := "✅ <b>用量报告 🚀</b>\n\n同步完成 🎉\n\n" +
+		`<a href="https://example.com">打开 TokenPulse 看板 →</a>`
+	if got := renderTelegramHTML(msg); got != want {
+		t.Errorf("short Telegram message = %q, want %q", got, want)
+	}
+
+	u := &url.URL{Scheme: "https", Host: net.JoinHostPort("2001:db8::1", "8443")}
+	if !validURLHost(u) {
+		t.Error("rejected a bracketed IPv6 address with a valid port")
+	}
+}

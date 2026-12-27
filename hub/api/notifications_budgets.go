@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -522,6 +524,14 @@ func (n *notifier) computeBudgetUsage(ctx context.Context, rec *core.Record, now
 }
 
 func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
+	return n.evaluateBudgetWithDispatch(ctx, rec, n.dispatchToChannels)
+}
+
+func (n *notifier) evaluateBudgetWithDispatch(
+	ctx context.Context,
+	rec *core.Record,
+	dispatch func(context.Context, string, []string, notify.Message) (attempted, succeeded int, firstErr string),
+) error {
 	now := n.now().UTC()
 	used, periodKey, _, _, approximate, _, _, err := n.computeBudgetUsage(ctx, rec, now)
 	if err != nil {
@@ -544,11 +554,10 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 	thresholds := decodeIntSlice(rec.Get("thresholds"))
 	sort.Ints(thresholds)
 	ratio := used / limit
-	pct := ratio * 100
 
 	highestTriggered := 0
 	for _, th := range thresholds {
-		if pct >= float64(th) && th > alertLevel {
+		if budgetThresholdReached(rec.GetString("metric"), used, limit, th) && th > alertLevel {
 			highestTriggered = th
 		}
 	}
@@ -558,7 +567,7 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 		channelIDs := rec.GetStringSlice("channels")
 		if len(channelIDs) > 0 {
 			msg := n.buildBudgetMessage(rec, used, limit, ratio, periodKey, highestTriggered, approximate)
-			attempted, succeeded, firstErr := n.dispatchToChannels(ctx, rec.GetString("owner"), channelIDs, msg)
+			attempted, succeeded, firstErr := dispatch(ctx, rec.GetString("owner"), channelIDs, msg)
 			if succeeded > 0 {
 				alertLevel = highestTriggered
 			} else if attempted == 0 {
@@ -577,6 +586,38 @@ func (n *notifier) evaluateBudget(ctx context.Context, rec *core.Record) error {
 	}
 
 	return updateBudgetEvaluationState(n.app, rec.Id, alertPeriod, alertLevel, lastErr, now)
+}
+
+func budgetThresholdReached(metric string, used, limit float64, thresholdPct int) bool {
+	if thresholdPct <= 0 || used < 0 || limit <= 0 ||
+		math.IsNaN(used) || math.IsInf(used, 0) || math.IsNaN(limit) || math.IsInf(limit, 0) {
+		return false
+	}
+
+	var usedRat, limitRat *big.Rat
+	if metric == protocol.BudgetMetricCost {
+		var ok bool
+		usedRat, ok = new(big.Rat).SetString(strconv.FormatFloat(used, 'f', -1, 64))
+		if !ok {
+			return false
+		}
+		limitRat, ok = new(big.Rat).SetString(strconv.FormatFloat(limit, 'f', -1, 64))
+		if !ok {
+			return false
+		}
+	} else if metric == protocol.BudgetMetricTokens {
+		usedRat = new(big.Rat).SetFloat64(used)
+		limitRat = new(big.Rat).SetFloat64(limit)
+		if usedRat == nil || limitRat == nil {
+			return false
+		}
+	} else {
+		return false
+	}
+
+	usedPct := new(big.Rat).Mul(usedRat, big.NewRat(100, 1))
+	limitThreshold := new(big.Rat).Mul(limitRat, big.NewRat(int64(thresholdPct), 1))
+	return usedPct.Cmp(limitThreshold) >= 0
 }
 
 func (n *notifier) buildBudgetMessage(rec *core.Record, used, limit, ratio float64, periodKey string, threshold int, approximate bool) notify.Message {

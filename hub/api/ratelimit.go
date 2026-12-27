@@ -40,7 +40,7 @@ func newRateLimiter(ratePerSec float64, burst int) *rateLimiter {
 }
 
 func newRateLimiterWithCap(ratePerSec float64, burst, maxBuckets int) *rateLimiter {
-	if ratePerSec <= 0 {
+	if ratePerSec <= 0 || math.IsNaN(ratePerSec) || math.IsInf(ratePerSec, 0) {
 		ratePerSec = 1
 	}
 	if burst < 1 {
@@ -76,7 +76,7 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if now.Sub(rl.lastCleanup) > 5*time.Minute && len(rl.buckets) > 256 {
+	if now.After(rl.lastCleanup) && now.Sub(rl.lastCleanup) > 5*time.Minute && len(rl.buckets) > 256 {
 		rl.evictExpiredLocked(now.Add(-10 * time.Minute))
 		rl.lastCleanup = now
 	}
@@ -85,7 +85,9 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 	if elem, ok := rl.buckets[key]; !ok {
 		if len(rl.buckets) >= rl.maxBuckets {
 			rl.evictExpiredLocked(now.Add(-10 * time.Minute))
-			rl.lastCleanup = now
+			if now.After(rl.lastCleanup) {
+				rl.lastCleanup = now
+			}
 			// Still at cap: pop oldest ~10% from LRU tail in O(targetEvict) time.
 			if len(rl.buckets) >= rl.maxBuckets {
 				targetEvict := rl.maxBuckets / 10
@@ -110,14 +112,16 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 		rl.buckets[key] = rl.lru.PushFront(b)
 	} else {
 		b = elem.Value.(*tokenBucket)
-		elapsed := now.Sub(b.lastTime).Seconds()
-		if elapsed > 0 {
-			b.tokens += elapsed * rl.ratePerSec
-			if b.tokens > rl.burst {
-				b.tokens = rl.burst
+		if now.After(b.lastTime) {
+			elapsed := now.Sub(b.lastTime).Seconds()
+			if elapsed > 0 {
+				b.tokens += elapsed * rl.ratePerSec
+				if b.tokens > rl.burst {
+					b.tokens = rl.burst
+				}
 			}
+			b.lastTime = now
 		}
-		b.lastTime = now
 		rl.lru.MoveToFront(elem)
 	}
 
@@ -128,6 +132,10 @@ func (rl *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 
 	need := 1 - b.tokens
 	waitSec := need / rl.ratePerSec
+	maxRetryAfterSeconds := float64((time.Duration(1<<63 - 1)) / time.Second)
+	if waitSec >= maxRetryAfterSeconds {
+		return false, time.Duration(maxRetryAfterSeconds) * time.Second
+	}
 	return false, time.Duration(math.Ceil(waitSec)) * time.Second
 }
 
@@ -173,7 +181,7 @@ func rateLimitMiddleware(
 // RateLimitByIP returns a PocketBase route middleware that enforces a per-IP token bucket rate limit.
 func RateLimitByIP(id string, ratePerSec float64, burst int) *hook.Handler[*core.RequestEvent] {
 	return rateLimitMiddleware(id, ratePerSec, burst, func(e *core.RequestEvent) (string, bool) {
-		return "ip:" + e.RealIP(), true
+		return rateLimitIPKey("ip:", e.RealIP())
 	})
 }
 
@@ -182,7 +190,7 @@ func rateLimitByDevice(id string, ratePerSec float64, burst int) *hook.Handler[*
 		if dev := auth.DeviceFromEvent(e); dev != nil && dev.Id != "" {
 			return "dev:" + dev.Id, true
 		}
-		return "ip:" + e.RealIP(), true
+		return rateLimitIPKey("ip:", e.RealIP())
 	})
 }
 
@@ -191,8 +199,16 @@ func rateLimitGuestByIP(id string, ratePerSec float64, burst int) *hook.Handler[
 		if !auth.IsGuest(e) {
 			return "", false
 		}
-		return "guest:" + e.RealIP(), true
+		return rateLimitIPKey("guest:", e.RealIP())
 	})
+}
+
+func rateLimitIPKey(prefix, ip string) (string, bool) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return "", false
+	}
+	return prefix + ip, true
 }
 
 func rateLimitByUser(id string, ratePerSec float64, burst int) *hook.Handler[*core.RequestEvent] {

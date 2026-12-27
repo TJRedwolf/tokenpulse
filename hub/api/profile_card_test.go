@@ -5,7 +5,9 @@ import (
 	"encoding/xml"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -1008,4 +1011,137 @@ func TestProfileCardUnifiedPricingFallbackUnavailableAndCacheInvalidation(test *
 	if secondPublic.Code != http.StatusOK || !strings.Contains(secondPublic.Body.String(), "$10.00") {
 		test.Fatalf("expected updated cost $10.00 immediately after pricing override, got HTTP %d\n%s", secondPublic.Code, secondPublic.Body.String())
 	}
+}
+
+func TestProfilePatchTextBoundaries(t *testing.T) {
+	const hash = "0123456789abcdef"
+	for _, raw := range []string{"a\x00b", "a\x7fb", "a\u009fb", "\nname", "\u0085", "\t", "a\xffb"} {
+		if _, err := normalizeProfileName(raw); err == nil {
+			t.Errorf("accepted invalid name %q", raw)
+		}
+		if err := validateProjectAliasPatch(map[string]string{hash: raw}); err == nil {
+			t.Errorf("accepted invalid alias %q", raw)
+		}
+	}
+
+	// Names are bounded in bytes, aliases in runes. Padding counts toward neither.
+	name := strings.Repeat("界", maxProfileNameLen/3) + strings.Repeat("a", maxProfileNameLen%3)
+	if got, err := normalizeProfileName("　" + name + " "); err != nil || got != name {
+		t.Errorf("name at byte limit: got %q, err %v", got, err)
+	}
+	if _, err := normalizeProfileName(name + "a"); err == nil {
+		t.Error("accepted name one byte over limit")
+	}
+	if got, err := normalizeProfileName("　 "); err != nil || got != "" {
+		t.Errorf("clearing name: got %q, err %v", got, err)
+	}
+	alias := strings.Repeat("界", protocol.MaxProjectAliasLen)
+	for _, raw := range []string{"", "　 ", " " + alias + " "} {
+		if err := validateProjectAliasPatch(map[string]string{hash: raw}); err != nil {
+			t.Errorf("valid alias update %q: %v", raw, err)
+		}
+	}
+	if err := validateProjectAliasPatch(map[string]string{hash: alias + "界"}); err == nil {
+		t.Error("accepted alias one rune over limit")
+	}
+}
+
+func TestProfilePatchJSONBinding(t *testing.T) {
+	bind := func(body string) (profilePatch, error) {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodPatch, "/api/tokenpulse/me", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		e := new(core.RequestEvent)
+		e.Request = r
+		var patch profilePatch
+		err = e.BindBody(&patch)
+		return patch, err
+	}
+	for _, body := range []string{
+		`{"name":"` + "\xff" + `"}`,
+		`{"project_aliases":{"0123456789abcdef":"` + "\xff" + `"}}`,
+		`{"share_team_view":"false"}`,
+	} {
+		if _, err := bind(body); err == nil {
+			t.Errorf("accepted invalid profile payload %q", body)
+		}
+	}
+
+	got, err := bind(`{"name":"A\ufffd","share_team_view":false,"role":"admin","team_group":"other",
+		"enabled":true,"username":"other","tz":"UTC","theme":"dark","skin":"github",
+		"badge_metrics":["active"],"accent":"abcdef"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, share := "A\ufffd", false
+	want := protocol.UpdateProfileRequest{Name: &name, ShareTeamView: &share}
+	if !reflect.DeepEqual(protocol.UpdateProfileRequest(got), want) {
+		t.Errorf("unexpected editable profile fields: %+v", got)
+	}
+}
+
+func TestProfilePatchPersistence(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{
+		DataDir: ".",
+		DBConnect: func(path string) (*dbx.DB, error) {
+			// PocketBase opens separate read and write pools for each database.
+			return dbx.Open("sqlite", "file:"+t.Name()+"-"+filepath.Base(path)+"?mode=memory&cache=shared")
+		},
+	})
+	t.Cleanup(func() { app.ResetBootstrapState() })
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	users, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	users.Fields.Add(&core.TextField{Name: "role"}, &core.TextField{Name: "team_group"},
+		&core.BoolField{Name: "share_team_view"}, &core.JSONField{Name: "project_aliases"})
+	if err := app.Save(users); err != nil {
+		t.Fatal(err)
+	}
+	user := core.NewRecord(users)
+	user.SetEmail("profile@example.invalid")
+	user.Set("role", "member")
+	user.Set("team_group", "original")
+	if err := app.SaveNoValidate(user); err != nil {
+		t.Fatal(err)
+	}
+
+	patch := func(body string, share bool, aliases map[string]string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		e := &core.RequestEvent{App: app, Auth: user}
+		e.Request = httptest.NewRequest(http.MethodPatch, "/api/tokenpulse/me", strings.NewReader(body))
+		e.Request.Header.Set("Content-Type", "application/json")
+		e.Response = rec
+		if err := handleUpdateProfile(e); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("PATCH /me: HTTP %d, err %v", rec.Code, err)
+		}
+		saved, err := app.FindRecordById("users", user.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.GetString("name") != "林小雨" || saved.GetBool("share_team_view") != share {
+			t.Errorf("unexpected name or sharing state, want 林小雨 and %t", share)
+		}
+		if saved.GetString("team_group") != "original" || saved.GetString("role") != "member" {
+			t.Error("PATCH /me changed protected fields")
+		}
+		var got map[string]string
+		if err := saved.UnmarshalJSONField("project_aliases", &got); err != nil || !reflect.DeepEqual(got, aliases) {
+			t.Errorf("saved aliases: got %v, want %v, err %v", got, aliases, err)
+		}
+	}
+	aliases := map[string]string{"0123456789abcdef": "星河计划", "fedcba9876543210": "云图"}
+	patch(`{"name":" 林小雨 ","share_team_view":true,
+		"project_aliases":{"0123456789abcdef":" 星河计划 ","fedcba9876543210":"云图"},
+		"team_group":"other","role":"admin"}`, true, aliases)
+	patch(`{"share_team_view":false,"team_group":"other","role":"admin"}`, false, aliases)
+	patch(`{"project_aliases":{"0123456789abcdef":""}}`, false, map[string]string{"fedcba9876543210": "云图"})
+	patch(`{"project_aliases":{"fedcba9876543210":""}}`, false, map[string]string{})
 }

@@ -26,7 +26,17 @@ const (
 	maxNotifyInterval              = 60 * time.Minute
 	maxConcurrentChannelDispatches = 4
 	maxConcurrentRuleEvaluations   = 4
+	notificationSenderPanicError   = "notification sender panicked"
 )
+
+type notificationLoopEntry struct {
+	wg sync.WaitGroup
+}
+
+var notificationLoops struct {
+	mu     sync.Mutex
+	active map[core.App]*notificationLoopEntry
+}
 
 func notificationInterval() time.Duration {
 	raw := strings.TrimSpace(os.Getenv("TOKENPULSE_NOTIFY_INTERVAL"))
@@ -56,20 +66,43 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 	if app == nil {
 		return func() {}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	notificationLoops.mu.Lock()
+	if notificationLoops.active == nil {
+		notificationLoops.active = make(map[core.App]*notificationLoopEntry)
+	}
+	if existing := notificationLoops.active[app]; existing != nil {
+		notificationLoops.mu.Unlock()
+		return existing.wg.Wait
+	}
+	loop := &notificationLoopEntry{}
+	loop.wg.Add(1)
+	notificationLoops.active[app] = loop
+	notificationLoops.mu.Unlock()
+
 	n := newNotifier(app, pricingSvc)
 	interval := notificationInterval()
 
-	var wg sync.WaitGroup
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer loop.wg.Done()
+		defer func() {
+			notificationLoops.mu.Lock()
+			if notificationLoops.active[app] == loop {
+				delete(notificationLoops.active, app)
+			}
+			notificationLoops.mu.Unlock()
+		}()
+
 		initTimer := time.NewTimer(1 * time.Minute)
+		defer initTimer.Stop()
 		select {
 		case <-ctx.Done():
-			initTimer.Stop()
 			return
 		case <-initTimer.C:
-			n.runOnce(ctx)
+			n.runOnceSafely(ctx)
 		}
 
 		ticker := time.NewTicker(interval)
@@ -79,11 +112,11 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				n.runOnce(ctx)
+				n.runOnceSafely(ctx)
 			}
 		}
 	}()
-	return wg.Wait
+	return loop.wg.Wait
 }
 
 type channelTickState struct {
@@ -147,6 +180,9 @@ func updateChannelDeliveryStatus(app core.App, id string, ok bool, lastErr strin
 }
 
 func (n *notifier) runOnce(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -207,12 +243,32 @@ func (n *notifier) runOnce(ctx context.Context) {
 	}
 }
 
+func (n *notifier) runOnceSafely(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil && n.app != nil {
+			n.app.Logger().Warn("notification tick panicked", "panic", fmt.Sprint(recovered))
+		}
+	}()
+	n.runOnce(ctx)
+}
+
 func (n *notifier) runRuleBatch(ctx context.Context, records []*core.Record, eval func(*core.Record)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(records) == 0 || ctx.Err() != nil {
 		return
 	}
+	safeEval := func(rec *core.Record) {
+		defer func() {
+			if recovered := recover(); recovered != nil && n.app != nil {
+				n.app.Logger().Warn("notification rule panicked", "panic", fmt.Sprint(recovered))
+			}
+		}()
+		eval(rec)
+	}
 	if len(records) == 1 {
-		eval(records[0])
+		safeEval(records[0])
 		return
 	}
 	workers := maxConcurrentRuleEvaluations
@@ -229,7 +285,7 @@ func (n *notifier) runRuleBatch(ctx context.Context, records []*core.Record, eva
 				if ctx.Err() != nil {
 					return
 				}
-				eval(rec)
+				safeEval(rec)
 			}
 		}()
 	}
@@ -268,11 +324,20 @@ func (n *notifier) getChannelTickState(id string) *channelTickState {
 // If this is the first send to an unverified channel in this tick, isProber=true and the caller must
 // call finish(sendErr, errMsg) when done so concurrent rules sharing the same dead channel short-circuit.
 func (n *notifier) acquireChannelSend(ctx context.Context, id string) (degraded bool, cachedErr string, finish func(sendErr error, errMsg string), ctxErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, "", nil, err
+	}
 	st := n.getChannelTickState(id)
 	if st == nil {
 		return false, "", nil, nil
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, "", nil, err
+		}
 		st.mu.Lock()
 		if st.degraded {
 			msg := st.errMsg
@@ -309,19 +374,43 @@ func (n *notifier) acquireChannelSend(ctx context.Context, id string) (degraded 
 		finishFn := func(sendErr error, errMsg string) {
 			doneOnce.Do(func() {
 				st.mu.Lock()
-				if sendErr != nil && isDegradingChannelError(sendErr) {
+				degrading, verified := channelSendOutcome(sendErr)
+				if degrading {
 					st.degraded = true
 					st.errMsg = errMsg
-				} else if sendErr == nil || !errors.Is(sendErr, context.Canceled) {
+				} else if verified {
 					st.verified = true
 				}
 				st.probing = false
+				st.probeCh = nil
 				close(probeCh)
 				st.mu.Unlock()
 			})
 		}
+		if ctx.Done() != nil {
+			go func() {
+				select {
+				case <-ctx.Done():
+					finishFn(ctx.Err(), "")
+				case <-probeCh:
+				}
+			}()
+		}
 		return false, "", finishFn, nil
 	}
+}
+
+func channelSendOutcome(err error) (degraded, verified bool) {
+	defer func() {
+		if recover() != nil {
+			degraded = false
+			verified = false
+		}
+	}()
+	if err != nil && isDegradingChannelError(err) {
+		return true, false
+	}
+	return false, err == nil || !errors.Is(err, context.Canceled)
 }
 
 func isDegradingChannelError(err error) bool {
@@ -339,7 +428,8 @@ func isDegradingChannelError(err error) bool {
 		msg == "connection failed" ||
 		msg == "target host lookup failed" ||
 		msg == "tls handshake failed" ||
-		msg == notify.ErrBlockedDestination.Error()
+		msg == notify.ErrBlockedDestination.Error() ||
+		msg == notificationSenderPanicError
 }
 
 func (n *notifier) scopeOwners(ownerID, scope, teamGroup string) ([]string, bool, error) {
@@ -454,11 +544,16 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 		}
 		var sendErr error
 		var errMsg string
-		if finish != nil {
-			defer func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				sendErr = errors.New(notificationSenderPanicError)
+				errMsg = notificationSenderPanicError
+				results[idx] = dispatchResult{id: t.id, errMsg: errMsg}
+			}
+			if finish != nil {
 				finish(sendErr, errMsg)
-			}()
-		}
+			}
+		}()
 		sendErr = n.sender.Send(ctx, t.ch, msg)
 		if sendErr != nil {
 			errMsg = notify.SanitizeError(sendErr, t.ch.Secret, t.ch.URL)

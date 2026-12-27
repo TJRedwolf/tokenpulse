@@ -119,7 +119,7 @@ func renderWeComMarkdown(msg Message) string {
 		fmt.Fprintf(&b, "\n\n<font color=\"comment\">%s</font>", escapeFeishuMD(note))
 	}
 
-	if link := safeHTTPURL(msg.Link); link != "" {
+	if link := safeMarkdownURL(msg.Link); link != "" {
 		fmt.Fprintf(&b, "\n\n[%s](%s)", escapeFeishuMD(dashboardLinkLabel(msg.Locale)), link)
 	}
 	return b.String()

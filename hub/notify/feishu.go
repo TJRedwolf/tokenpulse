@@ -58,6 +58,9 @@ func SignFeishu(secret, timestamp string) string {
 }
 
 var feishuMDEscaper = strings.NewReplacer(
+	"\r\n", " ",
+	"\r", " ",
+	"\n", " ",
 	`\`, `\\`,
 	`*`, `\*`,
 	`_`, `\_`,

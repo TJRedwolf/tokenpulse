@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -14,6 +15,16 @@ import (
 )
 
 const maxProfileNameLen = 128
+
+type profilePatch protocol.UpdateProfileRequest
+
+func (p *profilePatch) UnmarshalJSON(data []byte) error {
+	// encoding/json would silently replace invalid UTF-8 with U+FFFD.
+	if !utf8.Valid(data) {
+		return errors.New("profile update must be valid UTF-8")
+	}
+	return json.Unmarshal(data, (*protocol.UpdateProfileRequest)(p))
+}
 
 type profileValidationError struct {
 	err error
@@ -37,6 +48,21 @@ func handleGetProfile(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, userRecordToProfileDTO(user))
 }
 
+func validProfileText(raw string) bool {
+	return utf8.ValidString(raw) && strings.IndexFunc(raw, unicode.IsControl) < 0
+}
+
+func normalizeProfileName(raw string) (string, error) {
+	if !validProfileText(raw) {
+		return "", errors.New("Name must be valid UTF-8 without control characters.")
+	}
+	name := strings.TrimSpace(raw)
+	if len(name) > maxProfileNameLen {
+		return "", fmt.Errorf("Name exceeds max length %d.", maxProfileNameLen)
+	}
+	return name, nil
+}
+
 func validateProjectAliasPatch(patch map[string]string) error {
 	if len(patch) > protocol.MaxProjectAliases*2 {
 		return fmt.Errorf("too many project alias updates in a single request (max %d)", protocol.MaxProjectAliases*2)
@@ -45,15 +71,11 @@ func validateProjectAliasPatch(patch map[string]string) error {
 		if !protocol.IsValidProjectHash(hash) {
 			return fmt.Errorf("invalid project hash %q", hash)
 		}
+		// Check before trimming so a control-only value cannot delete an alias.
+		if !validProfileText(raw) {
+			return fmt.Errorf("project alias for %q must be valid UTF-8 without control characters", hash)
+		}
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		for _, r := range trimmed {
-			if r < 0x20 || r == 0x7f {
-				return fmt.Errorf("project alias for %q contains control characters", hash)
-			}
-		}
 		if utf8.RuneCountInString(trimmed) > protocol.MaxProjectAliasLen {
 			return fmt.Errorf("project alias for %q exceeds max length %d", hash, protocol.MaxProjectAliasLen)
 		}
@@ -70,7 +92,7 @@ func handleUpdateProfile(e *core.RequestEvent) error {
 	}
 	e.Response.Header().Set("Cache-Control", "no-store")
 
-	var req protocol.UpdateProfileRequest
+	var req profilePatch
 	if err := e.BindBody(&req); err != nil {
 		return e.BadRequestError("Invalid profile update payload.", err)
 	}
@@ -79,9 +101,9 @@ func handleUpdateProfile(e *core.RequestEvent) error {
 	params := dbx.Params{"id": e.Auth.Id}
 
 	if req.Name != nil {
-		name := strings.TrimSpace(*req.Name)
-		if len(name) > maxProfileNameLen {
-			return e.BadRequestError(fmt.Sprintf("Name exceeds max length %d.", maxProfileNameLen), nil)
+		name, err := normalizeProfileName(*req.Name)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
 		}
 		setClauses = append(setClauses, "name = {:name}")
 		params["name"] = name

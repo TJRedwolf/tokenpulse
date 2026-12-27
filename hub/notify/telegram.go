@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 func (s *Sender) sendTelegram(ctx context.Context, ch Channel, msg Message) error {
@@ -142,32 +144,52 @@ func telegramIcon(msg Message) string {
 
 func renderTelegramHTML(msg Message) string {
 	var b strings.Builder
-	heading := strings.TrimSpace(msg.CardTitle)
-	if heading == "" {
-		heading = strings.TrimSpace(msg.Title)
+	// Budget visible text in UTF-16 units before escaping, so an entity or
+	// closing tag is never split. Only literal formatting tags are passed in.
+	remaining := 4096
+	write := func(text, tag string) {
+		if remaining == 0 {
+			return
+		}
+		for i, r := range text {
+			n := utf16.RuneLen(r)
+			if n > remaining {
+				if remaining == 0 {
+					_, size := utf8.DecodeLastRuneInString(text[:i])
+					i -= size
+				}
+				text = text[:i] + "…"
+				remaining = 0
+				break
+			}
+			remaining -= n
+		}
+		escaped := html.EscapeString(text)
+		if tag == "" {
+			b.WriteString(escaped)
+		} else {
+			fmt.Fprintf(&b, "<%s>%s</%s>", tag, escaped, tag)
+		}
 	}
-	b.WriteString(telegramIcon(msg))
-	b.WriteString(" <b>")
-	b.WriteString(html.EscapeString(heading))
-	b.WriteString("</b>")
+	plain := func(text string) { write(text, "") }
+	plain(telegramIcon(msg) + " ")
+	write(messageHeading(msg), "b")
 
 	if sub := strings.TrimSpace(msg.Subtitle); sub != "" {
-		b.WriteString("\n<i>")
-		b.WriteString(html.EscapeString(sub))
-		b.WriteString("</i>")
+		plain("\n")
+		write(sub, "i")
 	}
 
 	if msg.ProgressPct != nil {
 		pct := *msg.ProgressPct
-		b.WriteString("\n<code>")
-		b.WriteString(renderProgressBar(pct))
-		b.WriteString("</code> <b>")
-		b.WriteString(fmt.Sprintf("%.1f%%", pct))
-		b.WriteString("</b>")
+		plain("\n")
+		write(renderProgressBar(pct), "code")
+		plain(" ")
+		write(fmt.Sprintf("%.1f%%", pct), "b")
 		if sub := strings.TrimSpace(msg.ProgressSub); sub != "" {
-			b.WriteString(" (")
-			b.WriteString(html.EscapeString(sub))
-			b.WriteString(")")
+			plain(" (")
+			plain(sub)
+			plain(")")
 		}
 	}
 
@@ -177,27 +199,31 @@ func renderTelegramHTML(msg Message) string {
 	}
 
 	if len(msg.Fields) > 0 {
-		b.WriteString("\n")
+		plain("\n")
 		for _, f := range msg.Fields {
-			b.WriteString("\n• ")
-			b.WriteString(html.EscapeString(f.Label))
-			b.WriteString(sep)
+			if remaining == 0 {
+				return b.String()
+			}
+			plain("\n• ")
+			plain(f.Label)
+			plain(sep)
 			if f.Code {
-				b.WriteString("<code>")
-				b.WriteString(html.EscapeString(f.Value))
-				b.WriteString("</code>")
+				write(f.Value, "code")
 			} else {
-				b.WriteString(html.EscapeString(f.Value))
+				plain(f.Value)
 			}
 		}
 	} else if len(msg.Lines) > 0 {
-		b.WriteString("\n")
+		plain("\n")
 		for _, line := range msg.Lines {
+			if remaining == 0 {
+				return b.String()
+			}
 			if line == "" {
 				continue
 			}
-			b.WriteString("\n")
-			b.WriteString(html.EscapeString(line))
+			plain("\n")
+			plain(line)
 		}
 	}
 
@@ -205,31 +231,33 @@ func renderTelegramHTML(msg Message) string {
 		if len(sec.Items) == 0 {
 			continue
 		}
-		b.WriteString("\n\n<b>")
-		b.WriteString(html.EscapeString(sec.Title))
-		b.WriteString("</b>")
+		plain("\n\n")
+		write(sec.Title, "b")
 		for idx, item := range sec.Items {
-			b.WriteString(fmt.Sprintf("\n%d. <code>%s</code>", idx+1, html.EscapeString(item.Name)))
+			if remaining == 0 {
+				return b.String()
+			}
+			plain(fmt.Sprintf("\n%d. ", idx+1))
+			write(item.Name, "code")
 			if item.Value != "" {
-				b.WriteString(" — <code>")
-				b.WriteString(html.EscapeString(item.Value))
-				b.WriteString("</code>")
+				plain(" — ")
+				write(item.Value, "code")
 			}
 		}
 	}
 
 	if note := strings.TrimSpace(msg.Note); note != "" {
-		b.WriteString("\n\n<i>")
-		b.WriteString(html.EscapeString(note))
-		b.WriteString("</i>")
+		plain("\n\n")
+		write(note, "i")
 	}
 
-	if link := safeHTTPURL(msg.Link); link != "" {
+	label := dashboardLinkLabel(msg.Locale) + " →"
+	if link := safeHTTPURL(msg.Link); link != "" && remaining >= 2+utf8.RuneCountInString(label) {
 		b.WriteString("\n\n<a href=\"")
 		b.WriteString(html.EscapeString(link))
 		b.WriteString("\">")
-		b.WriteString(html.EscapeString(dashboardLinkLabel(msg.Locale)))
-		b.WriteString(" →</a>")
+		b.WriteString(html.EscapeString(label))
+		b.WriteString("</a>")
 	}
 
 	return b.String()

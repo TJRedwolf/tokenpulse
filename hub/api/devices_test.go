@@ -1735,3 +1735,164 @@ func TestHeartbeatSanitizesUpdateError(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceTextBoundaries(t *testing.T) {
+	env := newTestEnv(t)
+	_, userAuth := env.createUser(t, "device-text@example.invalid", "member", "alpha", false)
+	const path = "/api/tokenpulse/devices"
+	name := strings.Repeat("界", 42) + "ab"
+	group := strings.Repeat("组", 21) + "a"
+	rec := env.doJSON(t, http.MethodPost, path, userAuth, protocol.CreateDeviceRequest{
+		Name: "  " + name + " ", GroupName: " " + group + " ", Tags: []string{" ", " " + group + " "},
+	})
+	var dev protocol.CreateDeviceResponse
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &dev) != nil ||
+		dev.DeviceID == "" || dev.Name != name || dev.GroupName != group || len(dev.Tags) != 1 || dev.Tags[0] != group {
+		t.Fatalf("create at byte limits: HTTP %d or unexpected metadata", rec.Code)
+	}
+	devicePath := path + "/" + dev.DeviceID
+	for _, tc := range []struct{ name, body string }{
+		{"blank", `{"name":"　 "}`},
+		{"invalid_utf8", "{\"name\":\"bad\xff\"}"},
+		{"control_before_trim", `{"name":"\u0085node"}`},
+		{"group_control", `{"name":"node","group_name":"a\u009fb"}`},
+		{"tag_control", `{"name":"node","tags":["ok","\u0080"]}`},
+		{"name_bytes", `{"name":"` + name + `x"}`},
+		{"group_bytes", `{"name":"node","group_name":"` + group + `x"}`},
+		{"tag_bytes", `{"name":"node","tags":["` + group + `x"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, endpoint := range []struct{ method, url string }{{http.MethodPost, path}, {http.MethodPatch, devicePath}} {
+				// Send raw bytes because encoding/json replaces invalid UTF-8.
+				req := httptest.NewRequest(endpoint.method, endpoint.url, strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+userAuth)
+				res := httptest.NewRecorder()
+				env.handler.ServeHTTP(res, req)
+				if res.Code != http.StatusBadRequest {
+					t.Errorf("%s: HTTP %d, want 400", endpoint.method, res.Code)
+				}
+			}
+		})
+	}
+	stored, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil || stored.GetString("name") != name || stored.GetString("group_name") != group {
+		t.Fatalf("invalid patch changed metadata: %v", err)
+	}
+	rec = env.doJSON(t, http.MethodPatch, devicePath, userAuth, map[string]any{
+		"name": "  新设备  ", "group_name": "　", "tags": []string{" "},
+	})
+	var updated protocol.DeviceDTO
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &updated) != nil ||
+		updated.Name != "新设备" || updated.GroupName != "" || len(updated.Tags) != 0 {
+		t.Fatalf("trim name and clear optional fields: HTTP %d or unexpected metadata", rec.Code)
+	}
+}
+
+func TestDeviceDisableAndReenable(t *testing.T) {
+	env := newTestEnv(t)
+	_, userAuth := env.createUser(t, "device-state@example.invalid", "member", "alpha", false)
+	dev := env.createDevice(t, userAuth, "node")
+	path := "/api/tokenpulse/devices/" + dev.DeviceID
+	heartbeat := func(want int) {
+		t.Helper()
+		rec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+			OS: "linux", Timestamp: time.Now().UTC(),
+		})
+		if rec.Code != want {
+			t.Fatalf("heartbeat: HTTP %d, want %d", rec.Code, want)
+		}
+	}
+	heartbeat(http.StatusOK)
+	for _, disabled := range []bool{true, false} {
+		rec := env.doJSON(t, http.MethodPatch, path, userAuth, map[string]bool{"disabled": disabled})
+		var dto protocol.DeviceDTO
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &dto) != nil ||
+			dto.Disabled != disabled || dto.Online || dto.LastSeen == nil {
+			t.Fatalf("disabled=%t: HTTP %d, expected offline with last heartbeat preserved", disabled, rec.Code)
+		}
+		if disabled {
+			heartbeat(http.StatusForbidden)
+		}
+	}
+	heartbeat(http.StatusOK)
+	stored, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil || !isDeviceOnline(stored, time.Now().UTC()) {
+		t.Fatalf("expected online after a fresh heartbeat: %v", err)
+	}
+}
+
+func TestDeviceBatchedDeleteRetry(t *testing.T) {
+	env := newTestEnv(t)
+	_, userAuth := env.createUser(t, "device-delete@example.invalid", "member", "alpha", false)
+	dev := env.createDevice(t, userAuth, "remove")
+	keep := env.createDevice(t, userAuth, "keep")
+	path := "/api/tokenpulse/devices/" + dev.DeviceID
+	rows := make([]protocol.UsageRecordDTO, 1001)
+	now := time.Now().UTC()
+	for i := range rows {
+		rows[i] = protocol.UsageRecordDTO{
+			DedupKey: "batch-" + time.Unix(int64(i), 0).UTC().Format("150405"),
+			Tool:     "codex", Model: "gpt-5", InputTokens: 1, RecordedAt: now,
+		}
+	}
+	for len(rows) > 0 {
+		n := min(len(rows), 500)
+		env.ingestRecords(t, dev.DeviceToken, rows[:n])
+		rows = rows[n:]
+	}
+	env.ingestRecords(t, keep.DeviceToken, []protocol.UsageRecordDTO{
+		{DedupKey: "keep", Tool: "codex", Model: "gpt-5", InputTokens: 1, RecordedAt: now},
+	})
+	db := env.app.DB()
+	if _, err := db.NewQuery("INSERT INTO usage_archived_keys (device, dedup_key) VALUES ({:d}, 'old'), ({:k}, 'old')").
+		Bind(dbx.Params{"d": dev.DeviceID, "k": keep.DeviceID}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	// Abort only the last batch. A single unbounded DELETE would roll back all 1001 rows.
+	if _, err := db.NewQuery(`CREATE TRIGGER fail_last_device_batch BEFORE DELETE ON usage_records
+		WHEN (SELECT COUNT(*) FROM usage_records WHERE device = OLD.device) = 1
+		BEGIN SELECT RAISE(ABORT, 'last batch'); END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	checkCounts := func(id string, records, related int) {
+		t.Helper()
+		for table, want := range map[string]int{"usage_records": records, "usage_hourly_rollups": related, "usage_archived_keys": related} {
+			var got int
+			if err := db.NewQuery("SELECT COUNT(*) FROM " + table + " WHERE device = {:id}").
+				Bind(dbx.Params{"id": id}).Row(&got); err != nil || got != want {
+				t.Fatalf("%s: count=%d, want %d, err=%v", table, got, want, err)
+			}
+		}
+	}
+	checkCounts(dev.DeviceID, 1001, 1)
+	if rec := env.doJSON(t, http.MethodDelete, path, userAuth, nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("interrupted delete: HTTP %d, want 500", rec.Code)
+	}
+	checkCounts(dev.DeviceID, 1, 1)
+	if rec := env.doJSON(t, http.MethodPatch, path, userAuth, map[string]any{"disabled": false, "name": "changed"}); rec.Code != http.StatusNotFound {
+		t.Errorf("re-enable during deletion: HTTP %d, want 404", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodPatch, path, userAuth, map[string]any{}); rec.Code != http.StatusNotFound {
+		t.Errorf("empty patch during deletion: HTTP %d, want 404", rec.Code)
+	}
+	if rec := env.doJSON(t, http.MethodPost, path+"/rotate-token", userAuth, nil); rec.Code != http.StatusNotFound {
+		t.Errorf("rotate during deletion: HTTP %d, want 404", rec.Code)
+	}
+	stored, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil || !stored.GetBool("disabled") || !stored.GetBool("offline") ||
+		stored.GetString("token_hash") != "" || stored.GetString("name") != "remove" {
+		t.Fatalf("interrupted deletion must leave the device revoked: %v", err)
+	}
+	if _, err := db.NewQuery("DROP TRIGGER fail_last_device_batch").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if rec := env.doJSON(t, http.MethodDelete, path, userAuth, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("retry delete: HTTP %d, want 204", rec.Code)
+	}
+	if _, err := env.app.FindRecordById("devices", dev.DeviceID); err == nil {
+		t.Fatal("device still exists after retry")
+	}
+	checkCounts(dev.DeviceID, 0, 0)
+	checkCounts(keep.DeviceID, 1, 1)
+}

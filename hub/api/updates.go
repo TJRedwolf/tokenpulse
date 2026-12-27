@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,8 @@ func handleGetUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) erro
 		if isGuest {
 			resp.Hub.UpdateStatus = ""
 			resp.OutdatedDevices = 0
+			resp.CheckedAt = nil
+			resp.CheckEnabled = false
 		}
 		return e.JSON(http.StatusOK, resp)
 	}
@@ -53,6 +56,9 @@ func handleCheckUpdates(updatesSvc *updates.Service) func(*core.RequestEvent) er
 	return func(e *core.RequestEvent) error {
 		if !auth.IsAdmin(e) {
 			return e.ForbiddenError("Admin permission required to check for updates.", nil)
+		}
+		if err := validateOptionalEmptyJSONBody(e); err != nil {
+			return e.BadRequestError("Invalid update check request payload.", err)
 		}
 		if updatesSvc == nil {
 			return e.InternalServerError("Updates service unavailable.", nil)
@@ -205,6 +211,9 @@ func handleTriggerAgentsUpdate(updatesSvc *updates.Service) func(*core.RequestEv
 func handleTriggerDeviceUpdate(updatesSvc *updates.Service) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		id := e.Request.PathValue("id")
+		if !isValidDeviceID(id) {
+			return e.NotFoundError("Device not found.", nil)
+		}
 		device, err := e.App.FindRecordById("devices", id)
 		if err != nil || device == nil {
 			return e.NotFoundError("Device not found.", err)
@@ -359,13 +368,71 @@ func countOutdatedVisibleDevices(e *core.RequestEvent, latestVersion string) (in
 }
 
 func bindOptionalTriggerUpdate(e *core.RequestEvent) (protocol.TriggerUpdateRequest, error) {
-	var req protocol.TriggerUpdateRequest
-	if e.Request.Body == nil || e.Request.ContentLength == 0 {
-		return req, nil
+	if e == nil || e.Request == nil || e.Request.Body == nil {
+		return protocol.TriggerUpdateRequest{}, nil
 	}
-	err := e.BindBody(&req)
+
+	decoder := json.NewDecoder(e.Request.Body)
+	decoder.DisallowUnknownFields()
+	var req *protocol.TriggerUpdateRequest
+	if err := decoder.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return protocol.TriggerUpdateRequest{}, nil
+		}
+		return protocol.TriggerUpdateRequest{}, err
+	}
+	if req == nil {
+		return protocol.TriggerUpdateRequest{}, errors.New("request body must be a JSON object")
+	}
+	if err := rejectTrailingJSON(decoder); err != nil {
+		return protocol.TriggerUpdateRequest{}, err
+	}
+	return *req, nil
+}
+
+func validateOptionalEmptyJSONBody(e *core.RequestEvent) error {
+	if e == nil || e.Request == nil || e.Request.Body == nil {
+		return nil
+	}
+
+	decoder := json.NewDecoder(e.Request.Body)
+	var body map[string]json.RawMessage
+	if err := decoder.Decode(&body); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if body == nil {
+		return errors.New("request body must be a JSON object")
+	}
+	if len(body) > 0 {
+		return errors.New("update check request body must be empty")
+	}
+	return rejectTrailingJSON(decoder)
+}
+
+func rejectTrailingJSON(decoder *json.Decoder) error {
+	var extra any
+	err := decoder.Decode(&extra)
 	if errors.Is(err, io.EOF) {
-		return req, nil
+		return nil
 	}
-	return req, err
+	if err == nil {
+		return errors.New("request body must contain one JSON value")
+	}
+	return err
+}
+
+func isValidDeviceID(id string) bool {
+	if len(id) == 0 || len(id) > 15 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }

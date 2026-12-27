@@ -16,6 +16,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/hub/notify"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
 )
 
 func TestNotificationChannelsCRUDAndSecrets(t *testing.T) {
@@ -1440,5 +1441,505 @@ func TestStartNotificationLoopGracefulWait(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("StartNotificationLoop wait did not return promptly after ctx cancel")
+	}
+}
+
+func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
+	env := newTestEnv(t)
+	owner, auth := env.createUser(t, "health@example.com", "member", "", false)
+	id := env.createDevice(t, auth, "collector").DeviceID
+	dev, err := env.app.FindRecordById("devices", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	health := protocol.CollectionHealth{
+		StartedAt: now.Add(-time.Hour), HeartbeatIntervalMS: 30000, Tools: []protocol.ToolHealth{},
+	}
+	anomaly := health
+	anomaly.SharedRootError = true
+	stale := storedCollectionHealth{ReceivedAt: now.Add(-2 * time.Minute), Health: &anomaly}
+	fresh := storedCollectionHealth{ReceivedAt: now, Health: &health}
+	dev.Set("last_seen", now)
+	dev.Set("offline", false)
+
+	create := func(collection string, fields map[string]any) *core.Record {
+		t.Helper()
+		col, err := env.app.FindCollectionByNameOrId(collection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := core.NewRecord(col)
+		rec.Set("owner", owner.Id)
+		rec.Set("name", "Health")
+		rec.Set("enabled", true)
+		for k, v := range fields {
+			rec.Set(k, v)
+		}
+		if err := env.app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	channel := create("notification_channels", map[string]any{"type": protocol.NotifyChannelWebhook})
+	active := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 2, HealthAlerted: true}
+	rule := create("device_alerts", map[string]any{
+		"scope": protocol.NotifyScopePersonal, "tz": "UTC", "locale": "en",
+		"include_health_errors": true, "channels": []string{channel.Id},
+	})
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	var events []string
+	dispatch := func(_ context.Context, _ string, _ []string, msg notify.Message) (int, int, string) {
+		events = append(events, msg.Event)
+		return 1, 1, ""
+	}
+	seed := func(state deviceAlertState, notifyRecovery bool) {
+		t.Helper()
+		events = nil
+		rule.Set("notify_recovery", notifyRecovery)
+		rule.Set("device_states", map[string]deviceAlertState{id: state})
+		if err := env.app.Save(rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evaluate := func(snapshot any) deviceAlertState {
+		t.Helper()
+		dev.Set("collection_health", snapshot)
+		if err := env.app.Save(dev); err != nil {
+			t.Fatal(err)
+		}
+		if !isDeviceOnline(dev, now) {
+			t.Fatal("expected the recent usage report to keep the device online")
+		}
+		if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
+			t.Fatal(err)
+		}
+		rule, err = env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeDeviceAlertStates(rule)[id]
+	}
+	seed(active, true)
+	if got := evaluate(stale); got != active || len(events) != 0 {
+		t.Fatalf("stale snapshot changed active alert: state=%+v events=%v", got, events)
+	}
+	for _, empty := range []string{"", "{}"} {
+		if got := evaluate(empty); got != active || len(events) != 0 {
+			t.Fatalf("empty snapshot %q changed active alert: state=%+v events=%v", empty, got, events)
+		}
+	}
+	if got := evaluate(fresh); got != (deviceAlertState{}) || len(events) != 1 || events[0] != "device.health_recovered" {
+		t.Fatalf("fresh healthy snapshot should recover once: state=%+v events=%v", got, events)
+	}
+
+	seed(active, false)
+	if got := evaluate(stale); got != active || len(events) != 0 {
+		t.Fatalf("stale snapshot silently cleared active alert: state=%+v events=%v", got, events)
+	}
+	if got := evaluate(fresh); got != (deviceAlertState{}) || len(events) != 0 {
+		t.Fatalf("expected silent recovery: state=%+v events=%v", got, events)
+	}
+
+	pending := deviceAlertState{HealthSig: active.HealthSig, HealthSeenCount: 1}
+	seed(pending, true)
+	if got := evaluate(stale); got != (deviceAlertState{}) || len(events) != 0 {
+		t.Fatalf("stale snapshot should reset pending streak: state=%+v events=%v", got, events)
+	}
+	if got := evaluate(storedCollectionHealth{ReceivedAt: now, Health: &anomaly}); got != pending || len(events) != 0 {
+		t.Fatalf("fresh anomaly should restart at one: state=%+v events=%v", got, events)
+	}
+}
+
+func TestBudgetThresholdReachedTokens(t *testing.T) {
+	const limit int64 = 1_000_000
+
+	for threshold := 1; threshold <= 200; threshold++ {
+		exact := float64(limit * int64(threshold) / 100)
+		for _, tc := range []struct {
+			name string
+			used float64
+			want bool
+		}{
+			{name: "below", used: exact - 1, want: false},
+			{name: "exact", used: exact, want: true},
+			{name: "above", used: exact + 1, want: true},
+		} {
+			if got := budgetThresholdReached(protocol.BudgetMetricTokens, tc.used, float64(limit), threshold); got != tc.want {
+				t.Fatalf("threshold %d %s: used=%v got=%v want=%v", threshold, tc.name, tc.used, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestBudgetThresholdReachedCostDecimalBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		used      float64
+		limit     float64
+		threshold int
+	}{
+		{name: "0.29 of 1.00", used: 0.29, limit: 1.00, threshold: 29},
+		{name: "5.7 of 10.0", used: 5.7, limit: 10.0, threshold: 57},
+		{name: "0.58 of 1.00", used: 0.58, limit: 1.00, threshold: 58},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			below := math.Nextafter(tc.used, 0)
+			above := math.Nextafter(tc.used, math.Inf(1))
+			if got := budgetThresholdReached(protocol.BudgetMetricCost, below, tc.limit, tc.threshold); got {
+				t.Fatalf("just below threshold triggered: used=%v limit=%v threshold=%d", below, tc.limit, tc.threshold)
+			}
+			if got := budgetThresholdReached(protocol.BudgetMetricCost, tc.used, tc.limit, tc.threshold); !got {
+				t.Fatalf("exact threshold did not trigger: used=%v limit=%v threshold=%d", tc.used, tc.limit, tc.threshold)
+			}
+			if got := budgetThresholdReached(protocol.BudgetMetricCost, above, tc.limit, tc.threshold); !got {
+				t.Fatalf("just above threshold did not trigger: used=%v limit=%v threshold=%d", above, tc.limit, tc.threshold)
+			}
+		})
+	}
+}
+
+func TestBudgetThresholdReachedRejectsInvalidInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		metric    string
+		used      float64
+		limit     float64
+		threshold int
+	}{
+		{name: "zero limit", metric: protocol.BudgetMetricTokens, used: 1, limit: 0, threshold: 1},
+		{name: "negative limit", metric: protocol.BudgetMetricCost, used: 1, limit: -1, threshold: 1},
+		{name: "nan limit", metric: protocol.BudgetMetricTokens, used: 1, limit: math.NaN(), threshold: 1},
+		{name: "infinite limit", metric: protocol.BudgetMetricCost, used: 1, limit: math.Inf(1), threshold: 1},
+		{name: "zero threshold", metric: protocol.BudgetMetricTokens, used: 1, limit: 1, threshold: 0},
+		{name: "negative threshold", metric: protocol.BudgetMetricCost, used: 1, limit: 1, threshold: -1},
+		{name: "unknown metric", metric: "unknown", used: 1, limit: 1, threshold: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := budgetThresholdReached(tc.metric, tc.used, tc.limit, tc.threshold); got {
+				t.Fatalf("invalid input triggered: %+v", tc)
+			}
+		})
+	}
+}
+
+func TestBudgetThresholdReachedNonDivisibleTokenLimit(t *testing.T) {
+	const limit = 1001.0
+
+	if got := budgetThresholdReached(protocol.BudgetMetricTokens, 290, limit, 29); got {
+		t.Fatal("290 tokens must remain below 29% of a 1001-token limit")
+	}
+	if got := budgetThresholdReached(protocol.BudgetMetricTokens, 291, limit, 29); !got {
+		t.Fatal("291 tokens must reach 29% of a 1001-token limit")
+	}
+}
+
+func TestEvaluateBudgetExactThreshold(t *testing.T) {
+	env := newTestEnv(t)
+	owner, auth := env.createUser(t, "budget-exact@example.invalid", "member", "", false)
+	device := env.createDevice(t, auth, "budget-host")
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	usageCol, err := env.app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := core.NewRecord(usageCol)
+	usage.Set("dedup_key", "budget-exact")
+	usage.Set("device", device.DeviceID)
+	usage.Set("owner", owner.Id)
+	usage.Set("tool", "fixture-tool")
+	usage.Set("model", "fixture-model")
+	usage.Set("input_tokens", 290_000)
+	usage.Set("output_tokens", 0)
+	usage.Set("cache_read_tokens", 0)
+	usage.Set("cache_write_tokens", 0)
+	usage.Set("cost_usd", 0)
+	usage.Set("recorded_at", now.Add(-time.Minute))
+	if err := env.app.Save(usage); err != nil {
+		t.Fatal(err)
+	}
+
+	channelCol, err := env.app.FindCollectionByNameOrId("notification_channels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := core.NewRecord(channelCol)
+	channel.Set("owner", owner.Id)
+	channel.Set("name", "memory-channel")
+	channel.Set("type", protocol.NotifyChannelWebhook)
+	channel.Set("enabled", true)
+	if err := env.app.Save(channel); err != nil {
+		t.Fatal(err)
+	}
+
+	budgetCol, err := env.app.FindCollectionByNameOrId("budgets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := core.NewRecord(budgetCol)
+	budget.Set("owner", owner.Id)
+	budget.Set("name", "Exact Token Budget")
+	budget.Set("scope", protocol.NotifyScopePersonal)
+	budget.Set("metric", protocol.BudgetMetricTokens)
+	budget.Set("period", protocol.BudgetPeriodDay)
+	budget.Set("limit_value", 1_000_000)
+	budget.Set("thresholds", []int{29})
+	budget.Set("tz", "UTC")
+	budget.Set("locale", "en")
+	budget.Set("channels", []string{channel.Id})
+	budget.Set("enabled", true)
+	if err := env.app.Save(budget); err != nil {
+		t.Fatal(err)
+	}
+
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	dispatched := 0
+	dispatch := func(_ context.Context, _ string, _ []string, _ notify.Message) (int, int, string) {
+		dispatched++
+		return 1, 1, ""
+	}
+	if err := n.evaluateBudgetWithDispatch(t.Context(), budget, dispatch); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := env.app.FindRecordById("budgets", budget.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.GetInt("alert_level") != 29 {
+		t.Fatalf("expected alert_level 29, got %d", stored.GetInt("alert_level"))
+	}
+
+	if err := n.evaluateBudgetWithDispatch(t.Context(), stored, dispatch); err != nil {
+		t.Fatal(err)
+	}
+	if dispatched != 1 {
+		t.Fatalf("expected one dispatch for the same-period threshold, got %d", dispatched)
+	}
+}
+
+func TestFormatReportCost(t *testing.T) {
+	cur := reportCost{usd: 2}
+	prior := reportCost{usd: 10}
+	partialCur := reportCost{usd: 2, partial: true}
+	partialPrior := reportCost{usd: 10, partial: true}
+	unpriced := reportCost{unavailable: true}
+	for _, tc := range []struct {
+		name, locale string
+		cur, prior   reportCost
+		want         string
+	}{
+		{"current partial zh", "zh", partialCur, prior, formatUSD(2) + "（部分计价）"},
+		{"current partial en", "en", partialCur, prior, formatUSD(2) + " (partial pricing)"},
+		{"prior partial", "en", cur, partialPrior, formatUSD(2)},
+		{"both partial", "zh", partialCur, partialPrior, formatUSD(2) + "（部分计价）"},
+		{"current unpriced zh", "zh", unpriced, prior, "暂无定价"},
+		{"current unpriced en", "en", unpriced, prior, "N/A (unpriced)"},
+		{"prior unpriced", "en", cur, unpriced, formatUSD(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatReportCost(tc.locale, tc.cur, tc.prior)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+	t.Run("both priced", func(t *testing.T) {
+		got := formatReportCost("en", cur, prior)
+		if !strings.HasPrefix(got, formatUSD(2)) || !strings.Contains(got, "-80.0%") {
+			t.Fatalf("expected current amount and -80.0%% change, got %q", got)
+		}
+	})
+}
+
+func TestBuildReportMessagePartialCostPayload(t *testing.T) {
+	env := newTestEnv(t)
+	owner, auth := env.createUser(t, "report@example.com", "admin", "", false)
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	cur, prior := now.AddDate(0, 0, -1), now.AddDate(0, 0, -2)
+	// Both days have equal usage, but only one fifth of yesterday's usage is priced.
+	env.addDeviceUsage(t, auth,
+		protocol.UsageRecordDTO{RecordedAt: prior, Model: "gpt-4o", InputTokens: 5_000_000},
+		protocol.UsageRecordDTO{RecordedAt: cur, Model: "gpt-4o", InputTokens: 1_000_000},
+		protocol.UsageRecordDTO{RecordedAt: cur, Model: "fixture-unpriced", InputTokens: 4_000_000},
+	)
+
+	col, err := env.app.FindCollectionByNameOrId("report_schedules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("owner", owner.Id)
+	rec.Set("scope", protocol.NotifyScopePersonal)
+	rec.Set("frequency", protocol.ReportFrequencyDaily)
+	rec.Set("tz", "UTC")
+	rec.Set("locale", "en")
+	rec.Set("include_cost", true)
+	msg, err := newNotifier(env.app, env.pricingSvc).buildReportMessage(t.Context(), rec, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Payload["cost_partial"] != true || msg.Payload["prior_cost_partial"] != false {
+		t.Fatalf("unexpected partial pricing flags: current=%v prior=%v", msg.Payload["cost_partial"], msg.Payload["prior_cost_partial"])
+	}
+	cost, _ := msg.Payload["total_cost_usd"].(float64)
+	prev, _ := msg.Payload["prev_total_cost_usd"].(float64)
+	if cost <= 0 || math.Abs(prev-5*cost) > 1e-9 {
+		t.Fatalf("expected a 1:5 priced cost ratio, got current=%v prior=%v", cost, prev)
+	}
+
+	want := formatUSD(cost) + " (partial pricing)"
+	var costLine, costField string
+	for _, line := range msg.Lines {
+		if strings.HasPrefix(line, notifyLine("en", "cost", "")) {
+			costLine = line
+		}
+	}
+	for _, field := range msg.Fields {
+		if field.Label == notifyLabel("en", "cost") {
+			costField = field.Value
+		}
+	}
+	if costLine != notifyLine("en", "cost", want) || costField != want {
+		t.Fatalf("expected %q without a delta, got line=%q field=%q", want, costLine, costField)
+	}
+}
+
+func TestAcquireChannelSendCanceledProbeReleasesWaiter(t *testing.T) {
+	n := &notifier{channelStates: make(map[string]*channelTickState)}
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	_, _, ownerFinish, err := n.acquireChannelSend(ownerCtx, "channel")
+	if err != nil || ownerFinish == nil {
+		t.Fatalf("initial probe failed: finish=%v err=%v", ownerFinish != nil, err)
+	}
+
+	started := make(chan struct{})
+	type acquireResult struct {
+		finish func(error, string)
+		err    error
+	}
+	resultCh := make(chan acquireResult, 1)
+	go func() {
+		close(started)
+		_, _, finish, acquireErr := n.acquireChannelSend(context.Background(), "channel")
+		resultCh <- acquireResult{finish: finish, err: acquireErr}
+	}()
+	<-started
+	cancelOwner()
+
+	select {
+	case result := <-resultCh:
+		if result.err != nil || result.finish == nil {
+			t.Fatalf("waiter did not acquire after owner cancellation: finish=%v err=%v", result.finish != nil, result.err)
+		}
+		result.finish(nil, "")
+	case <-time.After(time.Second):
+		ownerFinish(context.Canceled, "")
+		t.Fatal("waiter remained blocked after probe context cancellation")
+	}
+	ownerFinish(context.Canceled, "")
+
+	state := n.getChannelTickState("channel")
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.probing || state.probeCh != nil {
+		t.Fatalf("probe state was not cleaned up: probing=%v probeChNil=%v", state.probing, state.probeCh == nil)
+	}
+}
+
+type notificationPanicError struct{}
+
+func (notificationPanicError) Error() string {
+	panic("notification probe error")
+}
+
+func TestAcquireChannelSendPanicDuringOutcomeDoesNotPoisonState(t *testing.T) {
+	n := &notifier{channelStates: make(map[string]*channelTickState)}
+	_, _, finish, err := n.acquireChannelSend(context.Background(), "channel")
+	if err != nil || finish == nil {
+		t.Fatalf("initial probe failed: finish=%v err=%v", finish != nil, err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		finish(notificationPanicError{}, "")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("panic during probe outcome did not release the probe")
+	}
+
+	state := n.getChannelTickState("channel")
+	state.mu.Lock()
+	if state.probing || state.probeCh != nil {
+		state.mu.Unlock()
+		t.Fatalf("probe state was not cleaned up after panic: probing=%v probeChNil=%v", state.probing, state.probeCh == nil)
+	}
+	state.mu.Unlock()
+
+	_, _, nextFinish, err := n.acquireChannelSend(context.Background(), "channel")
+	if err != nil || nextFinish == nil {
+		t.Fatalf("next send could not re-probe: finish=%v err=%v", nextFinish != nil, err)
+	}
+	nextFinish(nil, "")
+}
+
+func TestRunRuleBatchIsolatesPanickingRule(t *testing.T) {
+	n := &notifier{}
+	var calls atomic.Int32
+	n.runRuleBatch(context.Background(), []*core.Record{nil, nil}, func(*core.Record) {
+		if calls.Add(1) == 1 {
+			panic("notification rule error")
+		}
+	})
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected both rules to be isolated and evaluated, got %d calls", got)
+	}
+}
+
+func TestAcquireChannelSendAcceptsNilContext(t *testing.T) {
+	n := &notifier{channelStates: make(map[string]*channelTickState)}
+	_, _, finish, err := n.acquireChannelSend(nil, "channel")
+	if err != nil || finish == nil {
+		t.Fatalf("nil context was not normalized: finish=%v err=%v", finish != nil, err)
+	}
+	finish(nil, "")
+}
+
+func TestAcquireChannelSendPanicReleasesConcurrentWaiter(t *testing.T) {
+	n := &notifier{channelStates: make(map[string]*channelTickState)}
+	_, _, finish, err := n.acquireChannelSend(context.Background(), "channel")
+	if err != nil || finish == nil {
+		t.Fatalf("initial probe failed: finish=%v err=%v", finish != nil, err)
+	}
+
+	started := make(chan struct{})
+	type acquireResult struct {
+		finish func(error, string)
+		err    error
+	}
+	resultCh := make(chan acquireResult, 1)
+	go func() {
+		close(started)
+		_, _, nextFinish, acquireErr := n.acquireChannelSend(context.Background(), "channel")
+		resultCh <- acquireResult{finish: nextFinish, err: acquireErr}
+	}()
+	<-started
+	finish(notificationPanicError{}, "")
+
+	select {
+	case result := <-resultCh:
+		if result.err != nil || result.finish == nil {
+			t.Fatalf("waiter did not resume after probe panic: finish=%v err=%v", result.finish != nil, result.err)
+		}
+		result.finish(nil, "")
+	case <-time.After(time.Second):
+		t.Fatal("waiter remained blocked after probe panic")
 	}
 }

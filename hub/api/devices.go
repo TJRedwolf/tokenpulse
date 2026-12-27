@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
@@ -164,11 +168,54 @@ const (
 
 func hasASCIIControlChars(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
 	return false
+}
+
+func validateDeviceJSONUTF8(body []byte) error {
+	if !utf8.Valid(body) {
+		return fmt.Errorf("device payload must be valid UTF-8")
+	}
+	return nil
+}
+
+func bindDeviceBody(e *core.RequestEvent, dst any) error {
+	if e.Request.Body == nil {
+		return e.BindBody(dst)
+	}
+	body, err := io.ReadAll(e.Request.Body)
+	if err != nil {
+		return err
+	}
+	_ = e.Request.Body.Close()
+	e.Request.Body = io.NopCloser(bytes.NewReader(body))
+	if err := validateDeviceJSONUTF8(body); err != nil {
+		return err
+	}
+	return e.BindBody(dst)
+}
+
+func sanitizeDeviceText(raw, label string, maxLen int, emptyMessage string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%s must be valid UTF-8.", label)
+	}
+	if hasASCIIControlChars(raw) {
+		return "", fmt.Errorf("%s must not contain control characters.", label)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if emptyMessage != "" {
+			return "", fmt.Errorf("%s", emptyMessage)
+		}
+		return "", nil
+	}
+	if len(trimmed) > maxLen {
+		return "", fmt.Errorf("%s exceeds max length %d.", label, maxLen)
+	}
+	return trimmed, nil
 }
 
 func maxDevicesPerUser() int {
@@ -188,15 +235,12 @@ func sanitizeDeviceTags(tags []string) ([]string, error) {
 	}
 	out := make([]string, 0, len(tags))
 	for _, raw := range tags {
-		if hasASCIIControlChars(raw) {
-			return nil, fmt.Errorf("tag must not contain control characters")
+		t, err := sanitizeDeviceText(raw, "Tag", maxDeviceTagLen, "")
+		if err != nil {
+			return nil, err
 		}
-		t := strings.TrimSpace(raw)
 		if t == "" {
 			continue
-		}
-		if len(t) > maxDeviceTagLen {
-			return nil, fmt.Errorf("tag exceeds max length %d", maxDeviceTagLen)
 		}
 		out = append(out, t)
 	}
@@ -212,26 +256,17 @@ func handleCreateDevice(e *core.RequestEvent) error {
 	}
 
 	var req protocol.CreateDeviceRequest
-	if err := e.BindBody(&req); err != nil {
+	if err := bindDeviceBody(e, &req); err != nil {
 		return e.BadRequestError("Invalid device payload.", err)
 	}
 
-	if hasASCIIControlChars(req.Name) {
-		return e.BadRequestError("Device name must not contain control characters.", nil)
+	name, err := sanitizeDeviceText(req.Name, "Device name", maxDeviceNameLen, "Device name is required.")
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
 	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		return e.BadRequestError("Device name is required.", nil)
-	}
-	if len(name) > maxDeviceNameLen {
-		return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
-	}
-	if hasASCIIControlChars(req.GroupName) {
-		return e.BadRequestError("Group name must not contain control characters.", nil)
-	}
-	groupName := strings.TrimSpace(req.GroupName)
-	if len(groupName) > maxDeviceGroupLen {
-		return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+	groupName, err := sanitizeDeviceText(req.GroupName, "Group name", maxDeviceGroupLen, "")
+	if err != nil {
+		return e.BadRequestError(err.Error(), nil)
 	}
 	tags, err := sanitizeDeviceTags(req.Tags)
 	if err != nil {
@@ -296,7 +331,7 @@ func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) er
 		}
 
 		var req protocol.UpdateDeviceRequest
-		if err := e.BindBody(&req); err != nil {
+		if err := bindDeviceBody(e, &req); err != nil {
 			return e.BadRequestError("Invalid device update payload.", err)
 		}
 
@@ -304,26 +339,17 @@ func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) er
 		params := dbx.Params{"id": device.Id}
 
 		if req.Name != nil {
-			if hasASCIIControlChars(*req.Name) {
-				return e.BadRequestError("Device name must not contain control characters.", nil)
-			}
-			trimmed := strings.TrimSpace(*req.Name)
-			if trimmed == "" {
-				return e.BadRequestError("Device name must not be empty.", nil)
-			}
-			if len(trimmed) > maxDeviceNameLen {
-				return e.BadRequestError(fmt.Sprintf("Device name exceeds max length %d.", maxDeviceNameLen), nil)
+			trimmed, err := sanitizeDeviceText(*req.Name, "Device name", maxDeviceNameLen, "Device name must not be empty.")
+			if err != nil {
+				return e.BadRequestError(err.Error(), nil)
 			}
 			setClauses = append(setClauses, "name = {:name}")
 			params["name"] = trimmed
 		}
 		if req.GroupName != nil {
-			if hasASCIIControlChars(*req.GroupName) {
-				return e.BadRequestError("Group name must not contain control characters.", nil)
-			}
-			groupName := strings.TrimSpace(*req.GroupName)
-			if len(groupName) > maxDeviceGroupLen {
-				return e.BadRequestError(fmt.Sprintf("Group name exceeds max length %d.", maxDeviceGroupLen), nil)
+			groupName, err := sanitizeDeviceText(*req.GroupName, "Group name", maxDeviceGroupLen, "")
+			if err != nil {
+				return e.BadRequestError(err.Error(), nil)
 			}
 			setClauses = append(setClauses, "group_name = {:group_name}")
 			params["group_name"] = groupName
@@ -351,16 +377,23 @@ func handleUpdateDevice(updatesSvc *updates.Service) func(*core.RequestEvent) er
 
 		// Targeted SQL UPDATE avoids clobbering concurrent heartbeat/update_status fields.
 		if len(setClauses) > 0 {
-			query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id}"
-			if _, err := e.App.DB().NewQuery(query).Bind(params).Execute(); err != nil {
+			query := "UPDATE devices SET " + strings.Join(setClauses, ", ") + " WHERE id = {:id} AND token_hash <> ''"
+			res, err := e.App.DB().NewQuery(query).Bind(params).Execute()
+			if err != nil {
 				return e.InternalServerError("Failed to update device.", err)
 			}
-			refreshed, err := e.App.FindRecordById("devices", device.Id)
-			if err == nil && refreshed != nil {
-				device = refreshed
+			if rows, err := res.RowsAffected(); err != nil {
+				return e.InternalServerError("Failed to update device.", err)
+			} else if rows == 0 {
+				return e.NotFoundError("Device not found.", nil)
 			}
 		}
 
+		// An empty patch skips the guarded UPDATE, and deletion can start while reading the body.
+		device, err = e.App.FindRecordById("devices", id)
+		if err != nil || device == nil || device.GetString("token_hash") == "" {
+			return e.NotFoundError("Device not found.", err)
+		}
 		return e.JSON(http.StatusOK, deviceRecordToDTO(device, time.Now().UTC(), latestReleaseVersion(updatesSvc)))
 	}
 }
@@ -474,11 +507,17 @@ func handleRotateDeviceToken(e *core.RequestEvent) error {
 		return e.InternalServerError("Failed to generate device token.", err)
 	}
 
-	if _, err := e.App.DB().
-		NewQuery("UPDATE devices SET token_hash = {:token_hash} WHERE id = {:id}").
+	res, err := e.App.DB().
+		NewQuery("UPDATE devices SET token_hash = {:token_hash} WHERE id = {:id} AND token_hash <> ''").
 		Bind(dbx.Params{"token_hash": tokenHash, "id": device.Id}).
-		Execute(); err != nil {
+		Execute()
+	if err != nil {
 		return e.InternalServerError("Failed to rotate device token.", err)
+	}
+	if rows, err := res.RowsAffected(); err != nil {
+		return e.InternalServerError("Failed to rotate device token.", err)
+	} else if rows == 0 {
+		return e.NotFoundError("Device not found.", nil)
 	}
 
 	return e.JSON(http.StatusOK, protocol.RotateDeviceTokenResponse{

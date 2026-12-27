@@ -558,22 +558,18 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		Short: true,
 	})
 
-	curCostUnavailable := isPeriodCostUnavailable(curStats)
-	priorCostUnavailable := isPeriodCostUnavailable(priorStats)
+	curCost := reportCost{
+		usd:         curStats.kpi.TotalCostUSD,
+		partial:     curStats.kpi.PartialCost,
+		unavailable: isPeriodCostUnavailable(curStats),
+	}
+	priorCost := reportCost{
+		usd:         priorStats.kpi.TotalCostUSD,
+		partial:     priorStats.kpi.PartialCost,
+		unavailable: isPeriodCostUnavailable(priorStats),
+	}
 	if includeCost {
-		var costDisplay string
-		if curCostUnavailable {
-			costDisplay = "暂无定价"
-			if locale == "en" {
-				costDisplay = "N/A (unpriced)"
-			}
-		} else {
-			costDelta := ""
-			if !priorCostUnavailable {
-				costDelta = formatDeltaPct(curStats.kpi.TotalCostUSD, priorStats.kpi.TotalCostUSD)
-			}
-			costDisplay = formatUSD(curStats.kpi.TotalCostUSD) + costDelta
-		}
+		costDisplay := formatReportCost(locale, curCost, priorCost)
 		lines = append(lines, notifyLine(locale, "cost", costDisplay))
 		fields = append(fields, notify.MessageField{
 			Label: notifyLabel(locale, "cost"),
@@ -654,9 +650,11 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		"top_models":        topModelsPayload,
 	}
 	if includeCost {
-		data["total_cost_usd"] = curStats.kpi.TotalCostUSD
-		data["prev_total_cost_usd"] = priorStats.kpi.TotalCostUSD
-		if curCostUnavailable {
+		data["total_cost_usd"] = curCost.usd
+		data["prev_total_cost_usd"] = priorCost.usd
+		data["cost_partial"] = curCost.partial
+		data["prior_cost_partial"] = priorCost.partial
+		if curCost.unavailable {
 			data["cost_unavailable"] = true
 		}
 	}
@@ -674,4 +672,30 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		Link:      n.dashboardLink(),
 		Payload:   data,
 	}, nil
+}
+
+type reportCost struct {
+	usd         float64
+	partial     bool
+	unavailable bool
+}
+
+func formatReportCost(locale string, cur, prior reportCost) string {
+	if cur.unavailable {
+		if locale == "en" {
+			return "N/A (unpriced)"
+		}
+		return "暂无定价"
+	}
+	amount := formatUSD(cur.usd)
+	if cur.partial {
+		if locale == "en" {
+			return amount + " (partial pricing)"
+		}
+		return amount + "（部分计价）"
+	}
+	if prior.unavailable || prior.partial {
+		return amount
+	}
+	return amount + formatDeltaPct(cur.usd, prior.usd)
 }
