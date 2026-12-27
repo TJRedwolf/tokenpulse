@@ -58,9 +58,6 @@ func SignFeishu(secret, timestamp string) string {
 }
 
 var feishuMDEscaper = strings.NewReplacer(
-	"\r\n", " ",
-	"\r", " ",
-	"\n", " ",
 	`\`, `\\`,
 	`*`, `\*`,
 	`_`, `\_`,
@@ -294,6 +291,9 @@ func (s *Sender) sendFeishu(ctx context.Context, ch Channel, msg Message) error 
 		StatusCode *int `json:"StatusCode"`
 	}
 	if err := json.Unmarshal(rawBody, &fsResp); err != nil {
+		return fmt.Errorf("invalid feishu response")
+	}
+	if fsResp.Code == nil && fsResp.StatusCode == nil {
 		return fmt.Errorf("invalid feishu response")
 	}
 	if fsResp.Code != nil && *fsResp.Code != 0 {

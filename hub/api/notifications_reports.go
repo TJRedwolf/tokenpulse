@@ -505,7 +505,7 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		if err != nil {
 			return notify.Message{}, err
 		}
-		priorStats, err = scope.queryPeriod(ctx, priorWin, false)
+		priorStats, err = scope.queryPeriod(ctx, priorWin, true)
 		if err != nil {
 			return notify.Message{}, err
 		}
@@ -654,6 +654,7 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		data["prev_total_cost_usd"] = priorCost.usd
 		data["cost_partial"] = curCost.partial
 		data["prior_cost_partial"] = priorCost.partial
+		data["prior_cost_unavailable"] = priorCost.unavailable
 		if curCost.unavailable {
 			data["cost_unavailable"] = true
 		}

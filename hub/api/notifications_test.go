@@ -1444,6 +1444,85 @@ func TestStartNotificationLoopGracefulWait(t *testing.T) {
 	}
 }
 
+func TestStartNotificationLoopWaitsForCanceledGeneration(t *testing.T) {
+	env := newTestEnv(t)
+	oldCtx, cancelOld := context.WithCancel(context.Background())
+	old := &notificationLoopEntry{ctx: oldCtx, done: make(chan struct{}), version: 1}
+	old.wg.Add(1)
+	releaseOld := make(chan struct{})
+	go func() {
+		<-releaseOld
+		notificationLoops.mu.Lock()
+		if notificationLoops.active[env.app] == old {
+			delete(notificationLoops.active, env.app)
+		}
+		notificationLoops.mu.Unlock()
+		old.wg.Done()
+		close(old.done)
+	}()
+
+	notificationLoops.mu.Lock()
+	if notificationLoops.active == nil {
+		notificationLoops.active = make(map[core.App]*notificationLoopEntry)
+	}
+	previous, hadPrevious := notificationLoops.active[env.app]
+	notificationLoops.active[env.app] = old
+	notificationLoops.mu.Unlock()
+	defer func() {
+		cancelOld()
+		select {
+		case <-old.done:
+		default:
+			close(releaseOld)
+			<-old.done
+		}
+		notificationLoops.mu.Lock()
+		if hadPrevious {
+			notificationLoops.active[env.app] = previous
+		} else {
+			delete(notificationLoops.active, env.app)
+		}
+		notificationLoops.mu.Unlock()
+	}()
+
+	cancelOld()
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan func(), 1)
+	go func() {
+		startDone <- StartNotificationLoop(ctx, env.app, env.pricingSvc)
+	}()
+
+	select {
+	case <-startDone:
+		t.Fatal("restart returned before the canceled loop finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseOld)
+	var wait func()
+	select {
+	case wait = <-startDone:
+	case <-time.After(time.Second):
+		t.Fatal("restart did not register after the canceled loop finished")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("restart returned the canceled generation wait function")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("restarted notification loop did not stop")
+	}
+}
+
 func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 	env := newTestEnv(t)
 	owner, auth := env.createUser(t, "health@example.com", "member", "", false)
@@ -1525,6 +1604,10 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 	if got := evaluate(stale); got != active || len(events) != 0 {
 		t.Fatalf("stale snapshot changed active alert: state=%+v events=%v", got, events)
 	}
+	future := storedCollectionHealth{ReceivedAt: now.Add(maxFutureUsageSkew + time.Second), Health: &health}
+	if got := evaluate(future); got != active || len(events) != 0 {
+		t.Fatalf("far-future snapshot changed active alert: state=%+v events=%v", got, events)
+	}
 	for _, empty := range []string{"", "{}"} {
 		if got := evaluate(empty); got != active || len(events) != 0 {
 			t.Fatalf("empty snapshot %q changed active alert: state=%+v events=%v", empty, got, events)
@@ -1532,6 +1615,19 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 	}
 	if got := evaluate(fresh); got != (deviceAlertState{}) || len(events) != 1 || events[0] != "device.health_recovered" {
 		t.Fatalf("fresh healthy snapshot should recover once: state=%+v events=%v", got, events)
+	}
+
+	newAnomaly := anomaly
+	newAnomaly.UploadFailures = 3
+	seed(active, true)
+	if got := evaluate(storedCollectionHealth{ReceivedAt: now, Health: &newAnomaly}); !got.HealthAlerted || got.HealthSeenCount != 1 || got.HealthSig == active.HealthSig || len(events) != 0 {
+		t.Fatalf("signature change should retain active alert and restart streak: state=%+v events=%v", got, events)
+	}
+	if got := evaluate(storedCollectionHealth{ReceivedAt: now, Health: &newAnomaly}); !got.HealthAlerted || got.HealthSeenCount != 2 || len(events) != 0 {
+		t.Fatalf("new anomaly streak should not duplicate an active alert: state=%+v events=%v", got, events)
+	}
+	if got := evaluate(fresh); got != (deviceAlertState{}) || len(events) != 1 || events[0] != "device.health_recovered" {
+		t.Fatalf("healthy snapshot should recover after a changed anomaly: state=%+v events=%v", got, events)
 	}
 
 	seed(active, false)
@@ -1570,6 +1666,125 @@ func TestBudgetThresholdReachedTokens(t *testing.T) {
 				t.Fatalf("threshold %d %s: used=%v got=%v want=%v", threshold, tc.name, tc.used, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestBudgetThresholdReachedExactTokens(t *testing.T) {
+	limit := float64(int64(1) << 54)
+	if budgetThresholdReachedExactTokens((int64(1)<<53)-1, limit, 50) {
+		t.Fatal("token count below the exact 50% boundary triggered")
+	}
+	if !budgetThresholdReachedExactTokens((int64(1)<<53)+1, limit, 50) {
+		t.Fatal("token count above the exact 50% boundary did not trigger")
+	}
+}
+
+func TestBudgetEvaluationDropsStaleConfigWrite(t *testing.T) {
+	env := newTestEnv(t)
+	owner, _ := env.createUser(t, "budget-stale@example.invalid", "member", "", false)
+	col, err := env.app.FindCollectionByNameOrId("budgets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := core.NewRecord(col)
+	budget.Set("owner", owner.Id)
+	budget.Set("name", "Stale Evaluation")
+	budget.Set("scope", protocol.NotifyScopePersonal)
+	budget.Set("metric", protocol.BudgetMetricTokens)
+	budget.Set("period", protocol.BudgetPeriodDay)
+	budget.Set("limit_value", 1000)
+	budget.Set("thresholds", []int{80})
+	budget.Set("tz", "UTC")
+	budget.Set("locale", "en")
+	budget.Set("channels", []string{})
+	budget.Set("enabled", true)
+	if err := env.app.Save(budget); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := env.app.FindRecordById("budgets", budget.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := budgetEvaluationConfigFromRecord(stored)
+	if updated, err := updateBudgetEvaluationStateIfCurrent(env.app, budget.Id, "day:fixture", 80, "", time.Now().UTC(), config); err != nil || !updated {
+		t.Fatalf("matching budget configuration was not updated: updated=%v err=%v", updated, err)
+	}
+	if _, err := env.app.DB().NewQuery(`
+		UPDATE budgets
+		SET thresholds = '[50]', alert_period = '', alert_level = 0, last_error = ''
+		WHERE id = {:id}
+	`).Bind(dbx.Params{"id": budget.Id}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := updateBudgetEvaluationStateIfCurrent(env.app, budget.Id, "day:fixture", 80, "", time.Now().UTC(), config); err != nil {
+		t.Fatal(err)
+	} else if updated {
+		t.Fatal("stale budget evaluation overwrote state after configuration changed")
+	}
+	current, err := env.app.FindRecordById("budgets", budget.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.GetInt("alert_level") != 0 || current.GetString("alert_period") != "" {
+		t.Fatalf("stale evaluation changed the reset watermark: period=%q level=%d", current.GetString("alert_period"), current.GetInt("alert_level"))
+	}
+}
+
+func TestChannelDeliveryStatusRejectsOlderVersion(t *testing.T) {
+	env := newTestEnv(t)
+	owner, _ := env.createUser(t, "channel-version@example.invalid", "member", "", false)
+	col, err := env.app.FindCollectionByNameOrId("notification_channels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := core.NewRecord(col)
+	channel.Set("owner", owner.Id)
+	channel.Set("name", "Versioned Channel")
+	channel.Set("type", protocol.NotifyChannelWebhook)
+	channel.Set("url", "http://example.invalid/hook")
+	channel.Set("enabled", true)
+	if err := env.app.Save(channel); err != nil {
+		t.Fatal(err)
+	}
+
+	oldVersion := nextChannelDeliveryVersion(env.app, channel.Id)
+	oldReady := make(chan struct{})
+	releaseOld := make(chan struct{})
+	oldDone := make(chan struct{})
+	go func() {
+		close(oldReady)
+		<-releaseOld
+		_ = updateChannelDeliveryStatusVersioned(env.app, channel.Id, oldVersion, true, "", time.Now().UTC())
+		close(oldDone)
+	}()
+	<-oldReady
+	newVersion := nextChannelDeliveryVersion(env.app, channel.Id)
+	if err := updateChannelDeliveryStatusVersioned(env.app, channel.Id, newVersion, false, "new result", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseOld)
+	select {
+	case <-oldDone:
+	case <-time.After(time.Second):
+		t.Fatal("older channel delivery did not finish")
+	}
+	current, err := env.app.FindRecordById("notification_channels", channel.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.GetString("last_status") != "error" || current.GetString("last_error") != "new result" {
+		t.Fatalf("older delivery overwrote newer status: status=%q error=%q", current.GetString("last_status"), current.GetString("last_error"))
+	}
+}
+
+func TestBudgetPeriodWindowUsesRawBoundaryTime(t *testing.T) {
+	now := time.Date(2026, 12, 16, 23, 59, 59, int(999*time.Millisecond), time.UTC)
+	_, periodKey, _, err := budgetPeriodWindow(protocol.BudgetPeriodDay, time.UTC, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if periodKey != "day:2026-12-16" {
+		t.Fatalf("boundary timestamp moved to the next period: %q", periodKey)
 	}
 }
 
@@ -1783,7 +1998,7 @@ func TestBuildReportMessagePartialCostPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.Payload["cost_partial"] != true || msg.Payload["prior_cost_partial"] != false {
+	if msg.Payload["cost_partial"] != true || msg.Payload["prior_cost_partial"] != false || msg.Payload["prior_cost_unavailable"] != false {
 		t.Fatalf("unexpected partial pricing flags: current=%v prior=%v", msg.Payload["cost_partial"], msg.Payload["prior_cost_partial"])
 	}
 	cost, _ := msg.Payload["total_cost_usd"].(float64)
@@ -1817,18 +2032,16 @@ func TestAcquireChannelSendCanceledProbeReleasesWaiter(t *testing.T) {
 		t.Fatalf("initial probe failed: finish=%v err=%v", ownerFinish != nil, err)
 	}
 
-	started := make(chan struct{})
 	type acquireResult struct {
 		finish func(error, string)
 		err    error
 	}
 	resultCh := make(chan acquireResult, 1)
 	go func() {
-		close(started)
 		_, _, finish, acquireErr := n.acquireChannelSend(context.Background(), "channel")
 		resultCh <- acquireResult{finish: finish, err: acquireErr}
 	}()
-	<-started
+	waitForChannelProbe(t, n, "channel")
 	cancelOwner()
 
 	select {
@@ -1919,18 +2132,16 @@ func TestAcquireChannelSendPanicReleasesConcurrentWaiter(t *testing.T) {
 		t.Fatalf("initial probe failed: finish=%v err=%v", finish != nil, err)
 	}
 
-	started := make(chan struct{})
 	type acquireResult struct {
 		finish func(error, string)
 		err    error
 	}
 	resultCh := make(chan acquireResult, 1)
 	go func() {
-		close(started)
 		_, _, nextFinish, acquireErr := n.acquireChannelSend(context.Background(), "channel")
 		resultCh <- acquireResult{finish: nextFinish, err: acquireErr}
 	}()
-	<-started
+	waitForChannelProbe(t, n, "channel")
 	finish(notificationPanicError{}, "")
 
 	select {
@@ -1942,4 +2153,20 @@ func TestAcquireChannelSendPanicReleasesConcurrentWaiter(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("waiter remained blocked after probe panic")
 	}
+}
+
+func waitForChannelProbe(t *testing.T, n *notifier, id string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		state := n.getChannelTickState(id)
+		state.mu.Lock()
+		probing := state.probing && state.probeCh != nil
+		state.mu.Unlock()
+		if probing {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("channel waiter did not enter the probe path")
 }

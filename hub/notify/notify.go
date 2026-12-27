@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	maxResponseReadBytes = 4 << 10 // 4 KiB
-	maxSanitizedErrRunes = 200
-	maxURLLen            = 512
-	maxChatIDLen         = 64
-	maxSecretLen         = 256
+	maxResponseReadBytes         = 4 << 10  // 4 KiB
+	maxTelegramResponseReadBytes = 64 << 10 // Telegram sendMessage responses can include the full message
+	maxSanitizedErrRunes         = 200
+	maxURLLen                    = 512
+	maxChatIDLen                 = 64
+	maxSecretLen                 = 256
 )
 
 var (
@@ -412,6 +413,9 @@ func renderProgressBar(pct float64) string {
 	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 {
 		return "░░░░░░░░░░"
 	}
+	if pct > 100 {
+		pct = 100
+	}
 	filled := int(math.Round(pct / 10))
 	if filled < 0 {
 		filled = 0
@@ -468,10 +472,46 @@ func SanitizeDashboardLink(raw string) string {
 		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
 			return ""
 		}
-	} else if !strings.Contains(host, ".") {
+	} else if isNumericIPv4Host(host) || !strings.Contains(host, ".") {
 		return ""
 	}
-	return strings.TrimRight(parsed.String(), "/")
+	path := strings.TrimRight(parsed.Path, "/")
+	if path != parsed.Path {
+		parsed.Path = path
+		parsed.RawPath = ""
+	}
+	return parsed.String()
+}
+
+func isNumericIPv4Host(host string) bool {
+	// Browsers may strip trailing root dots before treating numeric hosts as IPv4.
+	host = strings.TrimRight(host, ".")
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(strings.ToLower(part), "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for _, r := range part[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+					return false
+				}
+			}
+			continue
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func safeHTTPURL(raw string) string {

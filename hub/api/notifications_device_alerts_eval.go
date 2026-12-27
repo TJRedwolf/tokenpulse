@@ -156,7 +156,7 @@ func extractDeviceHealthAnomaly(d *core.Record, now time.Time) (deviceHealthStat
 	if snapshot.Health.HeartbeatIntervalMS > 0 {
 		freshFor = 3 * time.Duration(snapshot.Health.HeartbeatIntervalMS) * time.Millisecond
 	}
-	if now.Sub(snapshot.ReceivedAt) > freshFor {
+	if now.Sub(snapshot.ReceivedAt) > freshFor || snapshot.ReceivedAt.After(now.Add(maxFutureUsageSkew)) {
 		return deviceHealthUnknown, "", nil
 	}
 
@@ -361,7 +361,6 @@ func (n *notifier) evaluateDeviceAlertWithDispatch(
 					} else {
 						st.HealthSig = sig
 						st.HealthSeenCount = 1
-						st.HealthAlerted = false
 					}
 					if st.HealthSeenCount >= 2 && !st.HealthAlerted && len(channelIDs) > 0 {
 						msg := n.buildDeviceHealthErrorMessage(rec, d, issues, now, loc)
@@ -377,26 +376,31 @@ func (n *notifier) evaluateDeviceAlertWithDispatch(
 							lastErr = firstErr
 						}
 					}
-				} else if status == deviceHealthHealthy && st.HealthAlerted {
-					if notifyRecovery && len(channelIDs) > 0 {
-						msg := n.buildDeviceHealthRecoveredMessage(rec, d, now, loc)
-						attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
-						if succeeded > 0 {
+				} else if status == deviceHealthHealthy {
+					if st.HealthAlerted {
+						if notifyRecovery && len(channelIDs) > 0 {
+							msg := n.buildDeviceHealthRecoveredMessage(rec, d, now, loc)
+							attempted, succeeded, firstErr := dispatch(ctx, ownerID, channelIDs, msg)
+							if succeeded > 0 {
+								st.HealthSig = ""
+								st.HealthSeenCount = 0
+								st.HealthAlerted = false
+								markTriggered()
+							} else if attempted == 0 {
+								if lastErr == "" {
+									lastErr = "no enabled notification channels linked"
+								}
+							} else if lastErr == "" {
+								lastErr = firstErr
+							}
+						} else {
 							st.HealthSig = ""
 							st.HealthSeenCount = 0
 							st.HealthAlerted = false
-							markTriggered()
-						} else if attempted == 0 {
-							if lastErr == "" {
-								lastErr = "no enabled notification channels linked"
-							}
-						} else if lastErr == "" {
-							lastErr = firstErr
 						}
-					} else {
+					} else if st.HealthSig != "" || st.HealthSeenCount != 0 {
 						st.HealthSig = ""
 						st.HealthSeenCount = 0
-						st.HealthAlerted = false
 					}
 				} else if !st.HealthAlerted && (st.HealthSig != "" || st.HealthSeenCount != 0) {
 					// Unknown snapshots break a pending streak but leave active alerts intact.

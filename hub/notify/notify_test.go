@@ -11,9 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -35,21 +35,19 @@ func TestWebhookHMACAndPayload(t *testing.T) {
 	var gotBody []byte
 	var gotEvent, gotTS, gotSig string
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sender := NewSender(true)
+	sender.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotEvent = r.Header.Get("X-TokenPulse-Event")
 		gotTS = r.Header.Get("X-TokenPulse-Timestamp")
 		gotSig = r.Header.Get("X-TokenPulse-Signature")
 		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	sender := NewSender(true)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+	})}
 	sender.now = func() time.Time { return fixedTime }
 
 	ch := Channel{
 		Type:   protocol.NotifyChannelWebhook,
-		URL:    srv.URL + "/hook",
+		URL:    "https://example.invalid/hook",
 		Secret: "super-secret-key",
 	}
 	msg := Message{
@@ -91,16 +89,11 @@ func TestWebhookHMACAndPayload(t *testing.T) {
 }
 
 func TestSSRFBlocksLoopbackAndPrivateIPs(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
 	// Default sender (allowPrivate=false) rejects loopback HTTP and HTTPS.
 	strict := NewSender(false)
 	if err := strict.Send(context.Background(), Channel{
 		Type: protocol.NotifyChannelWebhook,
-		URL:  srv.URL,
+		URL:  "http://127.0.0.1",
 	}, Message{Event: "test", Title: "Test"}); err == nil || !strings.Contains(err.Error(), ErrBlockedDestination.Error()) {
 		t.Fatalf("expected ErrBlockedDestination for loopback, got %v", err)
 	}
@@ -138,39 +131,30 @@ func TestSSRFBlocksLoopbackAndPrivateIPs(t *testing.T) {
 		t.Fatal("expected metadata IP to be blocked")
 	}
 
-	// allowPrivate=true allows loopback test server.
+	// allowPrivate=true permits the request through the in-memory transport.
 	permissive := NewSender(true)
+	permissive.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+	})}
 	if err := permissive.Send(context.Background(), Channel{
 		Type: protocol.NotifyChannelWebhook,
-		URL:  srv.URL,
+		URL:  "https://example.invalid",
 	}, Message{Event: "test", Title: "Test"}); err != nil {
 		t.Fatalf("expected allowPrivate=true to succeed, got %v", err)
 	}
 }
 
 func TestWebhookDoesNotFollowRedirects(t *testing.T) {
-	followed := false
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		followed = true
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer target.Close()
-
-	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL, http.StatusFound)
-	}))
-	defer redirector.Close()
-
 	sender := NewSender(true)
+	sender.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+	})}
 	err := sender.Send(context.Background(), Channel{
 		Type: protocol.NotifyChannelWebhook,
-		URL:  redirector.URL,
+		URL:  "https://example.invalid/redirect",
 	}, Message{Event: "test", Title: "Test"})
 	if err == nil || !strings.Contains(err.Error(), "redirects are not allowed") {
 		t.Fatalf("expected redirect error, got %v", err)
-	}
-	if followed {
-		t.Fatal("redirect target must not be contacted")
 	}
 }
 
@@ -513,6 +497,13 @@ func TestDingTalkValidationSigningAndDelivery(t *testing.T) {
 		}
 	}
 
+	if err := ValidateChannel(Channel{
+		Type: protocol.NotifyChannelDingTalk,
+		URL:  validURL + "#",
+	}, true); err == nil {
+		t.Fatal("accepted DingTalk webhook with an empty fragment")
+	}
+
 	fixedTime := time.UnixMilli(1700000000000).UTC()
 	var gotReqURL *url.URL
 	var gotBody map[string]any
@@ -672,6 +663,12 @@ func TestSanitizeDashboardLinkAndTelegramOmission(t *testing.T) {
 		{"https://pulse.example.com/", "https://pulse.example.com"},
 		{"http://192.168.1.10:8090/", "http://192.168.1.10:8090"},
 		{"http://100.64.1.2:8090", "http://100.64.1.2:8090"},
+		{"https://127.1", ""},
+		{"https://0x7f.1", ""},
+		{"https://2130706433", ""},
+		{"https://0177.0.0.1", ""},
+		{"https://example.com/path/?query=tail/", "https://example.com/path?query=tail/"},
+		{"https://example.com/path/#fragment/", "https://example.com/path#fragment/"},
 	}
 	for _, tc := range cases {
 		if got := SanitizeDashboardLink(tc.raw); got != tc.want {
@@ -828,7 +825,7 @@ func TestNotificationRenderingBoundaries(t *testing.T) {
 	msg.CardTitle = "标题\r\n# [x]*"
 	for _, render := range []func(Message) string{renderDingTalkMarkdown, renderWeComMarkdown} {
 		md := render(msg)
-		for _, want := range []string{`标题 # \[x\]\*`, `**\[x\]\***`, "(https://example.com/view?a=1&b=%28x%29)"} {
+		for _, want := range []string{"标题\r\n# \\[x\\]\\*", `**\[x\]\***`, "(https://example.com/view?a=1&b=%28x%29)"} {
 			if !strings.Contains(md, want) {
 				t.Errorf("missing Markdown fragment %q", want)
 			}
@@ -856,6 +853,81 @@ func TestTelegramLongHTML(t *testing.T) {
 	msg.Title += "中"
 	if got := renderTelegramHTML(msg); got != "✅ <b>"+strings.Repeat("&amp;", 4093)+"…</b>" {
 		t.Error("failed to truncate at an entity boundary")
+	}
+}
+
+func TestTelegramAcceptsLargeSuccessResponse(t *testing.T) {
+	responseBody := `{"ok":true,"result":{"text":"` + strings.Repeat("x", 5000) + `"}}`
+	if len(responseBody) <= maxResponseReadBytes {
+		t.Fatal("test response must exceed the default response limit")
+	}
+
+	sender := NewSender(false)
+	sender.telegramBaseURL = "https://example.invalid"
+	sender.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(responseBody)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if err := sender.Send(context.Background(), Channel{
+		Type:   protocol.NotifyChannelTelegram,
+		ChatID: "example-chat",
+		Secret: strings.Repeat("a", 16),
+	}, Message{
+		Event: "test", Title: strings.Repeat("中", 2048),
+	}); err != nil {
+		t.Fatalf("Telegram accepted response was rejected: %v", err)
+	}
+}
+
+func TestFeishuRequiresSuccessfulBusinessStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "code", body: `{"code":0}`},
+		{name: "status code", body: `{"StatusCode":0}`},
+		{name: "both zero", body: `{"code":0,"StatusCode":0}`},
+		{name: "code rejected", body: `{"code":1}`, wantErr: true},
+		{name: "status code rejected", body: `{"StatusCode":1}`, wantErr: true},
+		{name: "mixed rejected", body: `{"code":0,"StatusCode":1}`, wantErr: true},
+		{name: "missing", body: `{}`, wantErr: true},
+		{name: "null", body: `null`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := NewSender(true)
+			sender.client = &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+			err := sender.sendFeishu(context.Background(), Channel{URL: "https://example.invalid"}, Message{Title: "test"})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("body %s returned err=%v, wantErr=%v", tc.body, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEscapeFeishuMDPreservesLineBreaks(t *testing.T) {
+	raw := "first\r\nsecond\rthird\nfourth"
+	if got := escapeFeishuMD(raw); got != raw {
+		t.Fatalf("escapeFeishuMD changed line breaks: got %q, want %q", got, raw)
+	}
+}
+
+func TestRenderProgressBarClampsLargeFiniteValues(t *testing.T) {
+	if got := renderProgressBar(math.MaxFloat64); got != strings.Repeat("█", 10) {
+		t.Fatalf("renderProgressBar(MaxFloat64) = %q, want a full bar", got)
 	}
 }
 

@@ -30,12 +30,16 @@ const (
 )
 
 type notificationLoopEntry struct {
-	wg sync.WaitGroup
+	wg      sync.WaitGroup
+	ctx     context.Context
+	done    chan struct{}
+	version uint64
 }
 
 var notificationLoops struct {
-	mu     sync.Mutex
-	active map[core.App]*notificationLoopEntry
+	mu      sync.Mutex
+	active  map[core.App]*notificationLoopEntry
+	version uint64
 }
 
 func notificationInterval() time.Duration {
@@ -70,30 +74,46 @@ func StartNotificationLoop(ctx context.Context, app core.App, pricingSvc *pricin
 		ctx = context.Background()
 	}
 
-	notificationLoops.mu.Lock()
-	if notificationLoops.active == nil {
-		notificationLoops.active = make(map[core.App]*notificationLoopEntry)
-	}
-	if existing := notificationLoops.active[app]; existing != nil {
+	var loop *notificationLoopEntry
+	for {
+		notificationLoops.mu.Lock()
+		if notificationLoops.active == nil {
+			notificationLoops.active = make(map[core.App]*notificationLoopEntry)
+		}
+		if existing := notificationLoops.active[app]; existing != nil {
+			if existing.ctx.Err() == nil {
+				notificationLoops.mu.Unlock()
+				return existing.wg.Wait
+			}
+			done := existing.done
+			notificationLoops.mu.Unlock()
+			<-done
+			continue
+		}
+		notificationLoops.version++
+		loop = &notificationLoopEntry{
+			ctx:     ctx,
+			done:    make(chan struct{}),
+			version: notificationLoops.version,
+		}
+		loop.wg.Add(1)
+		notificationLoops.active[app] = loop
 		notificationLoops.mu.Unlock()
-		return existing.wg.Wait
+		break
 	}
-	loop := &notificationLoopEntry{}
-	loop.wg.Add(1)
-	notificationLoops.active[app] = loop
-	notificationLoops.mu.Unlock()
 
 	n := newNotifier(app, pricingSvc)
 	interval := notificationInterval()
 
 	go func() {
-		defer loop.wg.Done()
 		defer func() {
 			notificationLoops.mu.Lock()
-			if notificationLoops.active[app] == loop {
+			if current := notificationLoops.active[app]; current == loop && current.version == loop.version {
 				delete(notificationLoops.active, app)
 			}
+			close(loop.done)
 			notificationLoops.mu.Unlock()
+			loop.wg.Done()
 		}()
 
 		initTimer := time.NewTimer(1 * time.Minute)
@@ -128,6 +148,11 @@ type channelTickState struct {
 	errMsg   string
 }
 
+var channelDeliveryVersions struct {
+	mu    sync.Mutex
+	byApp map[core.App]map[string]uint64
+}
+
 type notifier struct {
 	app         core.App
 	pricing     *pricing.Service
@@ -154,6 +179,31 @@ func newNotifierWithSender(app core.App, pricingSvc *pricing.Service, sender *no
 }
 
 func updateChannelDeliveryStatus(app core.App, id string, ok bool, lastErr string, sentAt time.Time) error {
+	version := nextChannelDeliveryVersion(app, id)
+	return updateChannelDeliveryStatusVersioned(app, id, version, ok, lastErr, sentAt)
+}
+
+func nextChannelDeliveryVersion(app core.App, id string) uint64 {
+	channelDeliveryVersions.mu.Lock()
+	defer channelDeliveryVersions.mu.Unlock()
+	if channelDeliveryVersions.byApp == nil {
+		channelDeliveryVersions.byApp = make(map[core.App]map[string]uint64)
+	}
+	versions := channelDeliveryVersions.byApp[app]
+	if versions == nil {
+		versions = make(map[string]uint64)
+		channelDeliveryVersions.byApp[app] = versions
+	}
+	versions[id]++
+	return versions[id]
+}
+
+func updateChannelDeliveryStatusVersioned(app core.App, id string, version uint64, ok bool, lastErr string, sentAt time.Time) error {
+	channelDeliveryVersions.mu.Lock()
+	defer channelDeliveryVersions.mu.Unlock()
+	if versions := channelDeliveryVersions.byApp[app]; versions == nil || versions[id] != version {
+		return nil
+	}
 	if ok {
 		_, err := app.DB().NewQuery(`
 			UPDATE notification_channels
@@ -518,6 +568,7 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 
 	type dispatchResult struct {
 		id      string
+		version uint64
 		ok      bool
 		skipped bool
 		errMsg  string
@@ -542,13 +593,14 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 			}
 			return
 		}
+		version := nextChannelDeliveryVersion(n.app, t.id)
 		var sendErr error
 		var errMsg string
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				sendErr = errors.New(notificationSenderPanicError)
 				errMsg = notificationSenderPanicError
-				results[idx] = dispatchResult{id: t.id, errMsg: errMsg}
+				results[idx] = dispatchResult{id: t.id, version: version, errMsg: errMsg}
 			}
 			if finish != nil {
 				finish(sendErr, errMsg)
@@ -558,14 +610,16 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 		if sendErr != nil {
 			errMsg = notify.SanitizeError(sendErr, t.ch.Secret, t.ch.URL)
 			results[idx] = dispatchResult{
-				id:     t.id,
-				errMsg: errMsg,
+				id:      t.id,
+				version: version,
+				errMsg:  errMsg,
 			}
 			return
 		}
 		results[idx] = dispatchResult{
-			id: t.id,
-			ok: true,
+			id:      t.id,
+			version: version,
+			ok:      true,
 		}
 	}
 
@@ -590,14 +644,14 @@ func (n *notifier) dispatchToChannels(ctx context.Context, ownerID string, chann
 	for _, res := range results {
 		if res.ok {
 			succeeded++
-			_ = updateChannelDeliveryStatus(n.app, res.id, true, "", now)
+			_ = updateChannelDeliveryStatusVersioned(n.app, res.id, res.version, true, "", now)
 			continue
 		}
 		if firstErr == "" {
 			firstErr = res.errMsg
 		}
 		if !res.skipped {
-			_ = updateChannelDeliveryStatus(n.app, res.id, false, res.errMsg, now)
+			_ = updateChannelDeliveryStatusVersioned(n.app, res.id, res.version, false, res.errMsg, now)
 		}
 	}
 	return attempted, succeeded, firstErr

@@ -42,7 +42,7 @@ func (s *Sender) sendTelegram(ctx context.Context, ch Channel, msg Message) erro
 		return err
 	}
 	defer resp.Body.Close()
-	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxTelegramResponseReadBytes))
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return fmt.Errorf("redirects are not allowed (HTTP %d)", resp.StatusCode)

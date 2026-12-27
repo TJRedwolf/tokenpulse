@@ -33,7 +33,7 @@ func validateDingTalkURL(raw string) (*url.URL, error) {
 	if parsed.Port() != "" && parsed.Port() != "443" {
 		return nil, fmt.Errorf("dingtalk webhook URL must use standard HTTPS port")
 	}
-	if parsed.Fragment != "" {
+	if parsed.Fragment != "" || strings.Contains(trimmed, "#") {
 		return nil, fmt.Errorf("dingtalk webhook URL must not contain fragments")
 	}
 	if parsed.EscapedPath() != "/robot/send" {
@@ -121,12 +121,19 @@ func renderDingTalkMarkdown(msg Message) string {
 
 func (s *Sender) sendDingTalk(ctx context.Context, ch Channel, msg Message) error {
 	now := s.now().UTC()
-	endpoint := strings.TrimSpace(ch.URL)
+	endpointURL, err := validateDingTalkURL(ch.URL)
+	if err != nil {
+		return err
+	}
 	if ch.Secret != "" {
 		tsMs := strconv.FormatInt(now.UnixMilli(), 10)
 		sig := SignDingTalk(ch.Secret, tsMs)
-		endpoint += "&timestamp=" + tsMs + "&sign=" + url.QueryEscape(sig)
+		q := endpointURL.Query()
+		q.Set("timestamp", tsMs)
+		q.Set("sign", sig)
+		endpointURL.RawQuery = q.Encode()
 	}
+	endpoint := endpointURL.String()
 
 	heading := messageHeading(msg)
 	if heading == "" {
