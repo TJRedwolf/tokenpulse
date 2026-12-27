@@ -955,6 +955,72 @@ type boundaryTransport func(*http.Request) (*http.Response, error)
 
 func (f boundaryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestPrepareTruncatedArchive(t *testing.T) {
+	const base = "https://example.org"
+	archive := buildZip(t, map[string][]byte{"agent": []byte("verified")})
+	cmd := protocol.AgentUpdateCommand{DownloadURL: base + "/downloads/agent.zip", SHA256: sha256Hex(archive)}
+	for _, tc := range []struct {
+		name      string
+		readErr   error
+		recover   bool
+		wantCalls int
+	}{
+		{"early EOF then complete", io.ErrUnexpectedEOF, true, 2},
+		{"short body then complete", nil, true, 2},
+		{"repeated early EOF", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), false, 2},
+		{"wrapped EOF before declared length", fmt.Errorf("read: %w", io.EOF), false, 2},
+		{"repeated short body", nil, false, 2},
+		{"timeout", context.DeadlineExceeded, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			t.Setenv("TMP", dir)
+			u := New(base)
+			u.exePath = filepath.Join(dir, "agent")
+			u.binaryName = "agent"
+			calls := 0
+			u.httpClient.Transport = boundaryTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if (r.URL.Query().Get("_cb") != "") != (calls == 2) {
+					t.Errorf("unexpected cache bypass on attempt %d", calls)
+				}
+				// Even a valid ZIP with a matching digest cannot override a short response.
+				var body io.Reader = bytes.NewReader(archive)
+				length := int64(len(archive))
+				if calls == 1 || !tc.recover {
+					length++
+					if tc.readErr != nil {
+						body = io.MultiReader(body, iotest.ErrReader(tc.readErr))
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, ContentLength: length, Body: io.NopCloser(body)}, nil
+			})
+			staged, err := u.Prepare(t.Context(), cmd)
+			if calls != tc.wantCalls {
+				t.Fatalf("got %d downloads, want %d, err=%v", calls, tc.wantCalls, err)
+			}
+			if tc.recover {
+				if err != nil || staged == nil {
+					t.Fatalf("retry failed: %v", err)
+				}
+				if got, err := os.ReadFile(staged.TmpPath); err != nil || string(got) != "verified" {
+					t.Fatalf("unexpected staged file: %q, %v", got, err)
+				}
+				staged.Cleanup()
+			} else {
+				if staged != nil || errors.Is(err, errIncompleteArchive) != (tc.wantCalls == 2) ||
+					(tc.readErr != nil && !errors.Is(err, tc.readErr)) {
+					t.Fatalf("unexpected download result: staged=%v, err=%v", staged != nil, err)
+				}
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("temporary files remaining: %d, %v", len(entries), err)
+			}
+		})
+	}
+}
+
 func TestUpdaterBoundaryHTTP(t *testing.T) {
 	const base = "https://example.org"
 	cmd := protocol.AgentUpdateCommand{ChecksumURL: base + "/downloads/checksums?view=compact"}
@@ -1082,6 +1148,119 @@ func TestUpdaterBoundaryCleanup(t *testing.T) {
 	}
 }
 
+func TestBackupFailurePreservesExecutable(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, platformBinaryName)
+	staged := filepath.Join(dir, "staged")
+	if err := os.WriteFile(exe, []byte("current"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("next"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// A directory blocks publication of the backup on both platforms.
+	if err := os.Mkdir(exe+".old", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := installAndRestart(staged, exe, os.Rename, func(string) (ApplyResult, error) {
+		t.Fatal("restart attempted without a backup")
+		return ApplyResult{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "backup executable") {
+		t.Fatalf("expected backup failure, got %v", err)
+	}
+	if got, err := os.ReadFile(exe); err != nil || string(got) != "current" {
+		t.Fatalf("original executable changed: %q, %v", got, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 3 {
+		t.Fatalf("unexpected files after failed backup: %v, %v", entries, err)
+	}
+}
+
+func TestInstallAndRestartRecovery(t *testing.T) {
+	installErr := errors.New("installation interrupted")
+	restartErr := errors.New("restart interrupted")
+	rollbackErr := errors.New("restore interrupted")
+	for _, tc := range []struct {
+		name      string
+		primary   error
+		secondary error
+		message   string
+	}{
+		{"install failed", installErr, nil, "executable unchanged"},
+		{"backup cleanup failed", installErr, os.ErrNotExist, "backup cleanup failed"},
+		{"restart failed", restartErr, nil, "original executable restored"},
+		{"rollback failed", restartErr, rollbackErr, "rollback failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exe := filepath.Join(dir, platformBinaryName)
+			backup := exe + ".old"
+			staged := filepath.Join(dir, "staged")
+			for path, version := range map[string]string{exe: "current", staged: "next", backup: "stale"} {
+				if err := os.WriteFile(path, []byte(version), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(path, want string) {
+				t.Helper()
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Fatalf("%s: got %q, want %q, err=%v", filepath.Base(path), got, want, err)
+				}
+			}
+			replace := func(from, to string) error {
+				if to != exe {
+					t.Fatal("replacement moved the live executable away")
+				}
+				check(backup, "current")
+				if from == staged {
+					check(exe, "current")
+					if runtime.GOOS != "windows" {
+						original, err := os.Stat(exe)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if copyInfo, err := os.Stat(backup); err != nil || copyInfo.Mode().Perm() != original.Mode().Perm() {
+							t.Fatal("backup did not preserve executable permissions")
+						}
+					}
+					if tc.primary == installErr {
+						if tc.secondary != nil {
+							if err := os.Remove(backup); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return installErr
+					}
+				} else {
+					check(exe, "next")
+					if tc.secondary != nil {
+						return rollbackErr
+					}
+				}
+				return os.Rename(from, to)
+			}
+			result, err := installAndRestart(staged, exe, replace, func(path string) (ApplyResult, error) {
+				check(path, "next")
+				return ApplyResult{}, restartErr
+			})
+			if result.RestartViaExit || !errors.Is(err, tc.primary) || !strings.Contains(err.Error(), tc.message) ||
+				(tc.secondary != nil && !errors.Is(err, tc.secondary)) {
+				t.Fatalf("unexpected recovery result: %+v, %v", result, err)
+			}
+			if tc.secondary == rollbackErr {
+				check(backup, "current")
+				check(exe, "next")
+			} else {
+				check(exe, "current")
+				if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected backup to be consumed, got %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdaterBoundaryRollback(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "agent")
@@ -1135,12 +1314,12 @@ func TestUpdaterBoundaryExistingBackup(t *testing.T) {
 		check(exe, current)
 	}
 
-	// A missing staged file forces rollback after the existing backup was replaced.
+	// An install failure leaves the executable in place and drops the redundant backup.
 	if _, err := applyAndRestart(staged, exe); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected missing staged file, got %v", err)
 	}
 	check(exe, current)
 	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected rollback to move the backup back into place, got %v", err)
+		t.Fatalf("expected backup cleanup after failed install, got %v", err)
 	}
 }

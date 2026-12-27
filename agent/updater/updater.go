@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,8 @@ const (
 )
 
 var (
-	execFunc func(argv0 string, argv []string, envv []string) error
+	execFunc             func(argv0 string, argv []string, envv []string) error
+	errIncompleteArchive = errors.New("incomplete archive download")
 
 	allowedGitHubRedirectHosts = map[string]struct{}{
 		"github.com":                            {},
@@ -72,6 +74,73 @@ func (s *StagedUpdate) ApplyAndRestart() (ApplyResult, error) {
 		return ApplyResult{}, errors.New("invalid staged update")
 	}
 	return applyAndRestart(s.TmpPath, s.ExePath)
+}
+
+// Publish a complete backup without moving the running executable or writing
+// through an existing .old link. CleanupOldBinary removes it on the next start.
+func backupExecutable(exePath, oldPath string, info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return errors.New("executable is not a regular file")
+	}
+	src, err := os.Open(exePath)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(exePath), ".tokenpulse-agent-old-*")
+	if err != nil {
+		return errors.Join(err, src.Close())
+	}
+	n, err := io.Copy(tmp, src)
+	if err == nil && n != info.Size() {
+		err = errors.New("incomplete executable backup")
+	}
+	if err == nil {
+		err = tmp.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, src.Close(), tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), oldPath)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
+}
+
+// Both installation and rollback replace the destination in one operation.
+// A failed replacement must leave the current executable in place.
+func installAndRestart(tmpPath, exePath string, replace func(string, string) error, restart func(string) (ApplyResult, error)) (ApplyResult, error) {
+	oldPath := exePath + ".old"
+	info, err := os.Lstat(exePath)
+	hadOld := err == nil
+	if hadOld {
+		if err := backupExecutable(exePath, oldPath, info); err != nil {
+			return ApplyResult{}, fmt.Errorf("backup executable: %w", err)
+		}
+	} else if runtime.GOOS == "windows" || !errors.Is(err, os.ErrNotExist) {
+		return ApplyResult{}, fmt.Errorf("inspect executable: %w", err)
+	}
+
+	if err := replace(tmpPath, exePath); err != nil {
+		installErr := fmt.Errorf("install failed, executable unchanged: %w", err)
+		if hadOld {
+			if cleanupErr := os.Remove(oldPath); cleanupErr != nil {
+				return ApplyResult{}, errors.Join(installErr, fmt.Errorf("backup cleanup failed: %w", cleanupErr))
+			}
+		}
+		return ApplyResult{}, installErr
+	}
+
+	result, err := restart(exePath)
+	if err == nil || !hadOld {
+		return result, err
+	}
+	if rollbackErr := replace(oldPath, exePath); rollbackErr != nil {
+		return ApplyResult{}, errors.Join(fmt.Errorf("restart failed: %w", err), fmt.Errorf("rollback failed: %w", rollbackErr))
+	}
+	return ApplyResult{}, fmt.Errorf("restart failed, original executable restored: %w", err)
 }
 
 // Updater downloads, verifies, and applies agent self-updates.
@@ -398,7 +467,7 @@ func (u *Updater) downloadAndVerifyArchive(ctx context.Context, rawURL, archiveN
 	if err == nil {
 		_ = os.Remove(dlPath)
 		log.Printf("WARNING: sha256 mismatch on first download of %s (got %s, want %s); retrying with cache bypass", archiveName, actualSHA, expectedSHA)
-	} else if strings.Contains(err.Error(), "incomplete archive download") {
+	} else if errors.Is(err, errIncompleteArchive) {
 		log.Printf("WARNING: %v for %s; retrying once", err, archiveName)
 	} else {
 		return "", err
@@ -486,14 +555,19 @@ func (u *Updater) downloadArchive(ctx context.Context, rawURL string) (string, s
 
 	hasher := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxArchiveSize+1))
-	if err != nil {
-		return "", "", fmt.Errorf("write archive: %w", err)
-	}
 	if n > maxArchiveSize {
 		return "", "", fmt.Errorf("archive exceeds %d byte limit", maxArchiveSize)
 	}
-	if !resp.Uncompressed && resp.ContentLength >= 0 && n != resp.ContentLength {
-		return "", "", fmt.Errorf("incomplete archive download: got %d bytes, want %d", n, resp.ContentLength)
+	hasLength := !resp.Uncompressed && resp.ContentLength >= 0
+	// io.Copy consumes a bare EOF but propagates a wrapped EOF.
+	if errors.Is(err, io.ErrUnexpectedEOF) || (hasLength && n < resp.ContentLength && errors.Is(err, io.EOF)) {
+		return "", "", fmt.Errorf("%w: got %d bytes: %w", errIncompleteArchive, n, err)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("write archive: %w", err)
+	}
+	if hasLength && n != resp.ContentLength {
+		return "", "", fmt.Errorf("%w: got %d bytes, want %d", errIncompleteArchive, n, resp.ContentLength)
 	}
 	if err := tmpFile.Close(); err != nil {
 		return "", "", err

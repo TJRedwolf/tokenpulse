@@ -3,7 +3,6 @@
 package updater
 
 import (
-	"errors"
 	"os"
 	"syscall"
 )
@@ -21,22 +20,10 @@ func isRunningUnderServiceManager() bool {
 }
 
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
-	oldPath := exePath + ".old"
+	return installAndRestart(tmpPath, exePath, os.Rename, restartExecutable)
+}
 
-	hadOld := false
-	if err := os.Rename(exePath, oldPath); err == nil {
-		hadOld = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return ApplyResult{}, err
-	}
-
-	if err := os.Rename(tmpPath, exePath); err != nil {
-		if hadOld {
-			_ = os.Rename(oldPath, exePath)
-		}
-		return ApplyResult{}, err
-	}
-
+func restartExecutable(exePath string) (ApplyResult, error) {
 	if isRunningUnderServiceManager() {
 		return ApplyResult{RestartViaExit: true}, nil
 	}
@@ -45,11 +32,5 @@ func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	if execFn == nil {
 		execFn = syscall.Exec
 	}
-	if err := execFn(exePath, os.Args, os.Environ()); err != nil {
-		if hadOld {
-			_ = os.Rename(oldPath, exePath)
-		}
-		return ApplyResult{}, err
-	}
-	return ApplyResult{}, nil
+	return ApplyResult{}, execFn(exePath, os.Args, os.Environ())
 }
