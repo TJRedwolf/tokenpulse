@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -140,7 +141,7 @@ func hasControlOrInvalidUTF8(s string) bool {
 		return true
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
@@ -162,9 +163,11 @@ func IsValidProjectHash(s string) bool {
 }
 
 // ValidateProjectAliases validates and normalizes a map of 16-hex project hashes to human-readable aliases.
-// Keys must match ^[0-9a-f]{16}$; values are trimmed, empty values are omitted, control characters
-// (<0x20 or 0x7f) and values longer than MaxProjectAliasLen runes are rejected, and total entries
-// (<= MaxProjectAliases) and hashes sharing any single alias (<= MaxProjectsPerAlias) are bounded.
+// Keys must match ^[0-9a-f]{16}$; values are trimmed first, empty values are omitted, Unicode
+// control characters remaining after trimming and values longer than MaxProjectAliasLen runes are
+// rejected, and total entries (<= MaxProjectAliases) and hashes sharing any single alias
+// (<= MaxProjectsPerAlias) are bounded. strings.TrimSpace removes Unicode whitespace such as U+0085
+// at the edges before control-character validation.
 func ValidateProjectAliases(aliases map[string]string) (map[string]string, error) {
 	if len(aliases) == 0 {
 		return map[string]string{}, nil
@@ -183,7 +186,7 @@ func ValidateProjectAliases(aliases map[string]string) (map[string]string, error
 			return nil, fmt.Errorf("project alias for %q must be valid UTF-8", hash)
 		}
 		for _, r := range trimmed {
-			if r < 0x20 || r == 0x7f {
+			if unicode.IsControl(r) {
 				return nil, fmt.Errorf("project alias for %q contains control characters", hash)
 			}
 		}

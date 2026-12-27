@@ -558,9 +558,27 @@ func TestProtocolBoundaryValidation(t *testing.T) {
 			t.Errorf("ValidateUsageRecord accepted invalid dedup key %q", key)
 		}
 	}
+	for name, mutate := range map[string]func(*UsageRecordDTO){
+		"dedup key C1 control": func(record *UsageRecordDTO) { record.DedupKey = "bad\u009bkey" },
+		"tool C1 control":      func(record *UsageRecordDTO) { record.Tool = "tool\u009bname" },
+		"model C1 control":     func(record *UsageRecordDTO) { record.Model = "model\u009bname" },
+	} {
+		candidate := record
+		mutate(&candidate)
+		if err := ValidateUsageRecord(candidate); err == nil {
+			t.Errorf("ValidateUsageRecord accepted %s", name)
+		}
+	}
 
 	if _, err := ValidateProjectAliases(map[string]string{"0123456789abcdef": string([]byte{'p', 'r', 'o', 'j', 0xff})}); err == nil {
 		t.Fatal("ValidateProjectAliases accepted invalid UTF-8")
+	}
+	if _, err := ValidateProjectAliases(map[string]string{"0123456789abcdef": "project\u009bname"}); err == nil {
+		t.Fatal("ValidateProjectAliases accepted a C1 control character")
+	}
+	aliases, err := ValidateProjectAliases(map[string]string{"0123456789abcdef": "\u0085project\u0085"})
+	if err != nil || aliases["0123456789abcdef"] != "project" {
+		t.Fatalf("ValidateProjectAliases did not trim U+0085 at the edges: %v, %#v", err, aliases)
 	}
 }
 
@@ -603,6 +621,74 @@ func TestValidateCollectionHealthRejectsOutOfRangeTimes(t *testing.T) {
 	}
 }
 
+func TestProtocolTimeBoundariesUseUTCYear(t *testing.T) {
+	east := time.FixedZone("fixed-east", 4*60*60)
+	west := time.FixedZone("fixed-west", -5*60*60)
+
+	record := UsageRecordDTO{
+		DedupKey: MakeDedupKey("device", ToolCodex, "session", "message"),
+		Tool:     ToolCodex,
+		Model:    "model",
+	}
+	recordCases := []struct {
+		name  string
+		stamp time.Time
+		valid bool
+	}{
+		{"zero", time.Time{}, false},
+		{"lower endpoint", time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), true},
+		{"upper endpoint", time.Date(2200, 12, 31, 23, 59, 59, 0, time.UTC), true},
+		{"local 1969, UTC 1970", time.Date(1969, 12, 31, 20, 0, 0, 0, west), true},
+		{"local 1970, UTC 1969", time.Date(1970, 1, 1, 0, 0, 0, 0, east), false},
+		{"local 2200, UTC 2201", time.Date(2200, 12, 31, 23, 0, 0, 0, west), false},
+		{"local 2201, UTC 2200", time.Date(2201, 1, 1, 0, 0, 0, 0, east), true},
+	}
+	for _, tc := range recordCases {
+		record.RecordedAt = tc.stamp
+		err := ValidateUsageRecord(record)
+		if (err == nil) != tc.valid {
+			t.Errorf("ValidateUsageRecord %s: valid=%t, err=%v", tc.name, tc.valid, err)
+		}
+	}
+
+	newHealth := func() *CollectionHealth {
+		return &CollectionHealth{
+			StartedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Tools:     []ToolHealth{{Tool: ToolCodex, Status: HealthOK}},
+		}
+	}
+	healthCases := []struct {
+		name  string
+		stamp time.Time
+		valid bool
+	}{
+		{"zero", time.Time{}, false},
+		{"lower endpoint", time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), true},
+		{"upper endpoint", time.Date(2200, 12, 31, 23, 59, 59, 0, time.UTC), true},
+		{"local 1969, UTC 1970", time.Date(1969, 12, 31, 20, 0, 0, 0, west), true},
+		{"local 1970, UTC 1969", time.Date(1970, 1, 1, 0, 0, 0, 0, east), false},
+		{"local 2200, UTC 2201", time.Date(2200, 12, 31, 23, 0, 0, 0, west), false},
+		{"local 2201, UTC 2200", time.Date(2201, 1, 1, 0, 0, 0, 0, east), true},
+	}
+	for _, field := range []struct {
+		name string
+		set  func(*CollectionHealth, time.Time)
+	}{
+		{"started_at", func(health *CollectionHealth, stamp time.Time) { health.StartedAt = stamp }},
+		{"last_scan_at", func(health *CollectionHealth, stamp time.Time) { health.Tools[0].LastScanAt = &stamp }},
+		{"last_collected_at", func(health *CollectionHealth, stamp time.Time) { health.Tools[0].LastCollectedAt = &stamp }},
+	} {
+		for _, tc := range healthCases {
+			health := newHealth()
+			field.set(health, tc.stamp)
+			err := ValidateCollectionHealth(health)
+			if (err == nil) != tc.valid {
+				t.Errorf("ValidateCollectionHealth %s %s: valid=%t, err=%v", field.name, tc.name, tc.valid, err)
+			}
+		}
+	}
+}
+
 func TestCompareVersionsStrictSemverBoundaries(t *testing.T) {
 	for _, invalid := range []string{
 		"01.2.3",
@@ -614,6 +700,11 @@ func TestCompareVersionsStrictSemverBoundaries(t *testing.T) {
 	} {
 		if got := CompareVersions(invalid, "1.2.3"); got >= 0 {
 			t.Errorf("CompareVersions(%q, valid version) = %d, want lower", invalid, got)
+		}
+	}
+	for _, invalid := range []string{"", "dev", "1.2", "1.2.3-", "1.2.3+", "1.2.3+build+extra", "01.2.3", "1.2.3-alpha.01", "1.2.3-alpha_beta"} {
+		if _, ok := parseSemver(invalid); ok {
+			t.Errorf("parseSemver(%q) = ok, want false", invalid)
 		}
 	}
 
@@ -631,5 +722,23 @@ func TestCompareVersionsStrictSemverBoundaries(t *testing.T) {
 	}
 	if got := CompareVersions("1.2.3-alpha+001", "1.2.3-alpha"); got != 0 {
 		t.Fatalf("valid build metadata changed precedence: got %d", got)
+	}
+	if _, ok := parseSemver("1.2.3+build-7-gabcde"); !ok {
+		t.Fatal("parseSemver rejected valid build metadata with a git-describe-shaped suffix")
+	}
+	if got := CompareVersions("1.2.3+build-7-gabcde", "1.2.3"); got != 0 {
+		t.Fatalf("build metadata with a git-describe-shaped suffix affected precedence: got %d", got)
+	}
+	if _, ok := parseSemver("999999999999999999999.0.0"); !ok {
+		t.Fatal("parseSemver rejected an oversized valid core version")
+	}
+	if got := CompareVersions("999999999999999999999.0.0", "1.0.0"); got <= 0 {
+		t.Fatalf("oversized major version sorted before 1.0.0: got %d", got)
+	}
+	if got := CompareVersions("1000000000000000000000.0.0", "999999999999999999999.0.0"); got <= 0 {
+		t.Fatalf("oversized major versions compared incorrectly: got %d", got)
+	}
+	if got := CompareVersions("1.2.3-999999999999999999999-gabcde", "1.2.3"); got <= 0 {
+		t.Fatalf("oversized git-describe commit count was not retained: got %d", got)
 	}
 }

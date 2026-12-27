@@ -1,16 +1,13 @@
 package protocol
 
-import (
-	"strconv"
-	"strings"
-)
+import "strings"
 
 type semver struct {
-	major      int
-	minor      int
-	patch      int
+	major      string
+	minor      string
+	patch      string
 	pre        []string
-	gitCommits int
+	gitCommits string
 }
 
 // NormalizeVersion trims surrounding whitespace and a leading 'v' or 'V' prefix.
@@ -89,7 +86,7 @@ func parseSemver(v string) (semver, bool) {
 // stripGitDescribeSuffix peels a trailing git-describe suffix such as
 // "-7-gbea47d7", "-3-gf91d951-dirty", or "-dirty" so source builds ahead of a
 // tagged release are not misclassified as SemVer pre-releases older than that tag.
-func stripGitDescribeSuffix(s string) (string, int) {
+func stripGitDescribeSuffix(s string) (string, string) {
 	base := s
 	if strings.HasSuffix(base, "-dirty") && len(base) > len("-dirty") {
 		base = base[:len(base)-len("-dirty")]
@@ -97,21 +94,21 @@ func stripGitDescribeSuffix(s string) (string, int) {
 
 	lastDash := strings.LastIndexByte(base, '-')
 	if lastDash <= 0 {
-		return base, 0
+		return base, "0"
 	}
 	hashPart := base[lastDash+1:]
 	if len(hashPart) < 5 || (hashPart[0] != 'g' && hashPart[0] != 'G') || !isHexString(hashPart[1:]) {
-		return base, 0
+		return base, "0"
 	}
 
 	beforeHash := base[:lastDash]
 	prevDash := strings.LastIndexByte(beforeHash, '-')
 	if prevDash <= 0 {
-		return base, 0
+		return base, "0"
 	}
 	commits, ok := parseDigits(beforeHash[prevDash+1:])
-	if !ok || commits <= 0 {
-		return base, 0
+	if !ok || commits == "0" {
+		return base, "0"
 	}
 
 	return beforeHash[:prevDash], commits
@@ -155,27 +152,27 @@ func isDecimalDigits(s string) bool {
 	return true
 }
 
-func parseSemverNumber(s string) (int, bool) {
+func parseSemverNumber(s string) (string, bool) {
 	if !isDecimalDigits(s) || (len(s) > 1 && s[0] == '0') {
-		return 0, false
+		return "", false
 	}
 	return parseDigits(s)
 }
 
-func parseDigits(s string) (int, bool) {
+func parseDigits(s string) (string, bool) {
 	if s == "" {
-		return 0, false
+		return "", false
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return 0, false
+			return "", false
 		}
 	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, false
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0", true
 	}
-	return n, true
+	return s, true
 }
 
 func comparePrerelease(a, b []string) int {
@@ -258,32 +255,20 @@ func CompareVersions(a, b string) int {
 		return 1
 	}
 
-	if va.major != vb.major {
-		if va.major < vb.major {
-			return -1
-		}
-		return 1
+	if cmp := compareNumericIdentifiers(va.major, vb.major); cmp != 0 {
+		return cmp
 	}
-	if va.minor != vb.minor {
-		if va.minor < vb.minor {
-			return -1
-		}
-		return 1
+	if cmp := compareNumericIdentifiers(va.minor, vb.minor); cmp != 0 {
+		return cmp
 	}
-	if va.patch != vb.patch {
-		if va.patch < vb.patch {
-			return -1
-		}
-		return 1
+	if cmp := compareNumericIdentifiers(va.patch, vb.patch); cmp != 0 {
+		return cmp
 	}
 	if cmp := comparePrerelease(va.pre, vb.pre); cmp != 0 {
 		return cmp
 	}
-	if va.gitCommits < vb.gitCommits {
-		return -1
-	}
-	if va.gitCommits > vb.gitCommits {
-		return 1
+	if cmp := compareNumericIdentifiers(va.gitCommits, vb.gitCommits); cmp != 0 {
+		return cmp
 	}
 	return 0
 }
