@@ -914,6 +914,10 @@ func TestParseChecksumForFileStrict(t *testing.T) {
 	if !ok || got != want {
 		t.Fatalf("ParseChecksumForFile() = %q, %v, want %q, true", got, ok, want)
 	}
+	commented := []byte("# tokenpulse-hub\n#tokenpulse-hub\n\n" + string(valid))
+	if got, ok := updates.ParseChecksumForFile(commented, "tokenpulse-hub"); !ok || got != want {
+		t.Fatalf("ParseChecksumForFile() with comments = %q, %v, want %q, true", got, ok, want)
+	}
 
 	cases := []struct {
 		name     string
@@ -937,7 +941,7 @@ func TestParseChecksumForFileStrict(t *testing.T) {
 		},
 		{
 			name:     "path filename",
-			data:     valid,
+			data:     []byte(fmt.Sprintf("%s  bin/tokenpulse-hub\n", want)),
 			filename: "bin/tokenpulse-hub",
 		},
 	}
@@ -974,7 +978,7 @@ func TestExtractBinaryToTempFileRejectsUnsafeAndEmptyEntries(t *testing.T) {
 
 	unsafePath := writeZip(t, "../tokenpulse", []byte("binary"))
 	unsafeDest := filepath.Dir(unsafePath)
-	if _, err := updates.ExtractBinaryToTempFile("archive.zip", unsafePath, unsafeDest, "tokenpulse"); err == nil || !strings.Contains(err.Error(), "unsafe zip entry") {
+	if _, err := updates.ExtractBinaryToTempFile("archive.zip", unsafePath, unsafeDest, "tokenpulse"); err == nil || (!strings.Contains(err.Error(), "unsafe zip entry") && !errors.Is(err, zip.ErrInsecurePath) && !strings.Contains(err.Error(), "insecure file path")) {
 		t.Fatalf("unsafe archive entry error = %v", err)
 	}
 
@@ -992,6 +996,52 @@ func TestExtractBinaryToTempFileRejectsUnsafeAndEmptyEntries(t *testing.T) {
 	}
 }
 
+func TestExtractBinaryToTempFileRejectsWindowsDrivePaths(t *testing.T) {
+	for _, archiveName := range []string{"archive.zip", "archive.tar.gz"} {
+		t.Run(archiveName, func(t *testing.T) {
+			dir := t.TempDir()
+			archivePath := filepath.Join(dir, archiveName)
+			archive := buildTestArchive(t, archiveName, "C:/tokenpulse-hub", []byte("binary"))
+			if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := updates.ExtractBinaryToTempFile(archiveName, archivePath, dir, "tokenpulse-hub"); err == nil || !strings.Contains(err.Error(), "unsafe ") {
+				t.Fatalf("Windows drive path error = %v", err)
+			}
+		})
+	}
+}
+
+func TestExtractBinaryToTempFileInvalidTarGzipReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, "archive.tar.gz")
+	var archive bytes.Buffer
+	gzw := gzip.NewWriter(&archive)
+	if _, err := gzw.Write([]byte("invalid tar data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archivePath, archive.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var err error
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("invalid tar.gz extraction panicked: %v", recovered)
+			}
+		}()
+		_, err = updates.ExtractBinaryToTempFile("archive.tar.gz", archivePath, dir, "tokenpulse-hub")
+	}()
+	if err == nil {
+		t.Fatal("expected invalid tar.gz extraction to return an error")
+	}
+}
+
 func TestIsTrustedReleaseURLBoundaries(t *testing.T) {
 	githubBase := "https://github.com/TJRedwolf/tokenpulse/releases/download"
 	exampleBase := "https://example.com/releases"
@@ -1005,6 +1055,8 @@ func TestIsTrustedReleaseURLBoundaries(t *testing.T) {
 		{name: "github base", raw: githubBase, base: githubBase, trust: false},
 		{name: "github sibling", raw: githubBase + "-mirror/file", base: githubBase, trust: false},
 		{name: "github traversal", raw: githubBase + "/v1/../escape", base: githubBase, trust: false},
+		{name: "github encoded slash", raw: githubBase + "/v1%2Ffile", base: githubBase, trust: false},
+		{name: "github encoded backslash", raw: githubBase + "/v1%5Cfile", base: githubBase, trust: false},
 		{name: "github query", raw: githubBase + "/v1/file?download=1", base: githubBase, trust: false},
 		{name: "github userinfo", raw: "https://user@github.com/TJRedwolf/tokenpulse/releases/download/v1/file", base: githubBase, trust: false},
 		{name: "example child", raw: exampleBase + "/v1/file", base: exampleBase, trust: true},

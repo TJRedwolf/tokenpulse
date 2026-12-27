@@ -544,11 +544,14 @@ func extractBinaryToTempFile(archiveName, archivePath, destDir, binName string) 
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return "", fmt.Errorf("rewind tar.gz archive: %w", err)
 		}
-		gzr, err = gzip.NewReader(f)
+		gzr2, err := gzip.NewReader(f)
 		if err != nil {
 			return "", fmt.Errorf("reopen gzip: %w", err)
 		}
-		decompressed = &countingReader{Reader: io.LimitReader(gzr, maxHubArchiveBytes+1)}
+		defer func() {
+			_ = gzr2.Close()
+		}()
+		decompressed = &countingReader{Reader: io.LimitReader(gzr2, maxHubArchiveBytes+1)}
 		tr = tar.NewReader(decompressed)
 		for {
 			hdr, err := tr.Next()
@@ -615,7 +618,7 @@ func (r *countingReader) Read(p []byte) (int, error) {
 
 func validateArchiveEntryName(name string) error {
 	trimmed := strings.TrimSuffix(name, "/")
-	if trimmed == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, `\`) {
+	if trimmed == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, `\`) || isWindowsDriveAbsolutePath(name) {
 		return errors.New("absolute or empty path")
 	}
 	for _, part := range strings.Split(trimmed, "/") {
@@ -627,6 +630,12 @@ func validateArchiveEntryName(name string) error {
 		return errors.New("non-canonical path")
 	}
 	return nil
+}
+
+func isWindowsDriveAbsolutePath(name string) bool {
+	return len(name) >= 3 &&
+		((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) &&
+		name[1] == ':' && (name[2] == '/' || name[2] == '\\')
 }
 
 func isSafeVersionString(v string) bool {
@@ -655,6 +664,9 @@ func isTrustedReleaseURL(rawURL, allowedBase string) bool {
 	if u.Hostname() == "" || base.Hostname() == "" {
 		return false
 	}
+	if hasEncodedPathSeparator(u.EscapedPath()) || hasEncodedPathSeparator(base.EscapedPath()) {
+		return false
+	}
 	if strings.TrimRight(allowedBase, "/") == defaultReleaseDownloadBase &&
 		(!strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(base.Scheme, "https") ||
 			!strings.EqualFold(u.Hostname(), "github.com") || !strings.EqualFold(base.Hostname(), "github.com") ||
@@ -673,6 +685,11 @@ func isTrustedReleaseURL(rawURL, allowedBase string) bool {
 	return strings.HasPrefix(targetPath, basePath+"/")
 }
 
+func hasEncodedPathSeparator(escapedPath string) bool {
+	escapedPath = strings.ToLower(escapedPath)
+	return strings.Contains(escapedPath, "%2f") || strings.Contains(escapedPath, "%5c")
+}
+
 // IsTrustedReleaseURL reports whether rawURL is within the configured release base URL.
 func IsTrustedReleaseURL(rawURL, allowedBase string) bool {
 	return isTrustedReleaseURL(rawURL, allowedBase)
@@ -687,7 +704,11 @@ func parseChecksumForFileStrict(checksums []byte, filename string) (string, bool
 	found := false
 	var sum string
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
