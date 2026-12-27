@@ -54,6 +54,8 @@ services:
   #   container_name: tokenpulse-agent
   #   restart: unless-stopped
   #   read_only: true
+  #   tmpfs:
+  #     - /tmp
   #   security_opt:
   #     - no-new-privileges:true
   #   cap_drop:
@@ -76,8 +78,10 @@ services:
   #     - TOKENPULSE_TOKEN=replace-with-device-token
   #     - TOKENPULSE_NAME=docker-host
   #     - AGENT_HOST_HOME=/host-home
-  #     - TOKENPULSE_UPDATER_WEBHOOK_URL=${TOKENPULSE_UPDATER_WEBHOOK_URL:-http://watchtower:8080/v1/update}
-  #     - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_UPDATER_WEBHOOK_TOKEN:-}
+  #     # Optional: enable remote panel updates only when pointing to a Watchtower sidecar matching the scope above
+  #     # (e.g. --scope tokenpulse-agent). Do not point scope=tokenpulse-agent to Hub's scope=tokenpulse-hub Watchtower.
+  #     # - TOKENPULSE_UPDATER_WEBHOOK_URL=http://watchtower-agent:8080/v1/update
+  #     # - TOKENPULSE_UPDATER_WEBHOOK_TOKEN=${TOKENPULSE_AGENT_UPDATER_WEBHOOK_TOKEN:-}
   #     # Optional: use AGENT_SCAN_ROOTS instead if you prefer per-tool least-privilege mounts.
   #   volumes:
   #     - ${HOME}:/host-home:ro
