@@ -84,14 +84,17 @@ func (r *Receiver) checkRequestSecurity(w http.ResponseWriter, req *http.Request
 		writeJSONError(w, http.StatusForbidden, "cross-site request forbidden")
 		return false
 	}
-	if isLoopbackListenAddr(r.listenAddr) && !isAllowedLoopbackHost(req.Host) {
+	if isLoopbackListenAddr(r.listenAddr) && !isAllowedLoopbackHost(req.Host, r.listenAddr) {
 		writeJSONError(w, http.StatusForbidden, "invalid host header")
 		return false
 	}
 	return true
 }
 
-func isAllowedLoopbackHost(rawHost string) bool {
+// isAllowedLoopbackHost validates the Host header of a loopback listener against DNS rebinding.
+// Only localhost, 127.0.0.1, ::1 and the single loopback IP the listener is actually bound to
+// are accepted; the rest of 127.0.0.0/8 stays rejected.
+func isAllowedLoopbackHost(rawHost, listenAddr string) bool {
 	host := strings.TrimSpace(rawHost)
 	if host == "" {
 		return true
@@ -102,7 +105,17 @@ func isAllowedLoopbackHost(rawHost string) bool {
 		host = host[1 : len(host)-1]
 	}
 	host = strings.TrimSpace(host)
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+	if strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	if lh, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil {
+		if listenIP := net.ParseIP(strings.TrimSpace(lh)); listenIP != nil && listenIP.IsLoopback() {
+			if hostIP := net.ParseIP(host); hostIP != nil && hostIP.Equal(listenIP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkContentType(w http.ResponseWriter, req *http.Request, allowed ...string) (string, bool) {

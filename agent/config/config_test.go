@@ -192,3 +192,49 @@ func TestLoadTokenFileAndPermissiveConfigWarning(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAcceptsReadOnlyCredentialFilesWithoutWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	dir := t.TempDir()
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+	t.Setenv("TOKENPULSE_TOKEN_FILE", "")
+	t.Setenv("TOKENPULSE_TOKEN", "")
+
+	for _, mode := range []os.FileMode{0o400, 0o600} {
+		cfgPath := filepath.Join(dir, "ro-"+mode.String()+".yaml")
+		if err := os.WriteFile(cfgPath, []byte("token: secret-tok\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		tokPath := filepath.Join(dir, "tok-"+mode.String())
+		if err := os.WriteFile(tokPath, []byte("tp_dev_fixture\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		logBuf.Reset()
+		if _, err := Load(LoadOptions{ConfigPath: cfgPath}); err != nil {
+			t.Fatalf("Load config %v: %v", mode, err)
+		}
+		if _, err := Load(LoadOptions{ConfigPath: filepath.Join(dir, "missing.yaml"), TokenFile: tokPath}); err != nil {
+			t.Fatalf("Load token file %v: %v", mode, err)
+		}
+		if strings.Contains(logBuf.String(), "WARNING") {
+			t.Fatalf("mode %v must not warn, got %q", mode, logBuf.String())
+		}
+	}
+
+	groupReadable := filepath.Join(dir, "tok-640")
+	if err := os.WriteFile(groupReadable, []byte("tp_dev_fixture\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	logBuf.Reset()
+	if _, err := Load(LoadOptions{ConfigPath: filepath.Join(dir, "missing.yaml"), TokenFile: groupReadable}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logBuf.String(), "WARNING") {
+		t.Fatalf("expected warning for 0640 token file, got %q", logBuf.String())
+	}
+}

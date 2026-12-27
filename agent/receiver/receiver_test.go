@@ -1110,3 +1110,31 @@ func TestOTLPCumulativeWatermarkNotMutatedOnInvalidSamples(t *testing.T) {
 		t.Fatalf("expected [100, 50] without watermark poisoning, got %+v", got)
 	}
 }
+
+func TestReceiverHostAllowsOnlyActualBoundLoopbackIP(t *testing.T) {
+	validHook := `{"model":"gpt-4o","input_tokens":10}`
+	cases := []struct {
+		listen string
+		host   string
+		want   int
+	}{
+		{"127.0.0.2:4318", "127.0.0.2:4318", http.StatusOK},
+		{"127.0.0.2:4318", "127.0.0.2", http.StatusOK},
+		{"127.0.0.2:4318", "localhost:4318", http.StatusOK},
+		{"127.0.0.2:4318", "127.0.0.3:4318", http.StatusForbidden},
+		{"127.0.0.2:4318", "evil.example.com:4318", http.StatusForbidden},
+		{"127.0.0.1:4318", "127.0.0.2:4318", http.StatusForbidden},
+		{"[::1]:4318", "[::1]:4318", http.StatusOK},
+		{"[::1]:4318", "127.0.0.2:4318", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		h := New(tc.listen, "dev-1", nil).Handler()
+		req := newJSONPostRequest("/hook", strings.NewReader(validHook))
+		req.Host = tc.host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Fatalf("listen=%q Host=%q: expected %d, got %d: %s", tc.listen, tc.host, tc.want, w.Code, w.Body.String())
+		}
+	}
+}

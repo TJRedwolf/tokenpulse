@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -74,6 +75,9 @@ func (a *AlmaAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 }
 
 func (a *AlmaAdapter) collectAlmaDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	tables := []string{"usage_records", "aux_usage_records"}
 	sig, hasSig := statSQLiteSig(dbPath)
 
@@ -123,47 +127,82 @@ func (a *AlmaAdapter) collectAlmaDB(ctx context.Context, dbPath, deviceID string
 		}
 		out = append(out, a.collectAlmaTable(ctx, db, pt.name, pt.offsetKey, pt.watermark, sig, hasSig, deviceID, state)...)
 	}
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
+	}
 	return out
 }
 
 func (a *AlmaAdapter) collectAlmaTable(ctx context.Context, db *sql.DB, tableName, offsetKey string, watermark int64, sig sqliteFileSig, hasSig bool, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var found string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tableName).Scan(&found); err != nil {
+		if errors.Is(err, sql.ErrNoRows) && hasSig && ctx.Err() == nil {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[offsetKey] = sqliteSigCacheEntry{sig: sig, watermark: watermark}
+			a.mu.Unlock()
+		}
 		return nil
 	}
 
 	q := fmt.Sprintf(`SELECT rowid, COALESCE(thread_id, ''), COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(cached_input_tokens, 0), COALESCE(cache_write_input_tokens, 0), COALESCE(timestamp, '') FROM %s WHERE rowid > ? ORDER BY rowid ASC`, tableName)
-	rows, err := db.QueryContext(ctx, q, watermark)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
+	scanFrom := func(wm int64) ([]protocol.UsageRecordDTO, int64, int, bool) {
+		rows, qErr := db.QueryContext(ctx, q, wm)
+		if qErr != nil {
+			return nil, wm, 0, false
+		}
+		defer rows.Close()
 
-	var out []protocol.UsageRecordDTO
-	maxRowID := watermark
-	for rows.Next() {
-		var rowID, rawIn, outTok, crTok, cwTok int64
-		var threadID, model, tsRaw string
-		if err := rows.Scan(&rowID, &threadID, &model, &rawIn, &outTok, &crTok, &cwTok, &tsRaw); err != nil {
-			continue
+		var recs []protocol.UsageRecordDTO
+		maxRowID := wm
+		rowCount := 0
+		for rows.Next() {
+			if ctx.Err() != nil {
+				break
+			}
+			var rowID, rawIn, outTok, crTok, cwTok int64
+			var threadID, model, tsRaw string
+			if err := rows.Scan(&rowID, &threadID, &model, &rawIn, &outTok, &crTok, &cwTok, &tsRaw); err != nil {
+				continue
+			}
+			rowCount++
+			if rowID > maxRowID {
+				maxRowID = rowID
+			}
+			inTok := subtractCacheRead(rawIn, satAddTokens(crTok, cwTok))
+			model = firstNonEmpty(model, "alma")
+			sessionID := firstNonEmpty(threadID, tableName)
+			msgID := fmt.Sprintf("%s-%d", tableName, rowID)
+			ts := parseTimestamp(tsRaw)
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			if rec, ok := buildRecord(deviceID, protocol.ToolAlma, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts); ok {
+				recs = append(recs, rec)
+			}
 		}
-		if rowID > maxRowID {
-			maxRowID = rowID
+		if rows.Err() != nil || ctx.Err() != nil {
+			return recs, maxRowID, rowCount, false
 		}
-		inTok := subtractCacheRead(rawIn, satAddTokens(crTok, cwTok))
-		model = firstNonEmpty(model, "alma")
-		sessionID := firstNonEmpty(threadID, tableName)
-		msgID := fmt.Sprintf("%s-%d", tableName, rowID)
-		ts := parseTimestamp(tsRaw)
-		if ts.IsZero() {
-			ts = time.Now().UTC()
-		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolAlma, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts); ok {
-			out = append(out, rec)
+		return recs, maxRowID, rowCount, true
+	}
+
+	out, maxRowID, rowCount, ok := scanFrom(watermark)
+	if ok && rowCount == 0 && watermark > 0 {
+		var dbMaxRowID int64
+		maxQ := fmt.Sprintf("SELECT COALESCE(MAX(rowid), 0) FROM %s", tableName)
+		if err := db.QueryRowContext(ctx, maxQ).Scan(&dbMaxRowID); err == nil && dbMaxRowID < watermark {
+			watermark = 0
+			if state != nil {
+				state.SetOffset(offsetKey, 0)
+			}
+			out, maxRowID, _, ok = scanFrom(0)
 		}
 	}
 
-	if rows.Err() == nil && ctx.Err() == nil {
+	if ok && ctx.Err() == nil {
 		if hasSig {
 			a.mu.Lock()
 			if a.dbSigs == nil {

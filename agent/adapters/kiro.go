@@ -25,7 +25,7 @@ var (
 // KiroAdapter is a read-only adapter for Kiro dev_data (devdata.sqlite tokens_generated & tokens_generated.jsonl).
 type KiroAdapter struct {
 	mu     sync.Mutex
-	dbSigs map[string]int64
+	dbSigs map[string]sqliteSigCacheEntry
 }
 
 func (a *KiroAdapter) Name() string {
@@ -106,19 +106,21 @@ func normalizeKiroModel(raw string) string {
 }
 
 func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	sig := sqliteSigHash(dbPath)
-	if sig != 0 {
-		a.mu.Lock()
-		prevSig := a.dbSigs[dbPath]
-		a.mu.Unlock()
-		if prevSig == sig {
-			return nil
-		}
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
 	}
-
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
+	}
+	sig, hasSig := statSQLiteSig(dbPath)
+	if hasSig {
+		a.mu.Lock()
+		prevSig, ok := a.dbSigs[dbPath]
+		a.mu.Unlock()
+		if ok && prevSig.sig == sig && prevSig.watermark == watermark {
+			return nil
+		}
 	}
 
 	db, err := openSQLiteReadOnly(ctx, state, dbPath)
@@ -164,13 +166,17 @@ func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID st
 		}
 	}
 
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
+	}
+
 	if rows.Err() == nil && ctx.Err() == nil {
-		if sig != 0 {
+		if hasSig {
 			a.mu.Lock()
 			if a.dbSigs == nil {
-				a.dbSigs = make(map[string]int64)
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
 			}
-			a.dbSigs[dbPath] = sig
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: maxID}
 			a.mu.Unlock()
 		}
 		if state != nil && maxID > watermark {
@@ -180,22 +186,44 @@ func (a *KiroAdapter) collectKiroSQLite(ctx context.Context, dbPath, deviceID st
 	return out
 }
 
+func formatKiroJSONLID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	var num json.Number
+	if json.Unmarshal(raw, &num) == nil {
+		if i, err := num.Int64(); err == nil {
+			return fmt.Sprintf("%d", i)
+		}
+		return strings.TrimSpace(num.String())
+	}
+	return ""
+}
+
 func collectKiroJSONL(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
 	var out []protocol.UsageRecordDTO
 	_ = scanJSONLIncremental(ctx, path, state, &out, func(line []byte, lineOffset int64) error {
 		var entry struct {
-			ID              any    `json:"id"`
-			Model           string `json:"model"`
-			TokensPrompt    int64  `json:"tokens_prompt"`
-			TokensGenerated int64  `json:"tokens_generated"`
-			Timestamp       any    `json:"timestamp"`
+			ID              json.RawMessage `json:"id"`
+			Model           string          `json:"model"`
+			TokensPrompt    int64           `json:"tokens_prompt"`
+			TokensGenerated int64           `json:"tokens_generated"`
+			Timestamp       any             `json:"timestamp"`
 		}
 		if json.Unmarshal(line, &entry) != nil {
 			return nil
 		}
-		msgID := fmt.Sprintf("off-%d", lineOffset)
-		if entry.ID != nil {
-			msgID = fmt.Sprintf("%v", entry.ID)
+		msgID := formatKiroJSONLID(entry.ID)
+		if msgID == "" {
+			msgID = fmt.Sprintf("off-%d", lineOffset)
 		}
 		if rec, ok := buildRecord(deviceID, protocol.ToolKiro, normalizeKiroModel(entry.Model), msgID, msgID, "", entry.TokensPrompt, entry.TokensGenerated, 0, 0, parseTimestamp(entry.Timestamp)); ok {
 			out = append(out, rec)

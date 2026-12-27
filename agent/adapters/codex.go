@@ -212,6 +212,9 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 					if entry.Payload.Model != "" {
 						meta.model = entry.Payload.Model
 					}
+					if m := entry.Payload.ThreadSettings.activeModel(); m != "" {
+						meta.model = m
+					}
 					return nil
 				}
 				if entry.Type == "turn_context" {
@@ -220,6 +223,9 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 					}
 					if entry.Payload.Model != "" {
 						meta.model = entry.Payload.Model
+					}
+					if m := entry.Payload.ThreadSettings.activeModel(); m != "" {
+						meta.model = m
 					}
 					return nil
 				}
@@ -402,15 +408,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			}
 		}
 
-		codexPrefilter := func(line []byte) bool {
-			return bytes.Contains(line, []byte(`"usage"`)) ||
-				bytes.Contains(line, []byte(`"last_token_usage"`)) ||
-				bytes.Contains(line, []byte(`"token_usage_record"`)) ||
-				bytes.Contains(line, []byte(`"session_meta"`)) ||
-				bytes.Contains(line, []byte(`"turn_context"`)) ||
-				bytes.Contains(line, []byte(`"model"`))
-		}
-		if err := scanJSONLIncrementalFiltered(ctx, path, state, &records, codexPrefilter, func(line []byte, offset int64) error { return handleLine(line, offset, true) }); err != nil {
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, &records, codexLineMatches, func(line []byte, offset int64) error { return handleLine(line, offset, true) }); err != nil {
 			continue
 		}
 
@@ -438,6 +436,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 func codexLineMatches(line []byte) bool {
 	return bytes.Contains(line, []byte(`"usage"`)) ||
 		bytes.Contains(line, []byte(`"last_token_usage"`)) ||
+		bytes.Contains(line, []byte(`"total_token_usage"`)) ||
 		bytes.Contains(line, []byte(`"token_usage_record"`)) ||
 		bytes.Contains(line, []byte(`"session_meta"`)) ||
 		bytes.Contains(line, []byte(`"turn_context"`)) ||

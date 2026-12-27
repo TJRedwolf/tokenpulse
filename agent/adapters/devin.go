@@ -3,7 +3,9 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -108,6 +110,9 @@ func (a *DevinAdapter) Collect(ctx context.Context, roots []string, state Offset
 }
 
 func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore, seenReq map[string]struct{}) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -130,12 +135,20 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 
 	var tableName string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='message_nodes'").Scan(&tableName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) && hasSig && ctx.Err() == nil {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: watermark}
+			a.mu.Unlock()
+		}
 		return nil
 	}
 
-	rows, err := db.QueryContext(ctx, `WITH nodes AS (
+	const devinNodesQuery = `WITH nodes AS (
 			SELECT rowid, COALESCE(session_id, '') AS session_id, CAST(chat_message AS TEXT) AS raw
-			FROM message_nodes WHERE rowid > ?
+			FROM message_nodes WHERE rowid > ? AND length(chat_message) <= ?
 		)
 		SELECT rowid, session_id,
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.message_id') AS TEXT) END, ''),
@@ -148,48 +161,75 @@ func (a *DevinAdapter) collectDevinSQLite(ctx context.Context, dbPath, deviceID 
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.cache_read_tokens') AS INTEGER) END, 0),
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.metadata.metrics.cache_creation_tokens') AS INTEGER) END, 0),
 			CASE WHEN json_valid(raw) THEN CASE WHEN json_type(raw, '$.metadata.metrics') = 'object' THEN 1 ELSE 0 END ELSE 0 END
-		FROM nodes ORDER BY rowid ASC`,
-		watermark,
-	)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
+		FROM nodes ORDER BY rowid ASC`
 
-	var out []protocol.UsageRecordDTO
-	maxRowID := watermark
-	for rows.Next() {
-		var rowID, input, output, cacheRead, cacheWrite int64
-		var hasMetrics int
-		var sessionID, msgID, role, reqID, model, createdAt string
-		if err := rows.Scan(&rowID, &sessionID, &msgID, &role, &reqID, &model, &createdAt, &input, &output, &cacheRead, &cacheWrite, &hasMetrics); err != nil {
-			continue
+	scanFrom := func(wm int64) ([]protocol.UsageRecordDTO, int64, int, bool) {
+		rows, qErr := db.QueryContext(ctx, devinNodesQuery, wm, maxSQLiteRowTextBytes)
+		if qErr != nil {
+			return nil, wm, 0, false
 		}
-		if rowID > maxRowID {
-			maxRowID = rowID
-		}
-		if hasMetrics == 0 || (role != "" && role != "assistant") {
-			continue
-		}
-		reqID = strings.TrimSpace(reqID)
-		if reqID != "" {
-			if _, dup := seenReq[reqID]; dup {
+		defer rows.Close()
+
+		var recs []protocol.UsageRecordDTO
+		maxRowID := wm
+		rowCount := 0
+		for rows.Next() {
+			if ctx.Err() != nil {
+				break
+			}
+			var rowID, input, output, cacheRead, cacheWrite int64
+			var hasMetrics int
+			var sessionID, msgID, role, reqID, model, createdAt string
+			if err := rows.Scan(&rowID, &sessionID, &msgID, &role, &reqID, &model, &createdAt, &input, &output, &cacheRead, &cacheWrite, &hasMetrics); err != nil {
 				continue
 			}
-			seenReq[reqID] = struct{}{}
+			rowCount++
+			if rowID > maxRowID {
+				maxRowID = rowID
+			}
+			if hasMetrics == 0 || (role != "" && role != "assistant") {
+				continue
+			}
+			reqID = strings.TrimSpace(reqID)
+			if reqID != "" {
+				if _, dup := seenReq[reqID]; dup {
+					continue
+				}
+				seenReq[reqID] = struct{}{}
+			}
+			dedupID := firstNonEmpty(reqID, strings.TrimSpace(msgID), fmt.Sprintf("row-%d", rowID))
+			modelName := firstNonEmpty(strings.TrimSpace(model), "devin")
+			ts := parseTimestamp(createdAt)
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			if rec, ok := buildRecord(deviceID, protocol.ToolDevin, modelName, sessionID, dedupID, "", input, output, cacheRead, cacheWrite, ts); ok {
+				recs = append(recs, rec)
+			}
 		}
-		dedupID := firstNonEmpty(reqID, strings.TrimSpace(msgID), fmt.Sprintf("row-%d", rowID))
-		modelName := firstNonEmpty(strings.TrimSpace(model), "devin")
-		ts := parseTimestamp(createdAt)
-		if ts.IsZero() {
-			ts = time.Now().UTC()
+		if rows.Err() != nil || ctx.Err() != nil {
+			return recs, maxRowID, rowCount, false
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolDevin, modelName, sessionID, dedupID, "", input, output, cacheRead, cacheWrite, ts); ok {
-			out = append(out, rec)
+		return recs, maxRowID, rowCount, true
+	}
+
+	out, maxRowID, rowCount, ok := scanFrom(watermark)
+	if ok && rowCount == 0 && watermark > 0 {
+		var dbMaxRowID int64
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(rowid), 0) FROM message_nodes").Scan(&dbMaxRowID); err == nil && dbMaxRowID < watermark {
+			watermark = 0
+			if state != nil {
+				state.SetOffset(dbPath, 0)
+			}
+			out, maxRowID, _, ok = scanFrom(0)
 		}
 	}
 
-	if rows.Err() == nil && ctx.Err() == nil {
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
+	}
+
+	if ok && ctx.Err() == nil {
 		if hasSig {
 			a.mu.Lock()
 			if a.dbSigs == nil {

@@ -210,6 +210,12 @@ func readDACLSDDL(path string) (string, error) {
 	return syscall.UTF16ToString(unsafe.Slice(strPtr, strLen)), nil
 }
 
+// VerifyOwnerOnlyReadable verifies a runtime credential file is restricted to its owner. On
+// Windows read-only vs read/write is not distinguished, so it matches VerifyOwnerOnly.
+func VerifyOwnerOnlyReadable(path string) error {
+	return VerifyOwnerOnly(path)
+}
+
 // VerifyOwnerOnly verifies that path has a protected NTFS DACL (D:P) with no inherited ACEs
 // and grants access exclusively to the current process user, SYSTEM (SY), and Administrators (BA).
 func VerifyOwnerOnly(path string) error {

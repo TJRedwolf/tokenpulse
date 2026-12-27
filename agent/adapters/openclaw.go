@@ -93,10 +93,7 @@ func (a *OpenClawAdapter) Collect(ctx context.Context, roots []string, state Off
 			if msgID == "" {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
-			tsAny := entry.Message.Timestamp
-			if tsAny == nil {
-				tsAny = entry.Timestamp
-			}
+			ts := firstValidTime(entry.Message.Timestamp, entry.Timestamp)
 
 			rec, ok := buildRecord(
 				deviceID,
@@ -109,7 +106,7 @@ func (a *OpenClawAdapter) Collect(ctx context.Context, roots []string, state Off
 				u.Output,
 				u.CacheRead,
 				u.CacheWrite,
-				parseTimestamp(tsAny),
+				ts,
 			)
 			if !ok {
 				return nil

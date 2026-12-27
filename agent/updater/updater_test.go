@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -817,5 +818,114 @@ func TestWebhookCheckRedirectPolicy(t *testing.T) {
 	}
 	if gotTargetAuth != "" {
 		t.Fatalf("expected Authorization stripped across redirect, got %q", gotTargetAuth)
+	}
+}
+
+func TestNewWithOptionsAndWebhookHonorTLSCAAndProxy(t *testing.T) {
+	// Invalid options are rejected.
+	if _, err := NewWithOptions("https://hub.example.com", HTTPOptions{ProxyURL: "not-a-url"}); err == nil {
+		t.Fatal("expected error for invalid proxy_url")
+	}
+	if _, err := NewWithOptions("https://hub.example.com", HTTPOptions{TLSCAFile: filepath.Join(t.TempDir(), "missing.pem")}); err == nil {
+		t.Fatal("expected error for missing tls_ca_file")
+	}
+
+	// Custom TLS CA server: both updater download and webhook POST succeed when CA is configured.
+	archive := buildTarGz(t, map[string][]byte{"tokenpulse-agent": []byte("new-binary")})
+	sum := sha256Hex(archive)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/agent.tar.gz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archive)
+		case "/webhook/ok":
+			w.WriteHeader(http.StatusOK)
+		case "/webhook/fail":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("secret-upstream-token=xyz /var/lib/private/key"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := NewWithOptions(tlsSrv.URL, HTTPOptions{TLSCAFile: caPath})
+	if err != nil {
+		t.Fatalf("NewWithOptions(TLSCAFile): %v", err)
+	}
+	u.exePath = filepath.Join(t.TempDir(), "tokenpulse-agent")
+	u.binaryName = "tokenpulse-agent"
+	staged, err := u.Prepare(context.Background(), protocol.AgentUpdateCommand{
+		TargetVersion: "0.9.0",
+		DownloadURL:   tlsSrv.URL + "/downloads/agent.tar.gz",
+		SHA256:        sum,
+	})
+	if err != nil {
+		t.Fatalf("Prepare with custom TLS CA failed: %v", err)
+	}
+	staged.Cleanup()
+
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", tlsSrv.URL+"/webhook/ok")
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_TOKEN", "hook-tok")
+	if err := TriggerWebhookUpdateWithOptions(context.Background(), HTTPOptions{TLSCAFile: caPath}, "0.8.0", "0.9.0"); err != nil {
+		t.Fatalf("TriggerWebhookUpdateWithOptions with custom TLS CA failed: %v", err)
+	}
+
+	// Non-2xx webhook response must not leak upstream response body.
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", tlsSrv.URL+"/webhook/fail")
+	err = TriggerWebhookUpdateWithOptions(context.Background(), HTTPOptions{TLSCAFile: caPath}, "0.8.0", "0.9.0")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected HTTP 502 error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-upstream-token") || strings.Contains(err.Error(), "/var/lib/private") {
+		t.Fatalf("webhook error leaked upstream response body: %v", err)
+	}
+
+	// ProxyURL is routed through the configured HTTP proxy.
+	var proxied atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("TOKENPULSE_UPDATER_WEBHOOK_URL", "http://updater.invalid/v1/update")
+	if err := TriggerWebhookUpdateWithOptions(context.Background(), HTTPOptions{ProxyURL: proxySrv.URL}, "0.8.0", "0.9.0"); err != nil {
+		t.Fatalf("TriggerWebhookUpdateWithOptions via proxy failed: %v", err)
+	}
+	if !proxied.Load() {
+		t.Fatal("expected webhook request to be sent through configured ProxyURL")
+	}
+}
+
+func TestSanitizeErrorStripsSecretsAndPaths(t *testing.T) {
+	if got := SanitizeError(nil); got != "" {
+		t.Fatalf("SanitizeError(nil) = %q, want empty", got)
+	}
+
+	raw := errors.New(`Post "https://admin:s3cr3t@hook.internal:8443/v1/update?token=abc#frag": open /Users/alice/.config/tokenpulse/state.json: permission denied (also C:\Users\bob\AppData\state.json)` + "\r\n\x00")
+	got := SanitizeError(raw)
+	for _, forbidden := range []string{"admin", "s3cr3t", "token=abc", "#frag", "/Users/alice", `C:\Users\bob`, "\r", "\n", "\x00"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("SanitizeError leaked %q in %q", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "https://hook.internal:8443/v1/update") {
+		t.Fatalf("SanitizeError dropped safe URL origin/path: %q", got)
+	}
+	if !strings.Contains(got, "<path>") {
+		t.Fatalf("SanitizeError did not replace local paths with <path>: %q", got)
+	}
+
+	longErr := errors.New(strings.Repeat("a", maxSanitizedErrorRunes+50))
+	if got := SanitizeError(longErr); len(got) != maxSanitizedErrorRunes {
+		t.Fatalf("SanitizeError length = %d, want %d", len(got), maxSanitizedErrorRunes)
 	}
 }

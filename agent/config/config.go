@@ -206,8 +206,8 @@ func Load(opts LoadOptions) (*Config, error) {
 			}
 		}
 		if cfg.Token != "" || cfg.Receiver.Token != "" {
-			if permErr := fileperm.VerifyOwnerOnly(cfgPath); permErr != nil {
-				log.Printf("WARNING: config file %s contains credentials with overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600)", cfgPath, permErr)
+			if permErr := fileperm.VerifyOwnerOnlyReadable(cfgPath); permErr != nil {
+				log.Printf("WARNING: config file %s contains credentials with overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600 or 400)", cfgPath, permErr)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -333,8 +333,8 @@ func readTokenFile(path string) (string, error) {
 	defer f.Close()
 
 	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
-		if permErr := fileperm.VerifyOwnerOnly(path); permErr != nil {
-			log.Printf("WARNING: token file %s has overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600)", path, permErr)
+		if permErr := fileperm.VerifyOwnerOnlyReadable(path); permErr != nil {
+			log.Printf("WARNING: token file %s has overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600 or 400)", path, permErr)
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -36,6 +37,7 @@ type AntigravityAdapter struct {
 	dbSigs    map[string]sqliteSigCacheEntry
 	validDBs  map[string]bool
 	stepCache map[string]*agStepCache
+	usedSteps map[string]map[int]struct{}
 }
 
 func (a *AntigravityAdapter) Name() string {
@@ -123,6 +125,11 @@ func (a *AntigravityAdapter) Collect(ctx context.Context, roots []string, state 
 				delete(a.stepCache, dbPath)
 			}
 		}
+		for dbPath := range a.usedSteps {
+			if _, ok := activeDBs[dbPath]; !ok {
+				delete(a.usedSteps, dbPath)
+			}
+		}
 		a.mu.Unlock()
 	}
 
@@ -201,6 +208,9 @@ type agGenMeta struct {
 }
 
 func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) ([]protocol.UsageRecordDTO, bool) {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil, false
+	}
 	var nextIdx int64
 	if state != nil {
 		nextIdx = state.GetOffset(dbPath)
@@ -219,53 +229,86 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 
 	db, err := openSQLiteReadOnly(ctx, state, dbPath)
 	if err != nil {
-		return nil, false
+		// Transient open/lock/permission error: do not fall back to transcript.jsonl.
+		return nil, true
 	}
 	defer db.Close()
 
 	var genTable string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='gen_metadata'").Scan(&genTable); err != nil {
-		if hasSig && ctx.Err() == nil {
-			a.mu.Lock()
-			if a.dbSigs == nil {
-				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+		if errors.Is(err, sql.ErrNoRows) {
+			if hasSig && ctx.Err() == nil {
+				a.mu.Lock()
+				if a.dbSigs == nil {
+					a.dbSigs = make(map[string]sqliteSigCacheEntry)
+				}
+				if a.validDBs == nil {
+					a.validDBs = make(map[string]bool)
+				}
+				a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: nextIdx}
+				a.validDBs[dbPath] = false
+				a.mu.Unlock()
 			}
-			if a.validDBs == nil {
-				a.validDBs = make(map[string]bool)
-			}
-			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: nextIdx}
-			a.validDBs[dbPath] = false
-			a.mu.Unlock()
+			// Confirmed missing gen_metadata table: fall back to transcript.jsonl.
+			return nil, false
 		}
-		return nil, false
+		// Transient query/lock/ctx error: do not cache and do not fall back.
+		return nil, true
 	}
 
-	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx >= ? AND length(data) <= ? ORDER BY idx ASC", nextIdx, maxSQLiteRowTextBytes)
-	if err != nil {
-		return nil, false
-	}
 	type genRow struct {
 		idx  int64
 		data []byte
 	}
-	var genRows []genRow
-	for rows.Next() {
-		if ctx.Err() != nil {
-			break
+	queryGenRows := func(fromIdx int64) ([]genRow, bool) {
+		rows, qErr := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata WHERE idx >= ? AND length(data) <= ? ORDER BY idx ASC", fromIdx, maxSQLiteRowTextBytes)
+		if qErr != nil {
+			return nil, false
 		}
-		var idx int64
-		var data []byte
-		if err := rows.Scan(&idx, &data); err != nil {
-			continue
+		var out []genRow
+		for rows.Next() {
+			if ctx.Err() != nil {
+				break
+			}
+			var idx int64
+			var data []byte
+			if scanErr := rows.Scan(&idx, &data); scanErr != nil {
+				continue
+			}
+			cp := make([]byte, len(data))
+			copy(cp, data)
+			out = append(out, genRow{idx: idx, data: cp})
 		}
-		cp := make([]byte, len(data))
-		copy(cp, data)
-		genRows = append(genRows, genRow{idx: idx, data: cp})
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil || ctx.Err() != nil {
+			return nil, false
+		}
+		return out, true
 	}
-	rowsErr := rows.Err()
-	_ = rows.Close()
-	if rowsErr != nil || ctx.Err() != nil {
-		return nil, false
+
+	genRows, ok := queryGenRows(nextIdx)
+	if !ok {
+		return nil, true
+	}
+
+	if len(genRows) == 0 && nextIdx > 0 {
+		var maxIdx int64
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(idx), -1) FROM gen_metadata").Scan(&maxIdx); err == nil && maxIdx+1 < nextIdx {
+			// DB was rebuilt or truncated; reset watermark and caches and rescan.
+			nextIdx = 0
+			if state != nil {
+				state.SetOffset(dbPath, 0)
+			}
+			a.mu.Lock()
+			delete(a.stepCache, dbPath)
+			delete(a.usedSteps, dbPath)
+			a.mu.Unlock()
+			genRows, ok = queryGenRows(0)
+			if !ok {
+				return nil, true
+			}
+		}
 	}
 
 	if len(genRows) == 0 {
@@ -311,20 +354,28 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 			stepTS: make(map[int]int64),
 		}
 	}
+	prevUsed, hasUsedCache := a.usedSteps[dbPath]
+	usedSteps := make(map[int]struct{}, len(prevUsed)+len(genRows))
+	for k := range prevUsed {
+		usedSteps[k] = struct{}{}
+	}
 	a.mu.Unlock()
 
+	stepsQueryOK := true
 	var stepsTable string
-	if db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='steps'").Scan(&stepsTable) == nil {
+	if stErr := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='steps'").Scan(&stepsTable); stErr == nil {
 		var (
 			sRows *sql.Rows
 			sErr  error
 		)
 		if sc.hasMax {
-			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL AND length(metadata) <= ?", sc.maxStepIdx, maxSQLiteRowTextBytes)
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL AND length(metadata) <= ? ORDER BY idx ASC", sc.maxStepIdx, maxSQLiteRowTextBytes)
 		} else {
-			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL AND length(metadata) <= ?", maxSQLiteRowTextBytes)
+			sRows, sErr = db.QueryContext(ctx, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL AND length(metadata) <= ? ORDER BY idx ASC", maxSQLiteRowTextBytes)
 		}
-		if sErr == nil {
+		if sErr != nil {
+			stepsQueryOK = false
+		} else {
 			for sRows.Next() {
 				if ctx.Err() != nil {
 					break
@@ -349,16 +400,50 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 					sc.m9[r9] = agStepRef{idx: sIdx, tsSec: tsSec}
 				}
 			}
+			if sRows.Err() != nil || ctx.Err() != nil {
+				stepsQueryOK = false
+			}
 			_ = sRows.Close()
 		}
+	} else if !errors.Is(stErr, sql.ErrNoRows) {
+		stepsQueryOK = false
 	}
-	a.mu.Lock()
-	if a.stepCache == nil {
-		a.stepCache = make(map[string]*agStepCache)
+
+	if stepsQueryOK && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.stepCache == nil {
+			a.stepCache = make(map[string]*agStepCache)
+		}
+		a.stepCache[dbPath] = sc
+		a.mu.Unlock()
 	}
-	a.stepCache[dbPath] = sc
-	a.mu.Unlock()
 	m35, m9, stepTS := sc.m35, sc.m9, sc.stepTS
+
+	// On cold restart with nextIdx > 0, rebuild previously emitted step indices so a
+	// second gen for an already-emitted step uses gen-<idx> instead of colliding on step-<N>.
+	if !hasUsedCache && nextIdx > 0 && ctx.Err() == nil {
+		if pRows, pErr := db.QueryContext(ctx, "SELECT data FROM gen_metadata WHERE idx < ? AND length(data) <= ? ORDER BY idx ASC", nextIdx, maxSQLiteRowTextBytes); pErr == nil {
+			for pRows.Next() {
+				if ctx.Err() != nil {
+					break
+				}
+				var data []byte
+				if pRows.Scan(&data) != nil {
+					continue
+				}
+				gm := parseAntigravityGenMeta(data)
+				if (gm.input == 0 && gm.output == 0 && gm.cacheRead == 0 && gm.cacheWrite == 0) || gm.model == "" || gm.respID == "" {
+					continue
+				}
+				if ref, ok := m35[gm.respID]; ok && ref.idx > 0 && len(usedSteps) < maxAntigravityStepCacheEntries {
+					usedSteps[ref.idx] = struct{}{}
+				} else if ref, ok := m9[gm.respID]; ok && ref.idx > 0 && len(usedSteps) < maxAntigravityStepCacheEntries {
+					usedSteps[ref.idx] = struct{}{}
+				}
+			}
+			_ = pRows.Close()
+		}
+	}
 
 	fallbackTS := time.Now().UTC()
 	if info, statErr := statRegularFile(dbPath); statErr == nil {
@@ -366,7 +451,6 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 	}
 
 	convID := strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
-	usedSteps := make(map[int]struct{}, len(genRows))
 	var out []protocol.UsageRecordDTO
 	newNextIdx := nextIdx
 
@@ -409,9 +493,10 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 		}
 
 		msgID := fmt.Sprintf("gen-%d", row.idx)
+		useStepID := false
 		if stepIdx > 0 {
 			if _, used := usedSteps[stepIdx]; !used {
-				usedSteps[stepIdx] = struct{}{}
+				useStepID = true
 				msgID = fmt.Sprintf("step-%d", stepIdx)
 			}
 		}
@@ -429,8 +514,15 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 			gm.cacheWrite,
 			ts,
 		); ok {
+			if useStepID && len(usedSteps) < maxAntigravityStepCacheEntries {
+				usedSteps[stepIdx] = struct{}{}
+			}
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if ctx.Err() == nil {
@@ -445,6 +537,12 @@ func (a *AntigravityAdapter) collectConversationDB(ctx context.Context, dbPath, 
 			a.validDBs = make(map[string]bool)
 		}
 		a.validDBs[dbPath] = true
+		if len(usedSteps) > 0 {
+			if a.usedSteps == nil {
+				a.usedSteps = make(map[string]map[int]struct{})
+			}
+			a.usedSteps[dbPath] = usedSteps
+		}
 		a.mu.Unlock()
 		if state != nil && newNextIdx > nextIdx {
 			state.SetOffset(dbPath, newNextIdx)

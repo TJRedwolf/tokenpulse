@@ -22,14 +22,25 @@ func xdgDataDir(app string) string {
 }
 
 func ideAppGlobalStorageFile(appNames []string, relPath ...string) []string {
+	hostHomeOverride := strings.TrimSpace(os.Getenv("AGENT_HOST_HOME")) != ""
+	xdgConfig := ""
+	if !hostHomeOverride {
+		xdgConfig = strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	}
 	var roots []string
 	for _, app := range appNames {
-		linuxElems := append([]string{"~/.config", app}, relPath...)
+		configBase := "~/.config"
+		if xdgConfig != "" {
+			configBase = xdgConfig
+		}
+		linuxElems := append([]string{configBase, app}, relPath...)
 		macElems := append([]string{"~/Library/Application Support", app}, relPath...)
 		roots = append(roots, filepath.Join(linuxElems...), filepath.Join(macElems...))
-		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-			winElems := append([]string{appData, app}, relPath...)
-			roots = append(roots, filepath.Join(winElems...))
+		if !hostHomeOverride {
+			if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+				winElems := append([]string{appData, app}, relPath...)
+				roots = append(roots, filepath.Join(winElems...))
+			}
 		}
 	}
 	return roots
@@ -154,7 +165,7 @@ func pruneDirListCacheLocked(now time.Time) {
 func readDirCached(dir string) ([]fs.DirEntry, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			dirListCache.mu.Lock()
 			delete(dirListCache.entries, dir)
 			dirListCache.mu.Unlock()
@@ -190,7 +201,7 @@ func readDirCached(dir string) ([]fs.DirEntry, error) {
 
 	entries, readErr := os.ReadDir(dir)
 	if readErr != nil {
-		if errors.Is(readErr, os.ErrNotExist) {
+		if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, os.ErrPermission) {
 			dirListCache.mu.Lock()
 			delete(dirListCache.entries, dir)
 			dirListCache.mu.Unlock()

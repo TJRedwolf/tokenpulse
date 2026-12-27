@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/TJRedwolf/tokenpulse/agent/client"
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
+	"github.com/TJRedwolf/tokenpulse/agent/updater"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
@@ -652,5 +654,131 @@ func TestRedactURLAndTokenFileFlag(t *testing.T) {
 	}
 	if opts.TokenFile != tokFile {
 		t.Fatalf("opts.TokenFile = %q, want %q", opts.TokenFile, tokFile)
+	}
+}
+
+func TestApplyStagedUpdateResetsUpdatingOnInitialSaveFailure(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state-dir")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(stateDir, "state.json")
+	st, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	// Replace the state directory with a regular file after open so st.Save() fails.
+	if err := os.RemoveAll(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var reportedErr atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.HeartbeatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.UpdateError != "" {
+			reportedErr.Store(req.UpdateError)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{HubURL: srv.URL, Token: "tp_dev_test", DeviceName: "dev-1"}
+	cli := client.New(srv.URL, cfg.Token)
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rc := newRuntimeCoordinator(cfg, st, cli, "hash", protocol.DeployModeBinary, true, nil, newCollectionMonitor(nil, time.Minute), nil, cancel)
+	rc.updating.Store(true)
+
+	stagedTmp := filepath.Join(dir, "staged.bin")
+	if err := os.WriteFile(stagedTmp, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	done, applyErr := rc.applyStagedUpdate(
+		pendingSelfUpdate{
+			cmd:    protocol.AgentUpdateCommand{TargetVersion: "9.9.9"},
+			tools:  []string{"codex"},
+			staged: &updater.StagedUpdate{TmpPath: stagedTmp, ExePath: filepath.Join(dir, "agent")},
+		},
+		func() {},
+		func() {},
+		&wg,
+		time.Second,
+	)
+	if done || applyErr != nil {
+		t.Fatalf("expected (false, nil) on initial save failure, got (%v, %v)", done, applyErr)
+	}
+	if rc.updating.Load() {
+		t.Fatal("expected rc.updating to be reset to false after initial save failure")
+	}
+	if _, statErr := os.Stat(stagedTmp); !os.IsNotExist(statErr) {
+		t.Fatalf("expected staged binary to be cleaned up, stat err=%v", statErr)
+	}
+	gotErr, _ := reportedErr.Load().(string)
+	if gotErr == "" {
+		t.Fatal("expected update failure heartbeat to be reported")
+	}
+	if strings.Contains(gotErr, dir) {
+		t.Fatalf("reported UpdateError leaked local directory path %q: %q", dir, gotErr)
+	}
+}
+
+func TestRuntimeCoordinatorCachedActiveToolsConcurrentAccess(t *testing.T) {
+	rc := &runtimeCoordinator{}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			rc.setCachedActiveTools([]string{"codex", "claude-code"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			got := rc.getCachedActiveTools()
+			if len(got) > 0 {
+				got[0] = "mutated"
+			}
+		}
+	}()
+	wg.Wait()
+	got := rc.getCachedActiveTools()
+	if len(got) != 2 || got[0] != "codex" || got[1] != "claude-code" {
+		t.Fatalf("unexpected cached active tools: %v", got)
+	}
+}
+
+func TestCleanPathUnderAndSidecarWindowsSemantics(t *testing.T) {
+	// Windows case-insensitive + drive root C:\.
+	if !cleanPathUnder(`c:\Users\Alice\AppData\db.sqlite`, `C:\`, '\\', true) {
+		t.Fatal("expected file under Windows drive root C:\\ to match")
+	}
+	if !cleanPathUnder(`c:\users\alice\logs\a.jsonl`, `C:\Users\Alice`, '\\', true) {
+		t.Fatal("expected case-insensitive Windows subpath match")
+	}
+	if cleanPathUnder(`C:\Users\Alice2\a.jsonl`, `C:\Users\Alice`, '\\', true) {
+		t.Fatal("expected sibling prefix not to match on Windows")
+	}
+	if !cleanPathIsSidecar(`c:\users\alice\state.db-WAL`, `C:\Users\Alice\state.db`, true) {
+		t.Fatal("expected case-insensitive Windows SQLite sidecar match")
+	}
+
+	// POSIX case-sensitive + root /.
+	if !cleanPathUnder("/var/log/a.jsonl", "/", '/', false) {
+		t.Fatal("expected file under POSIX root / to match")
+	}
+	if cleanPathUnder("/Home/Alice/a.jsonl", "/home/alice", '/', false) {
+		t.Fatal("expected POSIX path matching to remain case-sensitive")
+	}
+	if cleanPathIsSidecar("/tmp/state.db-WAL", "/tmp/state.db", false) {
+		t.Fatal("expected POSIX SQLite sidecar matching to remain case-sensitive")
 	}
 }

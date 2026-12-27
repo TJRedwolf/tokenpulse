@@ -18,6 +18,7 @@ import (
 type GeminiCLIAdapter struct {
 	mu        sync.Mutex
 	msgStates map[string]*fileEmittedIndices
+	fileSigs  map[string]fileSizeMtimeSig
 }
 
 func (a *GeminiCLIAdapter) Name() string {
@@ -132,13 +133,22 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			continue
 		}
 		activeFiles[path] = struct{}{}
-		info, err := statRegularFile(path)
-		if err != nil {
+		if !canReadTrackedFile(state, path) {
+			continue
+		}
+		sig, ok, cacheable := statFileSig(path)
+		if !ok {
+			_, err := statRegularFile(path)
 			noteReadFailure(ctx, state, path, err)
 			continue
 		}
-		if state != nil && state.GetOffset(path) == info.Size() {
-			continue
+		if cacheable {
+			a.mu.Lock()
+			prevSig, hasSig := a.fileSigs[path]
+			a.mu.Unlock()
+			if hasSig && prevSig == sig {
+				continue
+			}
 		}
 
 		data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
@@ -172,6 +182,7 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		}
 		a.mu.Unlock()
 
+		emittedAny := false
 		for i, msg := range session.Messages {
 			if _, already := emitted[i]; already {
 				continue
@@ -223,7 +234,12 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 			if ok {
 				records = append(records, rec)
 				emitted[i] = struct{}{}
+				emittedAny = true
 			}
+		}
+
+		if emittedAny {
+			claimTrackedFile(state, path)
 		}
 
 		a.mu.Lock()
@@ -233,6 +249,14 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		a.msgStates[path] = &fileEmittedIndices{
 			lastLen: len(session.Messages),
 			emitted: emitted,
+		}
+		if cacheable {
+			if a.fileSigs == nil {
+				a.fileSigs = make(map[string]fileSizeMtimeSig)
+			}
+			a.fileSigs[path] = sig
+		} else {
+			delete(a.fileSigs, path)
 		}
 		a.mu.Unlock()
 
@@ -246,6 +270,11 @@ func (a *GeminiCLIAdapter) Collect(ctx context.Context, roots []string, state Of
 		for path := range a.msgStates {
 			if _, ok := activeFiles[path]; !ok {
 				delete(a.msgStates, path)
+			}
+		}
+		for path := range a.fileSigs {
+			if _, ok := activeFiles[path]; !ok {
+				delete(a.fileSigs, path)
 			}
 		}
 		a.mu.Unlock()

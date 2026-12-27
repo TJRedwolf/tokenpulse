@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -74,6 +75,9 @@ func (a *CatPawAdapter) Collect(ctx context.Context, roots []string, state Offse
 }
 
 func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -96,14 +100,22 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 
 	var tableName string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='t_ui_messages'").Scan(&tableName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) && hasSig && ctx.Err() == nil {
+			a.mu.Lock()
+			if a.dbSigs == nil {
+				a.dbSigs = make(map[string]sqliteSigCacheEntry)
+			}
+			a.dbSigs[dbPath] = sqliteSigCacheEntry{sig: sig, watermark: watermark}
+			a.mu.Unlock()
+		}
 		return nil
 	}
 
-	whereClause := ""
-	var args []any
+	whereClause := " WHERE length(content) <= ?"
+	args := []any{maxSQLiteRowTextBytes}
 	if watermark > 0 {
-		whereClause = " WHERE create_time >= ?"
-		args = []any{watermark}
+		whereClause = " WHERE create_time >= ? AND length(content) <= ?"
+		args = []any{watermark, maxSQLiteRowTextBytes}
 	}
 	rows, err := db.QueryContext(ctx,
 		`WITH messages AS (
@@ -175,7 +187,7 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 		}
 
 		crTok := maxInt64Zero(cacheRead.Int64)
-		if !cacheRead.Valid {
+		if !cacheRead.Valid || (crTok == 0 && cached > 0) {
 			crTok = maxInt64Zero(cached)
 			input = subtractCacheRead(input, crTok)
 		}
@@ -189,6 +201,10 @@ func (a *CatPawAdapter) collectCatPawDB(ctx context.Context, dbPath, deviceID st
 		if rec, ok := buildRecord(deviceID, protocol.ToolCatPaw, model, sessionID, dedupMsgID, "", input, output, crTok, cacheWrite, ts); ok {
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {

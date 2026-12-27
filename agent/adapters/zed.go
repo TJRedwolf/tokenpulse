@@ -55,9 +55,8 @@ func releaseZstdDecoder(dec *zstd.Decoder) {
 
 // ZedAdapter is a read-only adapter for Zed AI threads SQLite database (threads.db).
 type ZedAdapter struct {
-	mu          sync.Mutex
-	seen        map[string]map[string]sessionTokenWatermark
-	lastUpdated map[string]string
+	mu   sync.Mutex
+	seen map[string]map[string]sessionTokenWatermark
 }
 
 func (a *ZedAdapter) Name() string {
@@ -109,11 +108,6 @@ func (a *ZedAdapter) Collect(ctx context.Context, roots []string, state OffsetSt
 				delete(a.seen, dbPath)
 			}
 		}
-		for dbPath := range a.lastUpdated {
-			if _, ok := activeDBs[dbPath]; !ok {
-				delete(a.lastUpdated, dbPath)
-			}
-		}
 		a.mu.Unlock()
 	}
 
@@ -121,7 +115,10 @@ func (a *ZedAdapter) Collect(ctx context.Context, roots []string, state OffsetSt
 }
 
 func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	sig := sqliteSigHash(dbPath)
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
+	sig := sqliteSigHashStable(dbPath)
 	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
 		return nil
 	}
@@ -152,23 +149,14 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 	}
 
 	a.mu.Lock()
-	prevLastUpdated := a.lastUpdated[dbPath]
 	nextSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
 	for k, v := range a.seen[dbPath] {
 		nextSeen[k] = v
 	}
 	a.mu.Unlock()
 
-	var (
-		rows *sql.Rows
-	)
-	if cols["updated_at"] && prevLastUpdated != "" {
-		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE updated_at >= ? AND length(data) <= ?`, updatedExpr, createdExpr)
-		rows, err = db.QueryContext(ctx, q, prevLastUpdated, maxZedDataBytes)
-	} else {
-		q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE length(data) <= ?`, updatedExpr, createdExpr)
-		rows, err = db.QueryContext(ctx, q, maxZedDataBytes)
-	}
+	q := fmt.Sprintf(`SELECT COALESCE(id, ''), %s, %s, COALESCE(data_type, ''), data FROM threads WHERE length(data) <= ?`, updatedExpr, createdExpr)
+	rows, err := db.QueryContext(ctx, q, maxZedDataBytes)
 	if err != nil {
 		return nil
 	}
@@ -179,7 +167,7 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		defer releaseZstdDecoder(dec)
 	}
 
-	maxUpdated := prevLastUpdated
+	incomplete := false
 	var totalZstdBytes int64
 	var out []protocol.UsageRecordDTO
 
@@ -195,9 +183,6 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		if id == "" || len(rawData) == 0 {
 			continue
 		}
-		if updatedAt != "" && updatedAt > maxUpdated {
-			maxUpdated = updatedAt
-		}
 
 		var jsonBytes []byte
 		switch strings.ToLower(strings.TrimSpace(dataType)) {
@@ -208,9 +193,11 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 			jsonBytes = rawData
 		case "zstd":
 			if dec == nil || totalZstdBytes >= maxZedZstdScanBudget {
+				incomplete = true
 				continue
 			}
 			if err := dec.Reset(bytes.NewReader(rawData)); err != nil {
+				incomplete = true
 				continue
 			}
 			remaining := maxZedZstdScanBudget - totalZstdBytes
@@ -221,6 +208,7 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 			decompressed, err := io.ReadAll(io.LimitReader(dec, rowLimit+1))
 			totalZstdBytes += int64(len(decompressed))
 			if err != nil || int64(len(decompressed)) > rowLimit {
+				incomplete = true
 				continue
 			}
 			jsonBytes = decompressed
@@ -280,16 +268,21 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		}
 
 		prev, hasPrev := nextSeen[id]
-		nextSeen[id] = wm
 		if !hasPrev {
 			prev, hasPrev = loadSessionWatermark(state, "zed:"+dbPath+":"+id)
 		}
 		emitIn, emitOut, emitCR, emitCW, changed := wm.delta(prev, hasPrev)
 		if !changed {
+			if hasPrev {
+				nextSeen[id] = prev
+			}
 			continue
 		}
-		saveSessionWatermark(state, "zed:"+dbPath+":"+id, wm)
 
+		mergedWM := wm
+		if hasPrev {
+			mergedWM = prev.mergeMax(wm)
+		}
 		model := "unknown"
 		if thread.Model != nil && strings.TrimSpace(thread.Model.Model) != "" {
 			model = strings.TrimSpace(thread.Model.Model)
@@ -305,24 +298,24 @@ func (a *ZedAdapter) collectZedDB(ctx context.Context, dbPath, deviceID string, 
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		totalTok := satAddTokens(satAddTokens(wm.input, wm.output), satAddTokens(wm.cacheRead, wm.cacheWrite))
+		totalTok := satAddTokens(satAddTokens(mergedWM.input, mergedWM.output), satAddTokens(mergedWM.cacheRead, mergedWM.cacheWrite))
 		if rec, ok := buildRecord(deviceID, protocol.ToolZed, model, id, fmt.Sprintf("%s-%d", id, totalTok), "", emitIn, emitOut, emitCR, emitCW, ts); ok {
+			nextSeen[id] = mergedWM
+			saveSessionWatermark(state, "zed:"+dbPath+":"+id, mergedWM)
 			out = append(out, rec)
 		}
 	}
 
-	if rows.Err() == nil && ctx.Err() == nil {
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
+	}
+
+	if rows.Err() == nil && ctx.Err() == nil && !incomplete {
 		a.mu.Lock()
 		if a.seen == nil {
 			a.seen = make(map[string]map[string]sessionTokenWatermark)
 		}
-		if a.lastUpdated == nil {
-			a.lastUpdated = make(map[string]string)
-		}
 		a.seen[dbPath] = nextSeen
-		if maxUpdated != "" {
-			a.lastUpdated[dbPath] = maxUpdated
-		}
 		a.mu.Unlock()
 		if state != nil && sig != 0 {
 			state.SetOffset(dbPath, sig)

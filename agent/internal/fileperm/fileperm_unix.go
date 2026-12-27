@@ -38,3 +38,17 @@ func VerifyOwnerOnly(path string) error {
 	}
 	return nil
 }
+
+// VerifyOwnerOnlyReadable verifies that a runtime credential file is not accessible to group or
+// others on POSIX platforms. Unlike VerifyOwnerOnly it accepts any owner-only mode (e.g. a
+// read-only 0400 Docker/Kubernetes secret as well as 0600).
+func VerifyOwnerOnlyReadable(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if perm := info.Mode().Perm(); perm&0o177 != 0 {
+		return fmt.Errorf("expected owner-only permissions (0600 or 0400) on %s, got %#o", path, perm)
+	}
+	return nil
+}

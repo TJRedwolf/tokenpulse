@@ -109,7 +109,10 @@ func (a *CursorAdapter) Collect(ctx context.Context, roots []string, state Offse
 }
 
 func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	sig := sqliteSigHash(dbPath)
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
+	sig := sqliteSigHashStable(dbPath)
 	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
 		return nil
 	}
@@ -128,7 +131,7 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 	rows, err := db.QueryContext(ctx, `WITH composers AS (
 			SELECT key, CAST(value AS TEXT) AS raw
 			FROM cursorDiskKV
-			WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 100
+			WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 100 AND length(value) <= ?
 		)
 		SELECT key,
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.createdAt') AS TEXT) END, ''),
@@ -137,7 +140,7 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.modelConfig.modelName') AS TEXT) END, ''),
 			COALESCE(CASE WHEN json_valid(raw) THEN CAST(json_extract(raw, '$.usageData.default.costInCents') AS REAL) END, 0),
 			CASE WHEN json_valid(raw) THEN 1 ELSE 0 END
-		FROM composers`)
+		FROM composers`, maxSQLiteRowTextBytes)
 	if err != nil {
 		return nil
 	}
@@ -270,8 +273,6 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 			break
 		}
 		curWM := bubbleTotals[c.id]
-		inTok, outTok := curWM.input, curWM.output
-		nextSeen[c.id] = curWM
 
 		prev, hasPrev := prevDBSeen[c.id]
 		if !hasPrev {
@@ -279,9 +280,15 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 		}
 		emitIn, emitOut, _, _, changed := curWM.delta(prev, hasPrev)
 		if !changed {
+			if hasPrev {
+				nextSeen[c.id] = prev
+			}
 			continue
 		}
-		saveSessionWatermark(state, "cursor:"+dbPath+":"+c.id, curWM)
+		mergedWM := curWM
+		if hasPrev {
+			mergedWM = prev.mergeMax(curWM)
+		}
 		ts := parseTimestamp(c.lastUpdatedAt)
 		if bTS := bubbleLatestTS[c.id]; !bTS.IsZero() && bTS.After(ts) {
 			ts = bTS
@@ -296,16 +303,25 @@ func (a *CursorAdapter) collectCursorDB(ctx context.Context, dbPath, deviceID st
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		totalTok := inTok + outTok
+		totalTok := satAddTokens(mergedWM.input, mergedWM.output)
 		rec, ok := buildRecord(deviceID, protocol.ToolCursor, c.model, c.id, fmt.Sprintf("%s-%d", c.id, totalTok), "", emitIn, emitOut, 0, 0, ts)
 		if !ok {
+			if hasPrev {
+				nextSeen[c.id] = prev
+			}
 			continue
 		}
 		if !hasPrev && c.costUSD > 0 {
 			cost := c.costUSD
 			rec.CostUSD = &cost
 		}
+		nextSeen[c.id] = mergedWM
+		saveSessionWatermark(state, "cursor:"+dbPath+":"+c.id, mergedWM)
 		out = append(out, rec)
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if ctx.Err() == nil {
@@ -336,7 +352,7 @@ func (a *CursorAdapter) scanCursorBubbleRows(ctx context.Context, db *sql.DB, fn
 func scanCursorBubbleRows(ctx context.Context, db *sql.DB, fn func(cursorBubbleRow)) error {
 	rows, err := db.QueryContext(ctx, `SELECT key, length(CAST(value AS BLOB)) AS val_len
 		FROM cursorDiskKV
-		WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND instr(CAST(value AS TEXT), '"tokenCount"') > 0`)
+		WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND length(CAST(value AS BLOB)) <= ? AND instr(CAST(value AS TEXT), '"tokenCount"') > 0`, maxSQLiteRowTextBytes)
 	if err != nil {
 		return err
 	}

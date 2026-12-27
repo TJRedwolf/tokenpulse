@@ -9,15 +9,26 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
+const maxCopilotCoveredEntries = 10000
+
+type copilotFileCovered struct {
+	traces    map[string]struct{}
+	responses map[string]struct{}
+}
+
 // CopilotAdapter is a read-only adapter for GitHub Copilot session event logs (~/.copilot/session-state/*/events.jsonl)
 // and OpenTelemetry JSONL logs (~/.copilot/otel).
-type CopilotAdapter struct{}
+type CopilotAdapter struct {
+	mu      sync.Mutex
+	covered map[string]*copilotFileCovered
+}
 
 func (a *CopilotAdapter) Name() string {
 	return protocol.ToolCopilot
@@ -49,11 +60,28 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activePaths := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
 		}
+		activePaths[path] = struct{}{}
+		if !canReadTrackedFile(state, path) {
+			continue
+		}
+		if info, statErr := statRegularFile(path); statErr == nil {
+			startOffset := resumeJSONLOffset(state, path, info.Size())
+			if startOffset == 0 {
+				a.mu.Lock()
+				delete(a.covered, path)
+				a.mu.Unlock()
+			}
+			if startOffset == info.Size() {
+				continue
+			}
+		}
+
 		fileSession := strings.TrimSuffix(filepathBaseNoExt(path), "")
 
 		type candidate struct {
@@ -64,6 +92,16 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 		}
 		coveredTraces := make(map[string]struct{})
 		coveredResponses := make(map[string]struct{})
+		a.mu.Lock()
+		if prev := a.covered[path]; prev != nil {
+			for k := range prev.traces {
+				coveredTraces[k] = struct{}{}
+			}
+			for k := range prev.responses {
+				coveredResponses[k] = struct{}{}
+			}
+		}
+		a.mu.Unlock()
 		var fallbacks []candidate
 
 		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
@@ -183,10 +221,10 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 			spanName := strings.ToLower(strings.TrimSpace(raw.Name))
 			isChat := opName == "chat" || strings.HasPrefix(spanName, "chat")
 			if isChat {
-				if raw.TraceID != "" {
+				if raw.TraceID != "" && len(coveredTraces) < maxCopilotCoveredEntries {
 					coveredTraces[raw.TraceID] = struct{}{}
 				}
-				if respID != "" {
+				if respID != "" && len(coveredResponses) < maxCopilotCoveredEntries {
 					coveredResponses[respID] = struct{}{}
 				}
 				records = append(records, rec)
@@ -216,6 +254,28 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 				c.ClaimFile(path)
 			}
 		}
+
+		if ctx.Err() == nil && (len(coveredTraces) > 0 || len(coveredResponses) > 0) {
+			a.mu.Lock()
+			if a.covered == nil {
+				a.covered = make(map[string]*copilotFileCovered)
+			}
+			a.covered[path] = &copilotFileCovered{
+				traces:    coveredTraces,
+				responses: coveredResponses,
+			}
+			a.mu.Unlock()
+		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for p := range a.covered {
+			if _, ok := activePaths[p]; !ok {
+				delete(a.covered, p)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil

@@ -44,6 +44,7 @@ func qoderDefaultRoots() []string {
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
 		roots = append(roots,
 			filepath.Join(localAppData, ".qoder", "logs", "sessions"),
+			filepath.Join(localAppData, ".qoder", "projects"),
 			filepath.Join(localAppData, ".qoder-cn", "logs", "sessions"),
 			filepath.Join(localAppData, ".qoder-cn", "projects"),
 		)
@@ -185,6 +186,9 @@ func collectQoderSegmentJSONL(ctx context.Context, path, deviceID string, state 
 }
 
 func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -213,27 +217,46 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 	var recTable string
 	hasChatRecord := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_record'").Scan(&recTable) == nil
 
+	msgCols := sqliteTableColumns(ctx, db, "chat_message")
+	wmCol := "m.gmt_create"
+	wmExpr := "COALESCE(m.gmt_create, 0)"
+	switch {
+	case msgCols["gmt_modified"]:
+		wmCol = "m.gmt_modified"
+		wmExpr = "COALESCE(m.gmt_modified, m.gmt_create, 0)"
+	case msgCols["gmt_updated"]:
+		wmCol = "m.gmt_updated"
+		wmExpr = "COALESCE(m.gmt_updated, m.gmt_create, 0)"
+	case msgCols["updated_at"]:
+		wmCol = "m.updated_at"
+		wmExpr = "COALESCE(m.updated_at, m.gmt_create, 0)"
+	}
+
 	wmWhere := ""
-	wmOrder := "COALESCE(m.gmt_create, 0) ASC, m.id ASC"
+	wmOrder := wmExpr + " ASC, m.id ASC"
 	var args []any
 	args = append(args, maxSQLiteRowTextBytes)
 	if watermark > 0 {
-		wmWhere = " AND m.gmt_create >= ?"
-		wmOrder = "m.gmt_create ASC, m.id ASC"
-		args = append(args, watermark)
+		if wmCol != "m.gmt_create" {
+			wmWhere = fmt.Sprintf(" AND (%s >= ? OR (%s IS NULL AND m.gmt_create >= ?))", wmCol, wmCol)
+			args = append(args, watermark, watermark)
+		} else {
+			wmWhere = " AND m.gmt_create >= ?"
+			args = append(args, watermark)
+		}
 	}
-	q := `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''), ''
+	q := fmt.Sprintf(`SELECT m.id, COALESCE(m.session_id, ''), %s, COALESCE(m.token_info, ''), ''
 		FROM chat_message m
-		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?` + wmWhere + `
-		ORDER BY ` + wmOrder
+		WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?%s
+		ORDER BY %s`, wmExpr, wmWhere, wmOrder)
 	if hasChatRecord {
 		args = append([]any{maxSQLiteRowTextBytes}, args...)
-		q = `SELECT m.id, COALESCE(m.session_id, ''), COALESCE(m.gmt_create, 0), COALESCE(m.token_info, ''),
+		q = fmt.Sprintf(`SELECT m.id, COALESCE(m.session_id, ''), %s, COALESCE(m.token_info, ''),
 			CASE WHEN length(COALESCE(r.extra, '')) <= ? THEN COALESCE(r.extra, '') ELSE '' END
 			FROM chat_message m
 			LEFT JOIN chat_record r ON m.request_id = r.request_id
-			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?` + wmWhere + `
-			ORDER BY ` + wmOrder
+			WHERE m.role = 'assistant' AND length(COALESCE(m.token_info, '')) > 2 AND length(COALESCE(m.token_info, '')) <= ?%s
+			ORDER BY %s`, wmExpr, wmWhere, wmOrder)
 	}
 
 	rows, err := db.QueryContext(ctx, q, args...)
@@ -273,13 +296,6 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 				continue
 			}
 		}
-		if gmtCreate > maxCreated {
-			maxCreated = gmtCreate
-			atMaxIDs = make(map[string]struct{})
-		}
-		if gmtCreate == maxCreated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
-			atMaxIDs[id] = struct{}{}
-		}
 
 		var ti struct {
 			PromptTokens     int64 `json:"prompt_tokens"`
@@ -289,12 +305,9 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 		if json.Unmarshal([]byte(tokenInfoRaw), &ti) != nil {
 			continue
 		}
-		crTok := ti.CachedTokens
-		inTok := ti.PromptTokens - crTok
-		if inTok < 0 {
-			inTok = 0
-		}
-		outTok := ti.CompletionTokens
+		crTok := maxInt64Zero(ti.CachedTokens)
+		inTok := subtractCacheRead(ti.PromptTokens, crTok)
+		outTok := maxInt64Zero(ti.CompletionTokens)
 		if inTok == 0 && outTok == 0 && crTok == 0 {
 			continue
 		}
@@ -318,8 +331,19 @@ func (a *QoderAdapter) collectQoderDB(ctx context.Context, dbPath, deviceID stri
 			ts = time.Now().UTC()
 		}
 		if rec, ok := buildRecord(deviceID, protocol.ToolQoder, model, sessionID, id, "", inTok, outTok, crTok, 0, ts); ok {
+			if gmtCreate > maxCreated {
+				maxCreated = gmtCreate
+				atMaxIDs = make(map[string]struct{})
+			}
+			if gmtCreate == maxCreated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
+				atMaxIDs[id] = struct{}{}
+			}
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {

@@ -152,8 +152,11 @@ type hermesUsageBucket struct {
 }
 
 func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	offsetKey := "hermes-v2\x00" + dbPath
-	sig := sqliteSigHash(dbPath)
+	sig := sqliteSigHashStable(dbPath)
 	if sig != 0 && state != nil && state.GetOffset(offsetKey) == sig {
 		return nil
 	}
@@ -210,12 +213,16 @@ func (a *HermesAdapter) collectHermesStateDB(ctx context.Context, dbPath, device
 		out = append(out, recs...)
 	}
 
-	if hasSessionsTable && ctx.Err() == nil {
+	if hasSessionsTable && queryOK && ctx.Err() == nil {
 		ok, recs := collectHermesSessionsFallback(ctx, db, dbPath, deviceID, state, sessionCols, prevDBSeen, nextSeen, coveredSessions)
 		if !ok {
 			queryOK = false
 		}
 		out = append(out, recs...)
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if queryOK && ctx.Err() == nil {
@@ -323,10 +330,10 @@ func collectHermesModelUsageTable(
 			}
 			sessBuckets[bucketID] = b
 		}
-		b.wm.input += inTok
-		b.wm.output += outTok
-		b.wm.cacheRead += crTok
-		b.wm.cacheWrite += cwTok
+		b.wm.input = satAddTokens(b.wm.input, inTok)
+		b.wm.output = satAddTokens(b.wm.output, outTok)
+		b.wm.cacheRead = satAddTokens(b.wm.cacheRead, crTok)
+		b.wm.cacheWrite = satAddTokens(b.wm.cacheWrite, cwTok)
 
 		if ls := parseTimestamp(lastRaw); !ls.IsZero() && ls.After(b.lastSeen) {
 			b.lastSeen = ls
@@ -366,8 +373,8 @@ func collectHermesModelUsageTable(
 					return pi
 				}
 			}
-			ti := bi.wm.input + bi.wm.output + bi.wm.cacheRead + bi.wm.cacheWrite
-			tj := bj.wm.input + bj.wm.output + bj.wm.cacheRead + bj.wm.cacheWrite
+			ti := satAddTokens(satAddTokens(bi.wm.input, bi.wm.output), satAddTokens(bi.wm.cacheRead, bi.wm.cacheWrite))
+			tj := satAddTokens(satAddTokens(bj.wm.input, bj.wm.output), satAddTokens(bj.wm.cacheRead, bj.wm.cacheWrite))
 			if ti != tj {
 				return ti > tj
 			}
@@ -411,7 +418,6 @@ func collectHermesModelUsageTable(
 
 		for _, b := range buckets {
 			curWM := b.wm
-			nextSeen[b.bucketID] = curWM
 
 			prev := prevByBucket[b.bucketID]
 			seenBefore := seenByBucket[b.bucketID]
@@ -431,10 +437,17 @@ func collectHermesModelUsageTable(
 			}
 
 			emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, seenBefore)
-			if changed || migratingLegacy {
-				saveSessionWatermark(state, "hermes:"+dbPath+":"+b.bucketID, curWM)
+			mergedWM := curWM
+			if seenBefore {
+				mergedWM = prev.mergeMax(curWM)
 			}
 			if !changed {
+				if migratingLegacy {
+					nextSeen[b.bucketID] = mergedWM
+					saveSessionWatermark(state, "hermes:"+dbPath+":"+b.bucketID, mergedWM)
+				} else if seenBefore {
+					nextSeen[b.bucketID] = prev
+				}
 				continue
 			}
 
@@ -449,8 +462,10 @@ func collectHermesModelUsageTable(
 			if ts.IsZero() {
 				ts = time.Now().UTC()
 			}
-			msgID := fmt.Sprintf("%s-%d-%d-%d-%d", b.bucketID, curWM.input, curWM.output, curWM.cacheRead, curWM.cacheWrite)
+			msgID := fmt.Sprintf("%s-%d-%d-%d-%d", b.bucketID, mergedWM.input, mergedWM.output, mergedWM.cacheRead, mergedWM.cacheWrite)
 			if rec, ok := buildRecord(deviceID, protocol.ToolHermes, b.model, b.sessionID, msgID, "", emitIn, emitOut, emitCR, emitCW, ts); ok {
+				nextSeen[b.bucketID] = mergedWM
+				saveSessionWatermark(state, "hermes:"+dbPath+":"+b.bucketID, mergedWM)
 				out = append(out, rec)
 			}
 		}
@@ -524,12 +539,11 @@ func collectHermesSessionsFallback(
 		cwTok = maxInt64Zero(cwTok)
 
 		curWM := sessionTokenWatermark{
-			input:      inTok,
-			output:     outTok,
-			cacheRead:  crTok,
-			cacheWrite: cwTok,
+			input:      clampTokens(inTok),
+			output:     clampTokens(outTok),
+			cacheRead:  clampTokens(crTok),
+			cacheWrite: clampTokens(cwTok),
 		}
-		nextSeen[id] = curWM
 
 		prev, seenBefore := prevDBSeen[id]
 		if !seenBefore {
@@ -537,11 +551,17 @@ func collectHermesSessionsFallback(
 		}
 		emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, seenBefore)
 		if !changed {
+			if seenBefore {
+				nextSeen[id] = prev
+			}
 			continue
 		}
-		saveSessionWatermark(state, "hermes:"+dbPath+":"+id, curWM)
+		mergedWM := curWM
+		if seenBefore {
+			mergedWM = prev.mergeMax(curWM)
+		}
 
-		totalTok := inTok + outTok + crTok + cwTok
+		totalTok := satAddTokens(satAddTokens(mergedWM.input, mergedWM.output), satAddTokens(mergedWM.cacheRead, mergedWM.cacheWrite))
 		msgID := fmt.Sprintf("%s-%d", id, totalTok)
 		ts := firstValidTime(updatedRaw, endedRaw)
 		if ts.IsZero() {
@@ -555,6 +575,8 @@ func collectHermesSessionsFallback(
 			ts = time.Now().UTC()
 		}
 		if rec, ok := buildRecord(deviceID, protocol.ToolHermes, model, id, msgID, "", emitIn, emitOut, emitCR, emitCW, ts); ok {
+			nextSeen[id] = mergedWM
+			saveSessionWatermark(state, "hermes:"+dbPath+":"+id, mergedWM)
 			out = append(out, rec)
 		}
 	}

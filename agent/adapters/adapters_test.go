@@ -1083,11 +1083,18 @@ func TestOpenCodeFilterInvalidJSONAndSameMsSQLite(t *testing.T) {
 
 	// Fix msg-1.json and insert a same-ms row in SQLite.
 	writeFixture(t, msgPath, `{"id":"msg-oc-good","sessionID":"s1","modelID":"claude-3-7-sonnet","tokens":{"input":30,"output":10}}`)
+	oldTime := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(msgPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 	payload2 := `{"model":{"id":"gpt-5"},"tokens":{"input":200,"output":40}}`
 	if _, err := db.Exec(`INSERT INTO session_message VALUES ('msg_2','ses_1','assistant',2,1792055732619,1792055732619,?)`, payload2); err != nil {
 		t.Fatalf("insert 2: %v", err)
 	}
 	_ = db.Close()
+	if err := os.Chtimes(dbPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 
 	recs2, err := adapter.Collect(context.Background(), []string{dir}, st)
 	if err != nil {
@@ -1908,6 +1915,10 @@ func TestCursorAdapterBubbleQueryFailureDoesNotCommitState(t *testing.T) {
 		INSERT INTO cursorDiskKV VALUES ('composerData:comp1', ?);
 		INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', '{"type":2,"text":"SECRET_RESPONSE_DO_NOT_LEAK","tokenCount":{"inputTokens":100,"outputTokens":40}}');
 	`, composerVal)
+	oldTime := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(dbPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 
 	adapter := &CursorAdapter{}
 	st := newMemStore()
@@ -2545,6 +2556,10 @@ func TestNewAdaptersRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldAlmaTime := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(almaDBPath, oldAlmaTime, oldAlmaTime); err != nil {
+		t.Fatal(err)
+	}
 	alma := &AlmaAdapter{}
 	almaState := newMemStore()
 	r1, err := alma.Collect(context.Background(), []string{almaDir}, almaState)
@@ -2934,29 +2949,27 @@ func TestAlmaOffsetSurvivesPruneAndLegacyMigration(t *testing.T) {
 }
 
 func TestZedAndKiroPruneStaleCacheEntries(t *testing.T) {
-	// Zed: deleted threads.db should clear both seen and lastUpdated.
+	// Zed: deleted threads.db should clear seen.
 	zedDir := t.TempDir()
 	zedDB := filepath.Join(zedDir, "threads.db")
 	zed := &ZedAdapter{
-		seen:        map[string]map[string]sessionTokenWatermark{zedDB: {}},
-		lastUpdated: map[string]string{zedDB: "2026-12-10T00:00:00Z"},
+		seen: map[string]map[string]sessionTokenWatermark{zedDB: {}},
 	}
 	if _, err := zed.Collect(context.Background(), []string{zedDir}, newMemStore()); err != nil {
 		t.Fatalf("zed collect: %v", err)
 	}
 	zed.mu.Lock()
 	zedSeenLen := len(zed.seen)
-	zedLastLen := len(zed.lastUpdated)
 	zed.mu.Unlock()
-	if zedSeenLen != 0 || zedLastLen != 0 {
-		t.Fatalf("expected zed caches pruned, got seen=%d lastUpdated=%d", zedSeenLen, zedLastLen)
+	if zedSeenLen != 0 {
+		t.Fatalf("expected zed caches pruned, got seen=%d", zedSeenLen)
 	}
 
 	// Kiro: deleted devdata.sqlite should clear dbSigs.
 	kiroDir := t.TempDir()
 	kiroDB := filepath.Join(kiroDir, "devdata.sqlite")
 	kiro := &KiroAdapter{
-		dbSigs: map[string]int64{kiroDB: 12345},
+		dbSigs: map[string]sqliteSigCacheEntry{kiroDB: {watermark: 12345}},
 	}
 	if _, err := kiro.Collect(context.Background(), []string{kiroDir}, newMemStore()); err != nil {
 		t.Fatalf("kiro collect: %v", err)
@@ -4229,4 +4242,367 @@ func TestSecurityClineUIMessagesSparseIndices(t *testing.T) {
 	if recs[0].DedupKey != wantKey0 || recs[1].DedupKey != wantKey1 {
 		t.Fatalf("dedup keys changed: got [%s, %s], want [%s, %s]", recs[0].DedupKey, recs[1].DedupKey, wantKey0, wantKey1)
 	}
+}
+
+func TestAuditFixesRegressions(t *testing.T) {
+	appendFixture := func(t *testing.T, path, content string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("PiIncrementalAndColdRestartPreserveMeta", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "file-name.jsonl")
+		writeFixture(t, p, strings.Join([]string{
+			`{"type":"session","id":"sess-pi-real","timestamp":"2026-12-10T10:00:00Z"}`,
+			`{"type":"message","id":"m1","timestamp":"2026-12-10T10:00:05Z","message":{"role":"assistant","model":"claude-sonnet-4","usage":{"input":10,"output":5}}}`,
+		}, "\n")+"\n")
+
+		st := newMemStore()
+		a := &PiAdapter{}
+		r1, err := a.Collect(context.Background(), []string{dir}, st)
+		if err != nil || len(r1) != 1 {
+			t.Fatalf("poll 1: recs=%+v err=%v", r1, err)
+		}
+		if r1[0].SessionHash != protocol.HashOneWay("sess-pi-real") {
+			t.Fatalf("poll 1 session hash mismatch")
+		}
+
+		// Append entry without model and one inherited entry before sessionStart.
+		appendFixture(t, p, strings.Join([]string{
+			`{"type":"message","id":"m-fork","timestamp":"2026-12-10T09:59:00Z","message":{"role":"assistant","usage":{"input":99,"output":99}}}`,
+			`{"type":"message","id":"m2","timestamp":"2026-12-10T10:01:00Z","message":{"role":"assistant","usage":{"input":20,"output":8}}}`,
+		}, "\n")+"\n")
+		r2, err := a.Collect(context.Background(), []string{dir}, st)
+		if err != nil || len(r2) != 1 || r2[0].Model != "claude-sonnet-4" || r2[0].SessionHash != protocol.HashOneWay("sess-pi-real") {
+			t.Fatalf("poll 2 (cached): recs=%+v err=%v", r2, err)
+		}
+
+		// Cold restart with fresh PiAdapter instance must recover header meta + lastModel.
+		appendFixture(t, p, `{"type":"message","id":"m3","timestamp":"2026-12-10T10:02:00Z","message":{"role":"assistant","usage":{"input":30,"output":9}}}`+"\n")
+		r3, err := (&PiAdapter{}).Collect(context.Background(), []string{dir}, st)
+		if err != nil || len(r3) != 1 || r3[0].Model != "claude-sonnet-4" || r3[0].SessionHash != protocol.HashOneWay("sess-pi-real") {
+			t.Fatalf("poll 3 (cold restart): recs=%+v err=%v", r3, err)
+		}
+	})
+
+	t.Run("DeepSeekHarnessV1SeedUsesPhysicalLineIndex", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "sessions", "proj", "s1", "session.jsonl")
+		writeFixture(t, p, strings.Join([]string{
+			`{"type":"session","id":"dsh-v1-seed","version":1,"isSeeded":true,"seedLength":3}`,
+			`{"type":"user/message","text":"filler-1"}`,
+			`{"type":"user/message","text":"filler-2"}`,
+			`{"type":"assistant/message","seq":4,"time":"2026-12-10T10:00:00Z","data":{"model":"deepseek-chat","usage":{"inputTokens":123,"outputTokens":45}}}`,
+		}, "\n")+"\n")
+		recs, err := (&DeepSeekHarnessAdapter{}).Collect(context.Background(), []string{dir}, newMemStore())
+		if err != nil || len(recs) != 1 || recs[0].InputTokens != 123 || recs[0].OutputTokens != 45 {
+			t.Fatalf("expected v1 seeded record after physical line 3, got recs=%+v err=%v", recs, err)
+		}
+	})
+
+	t.Run("CopilotOTelCoveredTracesAcrossPolls", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "otel.jsonl")
+		writeFixture(t, p, `{"name":"chat gpt-4o","traceId":"tr-1","spanId":"sp-child","attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"gpt-4o","gen_ai.usage.input_tokens":50,"gen_ai.usage.output_tokens":10}}`+"\n")
+		st := newMemStore()
+		a := &CopilotAdapter{}
+		r1, err := a.Collect(context.Background(), []string{dir}, st)
+		if err != nil || len(r1) != 1 {
+			t.Fatalf("poll 1: recs=%+v err=%v", r1, err)
+		}
+		appendFixture(t, p, `{"name":"invoke_agent","traceId":"tr-1","spanId":"sp-parent","attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.request.model":"gpt-4o","gen_ai.usage.input_tokens":50,"gen_ai.usage.output_tokens":10}}`+"\n")
+		r2, err := a.Collect(context.Background(), []string{dir}, st)
+		if err != nil || len(r2) != 0 {
+			t.Fatalf("expected parent span suppressed by cross-poll coveredTraces, got recs=%+v err=%v", r2, err)
+		}
+	})
+
+	t.Run("AntigravityUsedStepsAcrossPollsAndTransientDBNoFallback", func(t *testing.T) {
+		root := t.TempDir()
+		convID := "conv-ag-1"
+		dbPath := filepath.Join(root, "conversations", convID+".db")
+		txPath := filepath.Join(root, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+		writeFixture(t, txPath, `{"step_index":0,"model":"gemini-2.5-pro","input_tokens":999,"output_tokens":999,"created_at":"2026-12-10T10:00:00Z"}`+"\n")
+
+		// Corrupt DB must NOT fall back to transcript.jsonl.
+		writeFixture(t, dbPath, "not-a-sqlite-db")
+		st := newMemStore()
+		a := &AntigravityAdapter{}
+		rBad, err := a.Collect(context.Background(), []string{root}, st)
+		if err != nil || len(rBad) != 0 {
+			t.Fatalf("corrupt db must not fall back to transcript, got recs=%+v err=%v", rBad, err)
+		}
+
+		// Valid DB without gen_metadata DOES fall back to transcript.jsonl.
+		_ = os.Remove(dbPath)
+		seedSQLite(t, dbPath, `CREATE TABLE unrelated (id INTEGER PRIMARY KEY);`)
+		rMissing, err := (&AntigravityAdapter{}).Collect(context.Background(), []string{root}, newMemStore())
+		if err != nil || len(rMissing) != 1 || rMissing[0].InputTokens != 999 {
+			t.Fatalf("missing gen_metadata table should fall back to transcript, got recs=%+v err=%v", rMissing, err)
+		}
+
+		// Same stepIdx across two polls preserves step-<N> on first and gen-<idx> on second.
+		stepRoot := t.TempDir()
+		stepDBPath := filepath.Join(stepRoot, "conversations", convID+".db")
+		encodeVarint := func(v uint64) []byte {
+			var b [10]byte
+			return b[:binary.PutUvarint(b[:], v)]
+		}
+		encodeBytes := func(fn uint64, val []byte) []byte {
+			var out []byte
+			out = append(out, encodeVarint((fn<<3)|2)...)
+			out = append(out, encodeVarint(uint64(len(val)))...)
+			return append(out, val...)
+		}
+		encodeUint := func(fn, v uint64) []byte {
+			var out []byte
+			out = append(out, encodeVarint((fn<<3)|0)...)
+			return append(out, encodeVarint(v)...)
+		}
+		mkStep := func(respID string, ts uint64) []byte {
+			var tsMsg []byte
+			tsMsg = append(tsMsg, encodeUint(1, ts)...)
+			var meta []byte
+			meta = append(meta, encodeBytes(1, tsMsg)...)
+			meta = append(meta, encodeBytes(35, []byte(respID))...)
+			return meta
+		}
+		mkGen := func(respID, model string, in, out uint64) []byte {
+			var usage []byte
+			usage = append(usage, encodeUint(2, in)...)
+			usage = append(usage, encodeUint(3, out)...)
+			usage = append(usage, encodeBytes(7, []byte(respID))...)
+			var inner []byte
+			inner = append(inner, encodeBytes(4, usage)...)
+			inner = append(inner, encodeBytes(19, []byte(model))...)
+			return encodeBytes(1, inner)
+		}
+		if err := os.MkdirAll(filepath.Dir(stepDBPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sdb, err := sql.Open("sqlite", stepDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Exec(`CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Exec(`INSERT INTO steps VALUES (5, ?)`, mkStep("resp-shared", 1765360800)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Exec(`INSERT INTO gen_metadata VALUES (0, ?)`, mkGen("resp-shared", "gemini-2.5-pro", 10, 2)); err != nil {
+			t.Fatal(err)
+		}
+		_ = sdb.Close()
+		st2 := newMemStore()
+		ag2 := &AntigravityAdapter{}
+		r1, err := ag2.Collect(context.Background(), []string{stepRoot}, st2)
+		if err != nil || len(r1) != 1 {
+			t.Fatalf("ag poll 1: recs=%+v err=%v", r1, err)
+		}
+		wantFirst := protocol.MakeDedupKey(st2.DeviceID(), protocol.ToolAntigravity, convID, "step-5")
+		if r1[0].DedupKey != wantFirst {
+			t.Fatalf("expected first gen to keep step-5 key, got %s", r1[0].DedupKey)
+		}
+		db, err := sql.Open("sqlite", stepDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`INSERT INTO gen_metadata VALUES (1, ?)`, mkGen("resp-shared", "gemini-2.5-pro", 20, 4))
+		_ = db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := ag2.Collect(context.Background(), []string{stepRoot}, st2)
+		if err != nil || len(r2) != 1 {
+			t.Fatalf("ag poll 2: recs=%+v err=%v", r2, err)
+		}
+		wantSecond := protocol.MakeDedupKey(st2.DeviceID(), protocol.ToolAntigravity, convID, "gen-1")
+		if r2[0].DedupKey != wantSecond {
+			t.Fatalf("expected second gen on same step to use gen-1 key, got %s", r2[0].DedupKey)
+		}
+	})
+
+	t.Run("ZedCorruptZstdDoesNotCommitSigAndParseTimestampFormats", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "threads.db")
+		seedSQLite(t, dbPath, `
+			CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at TEXT, created_at TEXT, data_type TEXT, data BLOB);
+			INSERT INTO threads VALUES ('th-bad', '2026-12-10T10:00:00Z', '2026-12-10T09:00:00Z', 'zstd', X'DEADBEEF');
+		`)
+		old := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+		_ = os.Chtimes(dbPath, old, old)
+		st := newMemStore()
+		_, _ = (&ZedAdapter{}).Collect(context.Background(), []string{dir}, st)
+		if off := st.GetOffset(dbPath); off != 0 {
+			t.Fatalf("corrupt zstd row must not commit db sig offset, got %d", off)
+		}
+
+		// parseTimestamp handles space-separated fractional/timezone formats and time.Time.
+		for _, in := range []any{
+			"2026-12-10 10:00:00.123456Z",
+			"2026-12-10 10:00:00.123 +0800",
+			"2026-12-10 10:00:00.123+08:00",
+			time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC),
+		} {
+			if parseTimestamp(in).IsZero() {
+				t.Fatalf("parseTimestamp(%v) returned zero time", in)
+			}
+		}
+		if !parseTimestamp(float64(1e30)).IsZero() {
+			t.Fatalf("out-of-range float timestamp must return zero time")
+		}
+	})
+
+	t.Run("SQLiteSigHashNoSymmetricCancelAndReadDirPermission", func(t *testing.T) {
+		sigA := sqliteFileSig{dbSize: 100, dbMtime: 500, walExist: true, walSize: 100, walMtime: 500}
+		sigB := sqliteFileSig{dbSize: 200, dbMtime: 500, walExist: true, walSize: 200, walMtime: 500}
+		if hashSQLiteSig(sigA) == hashSQLiteSig(sigB) {
+			t.Fatalf("hashSQLiteSig collided for symmetric db/wal sigs")
+		}
+
+		// ideAppGlobalStorageFile respects XDG_CONFIG_HOME and hides APPDATA under AGENT_HOST_HOME.
+		t.Setenv("AGENT_HOST_HOME", "")
+		t.Setenv("XDG_CONFIG_HOME", "/custom/xdg")
+		t.Setenv("APPDATA", "/fake/appdata")
+		got := ideAppGlobalStorageFile([]string{"Code"}, "state.vscdb")
+		if len(got) == 0 || !strings.HasPrefix(got[0], "/custom/xdg/") {
+			t.Fatalf("expected XDG_CONFIG_HOME root, got %v", got)
+		}
+		t.Setenv("AGENT_HOST_HOME", "/host/home")
+		gotHost := ideAppGlobalStorageFile([]string{"Code"}, "state.vscdb")
+		for _, p := range gotHost {
+			if strings.Contains(p, "/fake/appdata") {
+				t.Fatalf("AGENT_HOST_HOME must suppress APPDATA, got %v", gotHost)
+			}
+		}
+	})
+
+	t.Run("SharedRootToolHintsOMP_Craft_Droid", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, filepath.Join(root, ".craft-agent", "s1.jsonl"), `{"model":"claude-sonnet-4","usage":{"input_tokens":10,"output_tokens":5}}`+"\n")
+		writeFixture(t, filepath.Join(root, ".droid", "s2.jsonl"), `{"model":"claude-sonnet-4","usage":{"input_tokens":20,"output_tokens":5}}`+"\n")
+		writeFixture(t, filepath.Join(root, ".omp", "s3.jsonl"), `{"model":"claude-sonnet-4","usage":{"input_tokens":30,"output_tokens":5}}`+"\n")
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ompRecs, _ := NewOMPAdapter().Collect(context.Background(), []string{root}, st.BeginCollection(protocol.ToolOMP, store.SharedRoots))
+		craftRecs, _ := NewCraftAdapter().Collect(context.Background(), []string{root}, st.BeginCollection(protocol.ToolCraft, store.SharedRoots))
+		droidRecs, _ := (&DroidAdapter{}).Collect(context.Background(), []string{root}, st.BeginCollection(protocol.ToolDroid, store.SharedRoots))
+		if len(ompRecs) != 1 || ompRecs[0].InputTokens != 30 {
+			t.Fatalf("OMP stole wrong file: %+v", ompRecs)
+		}
+		if len(craftRecs) != 1 || craftRecs[0].InputTokens != 10 {
+			t.Fatalf("Craft missed its file: %+v", craftRecs)
+		}
+		if len(droidRecs) != 1 || droidRecs[0].InputTokens != 20 {
+			t.Fatalf("Droid missed its file: %+v", droidRecs)
+		}
+	})
+
+	t.Run("CodexThreadSettingsAndCodeFuseClaudeStreaming", func(t *testing.T) {
+		dir := t.TempDir()
+		codexFile := filepath.Join(dir, "rollout-ts.jsonl")
+		writeFixture(t, codexFile, strings.Join([]string{
+			`{"type":"session_meta","payload":{"id":"s-ts","thread_settings":{"model":"gpt-5.4"}}}`,
+			`{"type":"event_msg","payload":{"info":{"last_token_usage":{"input_tokens":100,"output_tokens":10}}}}`,
+		}, "\n")+"\n")
+		crecs, err := (&CodexAdapter{}).Collect(context.Background(), []string{dir}, newMemStore())
+		if err != nil || len(crecs) != 1 || crecs[0].Model != "gpt-5.4" {
+			t.Fatalf("codex ThreadSettings model lost: recs=%+v err=%v", crecs, err)
+		}
+
+		cfDir := t.TempDir()
+		cfFile := filepath.Join(cfDir, "stream.jsonl")
+		writeFixture(t, cfFile, strings.Join([]string{
+			`{"message":{"id":"cm1","model":"claude-sonnet-4","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":2}}}`,
+			`{"message":{"id":"cm1","model":"claude-sonnet-4","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":25}}}`,
+		}, "\n")+"\n")
+		cfRecs, err := (&CodeFuseAdapter{}).Collect(context.Background(), []string{cfDir}, newMemStore())
+		if err != nil || len(cfRecs) != 1 || cfRecs[0].OutputTokens != 25 {
+			t.Fatalf("codefuse should keep final Claude frame only, got recs=%+v err=%v", cfRecs, err)
+		}
+	})
+
+	t.Run("MiniMaxPerSessionAndKiroIDAndOpenClawTSAndCustomRules", func(t *testing.T) {
+		mmDir := t.TempDir()
+		writeFixture(t, filepath.Join(mmDir, "s1", "messages.jsonl"), `{"message_id":"m-dup","message":{"role":"assistant","model":"minimax-m1","usage":{"input":10,"output":2}}}`+"\n")
+		writeFixture(t, filepath.Join(mmDir, "s2", "messages.jsonl"), `{"message_id":"m-dup","message":{"role":"assistant","model":"minimax-m1","usage":{"input":15,"output":3}}}`+"\n")
+		mmRecs, err := (&MiniMaxCodeAdapter{}).Collect(context.Background(), []string{mmDir}, newMemStore())
+		if err != nil || len(mmRecs) != 2 {
+			t.Fatalf("minimax should dedup per session, got %d recs (%v)", len(mmRecs), err)
+		}
+
+		if got := formatKiroJSONLID(json.RawMessage(`1234567`)); got != "1234567" {
+			t.Fatalf("kiro numeric ID formatted as %q, want 1234567", got)
+		}
+		if got := formatKiroJSONLID(json.RawMessage(`"  "`)); got != "" {
+			t.Fatalf("kiro blank ID should be empty, got %q", got)
+		}
+
+		ocDir := t.TempDir()
+		writeFixture(t, filepath.Join(ocDir, "s.jsonl"), `{"id":"oc1","timestamp":"2026-12-10T10:00:00Z","message":{"model":"claude-sonnet-4","timestamp":"","usage":{"input":5,"output":1}}}`+"\n")
+		ocRecs, err := (&OpenClawAdapter{}).Collect(context.Background(), []string{ocDir}, newMemStore())
+		if err != nil || len(ocRecs) != 1 || ocRecs[0].RecordedAt.Year() != 2026 {
+			t.Fatalf("openclaw should fall back to outer timestamp, got recs=%+v err=%v", ocRecs, err)
+		}
+
+		crDir := t.TempDir()
+		crFile := filepath.Join(crDir, "proj-a", "deep", "log.json")
+		writeFixture(t, crFile, `[{"model":"m1","in":10,"out":2}]`)
+		old := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+		_ = os.Chtimes(crFile, old, old)
+		cr := NewCustomRulesAdapter([]config.CustomRule{{
+			Name:   "mytool",
+			Format: "json",
+			Glob:   "proj-*/**/*.json",
+			Fields: config.CustomRuleFields{Model: "model", InputTokens: "in", OutputTokens: "out"},
+		}})
+		crState := newMemStore()
+		r1, err := cr.Collect(context.Background(), []string{crDir}, crState)
+		if err != nil || len(r1) != 1 {
+			t.Fatalf("custom_rules wildcard before ** failed: recs=%+v err=%v", r1, err)
+		}
+		writeFixture(t, crFile, `[{"model":"m1","in":10,"out":2},{"model":"m1","in":20,"out":4}]`)
+		_ = os.Chtimes(crFile, old.Add(time.Second), old.Add(time.Second))
+		r2, err := cr.Collect(context.Background(), []string{crDir}, crState)
+		if err != nil || len(r2) != 1 || r2[0].InputTokens != 20 {
+			t.Fatalf("custom_rules incremental array should emit only new item, got recs=%+v err=%v", r2, err)
+		}
+	})
+
+	t.Run("AlmaVacuumWatermarkResetAndCatPawZeroCacheFallback", func(t *testing.T) {
+		almaDir := t.TempDir()
+		almaDB := filepath.Join(almaDir, "chat_threads.db")
+		seedSQLite(t, almaDB, `
+			CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, cache_write_input_tokens INTEGER, timestamp TEXT);
+			INSERT INTO usage_records VALUES ('t1', 'claude-sonnet-4', 50, 10, 0, 0, '2026-12-10T10:00:00Z');
+		`)
+		st := newMemStore()
+		st.SetOffset("usage_records\x00"+almaDB, 999) // simulate watermark higher than rebuilt DB MAX(rowid)
+		recs, err := (&AlmaAdapter{}).Collect(context.Background(), []string{almaDir}, st)
+		if err != nil || len(recs) != 1 || recs[0].InputTokens != 50 {
+			t.Fatalf("alma should reset watermark after DB rebuild, got recs=%+v err=%v", recs, err)
+		}
+
+		cpDir := t.TempDir()
+		cpDB := filepath.Join(cpDir, "globalCache.sqlite")
+		seedSQLite(t, cpDB, `
+			CREATE TABLE t_ui_messages (message_id TEXT, conversation_id TEXT, create_time INTEGER, content TEXT);
+			INSERT INTO t_ui_messages VALUES ('m1', 'c1', 1765360800000, '{"responseId":"r1","actualUseModelName":"gpt-4o","tokenUsage":{"prompt_tokens":100,"completion_tokens":10,"cache_read_tokens":0,"prompt_tokens_details":{"cached_tokens":40}}}');
+		`)
+		cpRecs, err := (&CatPawAdapter{}).Collect(context.Background(), []string{cpDir}, newMemStore())
+		if err != nil || len(cpRecs) != 1 || cpRecs[0].CacheReadTokens != 40 || cpRecs[0].InputTokens != 60 {
+			t.Fatalf("catpaw should fall back to cached_tokens when cache_read_tokens==0, got recs=%+v err=%v", cpRecs, err)
+		}
+	})
 }

@@ -7,6 +7,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -78,14 +81,63 @@ type Updater struct {
 	binaryName string
 }
 
+// HTTPOptions configures the optional TLS trust anchor and proxy shared with the Hub API client.
+type HTTPOptions struct {
+	TLSCAFile string
+	ProxyURL  string
+}
+
 // New creates an Updater configured with the Hub base URL for same-origin /downloads/ validation.
 func New(hubBaseURL string) *Updater {
+	u, _ := NewWithOptions(hubBaseURL, HTTPOptions{})
+	return u
+}
+
+// NewWithOptions creates an Updater whose download client honors a custom CA bundle and proxy.
+func NewWithOptions(hubBaseURL string, opts HTTPOptions) (*Updater, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/")
+	transport, err := newTransport(opts)
+	if err != nil {
+		return nil, err
+	}
+	httpClient := newSafeHTTPClient(trimmed, 5*time.Minute)
+	httpClient.Transport = transport
 	return &Updater{
 		hubBaseURL: trimmed,
-		httpClient: newSafeHTTPClient(trimmed, 5*time.Minute),
+		httpClient: httpClient,
 		binaryName: platformBinaryName,
+	}, nil
+}
+
+// newTransport clones the default transport and applies the optional proxy and extra CA bundle,
+// mirroring agent/client so self-updates work wherever the Hub API client does.
+func newTransport(opts HTTPOptions) (*http.Transport, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
+		proxyURL, err := url.Parse(proxyRaw)
+		if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
+			return nil, errors.New("invalid proxy_url: must include scheme and host")
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
 	}
+	if caFile := strings.TrimSpace(opts.TLSCAFile); caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read tls_ca_file %q: %w", caFile, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("no valid PEM certificates found in tls_ca_file %q", caFile)
+		}
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    pool,
+		}
+	}
+	return transport, nil
 }
 
 func newSafeHTTPClient(hubBaseURL string, timeout time.Duration) *http.Client {
@@ -536,11 +588,16 @@ func writeTempBinary(destDir string, r io.Reader) (string, error) {
 	return tmpPath, nil
 }
 
-func newWebhookHTTPClient() *http.Client {
+func newWebhookHTTPClient(opts HTTPOptions) (*http.Client, error) {
+	transport, err := newTransport(opts)
+	if err != nil {
+		return nil, err
+	}
 	return &http.Client{
 		Timeout:       webhookTimeout,
+		Transport:     transport,
 		CheckRedirect: webhookCheckRedirect,
-	}
+	}, nil
 }
 
 func webhookCheckRedirect(req *http.Request, via []*http.Request) error {
@@ -566,7 +623,16 @@ func webhookCheckRedirect(req *http.Request, via []*http.Request) error {
 
 // TriggerWebhookUpdate sends an HTTP POST notification to the configured Docker updater webhook.
 func TriggerWebhookUpdate(ctx context.Context, currentVersion, targetVersion string) error {
-	return triggerWebhookUpdateWithClient(ctx, newWebhookHTTPClient(), currentVersion, targetVersion)
+	return TriggerWebhookUpdateWithOptions(ctx, HTTPOptions{}, currentVersion, targetVersion)
+}
+
+// TriggerWebhookUpdateWithOptions is TriggerWebhookUpdate with a custom CA bundle and proxy.
+func TriggerWebhookUpdateWithOptions(ctx context.Context, opts HTTPOptions, currentVersion, targetVersion string) error {
+	httpClient, err := newWebhookHTTPClient(opts)
+	if err != nil {
+		return err
+	}
+	return triggerWebhookUpdateWithClient(ctx, httpClient, currentVersion, targetVersion)
 }
 
 func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client, currentVersion, targetVersion string) error {
@@ -604,8 +670,69 @@ func triggerWebhookUpdateWithClient(ctx context.Context, httpClient *http.Client
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		// The upstream response body is deliberately not propagated: the error is reported to the Hub.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+const maxSanitizedErrorRunes = 256
+
+var (
+	sanitizeURLRe     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'<>]+`)
+	sanitizeWinPathRe = regexp.MustCompile(`(^|[\s"'(=\[])(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>)\];,]*`)
+	sanitizeUnixPath  = regexp.MustCompile(`(^|[\s"'(=\[])(/[^\s"'<>)\]:;,]+)`)
+)
+
+// SanitizeError renders err for reporting to the Hub: URLs lose their user info, query and
+// fragment, local filesystem paths are replaced by a placeholder, control characters are dropped
+// and the result is length-limited. The full error should only be logged locally.
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var urls []string
+	msg = sanitizeURLRe.ReplaceAllStringFunc(msg, func(raw string) string {
+		trailing := ""
+		for len(raw) > 0 && strings.ContainsRune(".,;:)]}", rune(raw[len(raw)-1])) {
+			trailing = string(raw[len(raw)-1]) + trailing
+			raw = raw[:len(raw)-1]
+		}
+		var sanitized string
+		u, perr := url.Parse(raw)
+		if perr != nil || u.Host == "" {
+			sanitized = "<url>"
+		} else {
+			u.User = nil
+			u.RawQuery = ""
+			u.ForceQuery = false
+			u.Fragment = ""
+			u.RawFragment = ""
+			sanitized = u.String()
+		}
+		idx := len(urls)
+		urls = append(urls, sanitized)
+		return "\x00" + strconv.Itoa(idx) + "\x00" + trailing
+	})
+	msg = sanitizeWinPathRe.ReplaceAllString(msg, "${1}<path>")
+	msg = sanitizeUnixPath.ReplaceAllString(msg, "${1}<path>")
+	for i, raw := range urls {
+		msg = strings.Replace(msg, "\x00"+strconv.Itoa(i)+"\x00", raw, 1)
+	}
+
+	var b strings.Builder
+	n := 0
+	for _, r := range msg {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if n >= maxSanitizedErrorRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
 }

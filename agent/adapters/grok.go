@@ -125,6 +125,7 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 				)
 				if ok {
 					records = append(records, rec)
+					claimTrackedFile(state, path)
 				}
 			}
 		}

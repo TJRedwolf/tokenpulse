@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/store"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -59,11 +60,12 @@ func (a *ClineAdapter) Detect(roots []string) DetectResult {
 }
 
 type clineFileState struct {
-	lastLen int
-	size    int64
-	modNano int64
-	emitted map[int]struct{}
-	totals  map[string]sessionTokenWatermark
+	lastLen   int
+	size      int64
+	modNano   int64
+	cacheable bool
+	emitted   map[int]struct{}
+	totals    map[string]sessionTokenWatermark
 }
 
 type clineUIMessage struct {
@@ -246,7 +248,14 @@ func collectClineTaskFiles(
 				noteReadFailure(ctx, state, tf.uiMessages, uiStatErr)
 				continue
 			}
-			if state != nil && state.GetOffset(tf.uiMessages) == uiInfo.Size() {
+			uiCacheable := time.Since(uiInfo.ModTime()) >= racyDirectory
+			mu.Lock()
+			var prevUISig *clineFileState
+			if *uiStates != nil {
+				prevUISig = (*uiStates)[tf.uiMessages]
+			}
+			mu.Unlock()
+			if uiCacheable && prevUISig != nil && prevUISig.cacheable && prevUISig.size == uiInfo.Size() && prevUISig.modNano == uiInfo.ModTime().UnixNano() {
 				continue
 			}
 
@@ -329,8 +338,11 @@ func collectClineTaskFiles(
 				*uiStates = make(map[string]*clineFileState)
 			}
 			(*uiStates)[tf.uiMessages] = &clineFileState{
-				lastLen: totalCount,
-				emitted: emitted,
+				lastLen:   totalCount,
+				size:      uiInfo.Size(),
+				modNano:   uiInfo.ModTime().UnixNano(),
+				cacheable: uiCacheable,
+				emitted:   emitted,
 			}
 			mu.Unlock()
 			if state != nil {
@@ -342,11 +354,12 @@ func collectClineTaskFiles(
 				noteReadFailure(ctx, state, tf.taskMetadata, metaStatErr)
 				continue
 			}
+			metaCacheable := time.Since(metaInfo.ModTime()) >= racyDirectory
 			activeUI[tf.taskMetadata] = struct{}{}
 			mu.Lock()
 			previous := (*uiStates)[tf.taskMetadata]
 			mu.Unlock()
-			if previous != nil && previous.size == metaInfo.Size() && previous.modNano == metaInfo.ModTime().UnixNano() {
+			if metaCacheable && previous != nil && previous.cacheable && previous.size == metaInfo.Size() && previous.modNano == metaInfo.ModTime().UnixNano() {
 				continue
 			}
 			data, err := readFileBounded(ctx, state, tf.taskMetadata, maxReadFileBytes)
@@ -401,9 +414,10 @@ func collectClineTaskFiles(
 				*uiStates = make(map[string]*clineFileState)
 			}
 			(*uiStates)[tf.taskMetadata] = &clineFileState{
-				size:    metaInfo.Size(),
-				modNano: metaInfo.ModTime().UnixNano(),
-				totals:  totals,
+				size:      metaInfo.Size(),
+				modNano:   metaInfo.ModTime().UnixNano(),
+				cacheable: metaCacheable,
+				totals:    totals,
 			}
 			mu.Unlock()
 			if state != nil {
@@ -436,12 +450,22 @@ func collectClineCLI3MessagesFile(
 	uiStates *map[string]*clineFileState,
 	forcedTool string,
 ) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, path) {
+		return nil
+	}
 	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
 		return nil
 	}
-	if state != nil && state.GetOffset(path) == info.Size() {
+	cacheable := time.Since(info.ModTime()) >= racyDirectory
+	mu.Lock()
+	var prevSig *clineFileState
+	if *uiStates != nil {
+		prevSig = (*uiStates)[path]
+	}
+	mu.Unlock()
+	if cacheable && prevSig != nil && prevSig.cacheable && prevSig.size == info.Size() && prevSig.modNano == info.ModTime().UnixNano() {
 		return nil
 	}
 	data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
@@ -512,13 +536,20 @@ func collectClineCLI3MessagesFile(
 		}
 	}
 
+	if len(out) > 0 {
+		claimTrackedFile(state, path)
+	}
+
 	mu.Lock()
 	if *uiStates == nil {
 		*uiStates = make(map[string]*clineFileState)
 	}
 	(*uiStates)[path] = &clineFileState{
-		lastLen: len(msgs),
-		emitted: emitted,
+		lastLen:   len(msgs),
+		size:      info.Size(),
+		modNano:   info.ModTime().UnixNano(),
+		cacheable: cacheable,
+		emitted:   emitted,
 	}
 	mu.Unlock()
 	if state != nil {

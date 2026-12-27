@@ -27,9 +27,10 @@ type sqliteSigCacheEntry struct {
 
 // OpenCodeAdapter reads anonymized token usage from OpenCode local SQLite DB (opencode.db) and legacy JSON/JSONL logs.
 type OpenCodeAdapter struct {
-	mu     sync.Mutex
-	dbSeen map[string]sqliteWatermarkSeen
-	dbSigs map[string]sqliteSigCacheEntry
+	mu       sync.Mutex
+	dbSeen   map[string]sqliteWatermarkSeen
+	dbSigs   map[string]sqliteSigCacheEntry
+	fileSigs map[string]fileSizeMtimeSig
 }
 
 func (a *OpenCodeAdapter) Name() string {
@@ -38,7 +39,7 @@ func (a *OpenCodeAdapter) Name() string {
 
 func opencodeDefaultRoots() []string {
 	return []string{
-		"~/.local/share/opencode",
+		xdgDataDir("opencode"),
 		"~/.opencode",
 	}
 }
@@ -131,6 +132,7 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
 	activeDBs := make(map[string]struct{})
+	activeFiles := make(map[string]struct{})
 
 	for _, path := range files {
 		if ctx.Err() != nil {
@@ -156,13 +158,23 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 			continue
 		}
 
-		info, err := statRegularFile(path)
-		if err != nil {
+		activeFiles[path] = struct{}{}
+		if !canReadTrackedFile(state, path) {
+			continue
+		}
+		sig, ok, cacheable := statFileSig(path)
+		if !ok {
+			_, err := statRegularFile(path)
 			noteReadFailure(ctx, state, path, err)
 			continue
 		}
-		if state != nil && state.GetOffset(path) == info.Size() {
-			continue
+		if cacheable {
+			a.mu.Lock()
+			prevSig, hasSig := a.fileSigs[path]
+			a.mu.Unlock()
+			if hasSig && prevSig == sig {
+				continue
+			}
 		}
 
 		data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
@@ -172,9 +184,24 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 		msgFallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		if rec, ok := parseOpenCodeEntry(deviceID, path, msgFallback, "", 0, data); ok {
 			records = append(records, rec)
+			claimTrackedFile(state, path)
 		}
-		if state != nil && json.Valid(data) {
-			state.SetOffset(path, int64(len(data)))
+		if json.Valid(data) {
+			if cacheable {
+				a.mu.Lock()
+				if a.fileSigs == nil {
+					a.fileSigs = make(map[string]fileSizeMtimeSig)
+				}
+				a.fileSigs[path] = sig
+				a.mu.Unlock()
+			} else {
+				a.mu.Lock()
+				delete(a.fileSigs, path)
+				a.mu.Unlock()
+			}
+			if state != nil {
+				state.SetOffset(path, int64(len(data)))
+			}
 		}
 	}
 
@@ -190,6 +217,11 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 				delete(a.dbSigs, dbPath)
 			}
 		}
+		for p := range a.fileSigs {
+			if _, ok := activeFiles[p]; !ok {
+				delete(a.fileSigs, p)
+			}
+		}
 		a.mu.Unlock()
 	}
 
@@ -197,6 +229,9 @@ func (a *OpenCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 }
 
 func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -233,11 +268,10 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 	var query string
 	var args []any
 	if watermark > 0 {
-		// Avoid wrapping time_updated in COALESCE so SQLite can use an index on time_updated.
-		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), time_updated, data FROM %s WHERE time_updated >= ? AND length(data) <= ? ORDER BY time_updated ASC", tableName)
-		args = []any{watermark, maxSQLiteRowTextBytes}
+		query = fmt.Sprintf("SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data FROM %s WHERE (time_updated >= ? OR (time_updated IS NULL AND time_created >= ?)) AND length(data) <= ? ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC", tableName)
+		args = []any{watermark, watermark, maxSQLiteRowTextBytes}
 	} else {
-		query = fmt.Sprintf("SELECT id, session_id, COALESCE(time_created, 0), COALESCE(time_updated, 0), data FROM %s WHERE length(data) <= ? ORDER BY COALESCE(time_updated, 0) ASC", tableName)
+		query = fmt.Sprintf("SELECT id, COALESCE(session_id, ''), COALESCE(time_created, 0), COALESCE(time_updated, time_created, 0), data FROM %s WHERE length(data) <= ? ORDER BY COALESCE(time_updated, time_created, 0) ASC, id ASC", tableName)
 		args = []any{maxSQLiteRowTextBytes}
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -277,16 +311,20 @@ func (a *OpenCodeAdapter) collectOpenCodeSQLite(ctx context.Context, dbPath, dev
 				continue
 			}
 		}
-		if timeUpdated > maxUpdated {
-			maxUpdated = timeUpdated
-			atMaxIDs = make(map[string]struct{})
-		}
-		if timeUpdated == maxUpdated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
-			atMaxIDs[msgID] = struct{}{}
-		}
 		if rec, ok := parseOpenCodeEntry(deviceID, dbPath, msgID, sessionID, timeCreated, []byte(dataStr)); ok {
+			if timeUpdated > maxUpdated {
+				maxUpdated = timeUpdated
+				atMaxIDs = make(map[string]struct{})
+			}
+			if timeUpdated == maxUpdated && len(atMaxIDs) < maxDBSeenAtMaxIDs {
+				atMaxIDs[msgID] = struct{}{}
+			}
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {

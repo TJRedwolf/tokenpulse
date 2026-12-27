@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -25,7 +26,10 @@ const (
 
 // CustomRulesAdapter executes user-defined YAML/JSON log parsing rules in read-only mode.
 type CustomRulesAdapter struct {
-	Rules []config.CustomRule
+	Rules     []config.CustomRule
+	mu        sync.Mutex
+	fileSigs  map[string]fileSizeMtimeSig
+	msgStates map[string]*fileEmittedIndices
 }
 
 type ruleOffsets struct {
@@ -120,6 +124,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activeKeys := make(map[string]struct{})
 	filesByRule := make([][]string, len(rules))
 	readers := make(map[string]int)
 	for i, rule := range rules {
@@ -161,23 +166,53 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 			}
 			switch format {
 			case "json":
-				info, err := statRegularFile(path)
-				if err != nil {
+				sigKey := path
+				if scoped != nil {
+					sigKey = scoped.(ruleOffsets).prefix + path
+				}
+				activeKeys[sigKey] = struct{}{}
+				sig, ok, cacheable := statFileSig(path)
+				if !ok {
+					_, err := statRegularFile(path)
 					noteReadFailure(ctx, state, path, err)
 					continue
 				}
-				if readerState != nil && readerState.GetOffset(path) == info.Size() {
-					continue
+				if cacheable {
+					a.mu.Lock()
+					prevSig, hasSig := a.fileSigs[sigKey]
+					a.mu.Unlock()
+					if hasSig && prevSig == sig {
+						continue
+					}
 				}
 				data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 				if err != nil {
 					continue
 				}
-				recs, valid := extractCustomJSON(deviceID, toolName, path, compiledFields, data)
+				a.mu.Lock()
+				prevEmitted := a.msgStates[sigKey]
+				a.mu.Unlock()
+				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, toolName, path, compiledFields, data, prevEmitted)
 				if !valid {
 					continue
 				}
 				records = append(records, recs...)
+				a.mu.Lock()
+				if nextEmitted != nil {
+					if a.msgStates == nil {
+						a.msgStates = make(map[string]*fileEmittedIndices)
+					}
+					a.msgStates[sigKey] = nextEmitted
+				}
+				if cacheable {
+					if a.fileSigs == nil {
+						a.fileSigs = make(map[string]fileSizeMtimeSig)
+					}
+					a.fileSigs[sigKey] = sig
+				} else {
+					delete(a.fileSigs, sigKey)
+				}
+				a.mu.Unlock()
 				if readerState != nil {
 					readerState.SetOffset(path, int64(len(data)))
 				}
@@ -194,6 +229,21 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				})
 			}
 		}
+	}
+
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		for k := range a.fileSigs {
+			if _, ok := activeKeys[k]; !ok {
+				delete(a.fileSigs, k)
+			}
+		}
+		for k := range a.msgStates {
+			if _, ok := activeKeys[k]; !ok {
+				delete(a.msgStates, k)
+			}
+		}
+		a.mu.Unlock()
 	}
 
 	return records, nil
@@ -234,32 +284,47 @@ func compileCustomFields(f config.CustomRuleFields) compiledCustomFields {
 }
 
 func extractCustomJSON(deviceID, toolName, path string, fields compiledCustomFields, data []byte) ([]protocol.UsageRecordDTO, bool) {
+	recs, valid, _ := extractCustomJSONIncremental(deviceID, toolName, path, fields, data, nil)
+	return recs, valid
+}
+
+func extractCustomJSONIncremental(deviceID, toolName, path string, fields compiledCustomFields, data []byte, prev *fileEmittedIndices) ([]protocol.UsageRecordDTO, bool, *fileEmittedIndices) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	if trimmed[0] == '[' {
 		var items []map[string]any
 		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, false
+			return nil, false, nil
+		}
+		emitted := make(map[int]struct{})
+		if prev != nil && len(items) >= prev.lastLen {
+			for idx := range prev.emitted {
+				emitted[idx] = struct{}{}
+			}
 		}
 		var out []protocol.UsageRecordDTO
 		for i, obj := range items {
+			if _, already := emitted[i]; already {
+				continue
+			}
 			if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("idx-%d", i), fields, obj); ok {
 				out = append(out, rec)
+				emitted[i] = struct{}{}
 			}
 		}
-		return out, true
+		return out, true, &fileEmittedIndices{lastLen: len(items), emitted: emitted}
 	}
 
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if rec, ok := extractCustomRecord(deviceID, toolName, path, filepath.Base(path), fields, obj); ok {
-		return []protocol.UsageRecordDTO{rec}, true
+		return []protocol.UsageRecordDTO{rec}, true, nil
 	}
-	return nil, true
+	return nil, true, nil
 }
 
 func extractCustomRecord(deviceID, toolName, path, fallbackMsgID string, fields compiledCustomFields, obj map[string]any) (protocol.UsageRecordDTO, bool) {
@@ -440,14 +505,15 @@ func expandRulePatterns(pattern string, roots []string) []string {
 }
 
 func globBaseDir(pattern string) string {
+	dir := pattern
 	if prefix, _, ok := strings.Cut(pattern, "**"); ok {
-		baseDir := filepath.Clean(prefix)
-		if baseDir == "" {
+		dir = filepath.Clean(prefix)
+		if dir == "" {
 			return "."
 		}
-		return baseDir
+	} else {
+		dir = filepath.Dir(pattern)
 	}
-	dir := filepath.Dir(pattern)
 	for strings.ContainsAny(dir, "*?[") {
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -537,23 +603,20 @@ func matchRuleGlob(ctx context.Context, pattern string, roots []string) []string
 			continue
 		}
 
-		// Handle recursive "**" glob by walking from the prefix before "**".
-		prefix, suffix, _ := strings.Cut(p, "**")
+		// Handle recursive "**" glob by walking from the static base dir before any wildcard.
+		prefix, _, _ := strings.Cut(p, "**")
 		if len(canonRoots) == 0 && isBareRecursiveBase(prefix) {
 			continue
 		}
-		baseDir := filepath.Clean(prefix)
-		if baseDir == "" {
-			baseDir = "."
-		}
+		baseDir := globBaseDir(p)
 		if len(canonRoots) > 0 && !isPathWithinRoots(baseDir, canonRoots) {
 			continue
 		}
-		filePattern := strings.TrimLeft(suffix, string(filepath.Separator)+"/")
-		var patParts []string
-		if filePattern != "" {
-			patParts = collapseGlobStars(append([]string{"**"}, strings.Split(filepath.ToSlash(filePattern), "/")...))
+		relPattern := p
+		if rel, relErr := filepath.Rel(baseDir, p); relErr == nil {
+			relPattern = rel
 		}
+		patParts := collapseGlobStars(strings.Split(filepath.ToSlash(relPattern), "/"))
 		_ = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, err error) error {
 			if ctx != nil && ctx.Err() != nil {
 				return filepath.SkipAll

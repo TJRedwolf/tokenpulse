@@ -41,7 +41,24 @@ type sqliteFileSig struct {
 	walMtime int64
 }
 
-func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
+type fileSizeMtimeSig struct {
+	size  int64
+	mtime int64
+}
+
+func statFileSig(path string) (sig fileSizeMtimeSig, ok bool, cacheable bool) {
+	info, err := statRegularFile(path)
+	if err != nil {
+		return fileSizeMtimeSig{}, false, false
+	}
+	sig = fileSizeMtimeSig{
+		size:  info.Size(),
+		mtime: info.ModTime().UnixNano(),
+	}
+	return sig, true, time.Since(info.ModTime()) >= racyDirectory
+}
+
+func statSQLiteSigRaw(dbPath string) (sqliteFileSig, bool) {
 	info, err := statRegularFile(dbPath)
 	if err != nil {
 		return sqliteFileSig{}, false
@@ -56,6 +73,28 @@ func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
 		sig.walMtime = walInfo.ModTime().UnixNano()
 	}
 	return sig, true
+}
+
+func statSQLiteSig(dbPath string) (sqliteFileSig, bool) {
+	info, err := statRegularFile(dbPath)
+	if err != nil {
+		return sqliteFileSig{}, false
+	}
+	now := time.Now()
+	sig := sqliteFileSig{
+		dbSize:  info.Size(),
+		dbMtime: info.ModTime().UnixNano(),
+	}
+	stable := now.Sub(info.ModTime()) >= racyDirectory
+	if walInfo, walErr := statRegularFile(dbPath + "-wal"); walErr == nil {
+		sig.walExist = true
+		sig.walSize = walInfo.Size()
+		sig.walMtime = walInfo.ModTime().UnixNano()
+		if now.Sub(walInfo.ModTime()) < racyDirectory {
+			stable = false
+		}
+	}
+	return sig, stable
 }
 
 func readFileBounded(ctx context.Context, state OffsetStore, path string, maxBytes int64) ([]byte, error) {
@@ -221,7 +260,15 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 		return nil, probeErr
 	}
 	walInfo, walErr := statRegularFile(dbPath + "-wal")
+	if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+		noteReadFailure(ctx, state, dbPath, probeErr)
+		return nil, probeErr
+	}
 	if walErr == nil && walInfo.Size() > 0 {
+		noteReadFailure(ctx, state, dbPath, probeErr)
+		return nil, probeErr
+	}
+	if _, jErr := os.Lstat(dbPath + "-journal"); jErr == nil || !errors.Is(jErr, os.ErrNotExist) {
 		noteReadFailure(ctx, state, dbPath, probeErr)
 		return nil, probeErr
 	}
@@ -239,19 +286,50 @@ func openSQLiteReadOnly(ctx context.Context, state OffsetStore, dbPath string) (
 	return immDB, nil
 }
 
+func hashSQLiteSig(sig sqliteFileSig) int64 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	mix := func(h uint64, v uint64) uint64 {
+		h ^= v
+		h *= prime64
+		h ^= h >> 33
+		h *= 0xff51afd7ed558ccd
+		h ^= h >> 33
+		return h
+	}
+	h := offset64
+	h = mix(h, uint64(sig.dbMtime))
+	h = mix(h, uint64(sig.dbSize))
+	if sig.walExist {
+		h = mix(h, 1)
+		h = mix(h, uint64(sig.walMtime))
+		h = mix(h, uint64(sig.walSize))
+	} else {
+		h = mix(h, 0)
+	}
+	res := int64(h & 0x7fffffffffffffff)
+	if res == 0 {
+		res = 1
+	}
+	return res
+}
+
 func sqliteSigHash(dbPath string) int64 {
-	info, err := statRegularFile(dbPath)
-	if err != nil {
+	sig, ok := statSQLiteSigRaw(dbPath)
+	if !ok {
 		return 0
 	}
-	sig := info.ModTime().UnixNano() ^ info.Size()
-	if walInfo, walErr := statRegularFile(dbPath + "-wal"); walErr == nil {
-		sig ^= walInfo.ModTime().UnixNano() ^ walInfo.Size()
+	return hashSQLiteSig(sig)
+}
+
+func sqliteSigHashStable(dbPath string) int64 {
+	sig, stable := statSQLiteSig(dbPath)
+	if !stable {
+		return 0
 	}
-	if sig == 0 {
-		sig = info.Size() + 1
-	}
-	return sig
+	return hashSQLiteSig(sig)
 }
 
 func subtractCacheRead(totalInput, cacheRead int64) int64 {
@@ -426,19 +504,25 @@ func buildRecord(
 	return rec, true
 }
 
+const maxFloatTimestamp = 9.223372036854774e18 // largest float64 safely below math.MaxInt64
+
 func parseTimestamp(v any) time.Time {
 	switch val := v.(type) {
+	case time.Time:
+		if !val.IsZero() {
+			return val.UTC()
+		}
 	case string:
 		s := strings.TrimSpace(val)
 		if s == "" {
 			return time.Time{}
 		}
-		// Fast path for pure numeric strings (Unix epoch s/ms/us/ns) to avoid 5 failed time.Parse attempts.
+		// Fast path for pure numeric strings (Unix epoch s/ms/us/ns) to avoid failed time.Parse attempts.
 		if s[0] >= '0' && s[0] <= '9' && !strings.ContainsAny(s, "-T: ") {
 			if num, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return unixToTime(num)
 			}
-			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f <= maxFloatTimestamp {
 				return unixToTime(int64(f))
 			}
 		}
@@ -447,6 +531,15 @@ func parseTimestamp(v any) time.Time {
 			time.RFC3339,
 			"2006-01-02T15:04:05.999999999",
 			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02 15:04:05.999999999-0700",
+			"2006-01-02 15:04:05-0700",
+			"2006-01-02 15:04:05.999999999 -0700",
+			"2006-01-02 15:04:05 -0700",
+			"2006-01-02 15:04:05.999999999 -07:00",
+			"2006-01-02 15:04:05 -07:00",
+			"2006-01-02 15:04:05.999999999",
 			"2006-01-02 15:04:05",
 		} {
 			if t, err := time.Parse(layout, s); err == nil {
@@ -457,12 +550,12 @@ func parseTimestamp(v any) time.Time {
 			return unixToTime(num)
 		}
 		if strings.Contains(s, ".") {
-			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f <= maxFloatTimestamp {
 				return unixToTime(int64(f))
 			}
 		}
 	case float64:
-		if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0 {
+		if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0 && val <= maxFloatTimestamp {
 			return unixToTime(int64(val))
 		}
 	case int64:
@@ -470,6 +563,9 @@ func parseTimestamp(v any) time.Time {
 	case json.Number:
 		if num, err := val.Int64(); err == nil {
 			return unixToTime(num)
+		}
+		if f, err := val.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f <= maxFloatTimestamp {
+			return unixToTime(int64(f))
 		}
 	}
 	return time.Time{}

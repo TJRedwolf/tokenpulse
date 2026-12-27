@@ -63,6 +63,22 @@ func (w sessionTokenWatermark) delta(prev sessionTokenWatermark, hasPrev bool) (
 	return in, out, cr, cw, in > 0 || out > 0 || cr > 0 || cw > 0
 }
 
+func (w sessionTokenWatermark) mergeMax(other sessionTokenWatermark) sessionTokenWatermark {
+	if other.input > w.input {
+		w.input = other.input
+	}
+	if other.output > w.output {
+		w.output = other.output
+	}
+	if other.cacheRead > w.cacheRead {
+		w.cacheRead = other.cacheRead
+	}
+	if other.cacheWrite > w.cacheWrite {
+		w.cacheWrite = other.cacheWrite
+	}
+	return w
+}
+
 func loadSessionWatermark(state OffsetStore, key string) (sessionTokenWatermark, bool) {
 	ws, ok := state.(WatermarkStore)
 	if !ok || ws == nil {
@@ -250,6 +266,19 @@ func scanJSONLIncrementalFiltered(ctx context.Context, path string, state Offset
 	})
 }
 
+func canReadTrackedFile(state OffsetStore, path string) bool {
+	if checkpoint, ok := state.(*store.Checkpoint); ok {
+		return checkpoint.CanReadFile(path)
+	}
+	return true
+}
+
+func claimTrackedFile(state OffsetStore, path string) {
+	if checkpoint, ok := state.(*store.Checkpoint); ok {
+		checkpoint.ClaimFile(path)
+	}
+}
+
 func scanTrackedFile(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, scan func() error) error {
 	checkpoint, tracked := state.(*store.Checkpoint)
 	if tracked && !checkpoint.CanReadFile(path) {
@@ -316,7 +345,7 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 			if oversized {
 				// Skip oversized line while advancing offset so we don't stall.
 				curOffset += n
-			} else {
+			} else if readErr == nil || readErr == io.EOF {
 				trimmed := bytes.TrimSpace(line)
 				if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
 					// Incomplete line at EOF; do not advance offset past it.
@@ -334,6 +363,9 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 		if readErr != nil {
 			if readErr == io.EOF {
 				break
+			}
+			if errors.Is(readErr, errLineDrainExceeded) && state != nil && curOffset != startOffset {
+				state.SetOffset(path, curOffset)
 			}
 			return readErr
 		}

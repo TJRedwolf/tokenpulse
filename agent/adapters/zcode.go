@@ -80,6 +80,9 @@ func (a *ZCodeAdapter) Collect(ctx context.Context, roots []string, state Offset
 }
 
 func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -218,6 +221,10 @@ func (a *ZCodeAdapter) collectZCodeDB(ctx context.Context, dbPath, deviceID stri
 		if rec, ok := buildRecord(deviceID, protocol.ToolZCode, model, sessionID, id, dir, uncachedIn, satAddTokens(outTok, reasonTok), crTok, cwTok, ts); ok {
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {

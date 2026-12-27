@@ -37,12 +37,21 @@ func droidDefaultRoots() []string {
 	return roots
 }
 
-func isDroidFile(_ string, d fs.DirEntry) bool {
+func isDroidFile(path string, d fs.DirEntry) bool {
 	if d.IsDir() {
 		return false
 	}
 	lower := strings.ToLower(d.Name())
-	return strings.HasSuffix(lower, ".settings.json") || strings.HasSuffix(lower, ".jsonl")
+	if strings.HasSuffix(lower, ".settings.json") {
+		return true
+	}
+	if strings.HasSuffix(lower, ".jsonl") {
+		if hint := sharedRootToolHint(path); hint != "" && hint != protocol.ToolDroid {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func (a *DroidAdapter) Detect(roots []string) DetectResult {
@@ -107,6 +116,9 @@ func (a *DroidAdapter) Collect(ctx context.Context, roots []string, state Offset
 }
 
 func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+	if !canReadTrackedFile(state, path) {
+		return protocol.UsageRecordDTO{}, false
+	}
 	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
@@ -143,6 +155,19 @@ func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID s
 			CacheCreationTokens int64 `json:"cacheCreationTokens"`
 		} `json:"tokenUsage"`
 	}
+	cacheSig := func() {
+		a.mu.Lock()
+		if cacheable {
+			if a.sigs == nil {
+				a.sigs = make(map[string]sqliteFileSig)
+			}
+			a.sigs[path] = sig
+		} else {
+			delete(a.sigs, path)
+		}
+		a.mu.Unlock()
+	}
+
 	if err := json.Unmarshal(raw, &doc); err != nil || doc.Usage == nil {
 		return protocol.UsageRecordDTO{}, false
 	}
@@ -154,26 +179,24 @@ func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID s
 		cacheWrite: maxInt64Zero(doc.Usage.CacheCreationTokens),
 	}
 
-	a.mu.Lock()
-	if cacheable {
-		if a.sigs == nil {
-			a.sigs = make(map[string]sqliteFileSig)
-		}
-		a.sigs[path] = sig
-	} else {
-		delete(a.sigs, path)
-	}
-	if a.seen == nil {
-		a.seen = make(map[string]sessionTokenWatermark)
-	}
-	a.seen[path] = curWM
-	a.mu.Unlock()
+	cacheSig()
 
 	dIn, dOut, dCR, dCW, changed := curWM.delta(prevWM, hasPrev)
 	if !changed {
+		if hasPrev {
+			a.mu.Lock()
+			if a.seen == nil {
+				a.seen = make(map[string]sessionTokenWatermark)
+			}
+			a.seen[path] = prevWM
+			a.mu.Unlock()
+		}
 		return protocol.UsageRecordDTO{}, false
 	}
-	saveSessionWatermark(state, "droid:"+path, curWM)
+	mergedWM := curWM
+	if hasPrev {
+		mergedWM = prevWM.mergeMax(curWM)
+	}
 
 	model := strings.TrimSpace(doc.Model)
 	if model == "" {
@@ -185,6 +208,18 @@ func (a *DroidAdapter) collectSettingsFile(ctx context.Context, path, deviceID s
 	if sessionID == base {
 		sessionID = filepathBaseNoExt(path)
 	}
-	msgID := fmt.Sprintf("delta-%d-%d-%d-%d", curWM.input, curWM.output, curWM.cacheRead, curWM.cacheWrite)
-	return buildRecord(deviceID, protocol.ToolDroid, model, sessionID, msgID, "", dIn, dOut, dCR, dCW, info.ModTime().UTC())
+	msgID := fmt.Sprintf("delta-%d-%d-%d-%d", mergedWM.input, mergedWM.output, mergedWM.cacheRead, mergedWM.cacheWrite)
+	rec, ok := buildRecord(deviceID, protocol.ToolDroid, model, sessionID, msgID, "", dIn, dOut, dCR, dCW, info.ModTime().UTC())
+	if !ok {
+		return protocol.UsageRecordDTO{}, false
+	}
+	a.mu.Lock()
+	if a.seen == nil {
+		a.seen = make(map[string]sessionTokenWatermark)
+	}
+	a.seen[path] = mergedWM
+	a.mu.Unlock()
+	saveSessionWatermark(state, "droid:"+path, mergedWM)
+	claimTrackedFile(state, path)
+	return rec, true
 }

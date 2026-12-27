@@ -92,3 +92,37 @@ func TestRestrictDirOwnerOnly(t *testing.T) {
 		t.Fatal("expected error when calling RestrictDirOwnerOnly on a regular file")
 	}
 }
+
+func TestVerifyOwnerOnlyReadableAccepts0400And0600ButVerifyOwnerOnlyStaysStrict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	dir := t.TempDir()
+	cases := []struct {
+		mode       os.FileMode
+		readableOK bool
+		strictOK   bool
+	}{
+		{0o600, true, true},
+		{0o400, true, false},
+		{0o640, false, false},
+		{0o604, false, false},
+		{0o644, false, false},
+		{0o700, false, false},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.mode.String())
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyOwnerOnlyReadable(p); (err == nil) != tc.readableOK {
+			t.Fatalf("VerifyOwnerOnlyReadable(%v) err=%v, wantOK=%v", tc.mode, err, tc.readableOK)
+		}
+		if err := VerifyOwnerOnly(p); (err == nil) != tc.strictOK {
+			t.Fatalf("VerifyOwnerOnly(%v) err=%v, wantOK=%v", tc.mode, err, tc.strictOK)
+		}
+	}
+}

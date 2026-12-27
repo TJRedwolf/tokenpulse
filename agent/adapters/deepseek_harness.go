@@ -28,6 +28,7 @@ type dshFileMeta struct {
 	cwd                            string
 	model                          string
 	offset                         int64
+	decompressedOffset             int64
 	covered, seeded, endSeed       bool
 	version, seedLength, lineIndex int
 }
@@ -79,7 +80,7 @@ func parseDSHSessionFileVersion(name string) (version int, isZstd bool, ok bool)
 	return 0, false, false
 }
 
-func isDeepSeekHarnessFile(_ string, d fs.DirEntry) bool {
+func isDeepSeekHarnessFile(path string, d fs.DirEntry) bool {
 	if d.IsDir() {
 		return false
 	}
@@ -87,7 +88,12 @@ func isDeepSeekHarnessFile(_ string, d fs.DirEntry) bool {
 	if _, _, ok := parseDSHSessionFileVersion(name); ok {
 		return true
 	}
-	return strings.HasSuffix(strings.ToLower(name), ".json")
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".json") {
+		return false
+	}
+	slash := filepath.ToSlash(path)
+	return strings.Contains(slash, "/session_projcache/") || strings.HasPrefix(lower, "session-") || lower == "session.json"
 }
 
 func (a *DeepSeekHarnessAdapter) Detect(roots []string) DetectResult {
@@ -238,6 +244,9 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 ) ([]protocol.UsageRecordDTO, string, string, bool) {
 	dirSession := filepath.Base(filepath.Dir(path))
 	sessionID := dirSession
+	if !canReadTrackedFile(state, path) {
+		return nil, sessionID, "", false
+	}
 	var cwd string
 	var model string
 	var headVer int
@@ -245,12 +254,12 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 	var seedLength int
 	var seenEndSeed bool
 	var lineIdx int
+	var curLineIdx int
 	var fileRecs []protocol.UsageRecordDTO
 	var hasAssistantUsage, replaying bool
 
 	handleLine := func(line []byte, lineOffset int64) error {
-		curIdx := lineIdx
-		lineIdx++
+		curIdx := curLineIdx
 
 		var ev struct {
 			Type string `json:"type"`
@@ -364,26 +373,46 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			bytes.Contains(line, []byte(`"session"`)) ||
 			bytes.Contains(line, []byte(`"session/end-seed"`))
 	}
-	scanReader := func(src io.Reader) error {
+	prefilterCounting := func(line []byte) bool {
+		curLineIdx = lineIdx
+		lineIdx++
+		return matches(line)
+	}
+	scanReader := func(src io.Reader, skipBeforeOffset int64) (int64, error) {
 		r := bufio.NewReaderSize(src, 64*1024)
 		var offset int64
 		for {
 			if err := ctx.Err(); err != nil {
-				return err
+				return offset, err
 			}
 			line, n, oversized, _, err := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)
-			if !oversized && matches(line) {
-				_ = handleLine(line, offset)
+			if n > 0 {
+				trimmed := bytes.TrimSpace(line)
+				if !oversized && len(trimmed) > 0 {
+					curLineIdx = lineIdx
+					lineIdx++
+					if matches(trimmed) {
+						prevReplaying := replaying
+						if skipBeforeOffset > 0 && offset < skipBeforeOffset {
+							replaying = true
+						}
+						_ = handleLine(trimmed, offset)
+						replaying = prevReplaying
+					}
+				} else if oversized {
+					lineIdx++
+				}
+				offset += n
 			}
-			offset += n
 			if err == io.EOF {
-				return nil
+				return offset, nil
 			}
 			if err != nil {
-				return err
+				return offset, err
 			}
 		}
 	}
+	var decompressedOffset int64
 	if isZstd {
 		f, _, err := openRegularReadOnly(path)
 		if err != nil {
@@ -402,11 +431,26 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			return nil, sessionID, model, false
 		}
 		defer releaseZstdDecoder(zr)
+		var prevDecompressed int64
+		if found {
+			prevDecompressed = cached.decompressedOffset
+		}
 		replaying = start == info.Size()
-		err = scanReader(io.LimitReader(zr, maxDSHZstdDecompressedBytes))
+		decompressedRead, err := scanReader(io.LimitReader(zr, maxDSHZstdDecompressedBytes+1), prevDecompressed)
 		if err != nil {
 			noteReadFailure(ctx, state, path, err)
 			return fileRecs, sessionID, model, hasAssistantUsage
+		}
+		if decompressedRead > maxDSHZstdDecompressedBytes {
+			noteReadFailure(ctx, state, path, errFileTooLarge)
+			if len(fileRecs) > 0 {
+				claimTrackedFile(state, path)
+			}
+			return fileRecs, sessionID, model, hasAssistantUsage
+		}
+		decompressedOffset = decompressedRead
+		if len(fileRecs) > 0 {
+			claimTrackedFile(state, path)
 		}
 		if state != nil {
 			state.SetOffset(path, info.Size())
@@ -424,7 +468,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 				return nil, sessionID, model, false
 			}
 			replaying = true
-			err = scanReader(io.LimitReader(f, start))
+			_, err = scanReader(io.LimitReader(f, start), 0)
 			_ = f.Close()
 			if err != nil {
 				noteReadFailure(ctx, state, path, err)
@@ -432,7 +476,7 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			}
 			replaying = false
 		}
-		if err := scanJSONLIncrementalFiltered(ctx, path, state, &fileRecs, matches, handleLine); err != nil {
+		if err := scanJSONLIncrementalFiltered(ctx, path, state, &fileRecs, prefilterCounting, handleLine); err != nil {
 			return fileRecs, sessionID, model, hasAssistantUsage
 		}
 	}
@@ -443,13 +487,16 @@ func (a *DeepSeekHarnessAdapter) collectDSHSessionStream(
 			a.metaCache = make(map[string]dshFileMeta)
 		}
 		a.metaCache[path] = dshFileMeta{sessionID: sessionID, cwd: cwd, model: model, offset: offset,
-			covered: hasAssistantUsage, seeded: isSeeded, endSeed: seenEndSeed, version: headVer, seedLength: seedLength, lineIndex: lineIdx}
+			decompressedOffset: decompressedOffset, covered: hasAssistantUsage, seeded: isSeeded, endSeed: seenEndSeed, version: headVer, seedLength: seedLength, lineIndex: lineIdx}
 		a.mu.Unlock()
 	}
 	return fileRecs, sessionID, model, hasAssistantUsage
 }
 
 func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, deviceID, fallbackModel string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+	if !canReadTrackedFile(state, path) {
+		return protocol.UsageRecordDTO{}, false
+	}
 	info, err := statRegularFile(path)
 	if err != nil {
 		noteReadFailure(ctx, state, path, err)
@@ -474,6 +521,24 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, d
 
 	raw, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 	if err != nil {
+		return protocol.UsageRecordDTO{}, false
+	}
+
+	cacheSig := func() {
+		a.mu.Lock()
+		if cacheable {
+			if a.sigs == nil {
+				a.sigs = make(map[string]sqliteFileSig)
+			}
+			a.sigs[path] = sig
+		} else {
+			delete(a.sigs, path)
+		}
+		a.mu.Unlock()
+	}
+
+	if !bytes.Contains(raw, []byte(`"tokenUsage"`)) {
+		cacheSig()
 		return protocol.UsageRecordDTO{}, false
 	}
 
@@ -510,10 +575,12 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, d
 		} `json:"record"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil || doc.Record == nil || doc.Record.Rows == nil {
+		cacheSig()
 		return protocol.UsageRecordDTO{}, false
 	}
 	tu := doc.Record.Rows.TokenUsage
 	if tu == nil || tu.Val == nil || tu.Val.Totals == nil {
+		cacheSig()
 		return protocol.UsageRecordDTO{}, false
 	}
 
@@ -525,26 +592,24 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, d
 		cacheWrite: maxInt64Zero(tot.CacheWriteTokens),
 	}
 
-	a.mu.Lock()
-	if cacheable {
-		if a.sigs == nil {
-			a.sigs = make(map[string]sqliteFileSig)
-		}
-		a.sigs[path] = sig
-	} else {
-		delete(a.sigs, path)
-	}
-	if a.seen == nil {
-		a.seen = make(map[string]sessionTokenWatermark)
-	}
-	a.seen[path] = curWM
-	a.mu.Unlock()
+	cacheSig()
 
 	dIn, dOut, dCR, dCW, changed := curWM.delta(prevWM, hasPrev)
 	if !changed {
+		if hasPrev {
+			a.mu.Lock()
+			if a.seen == nil {
+				a.seen = make(map[string]sessionTokenWatermark)
+			}
+			a.seen[path] = prevWM
+			a.mu.Unlock()
+		}
 		return protocol.UsageRecordDTO{}, false
 	}
-	saveSessionWatermark(state, "dsh:"+path, curWM)
+	mergedWM := curWM
+	if hasPrev {
+		mergedWM = prevWM.mergeMax(curWM)
+	}
 
 	model := ""
 	if ms := doc.Record.Rows.ModelSelection; ms != nil && ms.Val != nil && ms.Val.LastUsed != nil {
@@ -568,6 +633,18 @@ func (a *DeepSeekHarnessAdapter) collectSessionFile(ctx context.Context, path, d
 	}
 
 	sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	msgID := fmt.Sprintf("delta-%d-%d-%d-%d", curWM.input, curWM.output, curWM.cacheRead, curWM.cacheWrite)
-	return buildRecord(deviceID, protocol.ToolDeepSeekHarness, model, sessionID, msgID, cwd, dIn, dOut, dCR, dCW, ts)
+	msgID := fmt.Sprintf("delta-%d-%d-%d-%d", mergedWM.input, mergedWM.output, mergedWM.cacheRead, mergedWM.cacheWrite)
+	rec, ok := buildRecord(deviceID, protocol.ToolDeepSeekHarness, model, sessionID, msgID, cwd, dIn, dOut, dCR, dCW, ts)
+	if !ok {
+		return protocol.UsageRecordDTO{}, false
+	}
+	a.mu.Lock()
+	if a.seen == nil {
+		a.seen = make(map[string]sessionTokenWatermark)
+	}
+	a.seen[path] = mergedWM
+	a.mu.Unlock()
+	saveSessionWatermark(state, "dsh:"+path, mergedWM)
+	claimTrackedFile(state, path)
+	return rec, true
 }

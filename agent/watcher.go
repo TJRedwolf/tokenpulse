@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -57,18 +58,13 @@ func (dw *dirWatcher) close() error {
 
 func (dw *dirWatcher) removePath(path string) {
 	cleanPath := filepath.Clean(path)
-	prefix := cleanPath + string(filepath.Separator)
 	dw.mu.Lock()
 	defer dw.mu.Unlock()
 	if dw.watcher == nil {
 		return
 	}
-	if _, exact := dw.watched[cleanPath]; exact {
-		_ = dw.watcher.Remove(cleanPath)
-		delete(dw.watched, cleanPath)
-	}
 	for p := range dw.watched {
-		if strings.HasPrefix(p, prefix) {
+		if isCleanPathUnder(p, cleanPath) {
 			_ = dw.watcher.Remove(p)
 			delete(dw.watched, p)
 		}
@@ -228,21 +224,44 @@ func (dw *dirWatcher) matchingAdapters(paths []string, all []adapters.AgentAdapt
 }
 
 func isCleanPathUnder(cleanPath, cleanRoot string) bool {
-	if cleanPath == cleanRoot {
+	return cleanPathUnder(cleanPath, cleanRoot, filepath.Separator, runtime.GOOS == "windows")
+}
+
+// cleanPathUnder reports whether cleanPath equals or lies below cleanRoot. When fold is true
+// (Windows) the comparison is case-insensitive. A root that already ends with sep
+// (filesystem or drive root such as "/" or `C:\`) matches by prefix alone.
+func cleanPathUnder(cleanPath, cleanRoot string, sep byte, fold bool) bool {
+	if cleanRoot == "" {
+		return false
+	}
+	eq := func(a, b string) bool {
+		if fold {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	if eq(cleanPath, cleanRoot) {
 		return true
 	}
 	if len(cleanPath) <= len(cleanRoot) {
 		return false
 	}
-	if cleanRoot == string(filepath.Separator) {
-		return strings.HasPrefix(cleanPath, cleanRoot)
+	if !eq(cleanPath[:len(cleanRoot)], cleanRoot) {
+		return false
 	}
-	return strings.HasPrefix(cleanPath, cleanRoot) && cleanPath[len(cleanRoot)] == filepath.Separator
+	return cleanRoot[len(cleanRoot)-1] == sep || cleanPath[len(cleanRoot)] == sep
 }
 
 func isCleanSQLiteSidecarOf(cleanPath, cleanRoot string) bool {
-	if cleanPath == cleanRoot+"-wal" || cleanPath == cleanRoot+"-journal" || cleanPath == cleanRoot+"-shm" {
-		return true
+	return cleanPathIsSidecar(cleanPath, cleanRoot, runtime.GOOS == "windows")
+}
+
+func cleanPathIsSidecar(cleanPath, cleanRoot string, fold bool) bool {
+	for _, suffix := range []string{"-wal", "-journal", "-shm"} {
+		want := cleanRoot + suffix
+		if cleanPath == want || (fold && strings.EqualFold(cleanPath, want)) {
+			return true
+		}
 	}
 	return false
 }

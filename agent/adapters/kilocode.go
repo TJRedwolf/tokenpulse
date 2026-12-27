@@ -102,6 +102,9 @@ func (a *KiloCodeAdapter) Collect(ctx context.Context, roots []string, state Off
 }
 
 func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
 	var watermark int64
 	if state != nil {
 		watermark = state.GetOffset(dbPath)
@@ -194,13 +197,6 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 				continue
 			}
 		}
-		if wmTS > maxTS {
-			maxTS = wmTS
-			atMaxIDs = make(map[string]struct{})
-		}
-		if wmTS == maxTS && len(atMaxIDs) < maxDBSeenAtMaxIDs {
-			atMaxIDs[id] = struct{}{}
-		}
 
 		var payload struct {
 			Role    string  `json:"role"`
@@ -263,7 +259,18 @@ func (a *KiloCodeAdapter) collectKiloDB(ctx context.Context, dbPath, deviceID st
 			c := payload.Cost
 			rec.CostUSD = &c
 		}
+		if wmTS > maxTS {
+			maxTS = wmTS
+			atMaxIDs = make(map[string]struct{})
+		}
+		if wmTS == maxTS && len(atMaxIDs) < maxDBSeenAtMaxIDs {
+			atMaxIDs[id] = struct{}{}
+		}
 		out = append(out, rec)
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {

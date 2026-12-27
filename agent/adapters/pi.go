@@ -5,18 +5,33 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
+type piSessionMeta struct {
+	sessionID    string
+	sessionStart time.Time
+	lastModel    string
+}
+
+type piMetaCache struct {
+	mu   sync.Mutex
+	meta map[string]piSessionMeta
+}
+
 // PiAdapter is a read-only adapter for Pi agent session JSONL logs (~/.pi/agent/sessions/**/*.jsonl).
-type PiAdapter struct{}
+type PiAdapter struct {
+	cache piMetaCache
+}
 
 func (a *PiAdapter) Name() string {
 	return protocol.ToolPi
@@ -35,13 +50,14 @@ func (a *PiAdapter) Detect(roots []string) DetectResult {
 }
 
 func (a *PiAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
-	return collectPiJSONLFiles(ctx, protocol.ToolPi, roots, piDefaultRoots(), isPiFile, state)
+	return collectPiJSONLFiles(ctx, protocol.ToolPi, roots, piDefaultRoots(), isPiFile, state, &a.cache)
 }
 
 type piStyleAdapter struct {
 	tool           string
 	defaultRootsFn func() []string
 	fileMatch      func(string, fs.DirEntry) bool
+	cache          piMetaCache
 }
 
 func (a *piStyleAdapter) Name() string {
@@ -53,7 +69,7 @@ func (a *piStyleAdapter) Detect(roots []string) DetectResult {
 }
 
 func (a *piStyleAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
-	return collectPiJSONLFiles(ctx, a.tool, roots, a.defaultRootsFn(), a.fileMatch, state)
+	return collectPiJSONLFiles(ctx, a.tool, roots, a.defaultRootsFn(), a.fileMatch, state, &a.cache)
 }
 
 // NewRaftAdapter returns a read-only adapter for Raft (.pi-sessions / .builtin-sessions).
@@ -114,6 +130,66 @@ func NewStepCodeAdapter() AgentAdapter {
 	}
 }
 
+func readPiHeaderMeta(ctx context.Context, path string, limitOffset int64, meta *piSessionMeta) bool {
+	f, _, err := openRegularReadOnly(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	reader := acquireJSONLReader(f)
+	defer releaseJSONLReader(reader)
+
+	var pos int64
+	for pos < limitOffset {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		line, n, oversized, _, rerr := readLineBoundedCtx(ctx, reader, maxJSONLLineBytes, maxOversizedLineDrainBytes)
+		if n > 0 {
+			pos += n
+			if !oversized && (rerr == nil || rerr == io.EOF) {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 && (bytes.Contains(trimmed, []byte(`"session"`)) || bytes.Contains(trimmed, []byte(`"model"`))) {
+					var hdr struct {
+						Type      string `json:"type"`
+						ID        string `json:"id"`
+						Timestamp any    `json:"timestamp"`
+						Model     string `json:"model"`
+						Message   *struct {
+							Role  string `json:"role"`
+							Model string `json:"model"`
+						} `json:"message"`
+					}
+					if json.Unmarshal(trimmed, &hdr) == nil {
+						if hdr.Type == "session" {
+							if hdr.ID != "" {
+								meta.sessionID = hdr.ID
+							}
+							if ts := parseTimestamp(hdr.Timestamp); !ts.IsZero() {
+								meta.sessionStart = ts
+							}
+						} else if hdr.Message != nil && (hdr.Message.Role == "" || hdr.Message.Role == "assistant") {
+							if m := strings.TrimSpace(hdr.Message.Model); m != "" {
+								meta.lastModel = m
+							}
+						} else if m := strings.TrimSpace(hdr.Model); m != "" && (hdr.Type == "usage" || hdr.Type == "model_usage" || hdr.Type == "compaction" || hdr.Type == "branch_summary") {
+							meta.lastModel = m
+						}
+					}
+				}
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			return false
+		}
+	}
+	return ctx == nil || ctx.Err() == nil
+}
+
 func collectPiJSONLFiles(
 	ctx context.Context,
 	tool string,
@@ -121,6 +197,7 @@ func collectPiJSONLFiles(
 	defaults []string,
 	match func(string, fs.DirEntry) bool,
 	state OffsetStore,
+	cache *piMetaCache,
 ) ([]protocol.UsageRecordDTO, error) {
 	resolved := resolveRoots(roots, defaults)
 	files, _, err := collectMatchingFiles(resolved, match)
@@ -130,16 +207,49 @@ func collectPiJSONLFiles(
 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
+	activePaths := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
 		}
-		sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		var sessionStart time.Time
-		var lastModel string
+		activePaths[path] = struct{}{}
+		if !canReadTrackedFile(state, path) {
+			continue
+		}
+		info, statErr := statRegularFile(path)
+		if statErr != nil {
+			noteReadFailure(ctx, state, path, statErr)
+			continue
+		}
+		startOffset := resumeJSONLOffset(state, path, info.Size())
+		if startOffset == 0 && cache != nil {
+			cache.mu.Lock()
+			delete(cache.meta, path)
+			cache.mu.Unlock()
+		}
+		if startOffset == info.Size() {
+			continue
+		}
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
+		var meta piSessionMeta
+		var hasMeta bool
+		if cache != nil {
+			cache.mu.Lock()
+			meta, hasMeta = cache.meta[path]
+			cache.mu.Unlock()
+		}
+		metaOK := true
+		if !hasMeta {
+			meta = piSessionMeta{
+				sessionID: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+			}
+			if startOffset > 0 {
+				metaOK = readPiHeaderMeta(ctx, path, startOffset, &meta)
+			}
+		}
+
+		scanErr := scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"usage"`)) ||
 				bytes.Contains(line, []byte(`"model_usage"`)) ||
 				bytes.Contains(line, []byte(`"session"`))
@@ -181,14 +291,14 @@ func collectPiJSONLFiles(
 			ts := parseTimestamp(entry.Timestamp)
 			if entry.Type == "session" {
 				if entry.ID != "" {
-					sessionID = entry.ID
+					meta.sessionID = entry.ID
 				}
 				if !ts.IsZero() {
-					sessionStart = ts
+					meta.sessionStart = ts
 				}
 				return nil
 			}
-			if !sessionStart.IsZero() && !ts.IsZero() && ts.Before(sessionStart) {
+			if !meta.sessionStart.IsZero() && !ts.IsZero() && ts.Before(meta.sessionStart) {
 				// Skip entries inherited from a parent session via --fork.
 				return nil
 			}
@@ -220,9 +330,9 @@ func collectPiJSONLFiles(
 			}
 
 			if model != "" {
-				lastModel = model
+				meta.lastModel = model
 			} else {
-				model = lastModel
+				model = meta.lastModel
 			}
 			if model == "" || u == nil {
 				return nil
@@ -238,7 +348,7 @@ func collectPiJSONLFiles(
 				deviceID,
 				tool,
 				model,
-				sessionID,
+				meta.sessionID,
 				msgID,
 				"",
 				u.Input,
@@ -257,6 +367,25 @@ func collectPiJSONLFiles(
 			records = append(records, rec)
 			return nil
 		})
+
+		if cache != nil && metaOK && scanErr == nil && ctx.Err() == nil {
+			cache.mu.Lock()
+			if cache.meta == nil {
+				cache.meta = make(map[string]piSessionMeta)
+			}
+			cache.meta[path] = meta
+			cache.mu.Unlock()
+		}
+	}
+
+	if cache != nil && ctx.Err() == nil {
+		cache.mu.Lock()
+		for p := range cache.meta {
+			if _, ok := activePaths[p]; !ok {
+				delete(cache.meta, p)
+			}
+		}
+		cache.mu.Unlock()
 	}
 
 	return records, nil

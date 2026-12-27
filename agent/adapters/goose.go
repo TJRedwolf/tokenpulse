@@ -2,7 +2,9 @@ package adapters
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,9 +19,8 @@ import (
 
 // GooseAdapter is a read-only adapter for Goose sessions SQLite database (sessions.db).
 type GooseAdapter struct {
-	mu          sync.Mutex
-	seen        map[string]map[string]sessionTokenWatermark
-	lastUpdated map[string]string
+	mu   sync.Mutex
+	seen map[string]map[string]sessionTokenWatermark
 }
 
 func (a *GooseAdapter) Name() string {
@@ -75,11 +76,6 @@ func (a *GooseAdapter) Collect(ctx context.Context, roots []string, state Offset
 				delete(a.seen, dbPath)
 			}
 		}
-		for dbPath := range a.lastUpdated {
-			if _, ok := activeDBs[dbPath]; !ok {
-				delete(a.lastUpdated, dbPath)
-			}
-		}
 		a.mu.Unlock()
 	}
 
@@ -87,7 +83,10 @@ func (a *GooseAdapter) Collect(ctx context.Context, roots []string, state Offset
 }
 
 func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	sig := sqliteSigHash(dbPath)
+	if !canReadTrackedFile(state, dbPath) {
+		return nil
+	}
+	sig := sqliteSigHashStable(dbPath)
 	if sig != 0 && state != nil && state.GetOffset(dbPath) == sig {
 		return nil
 	}
@@ -100,11 +99,17 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 
 	var tableName string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&tableName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) && state != nil && sig != 0 && ctx.Err() == nil {
+			state.SetOffset(dbPath, sig)
+		}
 		return nil
 	}
 
 	cols := sqliteTableColumns(ctx, db, "sessions")
 	if !cols["id"] || !cols["model_config_json"] {
+		if state != nil && sig != 0 && ctx.Err() == nil {
+			state.SetOffset(dbPath, sig)
+		}
 		return nil
 	}
 
@@ -124,7 +129,6 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 	}
 
 	a.mu.Lock()
-	prevLastUpdated := a.lastUpdated[dbPath]
 	nextSeen := make(map[string]sessionTokenWatermark, len(a.seen[dbPath]))
 	for k, v := range a.seen[dbPath] {
 		nextSeen[k] = v
@@ -141,29 +145,23 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		colOrZero("accumulated_input_tokens"),
 		colOrZero("accumulated_output_tokens"),
 	)
-	var args []any
-	if cols["updated_at"] && prevLastUpdated != "" {
-		q += ` AND (updated_at >= ? OR updated_at IS NULL OR updated_at = '')`
-		args = []any{prevLastUpdated}
-	}
-	rows, err := db.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
 
-	maxUpdated := prevLastUpdated
 	var out []protocol.UsageRecordDTO
 
 	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
 		var id, modelConfigJSON string
 		var updatedAt, createdAt any
 		var totalTok, inTok, outTok, accTotal, accIn, accOut int64
 		if err := rows.Scan(&id, &modelConfigJSON, &updatedAt, &createdAt, &totalTok, &inTok, &outTok, &accTotal, &accIn, &accOut); err != nil {
 			continue
-		}
-		if s, ok := updatedAt.(string); ok && s != "" && s > maxUpdated {
-			maxUpdated = s
 		}
 
 		finalIn := firstPositiveInt64(accIn, inTok)
@@ -186,15 +184,20 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 
 		curWM := sessionTokenWatermark{input: finalIn, output: finalOut}
 		prev, hasPrev := nextSeen[id]
-		nextSeen[id] = curWM
 		if !hasPrev {
 			prev, hasPrev = loadSessionWatermark(state, "goose:"+dbPath+":"+id)
 		}
 		emitIn, emitOut, _, _, changed := curWM.delta(prev, hasPrev)
 		if !changed {
+			if hasPrev {
+				nextSeen[id] = prev
+			}
 			continue
 		}
-		saveSessionWatermark(state, "goose:"+dbPath+":"+id, curWM)
+		mergedWM := curWM
+		if hasPrev {
+			mergedWM = prev.mergeMax(curWM)
+		}
 		ts := parseTimestamp(updatedAt)
 		if ts.IsZero() {
 			if hasPrev {
@@ -206,9 +209,16 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		if rec, ok := buildRecord(deviceID, protocol.ToolGoose, model, id, fmt.Sprintf("%s-%d", id, finalIn+finalOut), "", emitIn, emitOut, 0, 0, ts); ok {
+		totalMerged := satAddTokens(mergedWM.input, mergedWM.output)
+		if rec, ok := buildRecord(deviceID, protocol.ToolGoose, model, id, fmt.Sprintf("%s-%d", id, totalMerged), "", emitIn, emitOut, 0, 0, ts); ok {
+			nextSeen[id] = mergedWM
+			saveSessionWatermark(state, "goose:"+dbPath+":"+id, mergedWM)
 			out = append(out, rec)
 		}
+	}
+
+	if len(out) > 0 {
+		claimTrackedFile(state, dbPath)
 	}
 
 	if rows.Err() == nil && ctx.Err() == nil {
@@ -216,13 +226,7 @@ func (a *GooseAdapter) collectGooseDB(ctx context.Context, dbPath, deviceID stri
 		if a.seen == nil {
 			a.seen = make(map[string]map[string]sessionTokenWatermark)
 		}
-		if a.lastUpdated == nil {
-			a.lastUpdated = make(map[string]string)
-		}
 		a.seen[dbPath] = nextSeen
-		if maxUpdated != "" {
-			a.lastUpdated[dbPath] = maxUpdated
-		}
 		a.mu.Unlock()
 		if state != nil && sig != 0 {
 			state.SetOffset(dbPath, sig)

@@ -242,13 +242,22 @@ func collectCodeBuddyJSONL(ctx context.Context, path, deviceID string, state Off
 }
 
 func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, msgDir string, files []string, deviceID string, state OffsetStore) (protocol.UsageRecordDTO, bool) {
+	if !canReadTrackedFile(state, msgDir) {
+		return protocol.UsageRecordDTO{}, false
+	}
 	var dirSig int64 = 17
+	cacheable := len(files) > 0
 	for _, f := range files {
 		if info, err := statRegularFile(f); err == nil {
 			dirSig = dirSig*31 ^ info.Size() ^ info.ModTime().UnixNano()
+			if time.Since(info.ModTime()) < racyDirectory {
+				cacheable = false
+			}
+		} else {
+			cacheable = false
 		}
 	}
-	if dirSig != 0 {
+	if cacheable && dirSig != 0 {
 		a.mu.Lock()
 		prevSig, hasSig := a.ideSigs[msgDir]
 		a.mu.Unlock()
@@ -277,6 +286,9 @@ func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, 
 	var latestExtra *parsedExtra
 
 	for _, f := range files {
+		if !canReadTrackedFile(state, f) {
+			continue
+		}
 		data, err := readFileBounded(ctx, state, f, maxReadFileBytes)
 		if err != nil {
 			continue
@@ -339,32 +351,50 @@ func (a *CodeBuddyAdapter) collectCodeBuddyIDEConversation(ctx context.Context, 
 	}
 
 	a.mu.Lock()
-	if a.ideSigs == nil {
-		a.ideSigs = make(map[string]int64)
+	if cacheable {
+		if a.ideSigs == nil {
+			a.ideSigs = make(map[string]int64)
+		}
+		a.ideSigs[msgDir] = dirSig
+	} else {
+		delete(a.ideSigs, msgDir)
 	}
-	a.ideSigs[msgDir] = dirSig
 	prev, hasPrev := a.ideSeen[msgDir]
 	a.mu.Unlock()
 	if !hasPrev {
 		prev, hasPrev = loadSessionWatermark(state, "codebuddy-ide:"+msgDir)
 	}
 	emitIn, emitOut, emitCR, emitCW, changed := curWM.delta(prev, hasPrev)
-	if changed {
-		a.mu.Lock()
-		if a.ideSeen == nil {
-			a.ideSeen = make(map[string]sessionTokenWatermark)
-		}
-		a.ideSeen[msgDir] = curWM
-		a.mu.Unlock()
-		saveSessionWatermark(state, "codebuddy-ide:"+msgDir, curWM)
-	}
-
 	if !changed {
+		if hasPrev {
+			a.mu.Lock()
+			if a.ideSeen == nil {
+				a.ideSeen = make(map[string]sessionTokenWatermark)
+			}
+			a.ideSeen[msgDir] = prev
+			a.mu.Unlock()
+		}
 		return protocol.UsageRecordDTO{}, false
 	}
 
+	mergedWM := curWM
+	if hasPrev {
+		mergedWM = prev.mergeMax(curWM)
+	}
 	model := firstNonEmpty(snapModel, latestExtra.Model, latestExtra.ModelName, latestExtra.ModelID, "codebuddy-ide")
 	sessionID := filepath.Base(filepath.Dir(msgDir))
-	totalTok := inTok + outTok + crTok + cwTok
-	return buildRecord(deviceID, protocol.ToolCodeBuddy, model, sessionID, fmt.Sprintf("%s-%d", sessionID, totalTok), "", emitIn, emitOut, emitCR, emitCW, latestTS)
+	totalTok := satAddTokens(satAddTokens(mergedWM.input, mergedWM.output), satAddTokens(mergedWM.cacheRead, mergedWM.cacheWrite))
+	rec, ok := buildRecord(deviceID, protocol.ToolCodeBuddy, model, sessionID, fmt.Sprintf("%s-%d", sessionID, totalTok), "", emitIn, emitOut, emitCR, emitCW, latestTS)
+	if !ok {
+		return protocol.UsageRecordDTO{}, false
+	}
+	a.mu.Lock()
+	if a.ideSeen == nil {
+		a.ideSeen = make(map[string]sessionTokenWatermark)
+	}
+	a.ideSeen[msgDir] = mergedWM
+	a.mu.Unlock()
+	saveSessionWatermark(state, "codebuddy-ide:"+msgDir, mergedWM)
+	claimTrackedFile(state, msgDir)
+	return rec, true
 }

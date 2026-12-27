@@ -82,11 +82,12 @@ func (a *MiniMaxCodeAdapter) Collect(ctx context.Context, roots []string, state 
 				return nil
 			}
 			msgID := strings.TrimSpace(entry.MessageID)
+			seenKey := ""
 			if msgID != "" {
-				if _, dup := seenMsg[msgID]; dup {
+				seenKey = sessionID + "\x00" + msgID
+				if _, dup := seenMsg[seenKey]; dup {
 					return nil
 				}
-				seenMsg[msgID] = struct{}{}
 			} else {
 				msgID = fmt.Sprintf("off-%d", lineOffset)
 			}
@@ -107,6 +108,9 @@ func (a *MiniMaxCodeAdapter) Collect(ctx context.Context, roots []string, state 
 				u.CacheWrite,
 				parseTimestamp(entry.Message.Timestamp),
 			); ok {
+				if seenKey != "" {
+					seenMsg[seenKey] = struct{}{}
+				}
 				records = append(records, rec)
 			}
 			return nil

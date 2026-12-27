@@ -84,16 +84,19 @@ func (a *LiveAgentAdapter) Collect(ctx context.Context, roots []string, state Of
 	return records, nil
 }
 
-func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSessionMeta) {
+func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSessionMeta) bool {
 	f, _, err := openRegularReadOnly(path)
 	if err != nil {
-		return
+		return false
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
 	for i := 0; i < 4; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		line, _, oversized, _, err := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)
-		if len(line) > 0 && !oversized && bytes.Contains(line, []byte(`"session_meta"`)) {
+		if len(line) > 0 && !oversized && (err == nil || err == io.EOF) && bytes.Contains(line, []byte(`"session_meta"`)) {
 			var row struct {
 				Type    string `json:"type"`
 				Payload *struct {
@@ -116,16 +119,23 @@ func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSe
 				if row.Payload.ForkSeq > 0 {
 					meta.forkSeq = row.Payload.ForkSeq
 				}
-				return
+				return true
 			}
 		}
-		if err == io.EOF || err != nil {
-			return
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
 		}
 	}
+	return ctx == nil || ctx.Err() == nil
 }
 
 func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
+	if !canReadTrackedFile(state, path) {
+		return nil
+	}
 	var out []protocol.UsageRecordDTO
 	info, statErr := statRegularFile(path)
 	if statErr != nil {
@@ -145,14 +155,15 @@ func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, devic
 	a.mu.Lock()
 	meta, hasMeta := a.meta[path]
 	a.mu.Unlock()
+	metaOK := true
 	if !hasMeta {
 		meta = liveAgentSessionMeta{sessionID: filepath.Base(filepath.Dir(path))}
 		if startOffset > 0 {
-			readLiveAgentHeaderMeta(ctx, path, &meta)
+			metaOK = readLiveAgentHeaderMeta(ctx, path, &meta)
 		}
 	}
 
-	_ = scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
+	scanErr := scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"session_meta"`)) || bytes.Contains(line, []byte(`"usage"`))
 	}, func(line []byte, lineOffset int64) error {
 		var row struct {
@@ -221,11 +232,13 @@ func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, devic
 		return nil
 	})
 
-	a.mu.Lock()
-	if a.meta == nil {
-		a.meta = make(map[string]liveAgentSessionMeta)
+	if metaOK && scanErr == nil && ctx.Err() == nil {
+		a.mu.Lock()
+		if a.meta == nil {
+			a.meta = make(map[string]liveAgentSessionMeta)
+		}
+		a.meta[path] = meta
+		a.mu.Unlock()
 	}
-	a.meta[path] = meta
-	a.mu.Unlock()
 	return out
 }

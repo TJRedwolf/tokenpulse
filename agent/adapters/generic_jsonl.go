@@ -288,6 +288,30 @@ func NewKimiAdapter() AgentAdapter {
 	}
 }
 
+func sharedRootToolHint(path string) string {
+	slash := strings.ToLower(filepath.ToSlash(path))
+	switch {
+	case strings.Contains(slash, "/.craft-agent/"):
+		return protocol.ToolCraft
+	case strings.Contains(slash, "/.droid/") || strings.Contains(slash, "/.factory/"):
+		return protocol.ToolDroid
+	case strings.Contains(slash, "/.omp/"):
+		return protocol.ToolOMP
+	default:
+		return ""
+	}
+}
+
+func isJSONLFileWithHint(tool string, path string, d fs.DirEntry) bool {
+	if !isJSONLFile(path, d) {
+		return false
+	}
+	if hint := sharedRootToolHint(path); hint != "" && hint != tool {
+		return false
+	}
+	return true
+}
+
 // NewOMPAdapter returns a read-only adapter for oh-my-pi (~/.omp/agent/sessions/**/*.jsonl).
 func NewOMPAdapter() AgentAdapter {
 	return &genericJSONLAdapter{
@@ -300,7 +324,9 @@ func NewOMPAdapter() AgentAdapter {
 			roots = append(roots, "~/.omp/agent/sessions")
 			return roots
 		},
-		fileMatch: isJSONLFile,
+		fileMatch: func(path string, d fs.DirEntry) bool {
+			return isJSONLFileWithHint(protocol.ToolOMP, path, d)
+		},
 	}
 }
 
@@ -316,6 +342,8 @@ func NewCraftAdapter() AgentAdapter {
 			roots = append(roots, "~/.craft-agent")
 			return roots
 		},
-		fileMatch: isJSONLFile,
+		fileMatch: func(path string, d fs.DirEntry) bool {
+			return isJSONLFileWithHint(protocol.ToolCraft, path, d)
+		},
 	}
 }
