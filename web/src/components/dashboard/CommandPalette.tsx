@@ -4,7 +4,6 @@ import {
   BarChart3,
   Bell,
   Coins,
-  Cpu,
   Download,
   Folder,
   Globe,
@@ -18,9 +17,9 @@ import {
   Server,
   Sun,
   Tags,
-  Wrench,
   X,
 } from 'lucide-react';
+import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -34,7 +33,7 @@ interface CommandItem {
   label: string;
   keywords: string;
   hint?: string;
-  icon: React.ComponentType<{ className?: string }>;
+  icon: React.ReactNode;
   run: () => void;
 }
 
@@ -120,6 +119,9 @@ export function CommandPalette({
       { id: 'updates', label: t('app.updates'), keywords: 'updates version release upgrade 更新 版本 升级', icon: ArrowUpCircle },
       { id: 'cards', label: t('cards.title'), keywords: 'profile cards svg badge github 个人主页 卡片 徽章', icon: IdCard },
     ];
+    const renderGlyph = (Icon: React.ComponentType<{ className?: string }>) => (
+      <Icon className="h-4 w-4" />
+    );
 
     for (const p of pageDefs) {
       if (!canAccessTab(p.id, isAuthenticated)) continue;
@@ -128,7 +130,7 @@ export function CommandPalette({
         group: t('cmd.groupPages'),
         label: p.label,
         keywords: `${p.label} ${p.keywords}`,
-        icon: p.icon,
+        icon: renderGlyph(p.icon),
         run: closeAnd(() => onSelectTab(p.id)),
       });
     }
@@ -139,7 +141,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('cmd.actionAddDevice'),
         keywords: 'add device install token 添加设备 安装',
-        icon: Plus,
+        icon: renderGlyph(Plus),
         run: closeAnd(onAddDevice),
       });
     }
@@ -149,7 +151,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('cmd.actionClearFilters'),
         keywords: 'clear reset filters 清除 重置 筛选',
-        icon: RotateCcw,
+        icon: renderGlyph(RotateCcw),
         run: closeAnd(onClearFilters),
       });
     }
@@ -159,7 +161,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('cmd.actionRefresh'),
         keywords: 'refresh reload sync 刷新 同步',
-        icon: RefreshCw,
+        icon: renderGlyph(RefreshCw),
         run: closeAnd(onRefresh),
       },
       {
@@ -167,7 +169,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('cmd.actionCurrency'),
         keywords: 'currency usd cny eur fx 币种 汇率',
-        icon: Coins,
+        icon: renderGlyph(Coins),
         run: closeAnd(onOpenCurrency),
       },
       {
@@ -175,7 +177,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('common.toggleTheme'),
         keywords: 'theme dark light appearance 主题 深色 浅色',
-        icon: theme === 'dark' ? Sun : Moon,
+        icon: renderGlyph(theme === 'dark' ? Sun : Moon),
         run: closeAnd(toggleTheme),
       },
       {
@@ -183,7 +185,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('common.toggleLanguage'),
         keywords: 'language locale zh en 语言 中文 English',
-        icon: Globe,
+        icon: renderGlyph(Globe),
         run: closeAnd(toggleLocale),
       }
     );
@@ -194,7 +196,7 @@ export function CommandPalette({
           group: t('cmd.groupActions'),
           label: t('cmd.actionExportCsv'),
           keywords: 'export csv download 导出',
-          icon: Download,
+          icon: renderGlyph(Download),
           run: closeAnd(() => onExport('csv')),
         },
         {
@@ -202,7 +204,7 @@ export function CommandPalette({
           group: t('cmd.groupActions'),
           label: t('cmd.actionExportJson'),
           keywords: 'export json download 导出',
-          icon: Download,
+          icon: renderGlyph(Download),
           run: closeAnd(() => onExport('json')),
         }
       );
@@ -214,7 +216,7 @@ export function CommandPalette({
         group: t('cmd.groupTools'),
         label: tool,
         keywords: `tool ${tool} 工具`,
-        icon: Wrench,
+        icon: <ToolIcon tool={tool} className="h-4 w-4 text-current" />,
         run: closeAnd(() => onFilterTool(tool)),
       });
     }
@@ -224,7 +226,7 @@ export function CommandPalette({
         group: t('cmd.groupModels'),
         label: model,
         keywords: `model ${model} 模型`,
-        icon: Cpu,
+        icon: <ModelIcon model={model} className="h-4 w-4 text-current" />,
         run: closeAnd(() => onFilterModel(model)),
       });
     }
@@ -236,7 +238,7 @@ export function CommandPalette({
         label: name,
         hint: dev.group_name || (dev.online ? t('device.online') : t('device.offline')),
         keywords: `device ${name} ${dev.group_name ?? ''} ${(dev.tags ?? []).join(' ')} 设备`,
-        icon: Server,
+        icon: renderGlyph(Server),
         run: closeAnd(() => onFilterDevice(dev.device_id)),
       });
     }
@@ -246,7 +248,7 @@ export function CommandPalette({
         group: t('cmd.groupGroups'),
         label: group,
         keywords: `group ${group} 分组`,
-        icon: Folder,
+        icon: renderGlyph(Folder),
         run: closeAnd(() => onFilterGroup(group)),
       });
     }
@@ -374,7 +376,6 @@ export function CommandPalette({
                 </div>
                 <div className="space-y-0.5">
                   {sec.items.map(({ item, index }) => {
-                    const Icon = item.icon;
                     const active = index === selectedIndex;
                     return (
                       <button
@@ -390,12 +391,14 @@ export function CommandPalette({
                             : 'text-foreground/85 hover:bg-surface-2'
                         )}
                       >
-                        <Icon
+                        <span
                           className={cn(
-                            'h-4 w-4 shrink-0',
+                            'flex h-4 w-4 shrink-0 items-center justify-center',
                             active ? 'text-brand' : 'text-muted-foreground'
                           )}
-                        />
+                        >
+                          {item.icon}
+                        </span>
                         <span className="min-w-0 flex-1 truncate">{item.label}</span>
                         {item.hint && (
                           <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
