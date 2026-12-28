@@ -1544,6 +1544,337 @@ func assertDimensionSeriesEqual(t *testing.T, label string, got, want []protocol
 	}
 }
 
+// Insert raw values directly so legacy whitespace and empty dimensions reach the analytics queries.
+func insertAnalyticsUsage(t *testing.T, env *testEnv, at time.Time, id, tool, model string, input int64, cost float64) {
+	t.Helper()
+	_, err := env.app.DB().NewQuery(`INSERT INTO usage_records
+		(id, dedup_key, device, owner, tool, model, input_tokens, cost_usd, recorded_at)
+		VALUES ({:id}, {:id}, 'device-a', 'owner-a', {:tool}, {:model}, {:input}, {:cost}, {:at})`).
+		Bind(dbx.Params{"id": id, "tool": tool, "model": model, "input": input, "cost": cost, "at": at.Format(sqliteTimeLayout)}).Execute()
+	if err != nil {
+		t.Fatalf("insert usage %s: %v", id, err)
+	}
+}
+
+func readGuestAnalytics(t *testing.T, env *testEnv, suffix string) protocol.AnalyticsResponse {
+	t.Helper()
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics"+suffix, "", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("analytics %s: HTTP %d", suffix, resp.Code)
+	}
+	var data protocol.AnalyticsResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &data); err != nil {
+		t.Fatalf("decode analytics: %v", err)
+	}
+	return data
+}
+
+func TestAnalyticsCanonicalDimensions(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Hour)
+	insertAnalyticsUsage(t, env, at, "plain", "writer", "sample", 10, 1)
+	insertAnalyticsUsage(t, env, at, "unpriced", " writer ", "sample", 20, 0)
+	insertAnalyticsUsage(t, env, at, "alias", "\u2003writer\u2003", " origin/OPENAI.Google.SAMPLE-20250101-free ", 30, 1)
+	insertAnalyticsUsage(t, env, at, "empty", "", "", 5, 1)
+	insertAnalyticsUsage(t, env, at, "blank", " \u2003 ", "  ", 7, 1)
+	// Distinguish filtering by an unknown model from filtering by an unknown tool.
+	insertAnalyticsUsage(t, env, at, "cross", "writer", "", 4, 1)
+
+	data := readGuestAnalytics(t, env, "?range=24h")
+	if !slices.Equal(data.Filters.Tools, []string{"unknown", "writer"}) {
+		t.Errorf("tool options = %q", data.Filters.Tools)
+	}
+	if !slices.Equal(data.Filters.Models, []string{"sample", "unknown"}) {
+		t.Errorf("model options = %q", data.Filters.Models)
+	}
+	for _, dim := range []struct {
+		key    string
+		items  []protocol.BreakdownItem
+		series []protocol.DimensionSeries
+		tokens [2]int64
+	}{
+		{"writer", data.ByTool, data.ToolTimeseries, [2]int64{64, 12}},
+		{"sample", data.ByModel, data.ModelTimeseries, [2]int64{60, 16}},
+	} {
+		if len(dim.items) != 2 || len(dim.series) != 2 {
+			t.Fatalf("%s: got %d groups and %d series, want 2 each", dim.key, len(dim.items), len(dim.series))
+		}
+		for i, key := range []string{dim.key, "unknown"} {
+			item, series := dim.items[i], dim.series[i]
+			want := dim.tokens[i]
+			if item.Key != key || item.TotalTokens != want || item.PartialCost != (i == 0) || item.CostUnavailable {
+				t.Errorf("group %s = %+v, want %d tokens, partial=%t", key, item, want, i == 0)
+			}
+			if series.Key != key || len(series.Points) != 1 || series.Points[0].TotalTokens != want {
+				t.Errorf("series %s = %+v, want one bucket with %d tokens", key, series, want)
+			}
+		}
+	}
+	if !data.KPI.PartialCost || data.KPI.CostUnavailable || len(data.ByToolModel) != 3 {
+		t.Fatalf("partial=%t unavailable=%t tool/model groups=%d", data.KPI.PartialCost, data.KPI.CostUnavailable, len(data.ByToolModel))
+	}
+	for _, want := range []protocol.ToolModelBreakdown{
+		{Tool: "writer", Model: "sample", TotalTokens: 60, RecordCount: 3, PartialCost: true},
+		{Tool: "writer", Model: "unknown", TotalTokens: 4, RecordCount: 1},
+		{Tool: "unknown", Model: "unknown", TotalTokens: 12, RecordCount: 2},
+	} {
+		idx := slices.IndexFunc(data.ByToolModel, func(pair protocol.ToolModelBreakdown) bool {
+			return pair.Tool == want.Tool && pair.Model == want.Model
+		})
+		if idx < 0 {
+			t.Fatalf("missing tool/model pair for %s and %s", want.Tool, want.Model)
+		}
+		pair := data.ByToolModel[idx]
+		if pair.TotalTokens != want.TotalTokens || pair.RecordCount != want.RecordCount || pair.PartialCost != want.PartialCost || pair.CostUnavailable {
+			t.Errorf("tool/model group %+v, want %d tokens, %d records, partial=%t", pair, want.TotalTokens, want.RecordCount, want.PartialCost)
+		}
+	}
+
+	for _, tc := range []struct {
+		field, value    string
+		tokens, records int64
+	}{
+		{"model", " SAMPLE ", 60, 3},
+		{"model", "unknown", 16, 3},
+		{"tool", " writer ", 64, 4},
+		{"tool", "unknown", 12, 2},
+	} {
+		t.Run(tc.field+"="+strings.TrimSpace(tc.value), func(t *testing.T) {
+			got := readGuestAnalytics(t, env, "?range=24h&"+tc.field+"="+url.QueryEscape(tc.value))
+			if got.KPI.TotalTokens != tc.tokens || got.KPI.RecordCount != tc.records {
+				t.Errorf("filtered tokens/records = %d/%d, want %d/%d", got.KPI.TotalTokens, got.KPI.RecordCount, tc.tokens, tc.records)
+			}
+		})
+	}
+}
+
+func TestAnalyticsZeroTokenRankings(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Hour)
+	insertAnalyticsUsage(t, env, at, "idle", "tool-idle", "model-idle", 0, 0.25)
+	idle := readGuestAnalytics(t, env, "?range=24h")
+	if idle.KPI.RecordCount != 1 || idle.KPI.TotalCostUSD != 0.25 || len(idle.ByModel)+len(idle.ToolTimeseries)+len(idle.ModelTimeseries) != 0 {
+		t.Errorf("inactive usage: records=%d cost=%g models=%d tool/model series=%d/%d",
+			idle.KPI.RecordCount, idle.KPI.TotalCostUSD, len(idle.ByModel), len(idle.ToolTimeseries), len(idle.ModelTimeseries))
+	}
+	if len(idle.ByTool) != 0 || len(idle.ByToolModel) != 0 {
+		t.Errorf("inactive usage entered dashboard rankings: tools=%+v pairs=%+v", idle.ByTool, idle.ByToolModel)
+	}
+	insertAnalyticsUsage(t, env, at, "alias", "tool-1", "origin/MODEL-1-free", 0, 0.50)
+	item := func(key string, tokens int64, cost float64, records int64) protocol.BreakdownItem {
+		return protocol.BreakdownItem{Key: key, Label: key, InputTokens: tokens, TotalTokens: tokens, CostUSD: cost, RecordCount: records}
+	}
+	var wantTools, wantModels []protocol.BreakdownItem
+	for n := 1; n <= maxTrendSeries+1; n++ {
+		tool, model := fmt.Sprintf("tool-%d", n), fmt.Sprintf("model-%d", n)
+		insertAnalyticsUsage(t, env, at, tool, tool, model, 10, 0.75)
+		cost, records := 0.75, int64(1)
+		if n == 1 {
+			cost, records = 1.25, 2 // Include the zero-token alias after merging.
+		}
+		wantTools = append(wantTools, item(tool, 10, cost, records))
+		wantModels = append(wantModels, item(model, 10, cost, records))
+		if n != 1 && n != maxTrendSeries+1 {
+			continue
+		}
+		// One active key must not be padded. At the split threshold, idle must not create Other.
+		data := readGuestAnalytics(t, env, "?range=24h")
+		if data.KPI.RecordCount != int64(n+2) || data.KPI.TotalTokens != int64(10*n) || data.KPI.TotalCostUSD != 0.25+0.50+float64(n)*0.75 {
+			t.Errorf("%d active: records=%d tokens=%d cost=%g", n, data.KPI.RecordCount, data.KPI.TotalTokens, data.KPI.TotalCostUSD)
+		}
+		assertBreakdownSlicesEqual(t, "dashboard models", data.ByModel, wantModels)
+		assertBreakdownSlicesEqual(t, "dashboard tools", data.ByTool, wantTools)
+		if len(data.ByToolModel) != n {
+			t.Fatalf("dashboard tool/model groups = %d, want %d", len(data.ByToolModel), n)
+		}
+		for i, pair := range data.ByToolModel {
+			want := wantTools[i]
+			if pair.Tool != want.Key || pair.Model != wantModels[i].Key || pair.TotalTokens != want.TotalTokens ||
+				pair.CostUSD != want.CostUSD || pair.RecordCount != want.RecordCount {
+				t.Errorf("dashboard tool/model group %d = %+v, want %+v", i, pair, want)
+			}
+		}
+		for field, series := range map[string][]protocol.DimensionSeries{"tool": data.ToolTimeseries, "model": data.ModelTimeseries} {
+			if len(series) != n {
+				t.Errorf("%s series = %d, want %d", field, len(series), n)
+			}
+			for i, s := range series {
+				if s.Key != fmt.Sprintf("%s-%d", field, i+1) || len(s.Points) != 1 || s.Points[0].TotalTokens != 10 {
+					t.Errorf("%s series %d: %+v", field, i, s)
+				}
+			}
+		}
+	}
+
+	// Tool 1 also uses models 2 and 3, which each have usage from another tool.
+	insertAnalyticsUsage(t, env, at, "cross-2", "tool-1", "model-2", 7, 2.50)
+	insertAnalyticsUsage(t, env, at, "cross-3", "tool-1", "model-3", 4, 1.50)
+	rawModels, err := queryBreakdown(t.Context(), env.app, rawUsage, "model", "1=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawModels) != maxTrendSeries+3 || len(mergeModelBreakdown(rawModels)) != maxTrendSeries+1 {
+		t.Fatalf("expected two inactive raw rows and only active ranked models: %+v", rawModels)
+	}
+	export := readGuestAnalytics(t, env, "/export?format=json&range=24h")
+	wantModelExport := []protocol.BreakdownItem{
+		item("model-2", 17, 3.25, 2), item("model-3", 14, 2.25, 2),
+		item("model-1", 10, 1.25, 2), item("model-4", 10, 0.75, 1),
+		item("model-5", 10, 0.75, 1), item("model-6", 10, 0.75, 1),
+		item("model-7", 10, 0.75, 1), item("model-idle", 0, 0.25, 1),
+	}
+	wantToolExport := []protocol.BreakdownItem{
+		item("tool-1", 21, 5.25, 4), item("tool-2", 10, 0.75, 1),
+		item("tool-3", 10, 0.75, 1), item("tool-4", 10, 0.75, 1),
+		item("tool-5", 10, 0.75, 1), item("tool-6", 10, 0.75, 1),
+		item("tool-7", 10, 0.75, 1), item("tool-idle", 0, 0.25, 1),
+	}
+	assertBreakdownSlicesEqual(t, "full model aggregation", aggregateModelBreakdown(rawModels, true), wantModelExport)
+	assertBreakdownSlicesEqual(t, "model export", export.ByModel, wantModelExport)
+	assertBreakdownSlicesEqual(t, "tool export", export.ByTool, wantToolExport)
+	// Seven base records, two zero-token charges and two cross-model records.
+	if kpi := export.KPI; kpi.TotalTokens != 81 || kpi.InputTokens != 81 || kpi.TotalCostUSD != 10 || kpi.RecordCount != 11 {
+		t.Errorf("export KPI: tokens=%d input=%d cost=%g records=%d, want 81/81/10/11",
+			kpi.TotalTokens, kpi.InputTokens, kpi.TotalCostUSD, kpi.RecordCount)
+	}
+}
+
+func TestAnalyticsOtherSeriesBucket(t *testing.T) {
+	env := newTestEnv(t)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Hour)
+	// A literal Other key in the top set shares a bucket with the two folded keys.
+	insertAnalyticsUsage(t, env, at, "literal", otherSeriesKey, otherSeriesKey, 100, 1)
+	for i := 1; i <= maxTrendSeries+1; i++ {
+		key := fmt.Sprintf("source-%d", i)
+		insertAnalyticsUsage(t, env, at, key, key, key, int64(i), 1)
+	}
+	// The second hour only contains a folded key. It must remain a separate point.
+	insertAnalyticsUsage(t, env, at.Add(time.Hour), "later", "source-1", "source-1", 1, 1)
+	scope := analyticsScope{app: env.app, where: "1=1", rhythm: true, now: at.Add(2 * time.Hour)}
+	stats, err := scope.queryPeriod(t.Context(), analyticsWindow{from: at, to: scope.now, location: time.UTC, hourly: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const hourLayout = "2006-01-02T15:04Z"
+	first, second := at.Format(hourLayout), at.Add(time.Hour).Format(hourLayout)
+	const firstTokens, secondTokens = 100 + 1 + 2 + 3 + 4 + 5 + 6 + 7, 1
+	if len(stats.timeseries) != 2 || stats.timeseries[0].Timestamp != first || stats.timeseries[1].Timestamp != second ||
+		stats.timeseries[0].TotalTokens != firstTokens || stats.timeseries[1].TotalTokens != secondTokens {
+		t.Fatalf("hourly totals = %+v, want %s: %d and %s: %d", stats.timeseries, first, firstTokens, second, secondTokens)
+	}
+	for field, series := range map[string][]protocol.DimensionSeries{"tool": stats.toolTimeseries, "model": stats.modelTimeseries} {
+		other := 0
+		totals := make(map[string]int64)
+		for _, s := range series {
+			for _, point := range s.Points {
+				totals[point.Timestamp] += point.TotalTokens
+			}
+			if s.Key == otherSeriesKey {
+				other++
+				if len(s.Points) != 2 || s.Points[0].Timestamp != first || s.Points[1].Timestamp != second ||
+					s.Points[0].TotalTokens != 103 || s.Points[1].TotalTokens != 1 {
+					t.Errorf("%s Other = %+v, want 100+2+1 then 1 in separate hours", field, s.Points)
+				}
+			} else if len(s.Points) != 1 || s.Points[0].Timestamp != first {
+				t.Errorf("%s %s: expected only the first hour, got %+v", field, s.Key, s.Points)
+			}
+		}
+		if other != 1 || len(totals) != 2 || totals[first] != firstTokens || totals[second] != secondTokens ||
+			totals[first]+totals[second] != stats.kpi.TotalTokens {
+			t.Errorf("%s: Other appeared %d times, hourly totals=%v, KPI=%d", field, other, totals, stats.kpi.TotalTokens)
+		}
+	}
+}
+
+func TestAnalyticsCacheSavingsEligibility(t *testing.T) {
+	env := newTestEnv(t)
+	const model, alias, extra = "sample-cache", "origin/sample-cache", "sample-extra"
+	for _, name := range []string{model, extra} {
+		if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+			Model: name, InputCostPerToken: 0.003, OutputCostPerToken: 0.004, CacheReadCostPerToken: 0.001,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The archived alias has no historical cost, even though today's price would yield savings.
+	if env.pricingSvc.CalculateCacheSavings(alias, 500) <= 0 {
+		t.Fatal("expected a positive current quote for the archived alias")
+	}
+	at := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	for _, row := range []struct {
+		owner, tool, model string
+		reads              int64
+		cost               float64
+	}{
+		{"a", " one ", model, 100, 0.1},
+		{"b", "one", extra, 50, 0.05},
+		{"b", "two", model, 300, 0.3},
+		{"a", "two", alias, 500, 0},
+		{"c", "idle", alias, 200, 0},
+	} {
+		_, err := env.app.DB().NewQuery(`INSERT INTO usage_hourly_rollups
+			(bucket_hour, device, owner, tool, model, cache_read_tokens, cost_usd, record_count)
+			VALUES ({:hour}, 'device-a', {:owner}, {:tool}, {:model}, {:reads}, {:cost}, 1)`).
+			Bind(dbx.Params{
+				"hour": at.Format(rollupHourLayout), "owner": row.owner, "tool": row.tool,
+				"model": row.model, "reads": row.reads, "cost": row.cost,
+			}).Execute()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	scope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: "1=1", archived: true, rhythm: true, now: at.Add(time.Hour)}
+	stats, err := scope.queryPeriod(t.Context(), analyticsWindow{from: at, to: scope.now, location: time.UTC}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalUSD := func(got, want float64) bool { return math.Abs(got-want) <= 1e-9 }
+	// Only 100 + 50 + 300 reads qualify. Each saves $0.003 - $0.001 against full input pricing.
+	if !stats.kpi.PartialCost || stats.kpi.CostUnavailable || stats.kpi.CacheReadTokens != 1150 ||
+		!equalUSD(stats.kpi.TotalCostUSD, 0.45) || !equalUSD(stats.kpi.CacheSavingsUSD, 0.90) {
+		t.Fatalf("KPI: partial=%t unavailable=%t reads=%d cost=%g savings=%g", stats.kpi.PartialCost,
+			stats.kpi.CostUnavailable, stats.kpi.CacheReadTokens, stats.kpi.TotalCostUSD, stats.kpi.CacheSavingsUSD)
+	}
+	if len(stats.byModel) != 3 || stats.byModel[0].Key != alias || !stats.byModel[0].CostUnavailable || stats.byModel[0].CacheSavingsUSD != 0 {
+		t.Fatalf("expected unavailable alias with no savings: %+v", stats.byModel)
+	}
+	merged := mergeModelBreakdown(stats.byModel)
+	if len(merged) != 2 || merged[0].Key != model || !merged[0].PartialCost || merged[0].CostUnavailable || merged[1].PartialCost || merged[1].CostUnavailable {
+		t.Fatalf("expected only the merged aliases to be partially priced: %+v", merged)
+	}
+	type amounts struct{ cost, savings float64 }
+	check := func(field string, items []protocol.BreakdownItem, want map[string]amounts) {
+		t.Helper()
+		var sum float64
+		for _, item := range items {
+			expected, ok := want[item.Key]
+			if !ok || !equalUSD(item.CostUSD, expected.cost) || !equalUSD(item.CacheSavingsUSD, expected.savings) {
+				t.Errorf("%s %s cost/savings = %g/%g, want %g/%g (expected group: %t)",
+					field, item.Key, item.CostUSD, item.CacheSavingsUSD, expected.cost, expected.savings, ok)
+			}
+			delete(want, item.Key)
+			sum += item.CacheSavingsUSD
+		}
+		if len(want) != 0 || !equalUSD(sum, stats.kpi.CacheSavingsUSD) {
+			t.Errorf("%s missing=%v sum=%g, KPI=%g", field, want, sum, stats.kpi.CacheSavingsUSD)
+		}
+	}
+	check("raw model", stats.byModel, map[string]amounts{model: {0.40, 0.80}, alias: {}, extra: {0.05, 0.10}})
+	check("model", merged, map[string]amounts{model: {0.40, 0.80}, extra: {0.05, 0.10}})
+	check("owner", stats.byOwner, map[string]amounts{"a": {0.10, 0.20}, "b": {0.35, 0.70}, "c": {}})
+	check("tool", stats.byTool, map[string]amounts{"one": {0.15, 0.30}, "two": {0.30, 0.60}, "idle": {}})
+	var pairs []protocol.BreakdownItem
+	for _, pair := range stats.byToolModel {
+		pairs = append(pairs, protocol.BreakdownItem{Key: pair.Tool + "/" + pair.Model, CostUSD: pair.CostUSD, CacheSavingsUSD: pair.CacheSavingsUSD})
+	}
+	check("tool/model", pairs, map[string]amounts{
+		"one/sample-cache": {0.10, 0.20}, "one/sample-extra": {0.05, 0.10},
+		"two/sample-cache": {0.30, 0.60}, "idle/sample-cache": {},
+	})
+}
+
 func TestConsolidatedAnalyticsQueryEquivalence(t *testing.T) {
 	env := newTestEnv(t)
 	if err := env.pricingSvc.SeedDefaults(); err != nil {

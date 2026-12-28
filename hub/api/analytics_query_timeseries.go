@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
@@ -114,12 +113,11 @@ func selectTopSeriesKeys(ranked []string) (map[string]struct{}, bool) {
 }
 
 func resolveSeriesKey(raw string, canonicalize bool, top map[string]struct{}, hasOther bool) string {
-	key := strings.TrimSpace(raw)
+	var key string
 	if canonicalize {
-		key = canonicalModelName(key)
-	}
-	if key == "" {
-		key = "unknown"
+		key = canonicalModelName(raw)
+	} else {
+		key = canonicalToolName(raw)
 	}
 	if _, ok := top[key]; ok {
 		return key
@@ -144,7 +142,13 @@ func queryDimensionTimeseries(
 	if len(ranked) == 0 {
 		return nil, nil
 	}
-	if field != "tool" && field != "model" {
+	var keyExpr string
+	switch field {
+	case "tool":
+		keyExpr = toolKeySQL
+	case "model":
+		keyExpr = "CASE WHEN model = '' THEN 'unknown' ELSE model END"
+	default:
 		return nil, fmt.Errorf("unsupported timeseries dimension %q", field)
 	}
 	type row struct {
@@ -156,13 +160,13 @@ func queryDimensionTimeseries(
 	var rows []row
 	q := fmt.Sprintf(`SELECT
 		%s AS timestamp,
-		CASE WHEN %s = '' THEN 'unknown' ELSE %s END AS key,
+		%s AS key,
 		COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) AS total_tokens,
 		COALESCE(SUM(cost_usd), 0) AS cost_usd
 	FROM %s
 	WHERE %s
 	GROUP BY timestamp, key
-	ORDER BY timestamp ASC`, bucketExpr, field, field, source, rangeWhere)
+	ORDER BY timestamp ASC`, bucketExpr, keyExpr, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
 	}
@@ -201,6 +205,9 @@ func buildDimensionSeriesFromMap(
 ) []protocol.DimensionSeries {
 	orderedKeys := make([]string, 0, len(top)+1)
 	for _, k := range ranked {
+		if hasOther && k == otherSeriesKey {
+			continue
+		}
 		if _, ok := top[k]; ok {
 			if _, present := byKey[k]; present {
 				orderedKeys = append(orderedKeys, k)
@@ -263,7 +270,7 @@ func queryCombinedTimeseries(
 	var rows []row
 	q := fmt.Sprintf(`SELECT
 		%s AS timestamp,
-		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool_key,
+		%s AS tool_key,
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model_key,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -274,7 +281,7 @@ func queryCombinedTimeseries(
 	FROM %s
 	WHERE %s
 	GROUP BY timestamp, tool_key, model_key
-	ORDER BY timestamp ASC, tool_key ASC, model_key ASC`, bucketExpr, source, rangeWhere)
+	ORDER BY timestamp ASC, tool_key ASC, model_key ASC`, bucketExpr, toolKeySQL, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, nil, nil, nil, err
 	}

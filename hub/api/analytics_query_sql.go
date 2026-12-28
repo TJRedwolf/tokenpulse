@@ -107,15 +107,14 @@ func queryDistinctField(ctx context.Context, app core.App, field, where string, 
 	if hasArchive {
 		source = "usage_hourly_rollups"
 	}
-	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM %s WHERE %s AND %s != '' ORDER BY %s ASC", field, source, where, field, field)
+	// Keep empty tools and models as raw values for the "unknown" filter.
+	q := fmt.Sprintf("SELECT DISTINCT %s AS val FROM %s WHERE %s ORDER BY %s ASC", field, source, where, field)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(rows))
 	for _, r := range rows {
-		if r.Val != "" {
-			out = append(out, r.Val)
-		}
+		out = append(out, r.Val)
 	}
 	return out, nil
 }

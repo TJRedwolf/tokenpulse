@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -198,7 +199,9 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	if breakdowns && scope.rhythm {
 		toolKeys := make([]string, 0, len(stats.byTool))
 		for _, item := range stats.byTool {
-			toolKeys = append(toolKeys, item.Key)
+			if item.TotalTokens > 0 {
+				toolKeys = append(toolKeys, item.Key)
+			}
 		}
 		stats.topTools, stats.hasOtherTool = selectTopSeriesKeys(toolKeys)
 		mergedModels := mergeModelBreakdown(stats.byModel)
@@ -267,6 +270,7 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	}
 	kpi := &stats.kpi
 	hasAnyMissingCost := false
+	savingsModels := make(map[string]bool)
 	for index := range stats.byModel {
 		model := &stats.byModel[index]
 		if model.CostUnavailable || model.PartialCost {
@@ -277,6 +281,9 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 				savings := scope.pricing.CalculateCacheSavings(model.Key, model.CacheReadTokens)
 				model.CacheSavingsUSD = savings
 				kpi.CacheSavingsUSD += savings
+				if breakdowns {
+					savingsModels[model.Key] = true
+				}
 			}
 			if cb, ok := scope.pricing.CalculateCostBreakdown(model.Key, model.InputTokens, model.OutputTokens, model.CacheReadTokens, model.CacheWriteTokens); ok {
 				rec := pricing.ReconcileCostBreakdown(cb, true, model.CostUSD, model.CostUnavailable)
@@ -297,7 +304,11 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 	kpi.CostUnavailable = kpi.TotalCostUSD == 0 && hasAnyMissingCost
 	kpi.PartialCost = kpi.TotalCostUSD > 0 && hasAnyMissingCost
 	if breakdowns && scope.pricing != nil && kpi.CacheReadTokens > 0 {
-		toolSavings, ownerSavings, toolModelSavings := computeCacheReadSavings(scope.pricing, multi.cacheReadRows)
+		// Match KPI eligibility before merging raw models into display names.
+		rows := slices.DeleteFunc(multi.cacheReadRows, func(row cacheReadAggRow) bool {
+			return !savingsModels[row.model]
+		})
+		toolSavings, ownerSavings, toolModelSavings := computeCacheReadSavings(scope.pricing, rows)
 		for i := range stats.byTool {
 			stats.byTool[i].CacheSavingsUSD = toolSavings[stats.byTool[i].Key]
 		}

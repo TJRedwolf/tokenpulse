@@ -12,19 +12,35 @@ import (
 )
 
 func canonicalModelName(raw string) string {
-	if norm := pricing.NormalizeDisplayModel(raw); norm != "" {
-		return norm
+	// A nested provider prefix can survive one pass. Display names must round-trip as filters.
+	for {
+		norm := pricing.NormalizeDisplayModel(raw)
+		if norm == "" {
+			return "unknown"
+		}
+		if norm == raw {
+			return norm
+		}
+		raw = norm
 	}
-	return strings.TrimSpace(raw)
+}
+
+func canonicalToolName(raw string) string {
+	if name := strings.TrimSpace(raw); name != "" {
+		return name
+	}
+	return "unknown"
 }
 
 func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownItem {
+	return aggregateModelBreakdown(items, false)
+}
+
+// Exports retain all record counts. Rankings exclude inactive models only after merging aliases.
+func aggregateModelBreakdown(items []protocol.BreakdownItem, includeInactive bool) []protocol.BreakdownItem {
 	grouped := make(map[string]protocol.BreakdownItem, len(items))
 	for _, item := range items {
 		key := canonicalModelName(item.Key)
-		if key == "" {
-			key = "unknown"
-		}
 		acc, ok := grouped[key]
 		if !ok {
 			acc = protocol.BreakdownItem{
@@ -48,7 +64,9 @@ func mergeModelBreakdown(items []protocol.BreakdownItem) []protocol.BreakdownIte
 
 	out := make([]protocol.BreakdownItem, 0, len(grouped))
 	for _, item := range grouped {
-		out = append(out, item)
+		if includeInactive || item.TotalTokens > 0 {
+			out = append(out, item)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].TotalTokens != out[j].TotalTokens {
@@ -90,7 +108,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	}
 	query := fmt.Sprintf(`SELECT
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
-		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool,
+		tool,
 		CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner,
 		device AS device_id,
 		%s AS bucket,
@@ -109,6 +127,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	}
 	for index := range rows {
 		row := &rows[index]
+		row.Tool = canonicalToolName(row.Tool)
 		row.CostUSD, row.Quoted = scope.pricing.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
 	}
 	return rows, nil
@@ -131,18 +150,15 @@ func (scope analyticsScope) applyFallbackCostRows(rows []fallbackCost, slotExpr 
 	devices, points, rhythmSlots := costAdjustments{}, costAdjustments{}, costAdjustments{}
 	toolSeriesAdj, modelSeriesAdj, toolModelAdj := costAdjustments{}, costAdjustments{}, costAdjustments{}
 	for _, row := range rows {
+		tool := canonicalToolName(row.Tool)
 		models.add(row.Model, row)
 		points.add(row.Bucket, row)
 		if len(stats.byTool) > 0 {
-			tools.add(row.Tool, row)
+			tools.add(tool, row)
 			devices.add(row.DeviceID, row)
 		}
 		if len(stats.byToolModel) > 0 {
-			canon := canonicalModelName(row.Model)
-			if canon == "" {
-				canon = "unknown"
-			}
-			toolModelAdj.add(row.Tool+"\x00"+canon, row)
+			toolModelAdj.add(tool+"\x00"+canonicalModelName(row.Model), row)
 		}
 		if len(stats.byOwner) > 0 {
 			owners.add(row.Owner, row)
@@ -154,7 +170,7 @@ func (scope analyticsScope) applyFallbackCostRows(rows []fallbackCost, slotExpr 
 			rhythmSlots.add(strconv.Itoa(row.Slot), row)
 		}
 		if len(stats.toolTimeseries) > 0 {
-			tKey := resolveSeriesKey(row.Tool, false, stats.topTools, stats.hasOtherTool)
+			tKey := resolveSeriesKey(tool, false, stats.topTools, stats.hasOtherTool)
 			toolSeriesAdj.add(tKey+"\x00"+row.Bucket, row)
 		}
 		if len(stats.modelTimeseries) > 0 {
@@ -200,11 +216,7 @@ func computeCacheReadSavings(pricingSvc *pricing.Service, rows []cacheReadAggRow
 		if s > 0 {
 			toolSavings[r.tool] += s
 			ownerSavings[r.owner] += s
-			canon := canonicalModelName(r.model)
-			if canon == "" {
-				canon = "unknown"
-			}
-			toolModelSavings[r.tool+"\x00"+canon] += s
+			toolModelSavings[r.tool+"\x00"+canonicalModelName(r.model)] += s
 		}
 	}
 	return toolSavings, ownerSavings, toolModelSavings

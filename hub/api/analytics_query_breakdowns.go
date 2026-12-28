@@ -174,11 +174,16 @@ func (scope analyticsScope) queryDeviceSparkline24h(ctx context.Context, now tim
 	return out, nil
 }
 
+// SQLite TRIM handles ordinary spaces. Finish grouping Unicode whitespace with canonicalToolName in Go.
+const toolKeySQL = "COALESCE(NULLIF(TRIM(tool), ''), 'unknown')"
+
 func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere string, rangeParams dbx.Params) ([]protocol.BreakdownItem, error) {
 	var keyExpr string
 	order := "total_tokens DESC, key ASC"
 	switch field {
-	case "tool", "model", "owner":
+	case "tool":
+		keyExpr = toolKeySQL
+	case "model", "owner":
 		keyExpr = fmt.Sprintf("CASE WHEN %s = '' THEN 'unknown' ELSE %s END", field, field)
 	case "project_hash":
 		keyExpr = projectKeySQL
@@ -212,6 +217,13 @@ func queryBreakdown(ctx context.Context, app core.App, source, field, rangeWhere
 	ORDER BY %s`, keyExpr, source, rangeWhere, order)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return nil, err
+	}
+	if field == "tool" {
+		tools := make(map[string]protocol.BreakdownItem, len(rows))
+		for _, r := range rows {
+			addBreakdownRow(tools, canonicalToolName(r.Key), r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.TotalTokens, r.CostUSD, r.RecordCount)
+		}
+		return breakdownMapToSortedSlice(tools), nil
 	}
 	out := make([]protocol.BreakdownItem, 0, len(rows))
 	for _, r := range rows {
@@ -385,7 +397,7 @@ func queryMultiBreakdown(
 	q := fmt.Sprintf(`SELECT
 		CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner_key,
 		device AS device_id,
-		CASE WHEN tool = '' THEN 'unknown' ELSE tool END AS tool_key,
+		%s AS tool_key,
 		CASE WHEN model = '' THEN 'unknown' ELSE model END AS model_key,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -397,7 +409,7 @@ func queryMultiBreakdown(
 	FROM %s
 	WHERE %s
 	GROUP BY owner_key, device_id, tool_key, model_key
-	ORDER BY owner_key ASC, device_id ASC, tool_key ASC, model_key ASC`, source, rangeWhere)
+	ORDER BY owner_key ASC, device_id ASC, tool_key ASC, model_key ASC`, toolKeySQL, source, rangeWhere)
 	if err := app.DB().NewQuery(q).WithContext(ctx).Bind(rangeParams).All(&rows); err != nil {
 		return multiBreakdownResult{}, err
 	}
@@ -416,6 +428,7 @@ func queryMultiBreakdown(
 	cacheReadMap := make(map[cacheReadAggKey]int64)
 
 	for _, r := range rows {
+		r.ToolKey = canonicalToolName(r.ToolKey)
 		addBreakdownRow(modelMap, r.ModelKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.TotalTokens, r.CostUSD, r.RecordCount)
 		addBreakdownRow(toolMap, r.ToolKey, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.TotalTokens, r.CostUSD, r.RecordCount)
 		if ownerMap != nil {

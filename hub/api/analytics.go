@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -137,7 +138,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusBadRequest, "Invalid device filter.", err
 	}
-	toolFilters, err := parseDimensionQueryParam(q, "tool")
+	toolSelections, err := parseDimensionQueryParam(q, "tool")
 	if err != nil {
 		return protocol.AnalyticsResponse{}, http.StatusBadRequest, "Invalid tool filter.", err
 	}
@@ -201,31 +202,43 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	includeExportJSON := !export || strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")
 
 	// Load FilterOptions across all visible data (cached with 60s TTL & write invalidation).
-	// For CSV exports without model filters, FilterOptions is unused so skip the distinct queries.
+	// CSV exports only need distinct values to expand tool or model selections.
+	toolFilters := toolSelections
 	var (
-		tools     []string
-		rawModels []string
-		models    []string
+		tools          = []string{}
+		rawModels      []string
+		models         []string
+		canonicalToRaw map[string][]string
 	)
-	canonicalToRaw := make(map[string][]string)
-	if includeExportJSON || len(modelSelections) > 0 {
-		tools, rawModels, err = loadAnalyticsFilterOptionsCached(ctx, e.App, isAll, visibleOwners, visWhere, visParams, hasArchive)
+	if includeExportJSON || len(toolSelections) > 0 || len(modelSelections) > 0 {
+		var rawTools []string
+		rawTools, rawModels, err = loadAnalyticsFilterOptionsCached(ctx, e.App, isAll, visibleOwners, visWhere, visParams, hasArchive)
 		if err != nil {
 			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query filter options.", err
 		}
+		toolSet := make(map[string]struct{}, len(rawTools))
+		for _, raw := range rawTools {
+			name := canonicalToolName(raw)
+			toolSet[name] = struct{}{}
+			// Selections are already trimmed and unique. Only add distinct raw aliases.
+			if raw != name && slices.Contains(toolSelections, name) {
+				toolFilters = append(toolFilters, raw)
+			}
+		}
+		tools = sortedKeys(toolSet)
+	}
+	if includeExportJSON || len(modelSelections) > 0 {
 		canonicalToRaw = make(map[string][]string, len(rawModels))
-		canonicalSet := make(map[string]struct{}, len(rawModels))
+		models = make([]string, 0, len(rawModels))
 		for _, raw := range rawModels {
 			canon := canonicalModelName(raw)
-			if canon == "" {
-				continue
+			if _, exists := canonicalToRaw[canon]; !exists {
+				models = append(models, canon)
 			}
-			canonicalSet[canon] = struct{}{}
 			canonicalToRaw[canon] = append(canonicalToRaw[canon], raw)
 		}
-		models = sortedKeys(canonicalSet)
+		sort.Strings(models)
 	} else {
-		tools = []string{}
 		models = []string{}
 	}
 
@@ -553,7 +566,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		ToolTimeseries:  selected.toolTimeseries,
 		ModelTimeseries: selected.modelTimeseries,
 		ByTool:          selected.byTool,
-		ByModel:         mergeModelBreakdown(selected.byModel),
+		ByModel:         aggregateModelBreakdown(selected.byModel, export),
 		ByToolModel:     selected.byToolModel,
 		ByOwner:         byOwner,
 		ByProject:       selected.byProject,
@@ -573,6 +586,17 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		if err := scope.addUsageDetails(ctx, baseScope, current, prior, &response); err != nil {
 			return protocol.AnalyticsResponse{}, http.StatusInternalServerError, "Failed to query usage details.", err
 		}
+	}
+	if !export {
+		// Both rankings are sorted by descending total tokens. Trim only the dashboard view.
+		toolCount := sort.Search(len(response.ByTool), func(i int) bool {
+			return response.ByTool[i].TotalTokens <= 0
+		})
+		pairCount := sort.Search(len(response.ByToolModel), func(i int) bool {
+			return response.ByToolModel[i].TotalTokens <= 0
+		})
+		response.ByTool = response.ByTool[:toolCount:toolCount]
+		response.ByToolModel = response.ByToolModel[:pairCount:pairCount]
 	}
 	return response, http.StatusOK, "", nil
 }
