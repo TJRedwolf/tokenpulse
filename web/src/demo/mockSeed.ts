@@ -1,3 +1,4 @@
+import { browserTimeZone, zonedDate } from '@/lib/analyticsQuery';
 import type {
   BreakdownItem,
   BudgetDTO,
@@ -62,11 +63,19 @@ export interface LedgerEntry {
   rec: number;
 }
 
+export interface LedgerHour {
+  ms: number;
+  hour: number;
+  entries: (LedgerEntry & { projectIndex: number })[];
+}
+
 interface DayRecord {
   date: Date;
   dateKey: string;
   isoWeekday: number;
   entries: LedgerEntry[];
+  // Query-local project allocations shared by adjacent hourly windows.
+  hours?: LedgerHour[];
 }
 
 export interface AggBucket {
@@ -87,6 +96,7 @@ export interface AggBucket {
 }
 
 export interface DemoState {
+  seedCalendar?: { instant: number; dateKey: string };
   todayStart: Date;
   dayRecords: DayRecord[];
   pricingState: Map<string, RateDef>;
@@ -110,19 +120,18 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
-function dateKeyInTZ(date: Date, tz?: string): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz || 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(date);
-    const get = (k: string) => parts.find((p) => p.type === k)?.value ?? '00';
-    return `${get('year')}-${get('month')}-${get('day')}`;
-  } catch {
-    return date.toISOString().slice(0, 10);
-  }
+// Seed rows represent calendar days relative to the instant the demo was opened.
+// Shift the calendar once, since projecting each midnight separately can repeat a day at DST.
+export function inQueryCalendar(state: DemoState, tz: string): DemoState {
+  const { seedCalendar } = state;
+  if (!seedCalendar) return state;
+  const shift = Date.parse(zonedDate(seedCalendar.instant, tz)) - Date.parse(seedCalendar.dateKey);
+  if (!shift) return state;
+  const dayRecords = state.dayRecords.map((day) => {
+    const date = new Date(Date.parse(day.dateKey) + shift);
+    return { ...day, dateKey: date.toISOString().slice(0, 10), isoWeekday: (date.getUTCDay() + 6) % 7 };
+  });
+  return { ...state, dayRecords };
 }
 
 export function dateSeed(key: string): number {
@@ -227,6 +236,14 @@ export function emptyAgg(): AggBucket {
   };
 }
 
+export function costFlags({ unpricedT, totalC }: Pick<AggBucket, 'unpricedT' | 'totalC'>) {
+  const hasMissing = unpricedT > 0;
+  return {
+    cost_unavailable: hasMissing && totalC === 0,
+    partial_cost: hasMissing && totalC > 0,
+  };
+}
+
 export function aggToBreakdown(key: string, agg: AggBucket): BreakdownItem {
   return {
     key,
@@ -236,8 +253,7 @@ export function aggToBreakdown(key: string, agg: AggBucket): BreakdownItem {
     cache_write_tokens: agg.cwT,
     total_tokens: agg.totT,
     cost_usd: agg.totalC,
-    cost_unavailable: agg.pricedT === 0 && agg.unpricedT > 0,
-    partial_cost: agg.pricedT > 0 && agg.unpricedT > 0,
+    ...costFlags(agg),
     cache_savings_usd: agg.savC,
     record_count: agg.rec,
   };
@@ -250,7 +266,7 @@ export function jsonResp(data: unknown, status = 200): Response {
   });
 }
 
-function generateDayRecords(todayStart: Date): DayRecord[] {
+function generateDayRecords(todayStart: Date, tz: string): DayRecord[] {
   // Pre-generate 400 days of realistic bursty developer usage with natural off-days & vacations
   const totalDays = 400;
   const dayRecords: DayRecord[] = [];
@@ -269,8 +285,9 @@ function generateDayRecords(todayStart: Date): DayRecord[] {
 
   for (let idx = 0; idx < totalDays; idx++) {
     const daysAgo = totalDays - 1 - idx;
-    const d = new Date(todayStart.getTime() - daysAgo * 86400000);
-    const dk = dateKeyInTZ(d, 'Asia/Shanghai');
+    const d = new Date(todayStart);
+    d.setDate(d.getDate() - daysAgo);
+    const dk = zonedDate(d.getTime(), tz);
     const rng = mulberry32(dateSeed(dk) ^ 0x9e3779b1);
     const isoWd = (d.getDay() + 6) % 7;
     const progress = idx / (totalDays - 1);
@@ -524,9 +541,11 @@ export function createDemoState(): DemoState {
     transparent_bg: false,
   };
 
-  const todayStart = new Date();
+  const seededAt = Date.now();
+  const tz = browserTimeZone();
+  const todayStart = new Date(seededAt);
   todayStart.setHours(0, 0, 0, 0);
-  const dayRecords = generateDayRecords(todayStart);
+  const dayRecords = generateDayRecords(todayStart, tz);
 
   // Interactive Notification / Budget / Report / Device-Alert State
   const notifyChannels: NotificationChannelDTO[] = [
@@ -615,6 +634,7 @@ export function createDemoState(): DemoState {
   ];
 
   return {
+    seedCalendar: { instant: seededAt, dateKey: zonedDate(seededAt, tz) },
     todayStart,
     dayRecords,
     pricingState,

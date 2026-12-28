@@ -1,5 +1,5 @@
+import { zonedDate } from '@/lib/analyticsQuery';
 import type {
-  ActivitySlot,
   AnalyticsPrevious,
   AnalyticsResponse,
   BudgetStatus,
@@ -8,10 +8,23 @@ import type {
   ToolModelBreakdown,
 } from '@/types/api';
 import {
+  activityRhythm,
+  canonicalDisplayModel,
+  compareKeys,
+  dimensionSeries,
+  displayTool,
+  sessionLedger,
+  splitEntry,
+  trendBucket,
+  weightedShares,
+} from './analyticsAggregation';
+import {
   aggToBreakdown,
+  costFlags,
   dateSeed,
   emptyAgg,
   HOUR_WEIGHTS,
+  inQueryCalendar,
   jsonResp,
   mulberry32,
   PROJECTS,
@@ -19,11 +32,12 @@ import {
   type AggBucket,
   type DemoState,
   type LedgerEntry,
+  type LedgerHour,
 } from './mockSeed';
 import { renderDemoProfileCardSvg } from './profileCardSvg';
 
-function calcEntryCost(state: DemoState, e: LedgerEntry) {
-  const rate = state.pricingState.get(e.model);
+function calcEntryCost(state: DemoState, e: LedgerEntry, displayModel?: string) {
+  const rate = state.pricingState.get(e.model) ?? state.pricingState.get(displayModel ?? canonicalDisplayModel(e.model));
   if (!rate) {
     return { priced: false, inC: 0, outC: 0, crC: 0, cwC: 0, totalC: 0, savC: 0 };
   }
@@ -57,13 +71,50 @@ function addToAgg(agg: AggBucket, e: LedgerEntry, c: ReturnType<typeof calcEntry
   }
 }
 
-function selectDayRange(state: DemoState, range: string, params: URLSearchParams) {
+// Find the first instant of the calendar day, including zones that skip midnight.
+function startOfZonedDay(dateKey: string, tz: string): string {
+  const utc = Date.parse(dateKey);
+  let low = utc - 86400000;
+  let high = utc + 86400000;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (zonedDate(mid, tz) < dateKey) low = mid + 1;
+    else high = mid;
+  }
+  return new Date(low).toISOString();
+}
+
+function nextDate(dateKey: string): string {
+  return new Date(Date.parse(dateKey) + 86400000).toISOString().slice(0, 10);
+}
+
+function selectDayRange(state: DemoState, range: string, params: URLSearchParams, tz: string) {
   const { dayRecords } = state;
   const len = dayRecords.length;
-  const todayIsoWd = (new Date().getDay() + 6) % 7;
-  const dayOfMonth = new Date().getDate();
+  const todayIsoWd = dayRecords[len - 1]?.isoWeekday ?? 0;
+  const dayIndex = (key: string) => {
+    const index = dayRecords.findIndex((day) => day.dateKey >= key);
+    return index < 0 ? len : index;
+  };
   switch (range) {
-    case '24h':
+    case '24h': {
+      const end = new Date();
+      const minute = new Intl.DateTimeFormat('en', { timeZone: tz, minute: 'numeric' }).format(end);
+      end.setUTCMinutes(end.getUTCMinutes() - Number(minute) + 60, 0, 0);
+      const toMs = end.getTime();
+      const fromMs = toMs - 86400000;
+      const previousMs = fromMs - 86400000;
+      const from = new Date(fromMs).toISOString();
+      // Adjacent windows can share a source day, even on a DST transition.
+      const firstDay = (ms: number) => dayIndex(zonedDate(ms, tz));
+      const afterLastDay = (ms: number) => dayIndex(nextDate(zonedDate(ms - 1, tz)));
+      return {
+        startIdx: firstDay(fromMs), endIdx: afterLastDay(toMs), hourly: true,
+        previousStartIdx: firstDay(previousMs), previousEndIdx: afterLastDay(fromMs),
+        bounds: { from, to: end.toISOString(), rolling: true },
+        previousBounds: { from: new Date(previousMs).toISOString(), to: from, rolling: true },
+      };
+    }
     case 'today':
       return { startIdx: len - 1, endIdx: len, hourly: true };
     case 'yesterday':
@@ -81,91 +132,184 @@ function selectDayRange(state: DemoState, range: string, params: URLSearchParams
     case 'this_week':
       return { startIdx: Math.max(0, len - (todayIsoWd + 1)), endIdx: len, hourly: false };
     case 'last_week': {
-      const end = Math.max(1, len - (todayIsoWd + 1));
+      const end = Math.max(0, len - (todayIsoWd + 1));
       return { startIdx: Math.max(0, end - 7), endIdx: end, hourly: false };
     }
     case 'this_month':
-      return { startIdx: Math.max(0, len - dayOfMonth), endIdx: len, hourly: false };
     case 'last_month': {
-      const end = Math.max(1, len - dayOfMonth);
-      return { startIdx: Math.max(0, end - 30), endIdx: end, hourly: false };
+      const today = zonedDate(Date.now(), tz);
+      const [year, month] = today.split('-').map(Number);
+      // Compare calendar keys so each month has its own length, even across DST and New Year.
+      const monthStart = (monthsAgo: number) => {
+        const first = new Date(Date.UTC(year, month - 1 - monthsAgo, 1)).toISOString().slice(0, 10);
+        return { index: dayIndex(first), iso: startOfZonedDay(first, tz) };
+      };
+      const end = monthStart(0);
+      if (range === 'this_month') {
+        return {
+          startIdx: end.index, endIdx: dayIndex(nextDate(today)), hourly: false,
+          bounds: { from: end.iso, to: startOfZonedDay(nextDate(today), tz) },
+        };
+      }
+      const start = monthStart(1);
+      const previous = monthStart(2);
+      return {
+        startIdx: start.index, endIdx: end.index, previousStartIdx: previous.index, hourly: false,
+        bounds: { from: start.iso, to: end.iso },
+        previousBounds: { from: previous.iso, to: start.iso },
+      };
     }
     case 'custom': {
       const from = (params.get('from') || '').slice(0, 10);
       const to = (params.get('to') || '').slice(0, 10);
-      let s = dayRecords.findIndex((d) => d.dateKey >= from);
-      if (s < 0) s = len - 30;
-      let e = len;
-      for (let i = len - 1; i >= s; i--) {
-        if (dayRecords[i].dateKey <= to) {
-          e = i + 1;
-          break;
-        }
+      const first = Date.parse(from);
+      if (from > to || !Number.isFinite(first) || !Number.isFinite(Date.parse(to))) {
+        return { startIdx: len - 30, endIdx: len, hourly: false };
       }
-      if (e <= s) return { startIdx: len - 30, endIdx: len, hourly: false };
-      return { startIdx: s, endIdx: e, hourly: e - s <= 2 };
+      // Count calendar days before applying the time zone or clipping to the ledger.
+      const end = nextDate(to);
+      const span = Date.parse(end) - first;
+      const previous = new Date(first - span).toISOString().slice(0, 10);
+      const start = startOfZonedDay(from, tz);
+      return {
+        startIdx: dayIndex(from), endIdx: dayIndex(end), previousStartIdx: dayIndex(previous),
+        hourly: span <= 2 * 86400000,
+        bounds: { from: start, to: startOfZonedDay(end, tz) },
+        previousBounds: { from: startOfZonedDay(previous, tz), to: start },
+      };
     }
     default:
       return { startIdx: len - 30, endIdx: len, hourly: false };
   }
 }
 
-function buildEntryFilter(state: DemoState, params: URLSearchParams) {
+function dayHours(dateKey: string, tz: string, clock: Intl.DateTimeFormat) {
+  const start = Date.parse(startOfZonedDay(dateKey, tz));
+  const end = Date.parse(startOfZonedDay(nextDate(dateKey), tz));
+  const hours: (LedgerHour & { all: LedgerEntry[] })[] = [];
+  for (let ms = start; ms < end; ms += 3600000) {
+    hours.push({ ms, hour: Number(clock.format(ms)), entries: [], all: [] });
+  }
+  const rng = mulberry32(dateSeed(dateKey) + 9091);
+  const shares = weightedShares(hours.map(({ hour }) => HOUR_WEIGHTS[hour] * (0.45 + rng() * 1.1)));
+  return { hours, shares, end };
+}
+
+function buildProjectLedger(
+  state: DemoState, params: URLSearchParams, startIdx: number, endIdx: number, hourlyStartIdx: number,
+  tz: string, rolling?: { from: string; to: string }
+) {
   const split = (k: string) => {
     const v = params.get(k);
     return v ? v.split(',').map((s) => s.trim()).filter(Boolean) : [];
   };
   const tools = split('tool');
   const models = split('model');
+  const canonicalModels = new Set(models.map(canonicalDisplayModel));
   const devFilters = split('device');
   const groups = split('group');
   const tags = split('tag');
-  const projects = split('project');
+  const projects = new Set(split('project'));
   const devMap = new Map(state.devices.map((d) => [d.id, d]));
 
-  let projectScale = 1.0;
-  let projectTools: Set<string> | null = null;
-  if (projects.length) {
-    const matched = PROJECTS.filter((p) => projects.includes(p.hash));
-    if (matched.length) {
-      projectScale = matched.reduce((s, p) => s + p.share, 0);
-      projectTools = new Set(matched.flatMap((p) => p.tools));
-    } else {
-      projectScale = 0;
-    }
-  }
-
   const matches = (e: LedgerEntry): boolean => {
-    if (tools.length && !tools.includes(e.tool)) return false;
-    if (models.length && !models.includes(e.model)) return false;
+    if (tools.length && !tools.includes(displayTool(e.tool))) return false;
+    if (models.length && !models.includes(e.model.trim()) && !canonicalModels.has(canonicalDisplayModel(e.model))) return false;
     const dev = devMap.get(e.device);
     if (devFilters.length && !devFilters.includes(e.device) && !(dev && devFilters.includes(dev.name))) return false;
     if (groups.length && (!dev || !groups.includes(dev.group_name))) return false;
     if (tags.length && (!dev || !dev.tags.some((t) => tags.includes(t)))) return false;
-    if (projectTools && !projectTools.has(e.tool)) return false;
     return true;
   };
 
-  return { matches, scale: projectScale };
-}
-
-function scaleEntry(e: LedgerEntry, scale: number): LedgerEntry {
-  if (scale >= 0.9999) return e;
-  if (scale <= 0) return { ...e, inT: 0, outT: 0, crT: 0, cwT: 0, totT: 0, rec: 0 };
-  const inT = Math.round(e.inT * scale);
-  const outT = Math.round(e.outT * scale);
-  const cwT = Math.round(e.cwT * scale);
-  const totT = Math.round(e.totT * scale);
-  const crT = Math.max(0, totT - inT - outT - cwT);
-  return { ...e, inT, outT, crT, cwT, totT, rec: Math.max(1, Math.round(e.rec * scale)) };
+  const selected = PROJECTS.map((p) => !projects.size || projects.has(p.hash));
+  const allProjects = selected.every(Boolean);
+  const totals = PROJECTS.map(emptyAgg);
+  const activity = Array.from({ length: 7 * 24 }, emptyAgg);
+  const clock = new Intl.DateTimeFormat('en', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' });
+  const sessions = sessionLedger();
+  const rollingDevices = rolling && {
+    from: Date.parse(rolling.from), to: Date.parse(rolling.to),
+    all: [] as LedgerEntry[], filtered: [] as LedgerEntry[],
+  };
+  const sharesByTool = new Map<string, ReturnType<typeof weightedShares>>();
+  const dayRecords = state.dayRecords.map((day, index) => {
+    const inWindow = index >= startIdx && index < endIdx;
+    const keepHours = index >= hourlyStartIdx && index < endIdx;
+    const allocation = keepHours || (inWindow && day.entries.length) ? dayHours(day.dateKey, tz, clock) : undefined;
+    const includeAllDevices = inWindow && !!rollingDevices;
+    // Price complete daily rows once to avoid accumulating fractional cost rounding errors.
+    const keepWhole = allProjects && !keepHours;
+    const entries: LedgerEntry[] = [];
+    for (const raw of day.entries) {
+      if (!raw.totT) continue;
+      const matched = matches(raw);
+      if (!matched && !includeAllDevices) continue;
+      if (keepWhole) {
+        entries.push(raw);
+        if (!inWindow) continue;
+      }
+      const tool = displayTool(raw.tool);
+      let shares = sharesByTool.get(tool);
+      if (!shares) {
+        const weights = PROJECTS.map((p) => p.tools.includes(tool)
+          ? Math.min(0.65, p.share / Math.max(0.25, p.tools.length * 0.28))
+          : 0);
+        shares = weightedShares(weights.some(Boolean) ? weights : PROJECTS.map((p) => p.share));
+        sharesByTool.set(tool, shares);
+      }
+      // Allocate before filtering so a project's tokens, records and cost never depend on its peers.
+      for (const [i, part] of splitEntry(raw, shares).entries()) {
+        const include = matched && selected[i];
+        if (!part.totT || (!include && !includeAllDevices)) continue;
+        if (include && !keepWhole) entries.push(part);
+        if (allocation) {
+          // Split the entire local day before clipping. Keep the original model for pricing.
+          for (const [j, piece] of splitEntry(part, allocation.shares).entries()) {
+            if (!piece.totT) continue;
+            const hour = allocation.hours[j];
+            if (include) hour.entries.push({ ...piece, projectIndex: i });
+            if (includeAllDevices) hour.all.push(piece);
+          }
+        }
+        if (inWindow && !rollingDevices) {
+          addToAgg(totals[i], part, calcEntryCost(state, part));
+        }
+      }
+    }
+    if (allocation && inWindow) {
+      // Use the same real hours for both trend granularities. A repeated local hour
+      // contributes twice to one slot, but retains distinct instants for sessions.
+      for (const hour of allocation.hours) {
+        if (rollingDevices && (hour.ms < rollingDevices.from || hour.ms >= rollingDevices.to)) continue;
+        rollingDevices?.all.push(...hour.all);
+        const slot = activity[day.isoWeekday * 24 + hour.hour];
+        const end = Math.min(hour.ms + 3600000, allocation.end, rollingDevices?.to ?? Infinity);
+        for (const entry of hour.entries) {
+          const cost = calcEntryCost(state, entry);
+          addToAgg(slot, entry, cost);
+          sessions.add(entry, hour.ms, end);
+          if (rollingDevices) {
+            rollingDevices.filtered.push(entry);
+            addToAgg(totals[entry.projectIndex], entry, cost);
+          }
+        }
+      }
+    }
+    return { ...day, entries, hours: keepHours ? allocation?.hours : undefined };
+  });
+  const by_project = PROJECTS.map((p, i) => aggToBreakdown(p.hash, totals[i]))
+    .filter((_, i) => selected[i])
+    .sort((a, b) => b.total_tokens - a.total_tokens);
+  return { ledger: { ...state, dayRecords }, by_project, activity, rollingDevices, sessions };
 }
 
 function buildDeviceSummaries(
   state: DemoState,
   startIdx: number,
   endIdx: number,
-  filter: { matches: (e: LedgerEntry) => boolean; scale: number },
-  isAuthed: boolean
+  isAuthed: boolean,
+  rollingEntries?: LedgerEntry[]
 ): DeviceSummary[] {
   const { dayRecords, devices, demoUser } = state;
   const now = Date.now();
@@ -173,17 +317,14 @@ function buildDeviceSummaries(
   const devTotals = new Map(devices.map((d) => [d.id, emptyAgg()]));
   const devToday = new Map(devices.map((d) => [d.id, emptyAgg()]));
 
-  for (let i = startIdx; i < endIdx; i++) {
-    for (const raw of dayRecords[i].entries) {
-      if (!filter.matches(raw)) continue;
-      const e = scaleEntry(raw, filter.scale);
+  const sources = rollingEntries ? [{ entries: rollingEntries }] : dayRecords.slice(startIdx, endIdx);
+  for (const { entries } of sources) {
+    for (const e of entries) {
       const agg = devTotals.get(e.device);
       if (agg) addToAgg(agg, e, calcEntryCost(state, e));
     }
   }
-  for (const raw of todayDay.entries) {
-    if (!filter.matches(raw)) continue;
-    const e = scaleEntry(raw, filter.scale);
+  for (const e of todayDay?.entries ?? []) {
     const agg = devToday.get(e.device);
     if (agg) addToAgg(agg, e, calcEntryCost(state, e));
   }
@@ -191,7 +332,7 @@ function buildDeviceSummaries(
   return devices.map((d) => {
     const agg = devTotals.get(d.id) ?? emptyAgg();
     const tAgg = devToday.get(d.id) ?? emptyAgg();
-    const rng = mulberry32(dateSeed(todayDay.dateKey) + d.id.length * 193);
+    const rng = mulberry32(dateSeed(todayDay?.dateKey ?? state.todayStart.toISOString().slice(0, 10)) + d.id.length * 193);
     const rawSp = HOUR_WEIGHTS.map((w) => (d.online ? w * (0.55 + rng() * 0.9) : 0));
     const spSum = rawSp.reduce((a, b) => a + b, 0) || 1;
     const sparkline_24h = rawSp.map((w) => (d.online ? Math.round((tAgg.totT * w) / spSum) : 0));
@@ -203,7 +344,7 @@ function buildDeviceSummaries(
       disabled: d.disabled,
       total_tokens: agg.totT,
       cost_usd: agg.totalC,
-      cost_unavailable: agg.pricedT === 0 && agg.unpricedT > 0,
+      ...costFlags(agg),
       today_tokens: d.online ? tAgg.totT : 0,
       today_cost_usd: d.online ? tAgg.totalC : 0,
       active_tools: d.tools,
@@ -229,13 +370,27 @@ function buildDeviceSummaries(
   });
 }
 
+function bucketFor(map: Map<string, AggBucket>, key: string): AggBucket {
+  let bucket = map.get(key);
+  if (!bucket) {
+    bucket = emptyAgg();
+    map.set(key, bucket);
+  }
+  return bucket;
+}
+
+function rankedBreakdown(map: Map<string, AggBucket>) {
+  return [...map].map(([key, agg]) => aggToBreakdown(key, agg))
+    .sort((a, b) => b.total_tokens - a.total_tokens || compareKeys(a.key, b.key));
+}
+
 function aggregateWindow(
   state: DemoState,
   startIdx: number,
   endIdx: number,
   hourly: boolean,
-  filter: { matches: (e: LedgerEntry) => boolean; scale: number },
-  tz: string
+  tz: string,
+  bounds?: { from: string; to: string; rolling?: boolean }
 ) {
   const { dayRecords, devices, todayStart } = state;
   const totalAgg = emptyAgg();
@@ -243,167 +398,80 @@ function aggregateWindow(
   const byModelMap = new Map<string, AggBucket>();
   const byTMMap = new Map<string, { tool: string; model: string; agg: AggBucket }>();
   const unpricedMap = new Map<string, number>();
-  const dayAggs: Array<{ date: Date; dateKey: string; isoWeekday: number; agg: AggBucket }> = [];
-  const dayToolMap: Array<Map<string, { tok: number; cost: number }>> = [];
-  const dayModelMap: Array<Map<string, { tok: number; cost: number }>> = [];
+  const days = dayRecords.slice(startIdx, endIdx);
+  const lastDay = days[days.length - 1];
 
-  for (let i = startIdx; i < endIdx; i++) {
-    const day = dayRecords[i];
-    const dAgg = emptyAgg();
-    const dTools = new Map<string, { tok: number; cost: number }>();
-    const dModels = new Map<string, { tok: number; cost: number }>();
-
-    for (const raw of day.entries) {
-      if (!filter.matches(raw)) continue;
-      const e = scaleEntry(raw, filter.scale);
-      if (e.totT <= 0) continue;
-      const c = calcEntryCost(state, e);
-
-      addToAgg(totalAgg, e, c);
-      addToAgg(dAgg, e, c);
-
-      let tBucket = byToolMap.get(e.tool);
-      if (!tBucket) {
-        tBucket = emptyAgg();
-        byToolMap.set(e.tool, tBucket);
-      }
-      addToAgg(tBucket, e, c);
-
-      let mBucket = byModelMap.get(e.model);
-      if (!mBucket) {
-        mBucket = emptyAgg();
-        byModelMap.set(e.model, mBucket);
-      }
-      addToAgg(mBucket, e, c);
-
-      const tmKey = `${e.tool}\u0000${e.model}`;
-      let tmEntry = byTMMap.get(tmKey);
-      if (!tmEntry) {
-        tmEntry = { tool: e.tool, model: e.model, agg: emptyAgg() };
-        byTMMap.set(tmKey, tmEntry);
-      }
-      addToAgg(tmEntry.agg, e, c);
-
-      if (!c.priced) {
-        unpricedMap.set(e.model, (unpricedMap.get(e.model) ?? 0) + e.totT);
-      }
-
-      const dt = dTools.get(e.tool) ?? { tok: 0, cost: 0 };
-      dt.tok += e.totT;
-      dt.cost += c.totalC;
-      dTools.set(e.tool, dt);
-
-      const dm = dModels.get(e.model) ?? { tok: 0, cost: 0 };
-      dm.tok += e.totT;
-      dm.cost += c.totalC;
-      dModels.set(e.model, dm);
+  const periodFrom = bounds?.from ?? (days.length ? startOfZonedDay(days[0].dateKey, tz) : todayStart.toISOString());
+  const periodTo = bounds?.to ?? (lastDay ? startOfZonedDay(nextDate(lastDay.dateKey), tz) : new Date().toISOString());
+  const fromMs = Date.parse(periodFrom);
+  const toMs = Date.parse(periodTo);
+  const trend: ReturnType<typeof trendBucket>[] = [];
+  if (bounds?.rolling) {
+    for (let ms = fromMs; ms < toMs; ms += 3600000) {
+      trend.push(trendBucket(new Date(ms).toISOString()));
     }
-
-    dayAggs.push({ date: day.date, dateKey: day.dateKey, isoWeekday: day.isoWeekday, agg: dAgg });
-    dayToolMap.push(dTools);
-    dayModelMap.push(dModels);
   }
 
-  const byTool = [...byToolMap.entries()].map(([k, a]) => aggToBreakdown(k, a)).sort((a, b) => b.total_tokens - a.total_tokens);
-  const byModel = [...byModelMap.entries()].map(([k, a]) => aggToBreakdown(k, a)).sort((a, b) => b.total_tokens - a.total_tokens);
-  const topTools = byTool.slice(0, 6).map((x) => x.key);
-  const topModels = byModel.slice(0, 6).map((x) => x.key);
-
-  const timeseries: TimeseriesPoint[] = [];
-  const toolSeriesPoints = new Map<string, Array<{ timestamp: string; total_tokens: number; cost_usd: number }>>(
-    topTools.map((k) => [k, []])
-  );
-  const modelSeriesPoints = new Map<string, Array<{ timestamp: string; total_tokens: number; cost_usd: number }>>(
-    topModels.map((k) => [k, []])
-  );
-
-  let periodFrom: string;
-  let periodTo: string;
-
-  if (hourly) {
-    const refDay = dayAggs[dayAggs.length - 1];
-    const curHour = new Date();
-    curHour.setMinutes(0, 0, 0);
-    const rng = mulberry32(dateSeed(refDay ? refDay.dateKey : '2026-12-23') + 9091);
-    const slots: Array<{ ts: Date; w: number }> = [];
-    let wSum = 0;
-    for (let h = 0; h < 24; h++) {
-      const ts = new Date(curHour.getTime() - (23 - h) * 3600000);
-      const w = HOUR_WEIGHTS[ts.getHours()] * (0.45 + rng() * 1.1);
-      wSum += w;
-      slots.push({ ts, w });
-    }
-    periodFrom = slots[0].ts.toISOString();
-    periodTo = new Date(slots[slots.length - 1].ts.getTime() + 3600000).toISOString();
-
-    const base = refDay ? refDay.agg : emptyAgg();
-    for (const sl of slots) {
-      const frac = wSum > 0 ? sl.w / wSum : 1 / 24;
-      const inT = Math.round(base.inT * frac);
-      const outT = Math.round(base.outT * frac);
-      const cwT = Math.round(base.cwT * frac);
-      const totT = Math.round(base.totT * frac);
-      const crT = Math.max(0, totT - inT - outT - cwT);
-      const tsIso = sl.ts.toISOString();
-      timeseries.push({
-        timestamp: tsIso,
-        input_tokens: inT,
-        output_tokens: outT,
-        cache_read_tokens: crT,
-        cache_write_tokens: cwT,
-        total_tokens: totT,
-        cost_usd: base.totalC * frac,
-        input_cost_usd: base.inC * frac,
-        output_cost_usd: base.outC * frac,
-        cache_read_cost_usd: base.crC * frac,
-        cache_write_cost_usd: base.cwC * frac,
-      });
-      for (const tk of topTools) {
-        const a = byToolMap.get(tk) ?? emptyAgg();
-        const j = 0.65 + rng() * 0.7;
-        toolSeriesPoints.get(tk)?.push({ timestamp: tsIso, total_tokens: Math.round(a.totT * frac * j), cost_usd: a.totalC * frac * j });
+  function collect(entries: LedgerEntry[], bucket: ReturnType<typeof trendBucket>) {
+    for (const entry of entries) {
+      if (entry.totT <= 0) continue;
+      const tool = displayTool(entry.tool);
+      const model = canonicalDisplayModel(entry.model);
+      const tmKey = `${tool}\u0000${model}`;
+      let tm = byTMMap.get(tmKey);
+      if (!tm) {
+        tm = { tool, model, agg: emptyAgg() };
+        byTMMap.set(tmKey, tm);
       }
-      for (const mk of topModels) {
-        const a = byModelMap.get(mk) ?? emptyAgg();
-        const j = 0.65 + rng() * 0.7;
-        modelSeriesPoints.get(mk)?.push({ timestamp: tsIso, total_tokens: Math.round(a.totT * frac * j), cost_usd: a.totalC * frac * j });
-      }
-    }
-  } else {
-    const firstDay = dayAggs[0];
-    const lastDay = dayAggs[dayAggs.length - 1];
-    periodFrom = firstDay ? firstDay.date.toISOString() : todayStart.toISOString();
-    periodTo = lastDay ? new Date(lastDay.date.getTime() + 86400000).toISOString() : new Date().toISOString();
-
-    for (let idx = 0; idx < dayAggs.length; idx++) {
-      const { dateKey, agg } = dayAggs[idx];
-      timeseries.push({
-        timestamp: dateKey,
-        input_tokens: agg.inT,
-        output_tokens: agg.outT,
-        cache_read_tokens: agg.crT,
-        cache_write_tokens: agg.cwT,
-        total_tokens: agg.totT,
-        cost_usd: agg.totalC,
-        input_cost_usd: agg.inC,
-        output_cost_usd: agg.outC,
-        cache_read_cost_usd: agg.crC,
-        cache_write_cost_usd: agg.cwC,
-      });
-      const dtMap = dayToolMap[idx];
-      for (const tk of topTools) {
-        const v = dtMap.get(tk) ?? { tok: 0, cost: 0 };
-        toolSeriesPoints.get(tk)?.push({ timestamp: dateKey, total_tokens: v.tok, cost_usd: v.cost });
-      }
-      const dmMap = dayModelMap[idx];
-      for (const mk of topModels) {
-        const v = dmMap.get(mk) ?? { tok: 0, cost: 0 };
-        modelSeriesPoints.get(mk)?.push({ timestamp: dateKey, total_tokens: v.tok, cost_usd: v.cost });
+      const cost = calcEntryCost(state, entry, model);
+      addToAgg(totalAgg, entry, cost);
+      addToAgg(bucketFor(byToolMap, tool), entry, cost);
+      addToAgg(bucketFor(byModelMap, model), entry, cost);
+      addToAgg(tm.agg, entry, cost);
+      addToAgg(bucket.total, entry, cost);
+      addToAgg(bucketFor(bucket.tools, tool), entry, cost);
+      addToAgg(bucketFor(bucket.models, model), entry, cost);
+      if (!cost.priced) {
+        unpricedMap.set(entry.model, (unpricedMap.get(entry.model) ?? 0) + entry.totT);
       }
     }
   }
 
-  const dayCount = Math.max(1, endIdx - startIdx);
+  for (const day of days) {
+    if (!hourly || !day.hours) {
+      const bucket = trendBucket(day.dateKey);
+      trend.push(bucket);
+      collect(day.entries, bucket);
+      continue;
+    }
+    for (const [j, { ms, entries }] of day.hours.entries()) {
+      if (ms < fromMs || ms >= toMs) continue;
+      // A two-day custom trend pairs adjacent hours while activity stays hourly.
+      if (!bounds?.rolling && j % days.length === 0) trend.push(trendBucket(new Date(ms).toISOString()));
+      const index = bounds?.rolling ? Math.floor((ms - fromMs) / 3600000) : trend.length - 1;
+      collect(entries, trend[index]);
+    }
+  }
+
+  const byTool = rankedBreakdown(byToolMap);
+  const byModel = rankedBreakdown(byModelMap);
+  const buckets = totalAgg.totT > 0 ? trend : [];
+  const timeseries: TimeseriesPoint[] = buckets.map(({ timestamp, total }) => ({
+    timestamp,
+    input_tokens: total.inT,
+    output_tokens: total.outT,
+    cache_read_tokens: total.crT,
+    cache_write_tokens: total.cwT,
+    total_tokens: total.totT,
+    cost_usd: total.totalC,
+    input_cost_usd: total.inC,
+    output_cost_usd: total.outC,
+    cache_read_cost_usd: total.crC,
+    cache_write_cost_usd: total.cwC,
+    cost_unavailable: costFlags(total).cost_unavailable,
+  }));
+
+  const durationHours = (toMs - fromMs) / 3600000;
   const hitDenom = totalAgg.crT + totalAgg.inT + totalAgg.cwT;
   const activeDevices = devices.filter((d) => d.online && !d.disabled).length;
   const kpi = {
@@ -417,13 +485,12 @@ function aggregateWindow(
     output_cost_usd: totalAgg.outC,
     cache_read_cost_usd: totalAgg.crC,
     cache_write_cost_usd: totalAgg.cwC,
-    cost_unavailable: totalAgg.totalC === 0 && totalAgg.unpricedT > 0,
-    partial_cost: totalAgg.totalC > 0 && totalAgg.unpricedT > 0,
+    ...costFlags(totalAgg),
     record_count: totalAgg.rec,
     active_devices: activeDevices,
     cache_hit_rate: hitDenom > 0 ? totalAgg.crT / hitDenom : 0,
     cache_savings_usd: totalAgg.savC,
-    burn_rate_tokens_per_hour: Math.round(totalAgg.totT / Math.max(1, dayCount * 24)),
+    burn_rate_tokens_per_hour: Math.round(totalAgg.totT / Math.max(1, durationHours)),
   };
 
   const byToolModel: ToolModelBreakdown[] = [...byTMMap.values()]
@@ -440,60 +507,31 @@ function aggregateWindow(
       output_cost_usd: agg.outC,
       cache_read_cost_usd: agg.crC,
       cache_write_cost_usd: agg.cwC,
-      cost_unavailable: agg.pricedT === 0 && agg.unpricedT > 0,
-      partial_cost: agg.pricedT > 0 && agg.unpricedT > 0,
+      ...costFlags(agg),
       cache_savings_usd: agg.savC,
       record_count: agg.rec,
     }))
-    .sort((a, b) => b.total_tokens - a.total_tokens);
+    .sort((a, b) => b.total_tokens - a.total_tokens || compareKeys(a.tool, b.tool) || compareKeys(a.model, b.model));
 
   const coverage = {
     reported_tokens: 0,
     estimated_tokens: totalAgg.pricedT,
     unpriced_tokens: totalAgg.unpricedT,
     archived_tokens: 0,
-    coverage_rate: totalAgg.totT > 0 ? totalAgg.pricedT / totalAgg.totT : 1,
+    coverage_rate: totalAgg.totT > 0 ? totalAgg.pricedT / totalAgg.totT : null,
     unpriced_models: [...unpricedMap.entries()]
       .map(([model, total_tokens]) => ({ model, total_tokens }))
-      .sort((a, b) => b.total_tokens - a.total_tokens),
+      .sort((a, b) => b.total_tokens - a.total_tokens || compareKeys(a.model, b.model)),
   };
-
-  const wdTotals = Array.from({ length: 7 }, () => ({ tok: 0, cost: 0, rec: 0 }));
-  for (const da of dayAggs) {
-    wdTotals[da.isoWeekday].tok += da.agg.totT;
-    wdTotals[da.isoWeekday].cost += da.agg.totalC;
-    wdTotals[da.isoWeekday].rec += da.agg.rec;
-  }
-  const rhythmRng = mulberry32(dateSeed(dayAggs[dayAggs.length - 1]?.dateKey || '2026-12-23') + 3313 + byTool.length * 17);
-  const activity_rhythm: ActivitySlot[] = [];
-  for (let wd = 0; wd < 7; wd++) {
-    const rawH = HOUR_WEIGHTS.map((w, h) => {
-      const weekendShift = wd >= 5 && h >= 10 && h <= 16 ? 1.15 : 1.0;
-      const lateNight = (wd === 4 || wd === 5) && h >= 22 ? 1.25 : 1.0;
-      return w * weekendShift * lateNight * (0.65 + rhythmRng() * 0.72);
-    });
-    const hSum = rawH.reduce((a, b) => a + b, 0) || 1;
-    for (let h = 0; h < 24; h++) {
-      const frac = rawH[h] / hSum;
-      activity_rhythm.push({
-        weekday: wd,
-        hour: h,
-        total_tokens: Math.round(wdTotals[wd].tok * frac),
-        cost_usd: wdTotals[wd].cost * frac,
-        record_count: Math.round(wdTotals[wd].rec * frac),
-      });
-    }
-  }
 
   return {
     kpi,
     timeseries,
-    tool_timeseries: topTools.map((k) => ({ key: k, points: toolSeriesPoints.get(k) ?? [] })),
-    model_timeseries: topModels.map((k) => ({ key: k, points: modelSeriesPoints.get(k) ?? [] })),
+    tool_timeseries: dimensionSeries(byTool, buckets, 'tools'),
+    model_timeseries: dimensionSeries(byModel, buckets, 'models'),
     by_tool: byTool,
     by_model: byModel,
     by_tool_model: byToolModel,
-    activity_rhythm,
     pricing_coverage: coverage,
     period: {
       from: periodFrom,
@@ -505,36 +543,40 @@ function aggregateWindow(
   };
 }
 
-function buildAnalytics(state: DemoState, params: URLSearchParams, isAuthed: boolean): AnalyticsResponse {
-  const { dayRecords, devices, demoUser } = state;
+function buildAnalytics(seed: DemoState, params: URLSearchParams, isAuthed: boolean): AnalyticsResponse {
   const range = params.get('range') || '30d';
   const tz = params.get('tz') || 'Asia/Shanghai';
-  const { startIdx, endIdx, hourly } = selectDayRange(state, range, params);
-  const filter = buildEntryFilter(state, params);
-  const cur = aggregateWindow(state, startIdx, endIdx, hourly, filter, tz);
+  const state = inQueryCalendar(seed, tz);
+  const { dayRecords, devices, demoUser } = state;
+  const window = selectDayRange(state, range, params, tz);
+  const endIdx = Math.max(0, Math.min(dayRecords.length, window.endIdx));
+  const startIdx = Math.max(0, Math.min(endIdx, window.startIdx));
+  const compare = params.get('compare') === 'previous' && isAuthed;
+  const prevStart = window.previousStartIdx ?? Math.max(0, startIdx - Math.max(1, endIdx - startIdx));
+  const hourlyStartIdx = window.hourly ? (compare ? prevStart : startIdx) : endIdx;
+  const { ledger, by_project, activity, rollingDevices, sessions } = buildProjectLedger(
+    state, params, startIdx, endIdx, hourlyStartIdx, tz, range === '24h' ? window.bounds : undefined
+  );
+  const cur = aggregateWindow(ledger, startIdx, endIdx, window.hourly, tz, window.bounds);
 
   let previous: AnalyticsPrevious | undefined;
-  if (params.get('compare') === 'previous' && isAuthed) {
-    const span = Math.max(1, endIdx - startIdx);
-    const prevEnd = startIdx;
-    const prevStart = Math.max(0, prevEnd - span);
-    if (prevEnd > prevStart) {
-      const prev = aggregateWindow(state, prevStart, prevEnd, hourly, filter, tz);
+  if (compare) {
+    const prevEnd = window.previousEndIdx ?? startIdx;
+    if (prevEnd > prevStart || ((range === 'custom' || range === '24h') && window.previousBounds)) {
+      const prev = aggregateWindow(ledger, prevStart, prevEnd, window.hourly, tz, window.previousBounds);
       previous = {
         period: prev.period,
         kpi: prev.kpi,
         timeseries: prev.timeseries,
-        available: true,
+        available: prevEnd > prevStart,
         pricing_coverage: prev.pricing_coverage,
       };
     }
   }
 
-  const heatmap = dayRecords.slice(-365).map((day) => {
+  const heatmap = ledger.dayRecords.slice(-365).map((day) => {
     const a = emptyAgg();
-    for (const raw of day.entries) {
-      if (!filter.matches(raw)) continue;
-      const e = scaleEntry(raw, filter.scale);
+    for (const e of day.entries) {
       addToAgg(a, e, calcEntryCost(state, e));
     }
     return {
@@ -545,69 +587,9 @@ function buildAnalytics(state: DemoState, params: URLSearchParams, isAuthed: boo
     };
   });
 
-  const by_project = PROJECTS.map((p) => {
-    const pAgg = emptyAgg();
-    for (const tm of cur.by_tool_model) {
-      if (!p.tools.includes(tm.tool)) continue;
-      const w = p.share / Math.max(0.25, p.tools.length * 0.28);
-      const frac = Math.min(0.65, w);
-      pAgg.inT += Math.round(tm.input_tokens * frac);
-      pAgg.outT += Math.round(tm.output_tokens * frac);
-      pAgg.crT += Math.round(tm.cache_read_tokens * frac);
-      pAgg.cwT += Math.round(tm.cache_write_tokens * frac);
-      pAgg.totT += Math.round(tm.total_tokens * frac);
-      pAgg.totalC += tm.cost_usd * frac;
-      pAgg.savC += (tm.cache_savings_usd ?? 0) * frac;
-      pAgg.rec += Math.round(tm.record_count * frac);
-      if (!tm.cost_unavailable) pAgg.pricedT += Math.round(tm.total_tokens * frac);
-    }
-    return aggToBreakdown(p.hash, pAgg);
-  });
-  const pSum = by_project.reduce((s, p) => s + p.total_tokens, 0) || 1;
-  const pNorm = cur.kpi.total_tokens / pSum;
-  for (const p of by_project) {
-    p.input_tokens = Math.round(p.input_tokens * pNorm);
-    p.output_tokens = Math.round(p.output_tokens * pNorm);
-    p.cache_write_tokens = Math.round(p.cache_write_tokens * pNorm);
-    p.total_tokens = Math.round(p.total_tokens * pNorm);
-    p.cache_read_tokens = Math.max(0, p.total_tokens - p.input_tokens - p.output_tokens - p.cache_write_tokens);
-    p.cost_usd = p.cost_usd * pNorm;
-    p.cache_savings_usd = (p.cache_savings_usd ?? 0) * pNorm;
-    p.record_count = Math.max(1, Math.round(p.record_count * pNorm));
-  }
-  by_project.sort((a, b) => b.total_tokens - a.total_tokens);
-
-  const spanDays = Math.max(1, endIdx - startIdx);
-  const topDevs = devices.filter((d) => d.online);
-  const sessionHashes = [
-    '9a4f2c81b3e07d56', '3e7d1a50c8b49f21', 'b81c4e93a0d62f78', '5d20f9a7e1c38b44',
-    'f46b8d12c7a53e90', '1c9e7b34d2f80a65', '6e3a5c09f1b48d72', 'a08d2f65e4c19b37',
-  ];
-  const by_session = sessionHashes
-    .map((key, idx) => {
-      const dev = topDevs[idx % topDevs.length] ?? devices[0];
-      const tool = cur.by_tool[idx % Math.max(1, cur.by_tool.length)]?.key ?? dev.tools[0];
-      const share = Math.max(0.025, 0.11 - idx * 0.011);
-      const tok = Math.round(cur.kpi.total_tokens * share);
-      const avgRec = tool === 'antigravity' ? 165000 : tool === 'opencode' ? 185000 : 115000;
-      const endOffsetHr = idx * Math.max(1, Math.round(Math.min(spanDays, 14) * 3.2));
-      const durMin = 35 + ((idx * 29) % 140);
-      const lastAt = new Date(Date.now() - endOffsetHr * 3600000);
-      const firstAt = new Date(lastAt.getTime() - durMin * 60000);
-      return {
-        key,
-        device_id: dev.id,
-        tool,
-        total_tokens: tok,
-        record_count: Math.max(2, Math.round(tok / avgRec)),
-        first_at: firstAt.toISOString(),
-        last_at: lastAt.toISOString(),
-      };
-    })
-    .filter((s) => s.total_tokens > 0);
-
-  const by_device = buildDeviceSummaries(state, startIdx, endIdx, filter, isAuthed);
-  const allDevices = buildDeviceSummaries(state, startIdx, endIdx, { matches: () => true, scale: 1 }, isAuthed);
+  const by_device = buildDeviceSummaries(ledger, startIdx, endIdx, isAuthed, rollingDevices?.filtered);
+  const allDevices = buildDeviceSummaries(state, startIdx, endIdx, isAuthed, rollingDevices?.all);
+  const { by_session, unidentified, bounds } = sessions.breakdown();
 
   const by_owner = [
     {
@@ -643,22 +625,21 @@ function buildAnalytics(state: DemoState, params: URLSearchParams, isAuthed: boo
     ...(isAuthed
       ? {
           detail: {
-            first_at: dayRecords[0].date.toISOString(),
-            last_at: new Date().toISOString(),
+            ...bounds,
             archived: false,
             projects_truncated: false,
             sessions_truncated: false,
-            unidentified_session_tokens: Math.round(cur.kpi.total_tokens * 0.018),
+            unidentified_session_tokens: unidentified,
           },
           pricing_coverage: cur.pricing_coverage,
         }
       : {}),
     by_device,
     heatmap,
-    activity_rhythm: cur.activity_rhythm,
+    activity_rhythm: cur.kpi.total_tokens ? activityRhythm(activity) : [],
     filters: {
-      tools: [...new Set(STREAMS.map((s) => s.tool))],
-      models: [...new Set(STREAMS.map((s) => s.model))],
+      tools: [...new Set(STREAMS.map((s) => displayTool(s.tool)))].sort(compareKeys),
+      models: [...new Set(STREAMS.map((s) => canonicalDisplayModel(s.model)))].sort(compareKeys),
       devices: allDevices,
       groups: [...new Set(devices.map((d) => d.group_name))],
       tags: [...new Set(devices.flatMap((d) => d.tags))],
@@ -676,14 +657,16 @@ function buildAnalytics(state: DemoState, params: URLSearchParams, isAuthed: boo
 
 export function computeBudgetStatuses(state: DemoState): BudgetStatus[] {
   const { budgetsState, todayStart } = state;
-  const noFilter = { matches: () => true, scale: 1 };
   const now = new Date();
   return budgetsState
     .filter((b) => b.enabled)
     .map((b) => {
       const rangeName = b.period === 'day' ? 'today' : b.period === 'week' ? 'this_week' : 'this_month';
-      const { startIdx, endIdx, hourly } = selectDayRange(state, rangeName, new URLSearchParams());
-      const agg = aggregateWindow(state, startIdx, endIdx, hourly, noFilter, b.tz || 'Asia/Shanghai');
+      const tz = b.tz || 'Asia/Shanghai';
+      const calendar = inQueryCalendar(state, tz);
+      const { startIdx, endIdx } = selectDayRange(calendar, rangeName, new URLSearchParams(), tz);
+      // Budget checks only consume whole-day totals.
+      const agg = aggregateWindow(calendar, startIdx, endIdx, false, tz);
       const used = b.metric === 'cost' ? Number(agg.kpi.total_cost_usd.toFixed(2)) : agg.kpi.total_tokens;
       const ratio = b.limit > 0 ? used / b.limit : 0;
 
@@ -716,14 +699,13 @@ export function computeBudgetStatuses(state: DemoState): BudgetStatus[] {
 
 export function renderDemoCardSvg(state: DemoState, params: URLSearchParams): string {
   const { dayRecords } = state;
-  const noFilter = { matches: () => true, scale: 1 };
   const range = params.get('range') || 'all';
-  const allWin = aggregateWindow(state, 0, dayRecords.length, false, noFilter, 'Asia/Shanghai');
+  const allWin = aggregateWindow(state, 0, dayRecords.length, false, 'Asia/Shanghai');
   const pickWin =
     range === '30d'
-      ? aggregateWindow(state, dayRecords.length - 30, dayRecords.length, false, noFilter, 'Asia/Shanghai')
+      ? aggregateWindow(state, dayRecords.length - 30, dayRecords.length, false, 'Asia/Shanghai')
       : range === '365d'
-        ? aggregateWindow(state, dayRecords.length - 365, dayRecords.length, false, noFilter, 'Asia/Shanghai')
+        ? aggregateWindow(state, dayRecords.length - 365, dayRecords.length, false, 'Asia/Shanghai')
         : allWin;
 
   const last365 = dayRecords.slice(-365);
