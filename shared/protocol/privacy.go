@@ -17,6 +17,7 @@ const (
 	MaxToolLen     = 32
 	MaxModelLen    = 128
 	MaxHashLen     = 64
+	MaxOSDistroLen = 32
 	// MaxTokenCount bounds per-record token fields to a realistic upper ceiling
 	// (1 billion tokens per single record) far below SQLite's 64-bit integer limit.
 	MaxTokenCount int64 = 1_000_000_000
@@ -203,4 +204,22 @@ func ValidateProjectAliases(aliases map[string]string) (map[string]string, error
 		}
 	}
 	return out, nil
+}
+
+// SanitizeOSDistro normalizes a Linux distribution identifier (e.g. from /etc/os-release ID=)
+// to lowercase ASCII [a-z0-9._-] capped at MaxOSDistroLen bytes.
+func SanitizeOSDistro(raw string) string {
+	trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed) && b.Len() < MaxOSDistroLen; i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		}
+	}
+	return strings.Trim(b.String(), "._-")
 }

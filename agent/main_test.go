@@ -975,3 +975,34 @@ func TestFlushBatchesSplitCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectOSDistro(t *testing.T) {
+	ubuntuRelease := []byte("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n")
+	tumbleweedRelease := []byte("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n")
+	idLikeOnly := []byte("# comment\nID_LIKE=\"debian ubuntu\"\n")
+
+	readMap := func(files map[string][]byte) func(string) ([]byte, error) {
+		return func(p string) ([]byte, error) {
+			if data, ok := files[p]; ok {
+				return data, nil
+			}
+			return nil, os.ErrNotExist
+		}
+	}
+
+	if got := detectOSDistroWith("linux", protocol.DeployModeBinary, readMap(map[string][]byte{"/etc/os-release": ubuntuRelease})); got != "ubuntu" {
+		t.Fatalf("ubuntu binary: got %q, want ubuntu", got)
+	}
+	if got := detectOSDistroWith("linux", protocol.DeployModeBinary, readMap(map[string][]byte{"/usr/lib/os-release": tumbleweedRelease})); got != "opensuse-tumbleweed" {
+		t.Fatalf("tumbleweed fallback: got %q, want opensuse-tumbleweed", got)
+	}
+	if got := detectOSDistroWith("linux", protocol.DeployModeBinary, readMap(map[string][]byte{"/etc/os-release": idLikeOnly})); got != "debian" {
+		t.Fatalf("id_like fallback: got %q, want debian", got)
+	}
+	if got := detectOSDistroWith("linux", protocol.DeployModeDocker, readMap(map[string][]byte{"/etc/os-release": ubuntuRelease})); got != "" {
+		t.Fatalf("docker container must not report container os-release, got %q", got)
+	}
+	if got := detectOSDistroWith("darwin", protocol.DeployModeBinary, readMap(map[string][]byte{"/etc/os-release": ubuntuRelease})); got != "" {
+		t.Fatalf("non-linux must return empty distro, got %q", got)
+	}
+}

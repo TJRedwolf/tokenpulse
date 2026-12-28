@@ -402,6 +402,7 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	addFieldIfMissing(&core.JSONField{Name: "tags"})
 	addFieldIfMissing(&core.TextField{Name: "token_hash", Hidden: true})
 	addFieldIfMissing(&core.TextField{Name: "os"})
+	addFieldIfMissing(&core.TextField{Name: "os_distro"})
 	addFieldIfMissing(&core.TextField{Name: "arch"})
 	addFieldIfMissing(&core.TextField{Name: "agent_version"})
 	addFieldIfMissing(&core.JSONField{Name: "active_tools"})

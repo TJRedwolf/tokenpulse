@@ -243,6 +243,7 @@ func redactGuestAnalyticsExport(resp *protocol.AnalyticsResponse) {
 	resp.Filters.Owners = []protocol.OwnerFilterOption{}
 	redactDevice := func(device *protocol.DeviceSummary) {
 		device.OS = ""
+		device.OSDistro = ""
 		device.Arch = ""
 		device.AgentVersion = ""
 		device.Owner = ""

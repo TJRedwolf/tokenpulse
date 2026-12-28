@@ -1952,3 +1952,90 @@ func TestDeviceBatchedDeleteRetry(t *testing.T) {
 	checkCounts(dev.DeviceID, 0, 0)
 	checkCounts(keep.DeviceID, 1, 1)
 }
+
+func TestHeartbeatOSDistroStorageAndGuestRedaction(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	env := newTestEnv(t)
+	_, token := env.createUser(t, "distro@example.com", "admin", "core", true)
+
+	createRec := env.doJSON(t, http.MethodPost, "/api/tokenpulse/devices", token, protocol.CreateDeviceRequest{
+		Name: "ubuntu-box",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create device: HTTP %d %s", createRec.Code, createRec.Body.String())
+	}
+	var dev protocol.CreateDeviceResponse
+	if err := json.Unmarshal(createRec.Body.Bytes(), &dev); err != nil {
+		t.Fatalf("decode device: %v", err)
+	}
+
+	// Native Linux heartbeat stores sanitized os_distro.
+	hb := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:   dev.DeviceID,
+		OS:         "linux",
+		OSDistro:   "  Ubuntu!\n",
+		Arch:       "amd64",
+		DeployMode: protocol.DeployModeBinary,
+		Timestamp:  time.Now().UTC(),
+	})
+	if hb.Code != http.StatusOK {
+		t.Fatalf("heartbeat native: HTTP %d %s", hb.Code, hb.Body.String())
+	}
+
+	// Authenticated devices API returns os_distro.
+	devListRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/devices", token, nil)
+	if devListRec.Code != http.StatusOK {
+		t.Fatalf("list devices: HTTP %d", devListRec.Code)
+	}
+	var devs []protocol.DeviceDTO
+	if err := json.Unmarshal(devListRec.Body.Bytes(), &devs); err != nil {
+		t.Fatalf("decode devices: %v", err)
+	}
+	if len(devs) != 1 || devs[0].OSDistro != "ubuntu" {
+		t.Fatalf("expected os_distro=ubuntu in authenticated device list, got %+v", devs)
+	}
+
+	// Authenticated analytics includes os_distro; guest readonly redacts it.
+	authAnalyticsRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", token, nil)
+	if authAnalyticsRec.Code != http.StatusOK {
+		t.Fatalf("auth analytics: HTTP %d", authAnalyticsRec.Code)
+	}
+	var authAnalytics protocol.AnalyticsResponse
+	if err := json.Unmarshal(authAnalyticsRec.Body.Bytes(), &authAnalytics); err != nil {
+		t.Fatalf("decode auth analytics: %v", err)
+	}
+	if len(authAnalytics.ByDevice) != 1 || authAnalytics.ByDevice[0].OSDistro != "ubuntu" {
+		t.Fatalf("expected os_distro=ubuntu in auth analytics, got %+v", authAnalytics.ByDevice)
+	}
+
+	guestAnalyticsRec := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=7d", "", nil)
+	if guestAnalyticsRec.Code != http.StatusOK {
+		t.Fatalf("guest analytics: HTTP %d", guestAnalyticsRec.Code)
+	}
+	var guestAnalytics protocol.AnalyticsResponse
+	if err := json.Unmarshal(guestAnalyticsRec.Body.Bytes(), &guestAnalytics); err != nil {
+		t.Fatalf("decode guest analytics: %v", err)
+	}
+	if len(guestAnalytics.ByDevice) != 1 || guestAnalytics.ByDevice[0].OSDistro != "" {
+		t.Fatalf("expected os_distro redacted in guest analytics, got %+v", guestAnalytics.ByDevice)
+	}
+
+	// Switching to Docker clears stale os_distro.
+	hbDocker := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, protocol.HeartbeatRequest{
+		DeviceID:   dev.DeviceID,
+		OS:         "linux",
+		OSDistro:   "alpine",
+		DeployMode: protocol.DeployModeDocker,
+		Timestamp:  time.Now().UTC(),
+	})
+	if hbDocker.Code != http.StatusOK {
+		t.Fatalf("heartbeat docker: HTTP %d", hbDocker.Code)
+	}
+	after, err := env.app.FindRecordById("devices", dev.DeviceID)
+	if err != nil {
+		t.Fatalf("find device: %v", err)
+	}
+	if got := after.GetString("os_distro"); got != "" {
+		t.Fatalf("expected docker heartbeat to clear os_distro, got %q", got)
+	}
+}

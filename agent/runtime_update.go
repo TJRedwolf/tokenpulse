@@ -187,6 +187,7 @@ func (rc *runtimeCoordinator) buildHeartbeatReq(offline bool, tools []string) pr
 		DeviceID:      rc.st.DeviceID(),
 		DeviceName:    rc.cfg.DeviceName,
 		OS:            runtime.GOOS,
+		OSDistro:      detectOSDistro(rc.deployMode),
 		Arch:          runtime.GOARCH,
 		AgentVersion:  version,
 		ActiveTools:   tools,

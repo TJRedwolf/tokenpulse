@@ -658,6 +658,7 @@ func deviceRecordToDTO(rec *core.Record, now time.Time, latestVersion string) pr
 		GroupName:      rec.GetString("group_name"),
 		Tags:           decodeStringSlice(rec.Get("tags")),
 		OS:             rec.GetString("os"),
+		OSDistro:       rec.GetString("os_distro"),
 		Arch:           rec.GetString("arch"),
 		AgentVersion:   agentVer,
 		ActiveTools:    decodeStringSlice(rec.Get("active_tools")),

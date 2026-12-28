@@ -672,6 +672,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, l
 		DeviceID:             d.Id,
 		DeviceName:           d.GetString("name"),
 		OS:                   d.GetString("os"),
+		OSDistro:             d.GetString("os_distro"),
 		Arch:                 d.GetString("arch"),
 		AgentVersion:         agentVer,
 		LastSeenAt:           lastSeenPtr,
@@ -698,6 +699,7 @@ func buildDeviceSummary(d, ownerRec *core.Record, now time.Time, isGuest bool, l
 	}
 	if isGuest {
 		summary.OS = ""
+		summary.OSDistro = ""
 		summary.Arch = ""
 		summary.AgentVersion = ""
 		summary.Owner = ""

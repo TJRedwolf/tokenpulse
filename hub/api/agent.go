@@ -136,6 +136,14 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			setClauses = append(setClauses, "deploy_mode = {:deploy_mode}")
 			params["deploy_mode"] = v
 		}
+		if dm == protocol.DeployModeDocker || (osVal != "" && !strings.EqualFold(osVal, "linux")) {
+			if device.GetString("os_distro") != "" {
+				setClauses = append(setClauses, "os_distro = ''")
+			}
+		} else if v := protocol.SanitizeOSDistro(req.OSDistro); v != "" {
+			setClauses = append(setClauses, "os_distro = {:os_distro}")
+			params["os_distro"] = v
+		}
 		canSelfUpdate := device.GetBool("can_self_update")
 		if req.CanSelfUpdate != nil {
 			canSelfUpdate = *req.CanSelfUpdate

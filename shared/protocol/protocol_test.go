@@ -742,3 +742,21 @@ func TestCompareVersionsStrictSemverBoundaries(t *testing.T) {
 		t.Fatalf("oversized git-describe commit count was not retained: got %d", got)
 	}
 }
+
+func TestSanitizeOSDistro(t *testing.T) {
+	cases := map[string]string{
+		"":                        "",
+		"   ":                     "",
+		"Ubuntu":                  "ubuntu",
+		` "openSUSE-Tumbleweed" `: "opensuse-tumbleweed",
+		"debian/12\n":             "debian12",
+		"---arch---":              "arch",
+		strings.Repeat("a", 50):   strings.Repeat("a", MaxOSDistroLen),
+		"!!!":                     "",
+	}
+	for in, want := range cases {
+		if got := SanitizeOSDistro(in); got != want {
+			t.Errorf("SanitizeOSDistro(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

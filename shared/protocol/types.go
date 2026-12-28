@@ -68,6 +68,7 @@ type HeartbeatRequest struct {
 	DeviceID            string    `json:"device_id"`
 	DeviceName          string    `json:"device_name"`
 	OS                  string    `json:"os,omitempty"`
+	OSDistro            string    `json:"os_distro,omitempty"`
 	Arch                string    `json:"arch,omitempty"`
 	AgentVersion        string    `json:"agent_version,omitempty"`
 	ActiveTools         []string  `json:"active_tools,omitempty"`
@@ -323,6 +324,7 @@ type DeviceSummary struct {
 	DeviceID             string               `json:"device_id"`
 	DeviceName           string               `json:"device_name"`
 	OS                   string               `json:"os,omitempty"`
+	OSDistro             string               `json:"os_distro,omitempty"`
 	Arch                 string               `json:"arch,omitempty"`
 	AgentVersion         string               `json:"agent_version,omitempty"`
 	LastSeenAt           *time.Time           `json:"last_seen_at,omitempty"`
@@ -396,6 +398,7 @@ type DeviceDTO struct {
 	GroupName      string     `json:"group_name,omitempty"`
 	Tags           []string   `json:"tags,omitempty"`
 	OS             string     `json:"os,omitempty"`
+	OSDistro       string     `json:"os_distro,omitempty"`
 	Arch           string     `json:"arch,omitempty"`
 	AgentVersion   string     `json:"agent_version,omitempty"`
 	ActiveTools    []string   `json:"active_tools,omitempty"`

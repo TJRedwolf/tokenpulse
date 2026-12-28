@@ -118,6 +118,7 @@ func statusCmd(args []string) error {
 				DeviceID:      st.DeviceID(),
 				DeviceName:    cfg.DeviceName,
 				OS:            runtime.GOOS,
+				OSDistro:      detectOSDistro(deployMode),
 				Arch:          runtime.GOARCH,
 				AgentVersion:  version,
 				ActiveTools:   activeTools,
