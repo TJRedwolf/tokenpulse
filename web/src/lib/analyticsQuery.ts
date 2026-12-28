@@ -15,25 +15,98 @@ const HASH = /^[0-9a-f]{16}$/;
 
 export type MultiDimensionKey = (typeof DIMENSIONS)[number];
 
-export function splitDimensionValues(raw?: string): string[] {
+// Match Go strings.TrimSpace for both model aliases and filter chips.
+// Unicode White_Space includes NEL and excludes BOM, unlike JS trim().
+function trimDimensionValue(value: string): string {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
+
+// Match Hub's NormalizeDisplayModel, including nested providers. Pricing-only
+// fallbacks such as stripping -preview or -exp must not affect filters.
+const MODEL_PROVIDER_PREFIXES = [
+  'global.anthropic.', 'us.anthropic.', 'eu.anthropic.', 'apac.anthropic.',
+  'global.openai.', 'us.openai.', 'eu.openai.',
+  'global.google.', 'us.google.', 'eu.google.',
+  'global.deepseek.', 'us.deepseek.', 'eu.deepseek.',
+  'global.meta.', 'us.meta.', 'eu.meta.',
+  'anthropic.', 'openai.', 'google.', 'deepseek.', 'meta.',
+  'mistral.', 'cohere.', 'amazon.', 'bedrock.', 'vertex.',
+];
+const MODEL_DISPLAY_SUFFIX =
+  /(?:[-@](?:\d{8}|\d{4}-\d{2}-\d{2})|-(?:xhigh|high|medium|low|minimal|tiered)|[-:](?:thinking|latest|free))$/;
+
+export function canonicalFilterModel(raw: string): string {
+  // Go uses simple lowercase. Avoid JS final sigma and dotted I expansion,
+  // while keeping an explicit ς distinct from σ.
+  let model = trimDimensionValue(raw).replace(/Σ/g, 'σ').replace(/İ/g, 'i').toLowerCase();
+  if (!model) return '';
+  const slash = model.lastIndexOf('/');
+  if (slash >= 0 && slash < model.length - 1) model = model.slice(slash + 1);
+  for (;;) {
+    const previous = model;
+    const prefix = MODEL_PROVIDER_PREFIXES.find((p) => model.length > p.length && model.startsWith(p));
+    if (prefix) model = model.slice(prefix.length);
+    let suffix;
+    while ((suffix = MODEL_DISPLAY_SUFFIX.exec(model)) && suffix.index > 0) {
+      model = model.slice(0, suffix.index);
+    }
+    model = trimDimensionValue(model);
+    if (!model) return 'unknown';
+    if (model === previous) return model;
+  }
+}
+
+// Validate the entire selection before any of the capped dimension helpers run.
+// For additive clicks, return just the clicked models so they can also be toggled off.
+export function modelFilterValues(values: string[], selected?: ReadonlySet<string>): string[] | null {
+  const models = new Set<string>();
+  for (const value of values) {
+    for (const part of value.split(',')) {
+      const model = canonicalFilterModel(part);
+      if (model) models.add(model);
+    }
+  }
+  const count = selected
+    ? new Set([...Array.from(selected, canonicalFilterModel).filter(Boolean), ...models]).size
+    : models.size;
+  return count > MAX_MULTI_FILTER_ITEMS ? null : [...models];
+}
+
+function normalizedDimension(key: string, raw?: string): string | null {
+  if (key === 'model') return modelFilterValues([raw ?? ''])?.sort().join(',') ?? null;
+  return joinDimensionValues(splitDimensionValues(raw));
+}
+
+function splitValues(raw: string | undefined, limit: number): string[] {
   if (!raw) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of raw.split(',')) {
-    const trimmed = part.trim();
+    const trimmed = trimDimensionValue(part);
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
-    if (out.length >= MAX_MULTI_FILTER_ITEMS) break;
+    if (out.length >= limit) break;
   }
   return out;
+}
+
+export function splitDimensionValues(raw?: string): string[] {
+  return splitValues(raw, MAX_MULTI_FILTER_ITEMS);
+}
+
+// Interactive changes must detect overflow before the capped URL helpers run.
+export function dimensionFilterValues(key: MultiDimensionKey, raw: string): string[] | null {
+  if (key === 'model') return modelFilterValues([raw]);
+  const values = splitValues(raw, MAX_MULTI_FILTER_ITEMS + 1);
+  return values.length > MAX_MULTI_FILTER_ITEMS ? null : values;
 }
 
 export function joinDimensionValues(values: string[]): string {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of values) {
-    const trimmed = raw.trim();
+    const trimmed = trimDimensionValue(raw);
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
@@ -129,7 +202,7 @@ export function parseAnalyticsQuery(search: string, now = Date.now()): Analytics
   for (const key of DIMENSIONS) {
     const values = params.getAll(key);
     if (values.length === 1) {
-      const normalized = joinDimensionValues(splitDimensionValues(values[0]));
+      const normalized = normalizedDimension(key, values[0]);
       if (normalized) query[key] = normalized;
     }
   }
@@ -160,10 +233,19 @@ export function withDimension(
   key: MultiDimensionKey | 'project' | 'session',
   value: string
 ): AnalyticsQuery {
+  const normalized = MULTI_DIMENSION_SET.has(key) ? normalizedDimension(key, value) : value;
+  if (normalized === null) return selection;
+  return applyDimension(selection, key, normalized);
+}
+
+function applyDimension(
+  selection: AnalyticsQuery,
+  key: MultiDimensionKey | 'project' | 'session',
+  normalized: string
+): AnalyticsQuery {
   const next = { ...selection };
-  const normalized = MULTI_DIMENSION_SET.has(key)
-    ? joinDimensionValues(splitDimensionValues(value))
-    : value;
+  // The mobile drawer can edit a reset draft several times before applying it.
+  if (isDimensionReset(selection)) dimensionResets.add(next);
   if ((key === 'device' || key === 'tool') && normalized !== (selection[key] ?? '')) {
     delete next.session;
   }
@@ -183,6 +265,12 @@ export function setDimensionValues(
   key: MultiDimensionKey,
   values: string[]
 ): AnalyticsQuery {
+  if (key === 'tool' || key === 'model') {
+    // Expand before the capped join. Only an explicit empty list clears the filter.
+    const expanded = dimensionFilterValues(key, values.join(','));
+    if (!expanded || (values.length > 0 && !expanded.length)) return selection;
+    return applyDimension(selection, key, joinDimensionValues(expanded));
+  }
   return withDimension(selection, key, joinDimensionValues(values));
 }
 
@@ -192,26 +280,48 @@ export function toggleDimensionValue(
   value: string,
   additive = false
 ): AnalyticsQuery {
-  const trimmed = value.trim();
-  if (!trimmed) return withDimension(selection, key, '');
-  const current = splitDimensionValues(selection[key]);
+  if (key === 'tool' && value.includes(',')) return selection;
+  const values = dimensionFilterValues(key, value);
+  if (!values) return selection;
+  if (!values.length) {
+    if (additive || (value !== '' && (key === 'tool' || key === 'model'))) return selection;
+    return withDimension(selection, key, '');
+  }
+  const current = dimensionFilterValues(key, selection[key] ?? '');
+  if (!current) return selection;
+  const allPresent = values.every((item) => current.includes(item));
   if (additive) {
-    if (current.includes(trimmed)) {
+    if (allPresent) {
       return setDimensionValues(
         selection,
         key,
-        current.filter((item) => item !== trimmed)
+        current.filter((item) => !values.includes(item))
       );
     }
-    if (current.length >= MAX_MULTI_FILTER_ITEMS) {
-      return selection;
-    }
-    return setDimensionValues(selection, key, [...current, trimmed]);
+    const merged = new Set([...current, ...values]);
+    if (merged.size > MAX_MULTI_FILTER_ITEMS) return selection;
+    return setDimensionValues(selection, key, [...merged]);
   }
-  if (current.length === 1 && current[0] === trimmed) {
+  if (allPresent && current.length === values.length) {
     return setDimensionValues(selection, key, []);
   }
-  return setDimensionValues(selection, key, [trimmed]);
+  return setDimensionValues(selection, key, values);
+}
+
+export function sameDimensions(a: AnalyticsQuery, b: AnalyticsQuery): boolean {
+  return (
+    DIMENSIONS.every((key) => a[key] === b[key]) &&
+    a.project === b.project &&
+    a.session === b.session
+  );
+}
+
+// FilterBar passes only the resulting query. Distinguish an explicit reset
+// from removing the last chip or switching to an equally empty guest preset.
+const dimensionResets = new WeakSet<AnalyticsQuery>();
+
+export function isDimensionReset(query: AnalyticsQuery): boolean {
+  return dimensionResets.has(query);
 }
 
 export function clearDimensions(selection: AnalyticsQuery): AnalyticsQuery {
@@ -219,16 +329,20 @@ export function clearDimensions(selection: AnalyticsQuery): AnalyticsQuery {
   for (const key of DIMENSIONS) delete next[key];
   delete next.project;
   delete next.session;
+  dimensionResets.add(next);
   return next;
 }
 
 export function guestAnalyticsQuery(query: AnalyticsQuery): AnalyticsQuery {
   const preset = ROLLING_RANGES.find((range) => range === query.range);
-  if (preset && !query.compare && !query.project && !query.session) return query;
+  if (preset && !query.compare && !query.project && !query.session && query.owner === undefined) {
+    return query;
+  }
   const next = withPreset(query, preset ?? '30d');
   delete next.compare;
   delete next.project;
   delete next.session;
+  delete next.owner;
   return next;
 }
 
@@ -242,7 +356,7 @@ export function buildAnalyticsParams(query: AnalyticsQuery, target: 'url' | 'api
   if (target !== 'export' && query.range !== 'all' && query.compare) params.set('compare', query.compare);
   if (query.tz) params.set('tz', ianaZone(query.tz) ?? browserTimeZone());
   for (const key of DIMENSIONS) {
-    const normalized = joinDimensionValues(splitDimensionValues(query[key]));
+    const normalized = normalizedDimension(key, query[key]);
     if (normalized) params.set(key, normalized);
   }
   if (query.project && validProjects(query.project)) params.set('project', query.project);

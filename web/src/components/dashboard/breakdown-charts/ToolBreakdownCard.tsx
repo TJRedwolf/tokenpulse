@@ -5,13 +5,13 @@ import { ToolIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { CollapsibleSection } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
+import { finalizeCostFlags, hasMissingCost, knownCost, mergeCostTotals } from '@/lib/costAggregation';
 import { TOOL_PALETTE_DARK, TOOL_PALETTE_LIGHT } from '@/lib/modelFamily';
 import { cn, formatTokens } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
 import {
   buildToolPieOption,
   groupToolBreakdown,
-  knownCost,
   OTHER_KEY,
   type BreakdownMetric,
   type FormatItemCostFn,
@@ -49,19 +49,25 @@ export function ToolBreakdownCard({
 }: ToolBreakdownCardProps) {
   const { t } = useI18n();
 
-  const totalToolValue = React.useMemo(
-    () =>
-      byTool.reduce(
-        (sum, item) => sum + (toolMetric === 'tokens' ? item.total_tokens : knownCost(item)),
-        0
-      ),
-    [byTool, toolMetric]
-  );
-
-  const { displayTools, tailTools } = React.useMemo(
-    () => groupToolBreakdown(byTool, toolMetric, totalToolValue, t),
-    [byTool, toolMetric, totalToolValue, t]
-  );
+  const { totalToolValue, toolCosts, displayTools, tailTools } = React.useMemo(() => {
+    const toolCosts = toolMetric === 'cost' ? mergeCostTotals(byTool) : null;
+    const totalToolValue =
+      toolCosts?.cost_usd ?? byTool.reduce((sum, item) => sum + item.total_tokens, 0);
+    const rows =
+      toolCosts && hasMissingCost(toolCosts)
+        ? byTool.map((item) =>
+            hasMissingCost(item) ? { ...item, ...finalizeCostFlags(knownCost(item), true) } : item
+          )
+        : byTool;
+    return { totalToolValue, toolCosts, ...groupToolBreakdown(rows, toolMetric, totalToolValue, t) };
+  }, [byTool, toolMetric, t]);
+  const partialLabel = toolCosts?.partial_cost ? t('kpi.partialCost') : undefined;
+  const formattedToolTotal = toolCosts
+    ? formatSubtotal(toolCosts.cost_usd, hasMissingCost(toolCosts))
+    : formatTokens(totalToolValue);
+  const tooltipCostLabel = partialLabel
+    ? `${t('common.total')} ${formattedToolTotal} · ${t('common.cost')}`
+    : t('common.cost');
 
   const toolColors = React.useMemo(() => {
     const palette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
@@ -79,10 +85,10 @@ export function ToolBreakdownCard({
         toolColors,
         isDark,
         toolMetric,
-        t,
+        t: (key, vars) => (key === 'common.cost' ? tooltipCostLabel : t(key, vars)),
         formatItemCost,
       }),
-    [displayTools, tailTools, toolColors, isDark, toolMetric, t, formatItemCost]
+    [displayTools, tailTools, toolColors, isDark, toolMetric, t, tooltipCostLabel, formatItemCost]
   );
 
   const handleToolClick = React.useCallback(
@@ -105,11 +111,6 @@ export function ToolBreakdownCard({
     },
     [displayTools, onSelectTool, onToggleOtherDetails]
   );
-
-  const formattedToolTotal =
-    toolMetric === 'tokens'
-      ? formatTokens(totalToolValue)
-      : formatSubtotal(totalToolValue, byTool.some((item) => item.cost_unavailable));
 
   const hasSelectedInTail = tailTools.some((tl) => selectedTools.has(tl.key));
 
@@ -141,7 +142,7 @@ export function ToolBreakdownCard({
                 />
                 <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-3 text-center">
                   <span
-                    title={formattedToolTotal}
+                    title={partialLabel ? `${partialLabel} · ${formattedToolTotal}` : formattedToolTotal}
                     className="pointer-events-auto max-w-[78%] truncate font-mono text-sm font-semibold tabular-nums tracking-tight text-foreground @[560px]:text-base"
                   >
                     {formattedToolTotal}
@@ -158,16 +159,16 @@ export function ToolBreakdownCard({
                   const val = toolMetric === 'tokens' ? item.total_tokens : knownCost(item);
                   const pct = totalToolValue > 0 ? (val / totalToolValue) * 100 : 0;
                   const color = toolColors[idx];
-                  const formattedVal = toolMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
-                  const secondaryVal =
-                    toolMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
+                  const costText = formatItemCost(item);
+                  const tokensText = formatTokens(item.total_tokens);
+                  const unavailable = toolMetric === 'cost' && item.cost_unavailable;
                   return (
                     <button
                       key={item.key}
                       type="button"
                       aria-pressed={isOther ? undefined : isSelected}
                       aria-expanded={isOther ? (showOtherDetails || hasSelectedInTail) : undefined}
-                      title={`${item.label || item.key} · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
+                      title={`${item.label || item.key} · ${tokensText} · ${costText}`}
                       onClick={(e) => {
                         if (isOther) {
                           onToggleOtherDetails();
@@ -205,11 +206,16 @@ export function ToolBreakdownCard({
                       </span>
                       <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
                         <span className="hidden text-[11px] text-muted-foreground @[340px]:inline">
-                          {secondaryVal}
+                          {toolMetric === 'tokens' ? costText : tokensText}
                         </span>
-                        <span className="font-medium text-foreground">{formattedVal}</span>
-                        <span className="w-11 text-right text-muted-foreground">
-                          {toolMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+                        <span className="font-medium text-foreground">
+                          {toolMetric === 'tokens' ? tokensText : costText}
+                        </span>
+                        <span
+                          className="w-11 text-right text-muted-foreground"
+                          title={unavailable ? undefined : partialLabel}
+                        >
+                          {unavailable ? '—' : `${pct.toFixed(1)}%${partialLabel ? '*' : ''}`}
                         </span>
                       </span>
                     </button>

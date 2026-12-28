@@ -1,3 +1,4 @@
+import { finalizeCostFlags, hasMissingCost, knownCost } from '../costAggregation.js';
 import { getModelFamily } from '../modelFamily.js';
 import type { ToolModelBreakdown } from '../../types/api.js';
 import {
@@ -40,17 +41,16 @@ function emptyAcc(): Accumulator {
 }
 
 function addItemToAcc(acc: Accumulator, item: ToolModelBreakdown, modelColor: string) {
+  const cost = knownCost(item);
+  const missing = hasMissingCost(item);
   acc.models.add(item.model);
   acc.inputTokens += item.input_tokens;
   acc.outputTokens += item.output_tokens;
   acc.cacheReadTokens += item.cache_read_tokens;
   acc.cacheWriteTokens += item.cache_write_tokens;
   acc.totalTokens += item.total_tokens;
-  if (item.cost_unavailable) {
-    acc.hasUnavailable = true;
-  } else {
-    acc.costUSD += item.cost_usd;
-  }
+  acc.costUSD += cost;
+  acc.hasUnavailable ||= missing;
   acc.inputCostUSD += item.input_cost_usd ?? 0;
   acc.outputCostUSD += item.output_cost_usd ?? 0;
   acc.cacheReadCostUSD += item.cache_read_cost_usd ?? 0;
@@ -80,11 +80,8 @@ function addItemToAcc(acc: Accumulator, item: ToolModelBreakdown, modelColor: st
   sub.cacheReadTokens += item.cache_read_tokens;
   sub.cacheWriteTokens += item.cache_write_tokens;
   sub.totalTokens += item.total_tokens;
-  if (item.cost_unavailable) {
-    sub.hasUnavailable = true;
-  } else {
-    sub.costUSD += item.cost_usd;
-  }
+  sub.costUSD += cost;
+  sub.hasUnavailable ||= missing;
   sub.cacheSavingsUSD += item.cache_savings_usd ?? 0;
   sub.recordCount += item.record_count;
 }
@@ -103,9 +100,10 @@ function finalizeCost(acc: { costUSD: number; hasUnavailable: boolean }): {
   costUnavailable: boolean;
   partialCost: boolean;
 } {
+  const flags = finalizeCostFlags(acc.costUSD, acc.hasUnavailable);
   return {
-    costUnavailable: acc.hasUnavailable && acc.costUSD === 0,
-    partialCost: acc.hasUnavailable && acc.costUSD > 0,
+    costUnavailable: flags.cost_unavailable,
+    partialCost: flags.partial_cost,
   };
 }
 
@@ -131,7 +129,7 @@ function metricRankValue(
   metric: MatrixMetric
 ): number {
   if (metric === 'cost') {
-    return acc.hasUnavailable && acc.costUSD === 0 ? -1 : acc.costUSD;
+    return finalizeCost(acc).costUnavailable ? -1 : acc.costUSD;
   }
   if (metric === 'cache_rate') {
     const rate = computeHitRate(acc);
@@ -150,6 +148,7 @@ function finalizeSubModels(acc: Accumulator, metric: MatrixMetric): MatrixCellSu
       totalTokens: sub.totalTokens,
       costUSD: sub.costUSD,
       costUnavailable: flags.costUnavailable,
+      partialCost: flags.partialCost,
       cacheHitRate: computeHitRate(sub),
       cacheSavingsUSD: sub.cacheSavingsUSD,
       recordCount: sub.recordCount,
@@ -226,9 +225,7 @@ function applyMinorThresholdFilter(
   for (const item of hidden) {
     hiddenTokens += item.total_tokens;
     hiddenRecords += item.record_count;
-    if (!item.cost_unavailable) {
-      hiddenCostUSD += item.cost_usd;
-    }
+    hiddenCostUSD += knownCost(item);
   }
 
   return {
@@ -306,6 +303,11 @@ export function buildToolModelMatrix(
     };
   }
 
+  // “占本期”始终以筛选微量组合前的全量数据为准，缓存率视图沿用 Token 占比。
+  const shareDenom = validItems.reduce(
+    (sum, item) => sum + (metric === 'cost' ? knownCost(item) : item.total_tokens),
+    0
+  );
   const { activeItems, minorFilter } = applyMinorThresholdFilter(
     validItems,
     thresholdMode,
@@ -421,16 +423,13 @@ export function buildToolModelMatrix(
   }
 
   const grandCost = finalizeCost(grandTotal);
-  const shareDenom = metric === 'cost' ? grandTotal.costUSD : grandTotal.totalTokens;
 
   let maxCellMetricVal = 0;
   for (const rowEntry of rowMap.values()) {
     for (const cellAcc of rowEntry.cells.values()) {
       const val =
         metric === 'cost'
-          ? cellAcc.hasUnavailable && cellAcc.costUSD === 0
-            ? 0
-            : cellAcc.costUSD
+          ? cellAcc.costUSD
           : metric === 'tokens'
             ? cellAcc.totalTokens
             : (computeHitRate(cellAcc) ?? 0);
@@ -562,9 +561,7 @@ export function buildToolModelMatrix(
   for (const entry of rawPairMap.values()) {
     const val =
       metric === 'cost'
-        ? entry.acc.hasUnavailable && entry.acc.costUSD === 0
-          ? 0
-          : entry.acc.costUSD
+        ? entry.acc.costUSD
         : metric === 'tokens'
           ? entry.acc.totalTokens
           : (computeHitRate(entry.acc) ?? 0);

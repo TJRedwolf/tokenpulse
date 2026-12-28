@@ -3,6 +3,7 @@ import { Check, ChevronDown } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { CollapsibleSection } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
+import { modelFilterValues } from '@/lib/analyticsQuery';
 import {
   DEFAULT_MATRIX_RANKING_ROWS,
   MATRIX_OTHER_KEY,
@@ -59,10 +60,12 @@ export function ToolModelRankingView({
   const overflowPairs = pairs.slice(DEFAULT_MATRIX_RANKING_ROWS);
 
   const renderPairButton = (pair: MatrixRankedPair, idx: number) => {
+    const models = modelFilterValues(pair.models);
     const isSelected =
       selectedTools.has(pair.tool) &&
-      pair.models.length > 0 &&
-      pair.models.every((m) => selectedModels.has(m));
+      !!models?.length &&
+      models.every((m) => selectedModels.has(m));
+    const costUnavailable = metric === 'cost' && pair.costUnavailable;
     const barPct = pair.intensity > 0 ? Math.max(4, Math.round(pair.intensity * 100)) : 0;
 
     return (
@@ -70,15 +73,19 @@ export function ToolModelRankingView({
         key={pair.key}
         type="button"
         aria-pressed={isSelected}
+        aria-disabled={!models?.length}
         onMouseEnter={(e) => onOpenPairPopover(e.currentTarget, pair)}
         onFocus={(e) => onOpenPairPopover(e.currentTarget, pair)}
         onMouseLeave={onClosePopover}
         onBlur={onClosePopover}
-        onClick={(e) =>
-          onSelectToolModel?.(pair.tool, pair.models, e.ctrlKey || e.metaKey || e.shiftKey)
-        }
+        onClick={(e) => {
+          const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+          if (!models?.length || (additive && !modelFilterValues(models, selectedModels))) return;
+          onSelectToolModel?.(pair.tool, models, additive);
+        }}
         className={cn(
           'group flex w-full min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong sm:flex-row sm:items-center sm:gap-3',
+          !models?.length && 'cursor-not-allowed',
           isSelected && 'border-foreground/70 bg-foreground/[0.06] ring-1 ring-foreground/50'
         )}
       >
@@ -119,27 +126,29 @@ export function ToolModelRankingView({
         </div>
 
         {/* Proportional Bar (sm+) */}
-        <div className="hidden w-36 shrink-0 items-center gap-2 md:flex lg:w-44">
-          <div className="h-2 flex-1 overflow-hidden rounded-full bg-track">
-            {barPct > 0 && (
-              <div
-                className={cn(
-                  'h-full rounded-full transition-all duration-300',
-                  getMetricTierBarClass(metric, pair.intensity, pair.cacheHitRate)
-                )}
-                style={{
-                  width: `${
-                    metric === 'cache_rate' && pair.cacheHitRate !== null
-                      ? Math.max(4, Math.round(pair.cacheHitRate * 100))
-                      : barPct
-                  }%`,
-                }}
-              />
-            )}
-          </div>
+        <div className="hidden w-36 shrink-0 items-center justify-end gap-2 md:flex lg:w-44">
+          {!costUnavailable && (
+            <div className="h-2 flex-1 overflow-hidden rounded-full bg-track">
+              {barPct > 0 && (
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    getMetricTierBarClass(metric, pair.intensity, pair.cacheHitRate)
+                  )}
+                  style={{
+                    width: `${
+                      metric === 'cache_rate' && pair.cacheHitRate !== null
+                        ? Math.max(4, Math.round(pair.cacheHitRate * 100))
+                        : barPct
+                    }%`,
+                  }}
+                />
+              )}
+            </div>
+          )}
           {metric !== 'cache_rate' && (
             <span className="w-10 shrink-0 text-right font-mono text-[10px] text-muted-foreground tabular-nums">
-              {formatSharePercent(pair.shareOfTotal)}
+              {costUnavailable ? '—' : formatSharePercent(pair.shareOfTotal)}
             </span>
           )}
         </div>
@@ -152,8 +161,7 @@ export function ToolModelRankingView({
               getMetricValueTextClass(
                 metric,
                 pair.intensity,
-                (metric === 'cost' && pair.costUnavailable) ||
-                  (metric === 'cache_rate' && pair.cacheHitRate === null),
+                costUnavailable || (metric === 'cache_rate' && pair.cacheHitRate === null),
                 pair.cacheHitRate
               )
             )}

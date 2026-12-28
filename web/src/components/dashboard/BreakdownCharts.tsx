@@ -2,10 +2,12 @@ import * as React from 'react';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { splitDimensionValues } from '@/lib/analyticsQuery';
+import { hasMissingCost, knownCost } from '@/lib/costAggregation';
 import type { BreakdownItem } from '@/types/api';
 import {
   DEFAULT_MODEL_LIST_MAX_HEIGHT,
   type BreakdownMetric,
+  type FormatItemCostFn,
   type ModelViewMode,
 } from './breakdown-charts/helpers';
 import { ModelBreakdownCard } from './breakdown-charts/ModelBreakdownCard';
@@ -42,10 +44,15 @@ export function BreakdownCharts({
     [formatCost]
   );
 
-  const formatItemCost = React.useCallback(
-    (item: { cost_usd: number; cost_unavailable?: boolean; partialCost?: boolean }): string =>
-      item.cost_unavailable ? '—' : formatSubtotal(item.cost_usd, !!item.partialCost),
+  const formatItemCost = React.useCallback<FormatItemCostFn>(
+    (item) => formatSubtotal(knownCost(item), hasMissingCost(item)),
     [formatSubtotal]
+  );
+
+  const formatToolSubtotal = React.useCallback(
+    (amount: number, incomplete: boolean) =>
+      formatSubtotal(amount, incomplete || byTool.some(hasMissingCost)),
+    [byTool, formatSubtotal]
   );
 
   const [toolMetric, setToolMetric] = React.useState<BreakdownMetric>('tokens');
@@ -169,7 +176,7 @@ export function BreakdownCharts({
         onToolMetricChange={setToolMetric}
         showOtherDetails={showOtherDetails}
         onToggleOtherDetails={handleToggleOtherDetails}
-        formatSubtotal={formatSubtotal}
+        formatSubtotal={formatToolSubtotal}
         formatItemCost={formatItemCost}
         onSelectTool={onSelectTool}
       />

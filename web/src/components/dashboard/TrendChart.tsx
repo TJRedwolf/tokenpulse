@@ -474,13 +474,20 @@ function StackedTrend({
   );
 
   const dimPalette = isDark ? TOOL_PALETTE_DARK : TOOL_PALETTE_LIGHT;
-  const otherColor = isDark ? '#71717a' : '#6b7280';
+  const otherColor = mode === 'family'
+    ? (isDark ? '#cbd5e1' : '#334155')
+    : (isDark ? '#71717a' : '#6b7280');
 
   const dimLegendItems = React.useMemo(
     () =>
       alignedDim.map((item, idx) => ({
         key: item.key,
-        label: item.key === OTHER_SERIES_KEY ? t('chart.otherTools') : item.label,
+        label:
+          item.key === OTHER_SERIES_KEY
+            ? t(mode === 'family' ? 'chart.otherModels' : 'chart.otherTools')
+            : mode === 'family' && item.key === 'Other'
+              ? t('chart.uncategorizedFamily')
+              : item.label,
         color:
           item.key === OTHER_SERIES_KEY
             ? otherColor
@@ -992,6 +999,11 @@ function StackedTrend({
                   </button>
                 );
               })
+            )}
+            {mode === 'family' && hasDimData && (
+              <p className="w-full text-[11px] text-muted-foreground">
+                {t('chart.trendFamilyScope', { other: t('chart.otherModels') })}
+              </p>
             )}
           </div>
         </SmoothHeight>

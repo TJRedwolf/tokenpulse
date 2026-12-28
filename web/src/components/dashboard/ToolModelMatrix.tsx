@@ -15,7 +15,7 @@ import {
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
-import { MAX_MULTI_FILTER_ITEMS, splitDimensionValues } from '@/lib/analyticsQuery';
+import { canonicalFilterModel, modelFilterValues, splitDimensionValues } from '@/lib/analyticsQuery';
 import {
   buildToolModelMatrix,
   DEFAULT_MATRIX_MAX_COLS,
@@ -55,6 +55,13 @@ interface ToolModelMatrixProps {
   onSelectModels?: (models: string[], additive?: boolean) => void;
 }
 
+// Keep one entry per normalized model for limit checks while matching display names.
+class SelectedModels extends Set<string> {
+  override has(model: string): boolean {
+    return super.has(canonicalFilterModel(model));
+  }
+}
+
 export function ToolModelMatrix({
   items,
   selectedTool,
@@ -91,7 +98,7 @@ export function ToolModelMatrix({
     [selectedTool]
   );
   const selectedModels = React.useMemo(
-    () => new Set(splitDimensionValues(selectedModel)),
+    () => new SelectedModels(modelFilterValues([selectedModel ?? '']) ?? []),
     [selectedModel]
   );
 
@@ -246,7 +253,7 @@ export function ToolModelMatrix({
         colLabel,
         color: col.color,
         isOther: col.isOther,
-        exceedsFilterLimit: cell.models.length > MAX_MULTI_FILTER_ITEMS,
+        exceedsFilterLimit: col.isOther && modelFilterValues(cell.models) === null,
         inputTokens: cell.inputTokens,
         outputTokens: cell.outputTokens,
         cacheReadTokens: cell.cacheReadTokens,
@@ -281,7 +288,7 @@ export function ToolModelMatrix({
       colLabel: pair.colLabel,
       color: pair.color,
       isOther: false,
-      exceedsFilterLimit: pair.models.length > MAX_MULTI_FILTER_ITEMS,
+      exceedsFilterLimit: false,
       inputTokens: pair.inputTokens,
       outputTokens: pair.outputTokens,
       cacheReadTokens: pair.cacheReadTokens,
@@ -311,28 +318,33 @@ export function ToolModelMatrix({
     setHoveredMatrix(null);
   }, []);
 
-  const handleCellClick = React.useCallback(
-    (tool: string, models: string[], isOtherCol: boolean, e: React.MouseEvent) => {
-      if (isOtherCol && models.length > MAX_MULTI_FILTER_ITEMS) {
-        setExpandAllCols(true);
+  const handleModelClick = React.useCallback(
+    (models: string[], additive?: boolean, tool?: string, isOther = false) => {
+      const normalized = modelFilterValues(models, additive ? selectedModels : undefined);
+      if (!normalized) {
+        if (isOther && modelFilterValues(models) === null) setExpandAllCols(true);
         closePopover();
         return;
       }
-      onSelectToolModel?.(tool, models, e.ctrlKey || e.metaKey || e.shiftKey);
+      if (!normalized.length) return;
+      if (tool === undefined) onSelectModels?.(normalized, additive);
+      else onSelectToolModel?.(tool, normalized, additive);
     },
-    [onSelectToolModel, closePopover]
+    [selectedModels, onSelectModels, onSelectToolModel, closePopover]
+  );
+
+  const handleCellClick = React.useCallback(
+    (tool: string, models: string[], isOtherCol: boolean, e: React.MouseEvent) => {
+      handleModelClick(models, e.ctrlKey || e.metaKey || e.shiftKey, tool, isOtherCol);
+    },
+    [handleModelClick]
   );
 
   const handleColumnClick = React.useCallback(
     (col: MatrixColumn, e: React.MouseEvent) => {
-      if (col.isOther && col.models.length > MAX_MULTI_FILTER_ITEMS) {
-        setExpandAllCols(true);
-        closePopover();
-        return;
-      }
-      onSelectModels?.(col.models, e.ctrlKey || e.metaKey || e.shiftKey);
+      handleModelClick(col.models, e.ctrlKey || e.metaKey || e.shiftKey, undefined, col.isOther);
     },
-    [onSelectModels, closePopover]
+    [handleModelClick]
   );
 
   const { insights, minorFilter } = matrix;
@@ -456,8 +468,9 @@ export function ToolModelMatrix({
               selectedTools={selectedTools}
               selectedModels={selectedModels}
               formatAmount={formatAmount}
-              onSelectToolModel={onSelectToolModel}
-              onSelectModels={onSelectModels}
+              onSelectToolModel={onSelectToolModel && ((tool, models, additive) =>
+                handleModelClick(models, additive, tool))}
+              onSelectModels={onSelectModels && handleModelClick}
             />
 
             {/* Secondary Toolbar: Threshold Filter, Expand All Models & Heat Scale Legend */}

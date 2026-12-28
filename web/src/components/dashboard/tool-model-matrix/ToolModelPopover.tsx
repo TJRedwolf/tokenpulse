@@ -70,6 +70,11 @@ export function ToolModelPopover({
 
   if (!popover || !popoverStyle) return null;
 
+  const shareUnavailable = metric === 'cost' && popover.costUnavailable;
+  const formatShare = (share: number) => (shareUnavailable ? '—' : formatSharePercent(share));
+  const costPerMillion =
+    popover.costUnavailable || popover.partialCost ? null : popover.costPerMillion;
+
   return (
     <div
       role="tooltip"
@@ -110,11 +115,10 @@ export function ToolModelPopover({
           <div className="text-xs font-semibold text-foreground">
             {formatAmount(popover.costUSD, popover.costUnavailable, popover.partialCost)}
           </div>
-          {popover.costPerMillion !== null && (
-            <div className="text-[10px] text-muted-foreground">
-              {t('matrix.popover.costPerM')}: {formatCost(popover.costPerMillion)} / 1M
-            </div>
-          )}
+          <div className="text-[10px] text-muted-foreground">
+            {t('matrix.popover.costPerM')}:{' '}
+            {costPerMillion === null ? '—' : `${formatCost(costPerMillion)} / 1M`}
+          </div>
         </div>
         <div>
           <div className="font-sans text-[10px] text-muted-foreground">
@@ -208,7 +212,7 @@ export function ToolModelPopover({
         <span>
           {t('matrix.popover.shareOfTool')}{' '}
           <strong className="font-mono font-semibold text-foreground tabular-nums">
-            {formatSharePercent(popover.shareOfTool)}
+            {formatShare(popover.shareOfTool)}
           </strong>
         </span>
         <span>
@@ -220,13 +224,13 @@ export function ToolModelPopover({
                 : 'matrix.popover.shareOfCol'
           )}{' '}
           <strong className="font-mono font-semibold text-foreground tabular-nums">
-            {formatSharePercent(popover.shareOfCol)}
+            {formatShare(popover.shareOfCol)}
           </strong>
         </span>
         <span>
           {t('matrix.popover.shareOfTotal')}{' '}
           <strong className="font-mono font-semibold text-foreground tabular-nums">
-            {formatSharePercent(popover.shareOfTotal)}
+            {formatShare(popover.shareOfTotal)}
           </strong>
         </span>
       </div>
@@ -252,9 +256,7 @@ export function ToolModelPopover({
                 </div>
                 <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
                   {metric === 'cost'
-                    ? sub.costUnavailable
-                      ? '—'
-                      : formatCost(sub.costUSD)
+                    ? formatAmount(sub.costUSD, sub.costUnavailable, sub.partialCost ?? false)
                     : metric === 'cache_rate'
                       ? sub.cacheHitRate !== null
                         ? formatPercent(sub.cacheHitRate)

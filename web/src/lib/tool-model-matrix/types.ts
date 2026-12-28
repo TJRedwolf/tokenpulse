@@ -32,6 +32,7 @@ export interface MatrixCellSubModel {
   totalTokens: number;
   costUSD: number;
   costUnavailable: boolean;
+  partialCost?: boolean;
   cacheHitRate: number | null;
   cacheSavingsUSD: number;
   recordCount: number;

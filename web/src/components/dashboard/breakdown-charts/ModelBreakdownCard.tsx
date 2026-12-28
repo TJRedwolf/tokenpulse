@@ -4,6 +4,7 @@ import { ModelIcon } from '@/components/icons/BrandIcon';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { CollapsibleSection, SmoothHeight } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
+import { finalizeCostFlags, hasMissingCost, knownCost, mergeCostTotals } from '@/lib/costAggregation';
 import {
   aggregateModelsByFamily,
   getModelFamily,
@@ -13,17 +14,44 @@ import { cn, formatTokens } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
 import {
   DEFAULT_VISIBLE_MODELS,
-  knownCost,
   type BreakdownMetric,
   type FormatItemCostFn,
   type ModelViewMode,
 } from './helpers';
 import { MetricToggle } from './MetricToggle';
 
+type ModelRow = BreakdownItem | FamilyBreakdownItem;
+type ModelTotal = { value: number; partial: boolean };
+
+function compareRows(left: ModelRow, right: ModelRow, metric: BreakdownMetric): number {
+  if (metric === 'cost') {
+    if (Boolean(left.cost_unavailable) !== Boolean(right.cost_unavailable)) {
+      return left.cost_unavailable ? 1 : -1;
+    }
+    const cost = knownCost(right) - knownCost(left);
+    if (cost) return cost;
+  }
+  const leftKey = 'key' in left ? left.key : left.family;
+  const rightKey = 'key' in right ? right.key : right.family;
+  return (
+    right.total_tokens - left.total_tokens || (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0)
+  );
+}
+
+function modelShare(item: ModelRow, metric: BreakdownMetric, total: ModelTotal) {
+  const val = metric === 'tokens' ? item.total_tokens : knownCost(item);
+  const pct = total.value > 0 ? (val / total.value) * 100 : 0;
+  const share =
+    metric === 'cost' && item.cost_unavailable
+      ? '—'
+      : `${pct.toFixed(1)}%${total.partial ? '*' : ''}`;
+  return { val, pct, share };
+}
+
 interface FamilyBreakdownRowProps {
   fam: FamilyBreakdownItem;
   modelMetric: BreakdownMetric;
-  totalModelValue: number;
+  modelTotal: ModelTotal;
   isDark: boolean;
   selectedModels: Set<string>;
   formatItemCost: FormatItemCostFn;
@@ -34,7 +62,7 @@ interface FamilyBreakdownRowProps {
 function FamilyBreakdownRow({
   fam,
   modelMetric,
-  totalModelValue,
+  modelTotal,
   isDark,
   selectedModels,
   formatItemCost,
@@ -42,11 +70,9 @@ function FamilyBreakdownRow({
   onSelectModels,
 }: FamilyBreakdownRowProps) {
   const { t } = useI18n();
-  const val = modelMetric === 'tokens' ? fam.total_tokens : fam.cost_unavailable ? 0 : fam.cost_usd;
-  const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
-  const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(fam);
-  const secondaryVal =
-    modelMetric === 'tokens' ? formatItemCost(fam) : formatTokens(fam.total_tokens);
+  const { val, pct, share } = modelShare(fam, modelMetric, modelTotal);
+  const costText = formatItemCost(fam);
+  const tokensText = formatTokens(fam.total_tokens);
   const allSelected =
     fam.models.length > 0 && fam.models.every((m) => selectedModels.has(m));
   const someSelected =
@@ -57,7 +83,7 @@ function FamilyBreakdownRow({
     <button
       type="button"
       aria-pressed={allSelected}
-      title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${formatTokens(fam.total_tokens)} · ${formatItemCost(fam)}`}
+      title={`${fam.family} (${t('chart.familyModelCount', { count: fam.models.length })}) · ${tokensText} · ${costText}`}
       onClick={(e) => {
         const additive = e.ctrlKey || e.metaKey || e.shiftKey;
         if (onSelectModels) {
@@ -93,11 +119,16 @@ function FamilyBreakdownRow({
           </span>
           <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
             <span className="hidden text-[11px] text-muted-foreground sm:inline">
-              {secondaryVal}
+              {modelMetric === 'tokens' ? costText : tokensText}
             </span>
-            <span className="font-medium text-foreground">{formattedVal}</span>
-            <span className="w-12 text-right text-muted-foreground">
-              {modelMetric === 'cost' && fam.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+            <span className="font-medium text-foreground">
+              {modelMetric === 'tokens' ? tokensText : costText}
+            </span>
+            <span
+              className="w-12 text-right text-muted-foreground"
+              title={modelTotal.partial && !fam.cost_unavailable ? t('kpi.partialCost') : undefined}
+            >
+              {share}
             </span>
           </span>
         </div>
@@ -119,7 +150,7 @@ function FamilyBreakdownRow({
 interface ModelBreakdownRowProps {
   item: BreakdownItem;
   modelMetric: BreakdownMetric;
-  totalModelValue: number;
+  modelTotal: ModelTotal;
   isDark: boolean;
   selectedModels: Set<string>;
   formatItemCost: FormatItemCostFn;
@@ -129,18 +160,16 @@ interface ModelBreakdownRowProps {
 function ModelBreakdownRow({
   item,
   modelMetric,
-  totalModelValue,
+  modelTotal,
   isDark,
   selectedModels,
   formatItemCost,
   onSelectModel,
 }: ModelBreakdownRowProps) {
   const { t } = useI18n();
-  const val = modelMetric === 'tokens' ? item.total_tokens : knownCost(item);
-  const pct = totalModelValue > 0 ? (val / totalModelValue) * 100 : 0;
-  const formattedVal = modelMetric === 'tokens' ? formatTokens(val) : formatItemCost(item);
-  const secondaryVal =
-    modelMetric === 'tokens' ? formatItemCost(item) : formatTokens(item.total_tokens);
+  const { val, pct, share } = modelShare(item, modelMetric, modelTotal);
+  const costText = formatItemCost(item);
+  const tokensText = formatTokens(item.total_tokens);
   const { family, color: familyColor } = getModelFamily(item.key, isDark);
   const isSelected = selectedModels.has(item.key);
 
@@ -148,7 +177,7 @@ function ModelBreakdownRow({
     <button
       type="button"
       aria-pressed={isSelected}
-      title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${formatTokens(item.total_tokens)} · ${formatItemCost(item)}`}
+      title={`${item.label || item.key} (${t('chart.modelFamilyTooltip', { family })}) · ${tokensText} · ${costText}`}
       onClick={(e) => onSelectModel?.(item.key, e.ctrlKey || e.metaKey || e.shiftKey)}
       className={cn(
         'group flex w-full items-stretch gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong',
@@ -173,11 +202,16 @@ function ModelBreakdownRow({
           </span>
           <span className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
             <span className="hidden text-[11px] text-muted-foreground sm:inline">
-              {secondaryVal}
+              {modelMetric === 'tokens' ? costText : tokensText}
             </span>
-            <span className="font-medium text-foreground">{formattedVal}</span>
-            <span className="w-12 text-right text-muted-foreground">
-              {modelMetric === 'cost' && item.cost_unavailable ? null : `${pct.toFixed(1)}%`}
+            <span className="font-medium text-foreground">
+              {modelMetric === 'tokens' ? tokensText : costText}
+            </span>
+            <span
+              className="w-12 text-right text-muted-foreground"
+              title={modelTotal.partial && !item.cost_unavailable ? t('kpi.partialCost') : undefined}
+            >
+              {share}
             </span>
           </span>
         </div>
@@ -241,15 +275,14 @@ export function ModelBreakdownCard({
 }: ModelBreakdownCardProps) {
   const { t } = useI18n();
 
-  const sortedModels = React.useMemo(
-    () =>
-      [...byModel].sort((left, right) =>
-        modelMetric === 'tokens'
-          ? right.total_tokens - left.total_tokens
-          : knownCost(right) - knownCost(left)
-      ),
-    [byModel, modelMetric]
-  );
+  const sortedModels = React.useMemo(() => {
+    const rows = byModel.map((item) =>
+      modelMetric === 'cost' && hasMissingCost(item)
+        ? { ...item, ...finalizeCostFlags(knownCost(item), true) }
+        : item
+    );
+    return rows.sort((left, right) => compareRows(left, right, modelMetric));
+  }, [byModel, modelMetric]);
 
   const primaryModels = React.useMemo(
     () => sortedModels.slice(0, DEFAULT_VISIBLE_MODELS),
@@ -262,13 +295,7 @@ export function ModelBreakdownCard({
 
   const sortedFamilies = React.useMemo(() => {
     const families = aggregateModelsByFamily(byModel, isDark);
-    return [...families].sort((left, right) =>
-      modelMetric === 'tokens'
-        ? right.total_tokens - left.total_tokens || left.family.localeCompare(right.family)
-        : (right.cost_unavailable ? 0 : right.cost_usd) -
-            (left.cost_unavailable ? 0 : left.cost_usd) ||
-          right.total_tokens - left.total_tokens
-    );
+    return families.sort((left, right) => compareRows(left, right, modelMetric));
   }, [byModel, isDark, modelMetric]);
 
   const primaryFamilies = React.useMemo(
@@ -280,14 +307,13 @@ export function ModelBreakdownCard({
     [sortedFamilies]
   );
 
-  const totalModelValue = React.useMemo(
-    () =>
-      byModel.reduce(
-        (sum, item) => sum + (modelMetric === 'tokens' ? item.total_tokens : knownCost(item)),
-        0
-      ),
-    [byModel, modelMetric]
-  );
+  const modelTotal = React.useMemo(() => {
+    if (modelMetric === 'tokens') {
+      return { value: byModel.reduce((sum, item) => sum + item.total_tokens, 0), partial: false };
+    }
+    const costs = mergeCostTotals(byModel);
+    return { value: costs.cost_usd, partial: costs.partial_cost };
+  }, [byModel, modelMetric]);
 
   const hasOverflow =
     modelView === 'family' ? overflowFamilies.length > 0 : overflowModels.length > 0;
@@ -353,7 +379,7 @@ export function ModelBreakdownCard({
                             key={fam.family}
                             fam={fam}
                             modelMetric={modelMetric}
-                            totalModelValue={totalModelValue}
+                            modelTotal={modelTotal}
                             isDark={isDark}
                             selectedModels={selectedModels}
                             formatItemCost={formatItemCost}
@@ -366,7 +392,7 @@ export function ModelBreakdownCard({
                             key={item.key}
                             item={item}
                             modelMetric={modelMetric}
-                            totalModelValue={totalModelValue}
+                            modelTotal={modelTotal}
                             isDark={isDark}
                             selectedModels={selectedModels}
                             formatItemCost={formatItemCost}
@@ -389,7 +415,7 @@ export function ModelBreakdownCard({
                               key={fam.family}
                               fam={fam}
                               modelMetric={modelMetric}
-                              totalModelValue={totalModelValue}
+                              modelTotal={modelTotal}
                               isDark={isDark}
                               selectedModels={selectedModels}
                               formatItemCost={formatItemCost}
@@ -402,7 +428,7 @@ export function ModelBreakdownCard({
                               key={item.key}
                               item={item}
                               modelMetric={modelMetric}
-                              totalModelValue={totalModelValue}
+                              modelTotal={modelTotal}
                               isDark={isDark}
                               selectedModels={selectedModels}
                               formatItemCost={formatItemCost}

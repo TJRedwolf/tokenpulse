@@ -2,7 +2,7 @@ import type * as React from 'react';
 import { Check } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { useI18n } from '@/contexts/I18nContext';
-import { MAX_MULTI_FILTER_ITEMS } from '@/lib/analyticsQuery';
+import { modelFilterValues } from '@/lib/analyticsQuery';
 import type {
   MatrixCell,
   MatrixColumn,
@@ -108,10 +108,8 @@ export function ToolModelMatrixTable({
 
               {matrix.columns.map((col) => {
                 const colLabel = resolveColumnLabel(col);
-                const allSelected =
-                  col.models.length > 0 &&
-                  col.models.length <= MAX_MULTI_FILTER_ITEMS &&
-                  col.models.every((m) => selectedModels.has(m));
+                const models = modelFilterValues(col.models);
+                const allSelected = !!models?.length && models.every((m) => selectedModels.has(m));
                 const isColHovered = hoveredMatrix?.colKey === col.key;
                 return (
                   <th
@@ -126,7 +124,7 @@ export function ToolModelMatrixTable({
                       aria-pressed={allSelected}
                       title={
                         col.isOther
-                          ? col.models.length > MAX_MULTI_FILTER_ITEMS
+                          ? models === null
                             ? `${colLabel} — ${t('matrix.popover.clickToExpand')}`
                             : `${colLabel}: ${col.models.join(', ')}`
                           : colLabel
@@ -229,11 +227,9 @@ export function ToolModelMatrixTable({
                       );
                     }
 
+                    const models = toolSelected ? modelFilterValues(cell.models) : null;
                     const isCellSelected =
-                      toolSelected &&
-                      cell.models.length > 0 &&
-                      cell.models.length <= MAX_MULTI_FILTER_ITEMS &&
-                      cell.models.every((m) => selectedModels.has(m));
+                      !!models?.length && models.every((m) => selectedModels.has(m));
                     const unavailable =
                       (metric === 'cost' && cell.costUnavailable) ||
                       (metric === 'cache_rate' && cell.cacheHitRate === null);

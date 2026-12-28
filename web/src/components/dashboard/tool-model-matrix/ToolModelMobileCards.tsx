@@ -2,7 +2,7 @@ import type * as React from 'react';
 import { Check } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
 import { CollapsibleSection } from '@/components/ui/smooth-height';
-import { MAX_MULTI_FILTER_ITEMS } from '@/lib/analyticsQuery';
+import { modelFilterValues } from '@/lib/analyticsQuery';
 import {
   DEFAULT_MATRIX_MAX_ROWS,
   type MatrixCell,
@@ -125,11 +125,9 @@ export function ToolModelMobileCards({
                   col.isOther && cell.subModels.length === 1
                     ? cell.subModels[0].color
                     : col.color;
+                const models = toolSelected ? modelFilterValues(cell.models) : null;
                 const isCellSelected =
-                  toolSelected &&
-                  cell.models.length > 0 &&
-                  cell.models.length <= MAX_MULTI_FILTER_ITEMS &&
-                  cell.models.every((m) => selectedModels.has(m));
+                  !!models?.length && models.every((m) => selectedModels.has(m));
                 const unavailable =
                   (metric === 'cost' && cell.costUnavailable) ||
                   (metric === 'cache_rate' && cell.cacheHitRate === null);

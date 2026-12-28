@@ -1,29 +1,22 @@
 import { escapeHtml, type EChartsOption } from '@/components/charts/EChartBox';
 import { getChartTheme, getTooltipBase } from '@/components/charts/chartTheme';
 import type { TranslationKey } from '@/contexts/I18nContext';
+import { type CostInput, hasMissingCost, knownCost, mergeCostTotals } from '@/lib/costAggregation';
 import { formatTokens } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
+
+export { knownCost };
 
 export type BreakdownMetric = 'tokens' | 'cost';
 export type ModelViewMode = 'model' | 'family';
 
-export interface DisplayToolItem extends BreakdownItem {
-  partialCost?: boolean;
-}
+export type DisplayToolItem = BreakdownItem & CostInput;
 
-export type FormatItemCostFn = (item: {
-  cost_usd: number;
-  cost_unavailable?: boolean;
-  partialCost?: boolean;
-}) => string;
+export type FormatItemCostFn = (item: CostInput) => string;
 
 export const OTHER_KEY = '__other__';
 export const DEFAULT_VISIBLE_MODELS = 6;
 export const DEFAULT_MODEL_LIST_MAX_HEIGHT = 372;
-
-export function knownCost(item: BreakdownItem): number {
-  return item.cost_unavailable ? 0 : item.cost_usd;
-}
 
 export function groupToolBreakdown(
   byTool: BreakdownItem[],
@@ -31,11 +24,20 @@ export function groupToolBreakdown(
   totalToolValue: number,
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string
 ): { displayTools: DisplayToolItem[]; tailTools: BreakdownItem[] } {
-  const sorted = [...byTool].sort((left, right) =>
-    toolMetric === 'tokens'
-      ? right.total_tokens - left.total_tokens
-      : knownCost(right) - knownCost(left)
-  );
+  const sorted = [...byTool].sort((left, right) => {
+    if (toolMetric === 'cost') {
+      const leftCost = knownCost(left);
+      const rightCost = knownCost(right);
+      if (leftCost !== rightCost) return rightCost - leftCost;
+      if (leftCost === 0) {
+        const missing = Number(hasMissingCost(left)) - Number(hasMissingCost(right));
+        if (missing) return missing;
+      }
+    }
+    return (
+      right.total_tokens - left.total_tokens || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
+    );
+  });
   if (sorted.length <= 1 || totalToolValue <= 0) {
     return { displayTools: sorted, tailTools: [] };
   }
@@ -51,7 +53,7 @@ export function groupToolBreakdown(
     }
   }
   if (main.length === 0) {
-    return { displayTools: sorted.slice(0, 6), tailTools: sorted.slice(6) };
+    main.push(...tail.splice(0, 6));
   }
   if (tail.length === 0) {
     return { displayTools: main, tailTools: [] };
@@ -59,8 +61,7 @@ export function groupToolBreakdown(
   if (tail.length === 1) {
     return { displayTools: [...main, tail[0]], tailTools: [] };
   }
-  const otherCost = tail.reduce((sum, item) => sum + knownCost(item), 0);
-  const partialCost = tail.some((item) => item.cost_unavailable);
+  const costs = mergeCostTotals(tail);
   const otherAgg: DisplayToolItem = {
     key: OTHER_KEY,
     label: t('chart.otherToolsCount', { count: tail.length }),
@@ -69,9 +70,8 @@ export function groupToolBreakdown(
     cache_read_tokens: tail.reduce((s, i) => s + i.cache_read_tokens, 0),
     cache_write_tokens: tail.reduce((s, i) => s + i.cache_write_tokens, 0),
     total_tokens: tail.reduce((s, i) => s + i.total_tokens, 0),
-    cost_usd: otherCost,
-    cost_unavailable: partialCost && otherCost === 0,
-    partialCost,
+    ...costs,
+    partialCost: costs.partial_cost,
     record_count: tail.reduce((s, i) => s + i.record_count, 0),
   };
   return { displayTools: [...main, otherAgg], tailTools: tail };

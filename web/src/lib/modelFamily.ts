@@ -1,4 +1,11 @@
 import type { BreakdownItem, DimensionSeries, SeriesPoint } from '../types/api.js';
+import {
+  type CostTotals,
+  finalizeCostFlags,
+  hasMissingCost,
+  knownCost,
+  mergeCostTotals,
+} from './costAggregation.js';
 
 export const TOOL_PALETTE_DARK = [
   '#60a5fa',
@@ -124,7 +131,7 @@ export function getModelFamily(model: string, isDark: boolean): { family: ModelF
   return { family, color: getFamilyColor(family, isDark) };
 }
 
-export interface FamilyBreakdownItem {
+export interface FamilyBreakdownItem extends CostTotals {
   family: ModelFamilyName;
   color: string;
   models: string[];
@@ -133,78 +140,56 @@ export interface FamilyBreakdownItem {
   cache_read_tokens: number;
   cache_write_tokens: number;
   total_tokens: number;
-  cost_usd: number;
-  cost_unavailable: boolean;
   partialCost: boolean;
-  cache_savings_usd: number;
   record_count: number;
+}
+
+function compareKeys(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export function aggregateModelsByFamily(
   byModel: BreakdownItem[],
   isDark: boolean
 ): FamilyBreakdownItem[] {
-  const groups = new Map<
-    ModelFamilyName,
-    {
-      item: FamilyBreakdownItem;
-      modelSet: Set<string>;
-      hasUnavailable: boolean;
-    }
-  >();
+  const groups = new Map<ModelFamilyName, { color: string; items: BreakdownItem[] }>();
 
   for (const model of byModel) {
     const { family, color } = getModelFamily(model.key, isDark);
-    let entry = groups.get(family);
-    if (!entry) {
-      entry = {
-        item: {
-          family,
-          color,
-          models: [],
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_read_tokens: 0,
-          cache_write_tokens: 0,
-          total_tokens: 0,
-          cost_usd: 0,
-          cost_unavailable: false,
-          partialCost: false,
-          cache_savings_usd: 0,
-          record_count: 0,
-        },
-        modelSet: new Set<string>(),
-        hasUnavailable: false,
-      };
-      groups.set(family, entry);
-    }
-    if (!entry.modelSet.has(model.key)) {
-      entry.modelSet.add(model.key);
-      entry.item.models.push(model.key);
-    }
-    entry.item.input_tokens += model.input_tokens;
-    entry.item.output_tokens += model.output_tokens;
-    entry.item.cache_read_tokens += model.cache_read_tokens;
-    entry.item.cache_write_tokens += model.cache_write_tokens;
-    entry.item.total_tokens += model.total_tokens;
-    entry.item.cache_savings_usd += model.cache_savings_usd ?? 0;
-    entry.item.record_count += model.record_count;
-    if (model.cost_unavailable) {
-      entry.hasUnavailable = true;
-    } else {
-      entry.item.cost_usd += model.cost_usd;
-    }
+    const group = groups.get(family);
+    if (group) group.items.push(model);
+    else groups.set(family, { color, items: [model] });
   }
 
   const rows: FamilyBreakdownItem[] = [];
-  for (const { item, hasUnavailable } of groups.values()) {
-    item.partialCost = hasUnavailable;
-    item.cost_unavailable = hasUnavailable && item.cost_usd === 0;
+  for (const [family, { color, items }] of groups) {
+    const costs = mergeCostTotals(items);
+    const item: FamilyBreakdownItem = {
+      family,
+      color,
+      models: [...new Set(items.map((model) => model.key))],
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: 0,
+      record_count: 0,
+      ...costs,
+      partialCost: costs.partial_cost,
+    };
+    for (const model of items) {
+      item.input_tokens += model.input_tokens;
+      item.output_tokens += model.output_tokens;
+      item.cache_read_tokens += model.cache_read_tokens;
+      item.cache_write_tokens += model.cache_write_tokens;
+      item.total_tokens += model.total_tokens;
+      item.record_count += model.record_count;
+    }
     rows.push(item);
   }
 
   return rows.sort(
-    (left, right) => right.total_tokens - left.total_tokens || left.family.localeCompare(right.family)
+    (left, right) => right.total_tokens - left.total_tokens || compareKeys(left.family, right.family)
   );
 }
 
@@ -220,7 +205,7 @@ export function aggregateModelSeriesByFamily(
       key: string;
       label: string;
       totalTokens: number;
-      points: Map<string, { total_tokens: number; cost_usd: number; hasUnavailable: boolean }>;
+      points: Map<string, { total_tokens: number; cost_usd: number; hasMissing: boolean }>;
     }
   >();
 
@@ -236,28 +221,25 @@ export function aggregateModelSeriesByFamily(
     for (const pt of item.points) {
       let agg = bucket.points.get(pt.timestamp);
       if (!agg) {
-        agg = { total_tokens: 0, cost_usd: 0, hasUnavailable: false };
+        agg = { total_tokens: 0, cost_usd: 0, hasMissing: false };
         bucket.points.set(pt.timestamp, agg);
       }
       agg.total_tokens += pt.total_tokens;
       bucket.totalTokens += pt.total_tokens;
-      if (pt.cost_unavailable) {
-        agg.hasUnavailable = true;
-      } else {
-        agg.cost_usd += pt.cost_usd;
-      }
+      agg.cost_usd += knownCost(pt);
+      agg.hasMissing ||= hasMissingCost(pt);
     }
   }
 
   const result: Array<{ series: DimensionSeries; totalTokens: number }> = [];
   for (const bucket of familyBuckets.values()) {
     const points: SeriesPoint[] = Array.from(bucket.points.entries())
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .sort(([a], [b]) => compareKeys(a, b))
       .map(([timestamp, agg]) => ({
         timestamp,
         total_tokens: agg.total_tokens,
         cost_usd: agg.cost_usd,
-        cost_unavailable: agg.hasUnavailable && agg.cost_usd === 0,
+        cost_unavailable: finalizeCostFlags(agg.cost_usd, agg.hasMissing).cost_unavailable,
       }));
     result.push({
       series: { key: bucket.key, label: bucket.label, points },
@@ -268,7 +250,7 @@ export function aggregateModelSeriesByFamily(
   result.sort((a, b) => {
     if (a.series.key === OTHER_SERIES_KEY) return 1;
     if (b.series.key === OTHER_SERIES_KEY) return -1;
-    return b.totalTokens - a.totalTokens || a.series.key.localeCompare(b.series.key);
+    return b.totalTokens - a.totalTokens || compareKeys(a.series.key, b.series.key);
   });
 
   return result.map((entry) => entry.series);
