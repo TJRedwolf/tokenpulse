@@ -520,15 +520,8 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 	scopeName := rec.GetString("scope")
 	teamGroup := rec.GetString("team_group")
 
-	mergedModels := mergeModelBreakdown(curStats.byModel)
-	topTools := curStats.byTool
-	if len(topTools) > 3 {
-		topTools = topTools[:3]
-	}
-	topModels := mergedModels
-	if len(topModels) > 3 {
-		topModels = topModels[:3]
-	}
+	topTools := reportTopThree(curStats.byTool)
+	topModels := reportTopThree(mergeModelBreakdown(curStats.byModel))
 
 	eventName := "report.daily"
 	switch freq {
@@ -617,23 +610,6 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		})
 	}
 
-	topToolsPayload := make([]map[string]any, 0, len(topTools))
-	for _, item := range topTools {
-		entry := map[string]any{"tool": item.Key, "total_tokens": item.TotalTokens}
-		if includeCost {
-			entry["cost_usd"] = item.CostUSD
-		}
-		topToolsPayload = append(topToolsPayload, entry)
-	}
-	topModelsPayload := make([]map[string]any, 0, len(topModels))
-	for _, item := range topModels {
-		entry := map[string]any{"model": item.Key, "total_tokens": item.TotalTokens}
-		if includeCost {
-			entry["cost_usd"] = item.CostUSD
-		}
-		topModelsPayload = append(topModelsPayload, entry)
-	}
-
 	data := map[string]any{
 		"report_id":         rec.Id,
 		"report_name":       name,
@@ -646,8 +622,8 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		"prev_total_tokens": priorStats.kpi.TotalTokens,
 		"record_count":      curStats.kpi.RecordCount,
 		"cache_hit_rate":    curStats.kpi.CacheHitRate,
-		"top_tools":         topToolsPayload,
-		"top_models":        topModelsPayload,
+		"top_tools":         reportTopPayload("tool", topTools, includeCost),
+		"top_models":        reportTopPayload("model", topModels, includeCost),
 	}
 	if includeCost {
 		data["total_cost_usd"] = curCost.usd
@@ -673,6 +649,40 @@ func (n *notifier) buildReportMessage(ctx context.Context, rec *core.Record, now
 		Link:      n.dashboardLink(),
 		Payload:   data,
 	}, nil
+}
+
+func reportTopThree(items []protocol.BreakdownItem) []protocol.BreakdownItem {
+	const limit = 3
+	top := make([]protocol.BreakdownItem, 0, limit)
+	for _, item := range items {
+		if item.TotalTokens <= 0 {
+			continue
+		}
+		item.Key = strings.TrimSpace(item.Key)
+		if item.Key == "" {
+			item.Key = "unknown"
+		}
+		top = append(top, item)
+		if len(top) == limit {
+			break
+		}
+	}
+	return top
+}
+
+func reportTopPayload(nameKey string, items []protocol.BreakdownItem, includeCost bool) []map[string]any {
+	payload := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		entry := map[string]any{nameKey: item.Key, "total_tokens": item.TotalTokens}
+		if includeCost {
+			missing := item.CostUnavailable || item.PartialCost
+			entry["cost_usd"] = item.CostUSD
+			entry["cost_unavailable"] = missing && item.CostUSD == 0
+			entry["cost_partial"] = missing && item.CostUSD > 0
+		}
+		payload = append(payload, entry)
+	}
+	return payload
 }
 
 type reportCost struct {

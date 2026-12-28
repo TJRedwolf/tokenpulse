@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1971,18 +1974,11 @@ func TestFormatReportCost(t *testing.T) {
 	})
 }
 
-func TestBuildReportMessagePartialCostPayload(t *testing.T) {
+func newDailyReportFixture(t *testing.T) (*testEnv, string, *core.Record, time.Time) {
+	t.Helper()
 	env := newTestEnv(t)
 	owner, auth := env.createUser(t, "report@example.com", "admin", "", false)
 	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
-	cur, prior := now.AddDate(0, 0, -1), now.AddDate(0, 0, -2)
-	// Both days have equal usage, but only one fifth of yesterday's usage is priced.
-	env.addDeviceUsage(t, auth,
-		protocol.UsageRecordDTO{RecordedAt: prior, Model: "gpt-4o", InputTokens: 5_000_000},
-		protocol.UsageRecordDTO{RecordedAt: cur, Model: "gpt-4o", InputTokens: 1_000_000},
-		protocol.UsageRecordDTO{RecordedAt: cur, Model: "fixture-unpriced", InputTokens: 4_000_000},
-	)
-
 	col, err := env.app.FindCollectionByNameOrId("report_schedules")
 	if err != nil {
 		t.Fatal(err)
@@ -1994,6 +1990,19 @@ func TestBuildReportMessagePartialCostPayload(t *testing.T) {
 	rec.Set("tz", "UTC")
 	rec.Set("locale", "en")
 	rec.Set("include_cost", true)
+	return env, auth, rec, now
+}
+
+func TestBuildReportMessagePartialCostPayload(t *testing.T) {
+	env, auth, rec, now := newDailyReportFixture(t)
+	cur, prior := now.AddDate(0, 0, -1), now.AddDate(0, 0, -2)
+	// Both days have equal usage, but only one fifth of yesterday's usage is priced.
+	env.addDeviceUsage(t, auth,
+		protocol.UsageRecordDTO{RecordedAt: prior, Model: "gpt-4o", InputTokens: 5_000_000},
+		protocol.UsageRecordDTO{RecordedAt: cur, Model: "gpt-4o", InputTokens: 1_000_000},
+		protocol.UsageRecordDTO{RecordedAt: cur, Model: "fixture-unpriced", InputTokens: 4_000_000},
+	)
+
 	msg, err := newNotifier(env.app, env.pricingSvc).buildReportMessage(t.Context(), rec, now)
 	if err != nil {
 		t.Fatal(err)
@@ -2021,6 +2030,140 @@ func TestBuildReportMessagePartialCostPayload(t *testing.T) {
 	}
 	if costLine != notifyLine("en", "cost", want) || costField != want {
 		t.Fatalf("expected %q without a delta, got line=%q field=%q", want, costLine, costField)
+	}
+}
+
+func TestBuildReportMessageTopRankings(t *testing.T) {
+	env, auth, rec, now := newDailyReportFixture(t)
+	cur, prior := now.AddDate(0, 0, -1), now.AddDate(0, 0, -2)
+	const dated = "provider-a/FIXTURE-ALPHA-2026-01-01"
+	for _, price := range []protocol.UpdateModelPriceRequest{
+		{Model: dated, InputCostPerToken: 0.0125},
+		{Model: "fixture-gamma", InputCostPerToken: 0},
+	} {
+		if _, err := env.pricingSvc.UpsertManualPrice(price); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Neither alias ranks in the raw top three. Only the dated alias has a price.
+	env.addDeviceUsage(t, auth,
+		protocol.UsageRecordDTO{RecordedAt: cur, Tool: "editor", Model: dated, InputTokens: 60},
+		protocol.UsageRecordDTO{RecordedAt: cur, Tool: "agent", Model: "provider-b/fixture-alpha:free", InputTokens: 50},
+		protocol.UsageRecordDTO{RecordedAt: cur, Tool: "shell", Model: "fixture-beta", InputTokens: 90},
+		protocol.UsageRecordDTO{RecordedAt: cur, Tool: "batch", Model: "fixture-gamma", InputTokens: 80},
+		protocol.UsageRecordDTO{RecordedAt: cur, Tool: "editor", Model: "fixture-delta", InputTokens: 70},
+		protocol.UsageRecordDTO{RecordedAt: prior, Tool: " editor ", Model: " " + dated + " ", InputTokens: 20},
+		protocol.UsageRecordDTO{RecordedAt: prior, Tool: "idle", Model: "fixture-idle"},
+	)
+
+	type rank struct {
+		name                 string
+		tokens               int64
+		usd                  float64
+		unavailable, partial bool
+	}
+	tools := []rank{
+		{"editor", 130, 0.75, false, true},
+		{"shell", 90, 0, true, false},
+		{"batch", 80, 0, false, false},
+	}
+	models := []rank{
+		{"fixture-alpha", 110, 0.75, false, true},
+		{"fixture-beta", 90, 0, true, false},
+		{"fixture-gamma", 80, 0, false, false},
+	}
+	for _, tc := range []struct {
+		name          string
+		at            time.Time
+		includeCost   bool
+		tools, models []rank
+	}{
+		{"merged top three", now, true, tools, models},
+		{"hidden costs", now, false, tools, models},
+		{"no zero usage padding", cur, true,
+			[]rank{{"editor", 20, 0.25, false, false}},
+			[]rank{{"fixture-alpha", 20, 0.25, false, false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec.Set("include_cost", tc.includeCost)
+			msg, err := newNotifier(env.app, env.pricingSvc).buildReportMessage(t.Context(), rec, tc.at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Sections) != 2 {
+				t.Fatalf("got %d ranking sections, want 2", len(msg.Sections))
+			}
+			check := func(key, nameKey string, section notify.MessageSection, want []rank) {
+				t.Helper()
+				rows, ok := msg.Payload[key].([]map[string]any)
+				if !ok || len(rows) != len(want) || len(section.Items) != len(want) || section.Title != notifyLabel("en", key) {
+					t.Fatalf("%s: got %d rows and %d items under %q, want %d", key, len(rows), len(section.Items), section.Title, len(want))
+				}
+				var parts []string
+				for i, r := range want {
+					entry := map[string]any{nameKey: r.name, "total_tokens": r.tokens}
+					if tc.includeCost {
+						entry["cost_usd"] = r.usd
+						entry["cost_unavailable"] = r.unavailable
+						entry["cost_partial"] = r.partial
+					}
+					if !maps.Equal(rows[i], entry) {
+						t.Errorf("%s rank %d: got %v, want %v", key, i+1, rows[i], entry)
+					}
+					value := strconv.FormatInt(r.tokens, 10)
+					if item := section.Items[i]; item.Name != r.name || item.Value != value {
+						t.Errorf("%s card rank %d: got %+v, want %s (%s)", key, i+1, item, r.name, value)
+					}
+					parts = append(parts, r.name+" ("+value+")")
+				}
+				if line := notifyLine("en", key, strings.Join(parts, ", ")); !slices.Contains(msg.Lines, line) {
+					t.Errorf("missing report line %q", line)
+				}
+			}
+			check("top_tools", "tool", msg.Sections[0], tc.tools)
+			check("top_models", "model", msg.Sections[1], tc.models)
+			lines := strings.ToLower(strings.Join(msg.Lines, "\n"))
+			if strings.Contains(lines, "other") || strings.Contains(lines, "idle") {
+				t.Error("report text includes Other or an idle tool/model")
+			}
+			if !tc.includeCost {
+				for key := range msg.Payload {
+					if strings.Contains(key, "cost") {
+						t.Errorf("unexpected payload field %q with costs hidden", key)
+					}
+				}
+				content := []string{lines, msg.Title, msg.CardTitle, msg.Subtitle, msg.ProgressSub, msg.Note}
+				for _, field := range msg.Fields {
+					content = append(content, field.Label, field.Value)
+				}
+				rendered := strings.ToLower(strings.Join(content, "\n"))
+				for _, marker := range []string{"cost", "pricing", "usd", "$", "0.75", "0.25"} {
+					if strings.Contains(rendered, marker) {
+						t.Errorf("report with costs hidden contains %q", marker)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestReportTopThreeFiltersBeforeLimitAndTrimsNames(t *testing.T) {
+	// Ingest rejects blank names, so exercise the shared tool/model ranking directly.
+	got := reportTopThree([]protocol.BreakdownItem{
+		{Key: "idle"},
+		{Key: "  first  ", TotalTokens: 3},
+		{Key: "inactive", TotalTokens: -1},
+		{Key: "   ", TotalTokens: 2},
+		{Key: "third", TotalTokens: 1},
+		{Key: "fourth", TotalTokens: 1},
+	})
+	want := []protocol.BreakdownItem{
+		{Key: "first", TotalTokens: 3},
+		{Key: "unknown", TotalTokens: 2},
+		{Key: "third", TotalTokens: 1},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
