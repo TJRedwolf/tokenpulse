@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { runnerImport } from 'vite';
 import { alignDimensionSeries, alignPeriods, canCompareCosts, formatChange, trendBuckets } from '../.tmp-test/lib/trend.js';
 import {
@@ -25,9 +28,10 @@ import {
 } from '../.tmp-test/lib/efficiency.js';
 import {
   buildAnalyticsParams, clearDimensions, formatPeriod, guestAnalyticsQuery, joinDimensionValues,
-  MAX_MULTI_FILTER_ITEMS, parseAnalyticsQuery, queryInZone, setDimensionValues, splitDimensionValues,
+  MAX_MULTI_FILTER_ITEMS, modelFilterValues, parseAnalyticsQuery, queryInZone, setDimensionValues, splitDimensionValues,
   toggleDimensionValue, validDateRange, withDimension, withPreset, zonedDate,
 } from '../.tmp-test/lib/analyticsQuery.js';
+import { mergeCostTotals } from '../.tmp-test/lib/costAggregation.js';
 import {
   aggregateModelsByFamily, aggregateModelSeriesByFamily, getFamilyColor, getModelFamily,
 } from '../.tmp-test/lib/modelFamily.js';
@@ -1030,7 +1034,45 @@ describe('analytics ETag cache', () => {
   });
 });
 
-describe('multi-select dimension query helpers', () => {
+describe('multi-select dimension query helpers', async () => {
+  it('accepts 16 distinct models and rejects an entire overflowing selection or addition', () => {
+    const models = Array.from({ length: 16 }, (_, i) => `model-${String(i).padStart(2, '0')}`);
+    const selected = new Set(models);
+    const query = setDimensionValues({ range: '7d', tz: 'UTC' }, 'model', models);
+    assert.equal(query.model, models.join(','));
+    assert.deepEqual(modelFilterValues([...models, ' MODEL-00 ']), models);
+    assert.deepEqual(modelFilterValues([' MODEL-00 ', 'model-00'], selected), ['model-00']);
+    assert.equal(modelFilterValues(['model-00,new'], selected), null);
+    assert.deepEqual(selected, new Set(models));
+    const overflow = [...models, 'new'];
+    assert.equal(modelFilterValues([overflow.join(',')]), null);
+    assert.equal(setDimensionValues(query, 'model', overflow), query);
+    assert.equal(query.model, models.join(','));
+    assert.equal(toggleDimensionValue(query, 'model', 'new', true), query);
+    assert.equal(query.model, models.join(','));
+    assert.equal(parseAnalyticsQuery(`?model=${overflow.join(',')}`).model, undefined);
+    assert.equal(buildAnalyticsParams({ ...query, model: overflow.join(',') }).has('model'), false);
+  });
+
+  it('selects a canonical model only once when a historical URL also contains its raw alias', () => {
+    const query = parseAnalyticsQuery('?range=7d&tz=UTC&model=openai.gpt-5-high,gpt-5');
+    assert.equal(query.model, 'gpt-5');
+    assert.deepEqual(modelFilterValues([query.model]), ['gpt-5']);
+    assert.equal(toggleDimensionValue(query, 'model', 'openai.gpt-5-high', true).model, undefined);
+  });
+
+  it('merges mixed-case URL selections and removes owner even for a guest rolling range', () => {
+    const query = parseAnalyticsQuery('?range=7d&tz=UTC&owner=one&model=GPT-5,gpt-5,Claude');
+    assert.equal(query.model, 'claude,gpt-5');
+    assert.equal(toggleDimensionValue(query, 'model', 'GPT-5', true).model, 'claude');
+    const guest = guestAnalyticsQuery(query);
+    assert.deepEqual(guest, { range: '7d', tz: 'UTC', model: 'claude,gpt-5' });
+    assert.equal(query.owner, 'one');
+    for (const target of ['url', 'api']) {
+      assert.equal(buildAnalyticsParams(guest, target).has('owner'), false);
+    }
+  });
+
   it('splits, deduplicates, sorts and caps multi-dimension filter values', () => {
     assert.deepEqual(splitDimensionValues(undefined), []);
     assert.deepEqual(splitDimensionValues(' codex , claude-code , codex , '), ['codex', 'claude-code']);
@@ -1068,9 +1110,339 @@ describe('multi-select dimension query helpers', () => {
     assert.equal(rebuilt.get('model'), 'claude-sonnet-4-5,gpt-5');
     assert.equal(rebuilt.has('session'), false);
   });
+
+  const scoped = 'tz=UTC&device=d1&tool=cli&model=a&project=unknown&session=0123456789abcdef';
+  const emptyValues = ['', '  \t ', ',,', '\u0085'];
+  const tools = Array.from({ length: 15 }, (_, i) => `t${String(i).padStart(2, '0')}`);
+  const overflow = [...tools, 'x', 'y'].join(',');
+
+  it('ignores empty normalized clicks and reserves clearing for an explicit non-additive empty string', () => {
+    const query = Object.freeze(parseAnalyticsQuery(scoped));
+    for (const key of ['tool', 'model']) {
+      for (const value of emptyValues) {
+        assert.equal(toggleDimensionValue(query, key, value, true), query);
+        if (value) assert.equal(toggleDimensionValue(query, key, value), query);
+      }
+      assert.equal(toggleDimensionValue(query, key, overflow), query);
+      const cleared = toggleDimensionValue(query, key, '');
+      assert.equal(cleared[key], undefined);
+      assert.equal(cleared.session, key === 'tool' ? undefined : query.session);
+    }
+    assert.equal(toggleDimensionValue(query, 'tool', 'x,y'), query);
+    assert.equal(toggleDimensionValue(query, 'tool', 'x,y', true), query);
+  });
+
+  // Mount Dashboard with its real URL, draft and keyboard effects. Capture child props
+  // at the JSX boundary so the tests need neither a browser layout nor chart rendering.
+  const entry = 'virtual:dashboard-filters';
+  const { module: { Dashboard, view } } = await runnerImport(entry, {
+    configFile: false,
+    envDir: false,
+    resolve: { alias: [
+      { find: /^@\/(?:contexts\/(?:Auth|Currency|I18n)Context|hooks\/usePolling|lib\/api)$/, replacement: entry + '/mocks' },
+      { find: '@', replacement: fileURLToPath(new URL('../src', import.meta.url)) },
+    ] },
+    oxc: { jsx: { importSource: entry } },
+    plugins: [{
+      name: 'dashboard-filter-test',
+      resolveId(id) {
+        if (id === entry) return id;
+        if (id.startsWith(entry + '/')) return entry + '/mocks';
+      },
+      load(id) {
+        if (id === entry) return `
+          export { Dashboard } from '@/components/dashboard/Dashboard';
+          export { view } from '${entry}/mocks';
+        `;
+        if (id === entry + '/mocks') return `
+          export const view = {};
+          export const useAuth = () => ({ isGuest: view.guest, isAuthenticated: !view.guest });
+          export const useI18n = () => ({ t: k => k }), useCurrency = () => ({});
+          export const usePolling = () => {}, fetchUpdates = async () => null;
+          export const fetchAnalyticsConditional = async () => ({ notModified: true });
+          export const Fragment = Symbol();
+          function capture(type, props) {
+            if (props.onSelectModels) view.tab = props;
+            if (props.query && props.onChange) view.filter = props;
+            if (props.onClearFilters) view.command = props;
+            return null;
+          }
+          export { capture as jsx, capture as jsxs, capture as jsxDEV };
+        `;
+      },
+    }],
+  });
+
+  async function withDashboard(search, guest, run) {
+    const previousWindow = globalThis.window;
+    const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    const location = { pathname: '/', search: '?' + search, hash: '' };
+    function navigate(state, title, url) {
+      this.state = state;
+      if (url) location.search = url.slice(location.pathname.length);
+    }
+    const history = { pushState: navigate, replaceState: navigate };
+    const win = Object.assign(new EventTarget(), { location, history, HTMLIFrameElement: class {} });
+    const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', ownerDocument: new EventTarget() });
+    const change = (action) => act(async () => { action(); });
+    const release = () => change(() => win.dispatchEvent(Object.assign(new Event('keyup'), { key: 'Shift' })));
+    const preset = (range) => change(() => view.filter.onChange(withPreset(view.filter.query, range)));
+    const url = () => parseAnalyticsQuery(location.search);
+    let root;
+    const mount = (isGuest) => change(() => {
+      delete view.filter;
+      delete view.tab;
+      delete view.command;
+      view.guest = isGuest;
+      root.render(createElement(Dashboard, { key: isGuest ? 'guest' : 'member' }));
+    });
+    try {
+      globalThis.window = win;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+      root = createRoot(container);
+      await mount(guest);
+      await run({ change, release, preset, url, login: () => mount(false) });
+    } finally {
+      await change(() => root?.unmount());
+      if (previousWindow === undefined) delete globalThis.window;
+      else globalThis.window = previousWindow;
+      if (previousAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      else globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    }
+  }
+
+  it('keeps the draft and session after invalid single clicks, command filters and oversized model lists', async () => {
+    await withDashboard(scoped + '&tab=analytics', false, async ({ change, release, url }) => {
+      const original = url();
+      await change(() => view.tab.onSelectModel('b', true));
+      const draft = view.tab.visualQuery;
+      assert.equal(draft.model, 'a,b');
+      for (const value of emptyValues) {
+        for (const additive of value ? [true, false] : [true]) {
+          await change(() => view.tab.onSelectTool(value, additive));
+          await change(() => view.tab.onSelectModel(value, additive));
+          assert.equal(view.tab.visualQuery, draft);
+        }
+      }
+      await change(() => view.tab.onSelectTool('x,y'));
+      await change(() => view.tab.onSelectToolModel('x,y', ['c'], true));
+      await change(() => view.command.onFilterTool('x,y'));
+      await change(() => view.tab.onSelectModel(overflow));
+      await change(() => view.command.onFilterModel(overflow));
+      assert.equal(view.tab.visualQuery, draft);
+      assert.deepEqual(url(), original);
+      await release();
+      assert.deepEqual(url(), { ...original, model: 'a,b' });
+    });
+  });
+
+  it('expands batch tool values before enforcing the limit without losing a pending model', async () => {
+    await withDashboard('tz=UTC&tool=' + tools.join(','), false, async ({ change, release, url }) => {
+      const original = view.filter.selection;
+      await change(() => view.tab.onSelectModel('a', true));
+      const rejected = setDimensionValues(original, 'tool', [...tools, 'x,y']);
+      assert.equal(rejected, original);
+      await change(() => view.filter.onChange(rejected));
+      assert.equal(view.filter.selection, original);
+      assert.equal(view.tab.visualQuery.model, 'a');
+      await release();
+      assert.deepEqual(url(), { ...original, model: 'a' });
+      const accepted = setDimensionValues(view.filter.selection, 'tool', [...tools.slice(1), 'x,y', 'x']);
+      await change(() => view.filter.onChange(accepted));
+      assert.equal(url().tool, [...tools.slice(1), 'x', 'y'].join(','));
+    });
+  });
+
+  it('toggles all-present models and unions mixed models identically for single and batch clicks', async () => {
+    for (const batch of [false, true]) {
+      await withDashboard('tz=UTC&model=a,b,c', false, async ({ change, release, url }) => {
+        const select = (models) => change(() => batch
+          ? view.tab.onSelectModels(models, true)
+          : view.tab.onSelectModel(models.join(','), true));
+        await select(['A', 'b']);
+        assert.equal(view.tab.visualQuery.model, 'c');
+        await select(['c', 'D']);
+        assert.equal(view.tab.visualQuery.model, 'c,d');
+        assert.equal(url().model, 'a,b,c');
+        await release();
+        assert.equal(url().model, 'c,d');
+      });
+    }
+  });
+
+  it('carries only visible draft filters through a guest date change including the 30d fallback', async () => {
+    for (const range of ['30d', '7d']) {
+      await withDashboard(scoped + '&range=today', true, async ({ change, preset, release, url }) => {
+        assert.equal(url().range, 'today');
+        assert.equal(url().project, 'unknown');
+        assert.equal(url().session, '0123456789abcdef');
+        assert.equal(view.filter.query.range, '30d');
+        await change(() => view.tab.onSelectModel('b', true));
+        if (range === '7d') await change(() => view.tab.onSelectTool('codex', true));
+        await preset(range);
+        assert.equal(url().range, range);
+        assert.equal(url().model, 'a');
+        assert.equal(view.tab.visualQuery.model, 'a,b');
+        await release();
+        const tool = range === '7d' ? 'cli,codex' : 'cli';
+        assert.deepEqual(url(), { range, tz: 'UTC', device: 'd1', tool, model: 'a,b' });
+      });
+    }
+  });
+
+  it('keeps drill-downs, comparison and a pending model when repeating the current preset', async () => {
+    for (const guest of [true, false]) {
+      await withDashboard(scoped + '&range=7d&compare=previous', guest, async ({ change, preset, release, url }) => {
+        const selection = view.filter.selection;
+        const original = url();
+        assert.equal(original.compare, 'previous');
+        assert.equal(original.project, 'unknown');
+        assert.equal(original.session, '0123456789abcdef');
+        await change(() => view.tab.onSelectModel('b', true));
+        const draft = view.tab.visualQuery;
+        assert.equal(draft.model, 'a,b');
+        await preset('7d');
+        assert.equal(view.filter.selection, selection);
+        assert.equal(view.tab.visualQuery, draft);
+        assert.deepEqual(url(), original);
+        await release();
+        assert.deepEqual(url(), { ...original, model: 'a,b' });
+      });
+    }
+  });
+
+  it('restores guest owner and drill-down filters on login after changing dates but not after clear all', async () => {
+    for (const clear of [false, true]) {
+      await withDashboard(scoped + '&range=today&owner=one', true, async ({ change, preset, login, url }) => {
+        assert.equal(url().owner, undefined);
+        await preset('7d');
+        assert.equal(view.filter.query.project, undefined);
+        assert.equal(view.filter.query.session, undefined);
+        if (clear) await change(() => view.command.onClearFilters());
+        await login();
+        const restored = parseAnalyticsQuery(scoped + '&range=7d&owner=one');
+        assert.deepEqual(url(), clear ? { range: '7d', tz: 'UTC' } : restored);
+      });
+    }
+  });
 });
 
+function breakdownItem(key, total, cost, extra = {}) {
+  return {
+    key, input_tokens: total, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+    total_tokens: total, cost_usd: cost, record_count: 1, ...extra,
+  };
+}
+
 describe('model family classification and aggregation', () => {
+  it('normalizes both partial flags without losing known costs or cache savings', () => {
+    for (const flag of ['partial_cost', 'partialCost', 'cost_unavailable']) {
+      const missing = { [flag]: true, cost_usd: 0, cache_savings_usd: 2 };
+      assert.deepEqual(mergeCostTotals([missing]), {
+        cost_usd: 0, cache_savings_usd: 2, cost_unavailable: true, partial_cost: false,
+      });
+      assert.deepEqual(mergeCostTotals([{ ...missing, cost_usd: 3 }, { cost_usd: 4, cache_savings_usd: 1 }]), {
+        cost_usd: 7, cache_savings_usd: 3, cost_unavailable: false, partial_cost: true,
+      });
+    }
+    assert.deepEqual(mergeCostTotals([{ cost_usd: 0 }]), {
+      cost_usd: 0, cache_savings_usd: 0, cost_unavailable: false, partial_cost: false,
+    });
+  });
+
+  it('conserves uncategorized costs and keeps that family separate from folded trend models', () => {
+    const items = [
+      breakdownItem('local-b', 3, 2, { cost_unavailable: true, cache_savings_usd: 1 }),
+      breakdownItem('local-a', 5, 4, { partial_cost: true, cache_savings_usd: 2 }),
+    ];
+    const [partial] = aggregateModelsByFamily([items[1]], false);
+    assert.equal(partial.partial_cost, true);
+    assert.equal(partial.partialCost, true);
+    assert.equal(partial.cost_unavailable, false);
+    const [family] = aggregateModelsByFamily(items, false);
+    assert.equal(family.family, 'Other');
+    assert.equal(family.total_tokens, 8);
+    assert.equal(family.record_count, 2);
+    assert.equal(family.cost_usd, 6);
+    assert.equal(family.cache_savings_usd, 3);
+    assert.equal(family.cost_unavailable, false);
+    assert.equal(family.partial_cost, true);
+    assert.equal(family.partialCost, true);
+
+    const series = aggregateModelSeriesByFamily(
+      [...items, breakdownItem('__other__', 20, 7)].map(({ key, ...point }) => ({
+        key, points: [{ timestamp: '2026-03-01', ...point }],
+      })), false
+    );
+    assert.deepEqual(series.map(({ key, points: [p] }) => [key, p.total_tokens, p.cost_usd]),
+      [['Other', 8, 6], ['__other__', 20, 7]]);
+    for (const locale of [zh, en]) {
+      assert.ok(locale['chart.uncategorizedFamily'] && locale['chart.otherModels'] && locale['chart.otherTools']);
+      assert.notEqual(locale['chart.uncategorizedFamily'], locale['chart.otherModels']);
+      assert.notEqual(locale['chart.otherModels'], locale['chart.otherTools']);
+      assert.ok(locale['chart.trendFamilyScope'].includes('{other}'));
+    }
+  });
+
+  it('renders separate family legend labels and interpolates the folded-model scope in both languages', async () => {
+    // SSR has no DOM events. Activate the real family button once during render,
+    // leaving the chart, its state updates and the translation provider intact.
+    const entry = 'virtual:family-trend';
+    const { module: { TrendChart, I18nProvider, ThemeProvider, CurrencyProvider } } = await runnerImport(entry, {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
+      oxc: { jsx: { importSource: entry } },
+      plugins: [{
+        name: 'family-trend-test',
+        resolveId(id) { if (id === entry || id.startsWith(entry + '/')) return id; },
+        load(id) {
+          if (id === entry) return `
+            export { TrendChart } from '@/components/dashboard/TrendChart';
+            export { I18nProvider } from '@/contexts/I18nContext';
+            export { ThemeProvider } from '@/contexts/ThemeContext';
+            export { CurrencyProvider } from '@/contexts/CurrencyContext';
+          `;
+          if (id.startsWith(entry + '/')) return `
+            import * as runtime from 'react/${id.slice(entry.length + 1)}';
+            export const Fragment = runtime.Fragment;
+            const labels = ${JSON.stringify([zh['chart.trendMode.family'], en['chart.trendMode.family']])};
+            const selectFamily = render => (type, props, ...args) => {
+              if (type === 'button' && labels.includes(props.children) && props['aria-pressed'] === false) {
+                props.onClick();
+              }
+              return render(type, props, ...args);
+            };
+            export const jsx = selectFamily(runtime.jsx), jsxs = selectFamily(runtime.jsxs), jsxDEV = selectFamily(runtime.jsxDEV);
+          `;
+        },
+      }],
+    });
+    const timestamp = '2026-03-01';
+    const data = [{ timestamp, ...breakdownItem('total', 35, 0) }];
+    const modelTimeseries = [['claude-a', 12], ['local-a', 3], ['__other__', 20]].map(([key, total_tokens]) => ({
+      key, points: [{ timestamp, total_tokens, cost_usd: 0 }],
+    }));
+    const previousWindow = globalThis.window;
+    try {
+      for (const [locale, dict] of Object.entries({ zh, en })) {
+        globalThis.window = { localStorage: { getItem: () => locale } };
+        const chart = createElement(TrendChart, { data, modelTimeseries });
+        const providers = createElement(ThemeProvider, null, createElement(CurrencyProvider, null, chart));
+        const html = renderToStaticMarkup(createElement(I18nProvider, null, providers));
+        const text = html.split(/<[^>]+>/).filter(Boolean);
+        const other = dict['chart.otherModels'];
+        const legend = ['Claude', dict['chart.uncategorizedFamily'], other];
+        assert.deepEqual(text.filter((label) => legend.includes(label)), legend, locale);
+        assert.ok(text.includes(dict['chart.trendFamilyScope'].replace('{other}', other)), locale);
+        assert.ok(!html.includes('{other}'), locale);
+      }
+    } finally {
+      if (previousWindow === undefined) delete globalThis.window;
+      else globalThis.window = previousWindow;
+    }
+  });
+
   it('classifies all supported provider families with distinct dark/light colors', () => {
     const cases = [
       ['claude-sonnet-4-5', 'Claude'],
@@ -1203,6 +1575,122 @@ describe('model family classification and aggregation', () => {
   });
 });
 
+describe('dashboard breakdown cards', async () => {
+  // Keep the cards and their real context provider in the same Vite module graph.
+  const entry = 'virtual:breakdown-cards';
+  const { module: { I18nProvider, ModelBreakdownCard, ToolBreakdownCard, groupToolBreakdown } } =
+    await runnerImport(entry, {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
+      plugins: [{
+        name: 'breakdown-card-tests',
+        resolveId(id) { if (id === entry) return id; },
+        load(id) {
+          if (id === entry) return `
+            export { I18nProvider } from '@/contexts/I18nContext';
+            export { ModelBreakdownCard } from '@/components/dashboard/breakdown-charts/ModelBreakdownCard';
+            export { ToolBreakdownCard } from '@/components/dashboard/breakdown-charts/ToolBreakdownCard';
+            export { groupToolBreakdown } from '@/components/dashboard/breakdown-charts/helpers';
+          `;
+        },
+      }],
+    });
+
+  function renderCard(Card, props) {
+    const html = renderToStaticMarkup(createElement(I18nProvider, null, createElement(Card, {
+      isDark: false, formatItemCost: (item) => String(item.cost_usd), ...props,
+    })));
+    const words = html.replace(/<[^>]+>/g, ' ').trim().split(/\s+/);
+    return { html, words };
+  }
+
+  it('orders model and family rows deterministically and distinguishes missing shares from zero', () => {
+    const byModel = [
+      breakdownItem('local-missing', 50, 0, { cost_unavailable: true }),
+      breakdownItem('gpt-5', 35, 0),
+      breakdownItem('claude-z', 20, 2, { cost_unavailable: true }),
+      breakdownItem('claude-a', 20, 2),
+      breakdownItem('claude-b', 10, 4),
+    ];
+    const render = (modelMetric, modelView = 'model') => renderCard(ModelBreakdownCard, {
+      byModel, modelMetric, modelView, selectedModels: new Set(),
+    });
+    const names = byModel.map((item) => item.key);
+    assert.deepEqual(render('tokens').words.filter((word) => names.includes(word)),
+      ['local-missing', 'gpt-5', 'claude-a', 'claude-z', 'claude-b']);
+    const { html, words } = render('cost');
+    assert.deepEqual(words.filter((word) => names.includes(word) || word.includes('%') || word === '—'),
+      ['claude-b', '50.0%*', 'claude-a', '25.0%*', 'claude-z', '25.0%*', 'gpt-5', '0.0%*', 'local-missing', '—']);
+    assert.ok(html.includes(`title="${zh['kpi.partialCost']}"`));
+    const families = render('cost', 'family').words;
+    assert.deepEqual(families.filter((word) => ['Claude', 'OpenAI', 'Other'].includes(word) || word.includes('%') || word === '—'),
+      ['Claude', '100.0%*', 'OpenAI', '0.0%*', 'Other', '—']);
+  });
+
+  it('ranks a genuinely free model ahead of an alphabetically earlier unpriced model in either input order', () => {
+    const free = breakdownItem('z-free', 10, 0);
+    const missing = breakdownItem('a-missing', 10, 0, { cost_unavailable: true });
+    for (const byModel of [[missing, free], [free, missing]]) {
+      const { words } = renderCard(ModelBreakdownCard, {
+        byModel, modelMetric: 'cost', modelView: 'model', selectedModels: new Set(),
+      });
+      assert.deepEqual(words.filter((word) => word === free.key || word === missing.key), [free.key, missing.key]);
+    }
+  });
+
+  it('ranks tools by the active metric and marks an unpriced tool share as unavailable', () => {
+    const byTool = [
+      breakdownItem('unpriced', 30, 0, { cost_unavailable: true }),
+      breakdownItem('frequent', 50, 1),
+      breakdownItem('expensive', 20, 3),
+    ];
+    const render = (toolMetric) => renderCard(ToolBreakdownCard, {
+      byTool, toolMetric, selectedTools: new Set(), formatSubtotal: String,
+    }).words.filter((word) => byTool.some((item) => word === item.key) || word.includes('%') || word === '—');
+    assert.deepEqual(render('tokens'), ['frequent', '50.0%', 'unpriced', '30.0%', 'expensive', '20.0%']);
+    assert.deepEqual(render('cost'), ['expensive', '75.0%*', 'frequent', '25.0%*', 'unpriced', '—']);
+  });
+
+  it('breaks tied tool token counts by key and ranks genuine zero costs ahead of missing costs', () => {
+    const byTool = [
+      breakdownItem('z-free', 10, 0),
+      breakdownItem('a-missing', 10, 0, { cost_unavailable: true }),
+    ];
+    const order = (rows, toolMetric) => renderCard(ToolBreakdownCard, {
+      byTool: rows, toolMetric, selectedTools: new Set(), formatSubtotal: String,
+    }).words.filter((word) => word === 'z-free' || word === 'a-missing');
+    const expected = { tokens: ['a-missing', 'z-free'], cost: ['z-free', 'a-missing'] };
+    const orders = [byTool, [...byTool].reverse()].map((rows) => ({
+      tokens: order(rows, 'tokens'), cost: order(rows, 'cost'),
+    }));
+    assert.deepEqual(orders, [expected, expected]);
+  });
+
+  it('carries partial tool costs and savings through Other and the full card subtotal', () => {
+    const byTool = [
+      breakdownItem('main', 95, 199),
+      breakdownItem('minor', 3, 1, { partialCost: true, cache_savings_usd: 2 }),
+      breakdownItem('missing', 2, 0, { cost_unavailable: true, cache_savings_usd: 3 }),
+    ];
+    const { displayTools: [, other] } = groupToolBreakdown(byTool, 'cost', 200, () => 'Other');
+    assert.equal(other.key, '__other__');
+    assert.equal(other.total_tokens, 5);
+    assert.equal(other.cost_usd, 1);
+    assert.equal(other.cache_savings_usd, 5);
+    assert.equal(other.partial_cost, true);
+    assert.equal(other.partialCost, true);
+    assert.equal(other.cost_unavailable, false);
+    const { html, words } = renderCard(ToolBreakdownCard, {
+      byTool, toolMetric: 'cost', selectedTools: new Set(),
+      formatSubtotal: (amount, incomplete) => incomplete ? `≥${amount}` : String(amount),
+    });
+    assert.ok(html.includes(`title="${zh['kpi.partialCost']} · ≥200"`));
+    assert.ok(words.includes('99.5%*'));
+    assert.ok(words.includes('0.5%*'));
+  });
+});
+
 describe('tool x model cross-attribution matrix', () => {
   const sampleItems = [
     {
@@ -1315,6 +1803,73 @@ describe('tool x model cross-attribution matrix', () => {
     );
     assert.equal(familyView.columns[0].models.length, 6);
     assert.equal(familyView.columns[1].models.length, 2);
+  });
+
+  it('preserves existing partial costs through family cells, submodels and ranked pairs', () => {
+    const matrix = buildToolModelMatrix([{ ...sampleItems[0], partial_cost: true }], {
+      view: 'family', metric: 'cost', isDark: false,
+    });
+    const cell = matrix.rows[0].cells.Claude;
+    const pair = matrix.rankedPairs[0];
+    assert.equal(matrix.totalPartialCost, true);
+    for (const item of [matrix.rows[0], matrix.columns[0], cell, pair, cell.subModels[0], pair.subModels[0]]) {
+      assert.equal(item.costUSD, 1.5);
+      assert.equal(item.partialCost, true);
+      assert.equal(item.costUnavailable, false);
+    }
+    assert.equal(cell.costPerMillion, null);
+    assert.equal(pair.costPerMillion, null);
+    const unavailable = buildToolModelMatrix([{ ...sampleItems[0], cost_usd: 0, cost_unavailable: true }], {
+      view: 'family', metric: 'cost', isDark: false,
+    });
+    assert.equal(unavailable.rows[0].cells.Claude.costPerMillion, null);
+    assert.equal(unavailable.rankedPairs[0].costPerMillion, null);
+  });
+
+  it('keeps hidden pairs in period shares for cost, tokens and cache rate', () => {
+    const visible = { ...sampleItems[0], cost_usd: 3 };
+    const hidden = { ...sampleItems[1], record_count: 1, cost_usd: 1, cost_unavailable: true };
+    const tokenShare = visible.total_tokens / (visible.total_tokens + hidden.total_tokens);
+    for (const metric of ['cost', 'tokens', 'cache_rate']) {
+      const all = buildToolModelMatrix([visible, hidden], { view: 'family', metric, isDark: false });
+      const matrix = buildToolModelMatrix([visible, hidden], {
+        view: 'family', metric, isDark: false, thresholdMode: 'records', minThreshold: 5,
+      });
+      assert.equal(matrix.minorFilter.hiddenCostUSD, 1);
+      const [row] = matrix.rows;
+      const cell = row.cells.Claude;
+      assert.equal(matrix.rows.length, 1);
+      assert.equal(row.shareOfTotal, all.rows.find((item) => item.tool === visible.tool).shareOfTotal);
+      for (const item of [row, matrix.columns[0], cell, matrix.rankedPairs[0]]) {
+        assert.equal(item.shareOfTotal, metric === 'cost' ? 0.75 : tokenShare, metric);
+      }
+      assert.equal(cell.shareOfRow, 1);
+      assert.equal(cell.shareOfCol, 1);
+    }
+  });
+
+  it('uses only visible pairs for row and column shares but all pairs for period shares', () => {
+    const pair = (tool, model, tokens, cost, records = 10) => ({
+      ...breakdownItem(model, tokens, cost), tool, model, record_count: records,
+    });
+    const items = [
+      pair('cli', 'claude-a', 30, 6),
+      pair('cli', 'gpt-5', 20, 2),
+      pair('editor', 'claude-a', 10, 4),
+      pair('cli', 'gemini-pro', 15, 3, 1),
+      pair('other-tool', 'claude-a', 25, 9, 1),
+    ];
+    for (const metric of ['cost', 'tokens', 'cache_rate']) {
+      const matrix = buildToolModelMatrix(items, {
+        view: 'family', metric, isDark: false, thresholdMode: 'records', minThreshold: 5,
+      });
+      assert.equal(matrix.minorFilter.hiddenPairCount, 2);
+      const cell = matrix.rows.find((row) => row.tool === 'cli').cells.Claude;
+      const ranked = matrix.rankedPairs.find((row) => row.tool === 'cli' && row.colKey === 'Claude');
+      const expected = metric === 'cost' ? [6 / 24, 6 / 8, 6 / 10] : [30 / 100, 30 / 50, 30 / 40];
+      assert.deepEqual([cell.shareOfTotal, cell.shareOfRow, cell.shareOfCol], expected, metric);
+      assert.deepEqual([ranked.shareOfTotal, ranked.shareOfTool, ranked.shareOfCol], expected, metric);
+    }
   });
 
   it('handles empty datasets safely', () => {
@@ -2287,6 +2842,440 @@ describe('demo cards and management requests', async () => {
 
   const { cacheHit } = await loadDemo('profileCardBuilder.ts');
   const { handleManageRequest } = await loadDemo('mockManage.ts');
+  const { handleAnalyticsRequest } = await loadDemo('mockAnalytics.ts');
+  const { createDemoState, PROJECTS } = await loadDemo('mockSeed.ts');
+
+  function freezeClock(t, now = '2024-03-11T09:37:00Z') {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse(now) });
+  }
+
+  const sum = (rows, field) => rows.reduce((total, row) => total + row[field], 0);
+  function assertCost(actual, expected) {
+    assert.ok(Math.abs(actual - expected) < 1e-9, `expected ${expected}, got ${actual}`);
+  }
+
+  function entry(model, inT, tool = 'cli', { outT = 0, crT = 0, cwT = 0, rec = 1 } = {}) {
+    return { device: 'd1', tool, model, inT, outT, crT, cwT, rec, totT: inT + outT + crT + cwT };
+  }
+
+  async function analytics(days, params = {}, prices = [], start = '2024-01-31') {
+    const dayRecords = days.map((entries, i) => {
+      const date = new Date(Date.parse(start) + i * 86400000);
+      return { date, dateKey: date.toISOString().slice(0, 10), isoWeekday: (date.getUTCDay() + 6) % 7, entries };
+    });
+    const state = {
+      dayRecords, todayStart: dayRecords.at(-1).date, demoUser: { id: 'one' },
+      devices: [...new Set(['d1', ...days.flat().map((row) => row.device)])].map((id) => ({
+        id, online: true, tools: ['cli'], tags: [], lastSeenMinAgo: 0,
+      })),
+      pricingState: new Map(prices.map(([model, input]) =>
+        [model, { input, output: 2, cacheRead: 0.5, cacheWrite: 1 }])),
+    };
+    return queryAnalytics(state, params);
+  }
+
+  async function queryAnalytics(state, params) {
+    const query = new URLSearchParams({ range: 'all', tz: 'UTC', ...params });
+    const response = handleAnalyticsRequest(state, '/api/tokenpulse/analytics', query, true);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  it('filters and merges display aliases while preferring each raw model price', async () => {
+    const raw = 'route/us.openai.gpt-5-20260101-high';
+    const days = [[
+      entry(raw, 1_000_000, ' cli '), entry('gpt-5:latest', 2_000_000),
+      entry('unrelated', 7), entry('gpt-5', 11, 'excluded'),
+    ]];
+    const prices = [[raw, 5], ['gpt-5', 2]];
+    const result = await analytics(days, { model: 'gpt-5', tool: 'cli' }, prices);
+    const historical = await analytics(days, { model: raw, tool: 'cli' }, prices);
+    assert.deepEqual(historical.by_tool_model, result.by_tool_model);
+    assert.deepEqual(result.by_model.map((row) => row.key), ['gpt-5']);
+    assert.deepEqual(result.by_tool.map((row) => row.key), ['cli']);
+    assert.deepEqual(result.by_tool_model.map((row) => [row.tool, row.model]), [['cli', 'gpt-5']]);
+    for (const row of [result.by_model[0], result.by_tool[0], result.by_tool_model[0], result.heatmap[0]]) {
+      assert.equal(row.total_tokens, 3_000_000);
+      assert.equal(row.cost_usd, 9);
+    }
+    assert.equal(result.kpi.total_cost_usd, 9);
+    assert.equal(result.pricing_coverage.coverage_rate, 1);
+    assert.deepEqual(result.model_timeseries.map((s) => s.key), ['gpt-5']);
+  });
+
+  it('sorts tied breakdowns and retains every trend tail at seven and eight dimensions', async () => {
+    for (const count of [7, 8]) {
+      const keys = ['z', 'a', 'b', 'c', 'd', 'e', 'f', 'g'].slice(0, count);
+      const rows = keys.map((key, i) => entry(key, i === 0 ? 9 : i < 6 ? 3 : 1, key));
+      const data = await analytics([rows.reverse()]);
+      assert.deepEqual(data.by_model.map((row) => row.key), keys);
+      assert.deepEqual(data.by_tool.map((row) => row.key), keys);
+      assert.deepEqual(data.by_tool_model.map((row) => [row.tool, row.model]), keys.map((key) => [key, key]));
+      assert.deepEqual(data.pricing_coverage.unpriced_models.map((row) => row.model), keys);
+      for (const series of [data.model_timeseries, data.tool_timeseries]) {
+        assert.deepEqual(series.map((s) => s.key), count === 7 ? keys : [...keys.slice(0, 6), '__other__']);
+        assert.equal(series.at(-1).points[0].total_tokens, count - 6);
+        assert.equal(series.at(-1).points[0].cost_unavailable, true);
+        assert.equal(series.reduce((sum, s) => sum + s.points[0].total_tokens, 0), data.kpi.total_tokens);
+      }
+    }
+  });
+
+  it('conserves each trend bucket when different tools and models contribute to the folded tail', async (t) => {
+    freezeClock(t);
+    const keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    const days = ['g', 'h'].map((tail, i) => [
+      ...keys.slice(0, 6).map((key) => entry(key, 10, key)), entry(tail, i + 1, tail),
+    ]);
+    const data = await analytics(days, {}, keys.map((key, i) => [key, i + 1]));
+    assert.deepEqual(data.timeseries.map((bucket) => bucket.total_tokens), [61, 62]);
+    for (const series of [data.tool_timeseries, data.model_timeseries]) {
+      assert.deepEqual(series.map((row) => row.key), [...keys.slice(0, 6), '__other__']);
+      assert.deepEqual(series.at(-1).points.map((row) => row.total_tokens), [1, 2]);
+      for (const [i, bucket] of data.timeseries.entries()) {
+        const points = series.map((row) => row.points[i]);
+        assert.ok(points.every((point) => point.timestamp === bucket.timestamp));
+        assert.equal(sum(points, 'total_tokens'), bucket.total_tokens);
+        assertCost(sum(points, 'cost_usd'), bucket.cost_usd);
+      }
+    }
+  });
+
+  it('weights pricing coverage by tokens when priced and missing models have equal record counts', async () => {
+    const days = [[entry('gpt-5', 3_000_000), entry('gpt-5-low', 1_000_000)]];
+    const { kpi, pricing_coverage } = await analytics(days, {}, [['gpt-5-low', 3]]);
+    assert.equal(kpi.record_count, 2);
+    assert.equal(kpi.total_tokens, 4_000_000);
+    assert.equal(pricing_coverage.estimated_tokens, 1_000_000);
+    assert.equal(pricing_coverage.unpriced_tokens, 3_000_000);
+    assert.equal(pricing_coverage.coverage_rate, 0.25);
+  });
+
+  it('separates partial, unavailable and empty pricing coverage across demo rollups', async () => {
+    const days = [[entry('gpt-5', 1_000_000), entry('gpt-5-low', 1_000_000)]];
+    for (const price of [3, 0]) {
+      const data = await analytics(days, {}, [['gpt-5-low', price]]);
+      assert.equal(data.pricing_coverage.coverage_rate, 0.5);
+      assert.equal(data.kpi.total_cost_usd, price);
+      for (const row of [data.kpi, data.by_device[0], data.by_tool[0], data.by_model[0], data.by_tool_model[0]]) {
+        assert.equal(row.partial_cost, price > 0);
+        assert.equal(row.cost_unavailable, price === 0);
+      }
+      assert.equal(data.model_timeseries[0].points[0].cost_unavailable, price === 0);
+    }
+    const empty = await analytics(days, { model: 'absent' });
+    assert.equal(empty.pricing_coverage.coverage_rate, null);
+    assert.equal(empty.kpi.cost_unavailable, false);
+    assert.equal(empty.kpi.partial_cost, false);
+  });
+
+  it('conserves all token components, records and costs across a two-day hourly window', async () => {
+    const days = [
+      [entry('m', 1000)],
+      [entry('m', 13, 'cli', { outT: 7, crT: 19, cwT: 3, rec: 5 })],
+      [entry('m', 11, 'cli', { outT: 2, crT: 1, cwT: 1, rec: 2 })],
+      [entry('m', 2000)],
+    ];
+    const data = await analytics(days, { range: 'custom', from: '2024-02-01', to: '2024-02-02' }, [['m', 3]]);
+    assert.equal(data.period.bucket, 'hour');
+    assert.equal(data.timeseries.length, 24);
+    for (const [field, expected] of Object.entries({
+      input_tokens: 24, output_tokens: 9, cache_read_tokens: 20, cache_write_tokens: 4, total_tokens: 57,
+    })) {
+      assert.equal(sum(data.timeseries, field), expected, field);
+      assert.equal(data.kpi[field], expected, field);
+      assert.ok(data.timeseries.every((point) => Number.isInteger(point[field]) && point[field] >= 0));
+    }
+    for (const point of data.timeseries) {
+      assert.equal(point.total_tokens,
+        point.input_tokens + point.output_tokens + point.cache_read_tokens + point.cache_write_tokens);
+    }
+    for (const rows of [data.timeseries, data.activity_rhythm, data.model_timeseries[0].points, data.tool_timeseries[0].points]) {
+      assert.equal(sum(rows, 'total_tokens'), 57);
+      assert.ok(Math.abs(sum(rows, 'cost_usd') - 104 / 1e6) < 1e-12);
+    }
+    assert.equal(sum(data.activity_rhythm, 'record_count'), 7);
+    assert.equal(data.kpi.record_count, 7);
+  });
+
+  it('keeps integer project shares per entry when drilling into large and single-token rows', async (t) => {
+    freezeClock(t);
+    const project = PROJECTS[0].hash;
+    for (const [amounts, expected] of [[[100], 52], [[1], 1], [[1, 1], 2]]) {
+      const days = [amounts.map((n) => entry('m', n, 'codex'))];
+      const all = await analytics(days);
+      const selected = await analytics(days, { project });
+      assert.equal(all.by_project.find((row) => row.key === project).total_tokens, expected);
+      assert.equal(selected.kpi.total_tokens, expected);
+      assert.equal(selected.by_project[0].total_tokens, expected);
+      assert.equal(selected.timeseries[0].total_tokens, expected);
+    }
+  });
+
+  it('conserves project subset tokens, costs and records without scaling twice', async (t) => {
+    freezeClock(t);
+    const days = [[entry('m', 101, 'cli', { outT: 43, crT: 19, cwT: 7, rec: 23 }), entry('m', 57, 'codex', { rec: 9 })]];
+    const prices = [['m', 4]];
+    const all = await analytics(days, {}, prices);
+    const rows = all.by_project.slice(0, 2);
+    assert.equal(rows.length, 2);
+    assert.equal(all.kpi.total_tokens, 227);
+    assert.equal(all.kpi.record_count, 32);
+    assertCost(all.kpi.total_cost_usd, (158 * 4 + 43 * 2 + 19 * 0.5 + 7) / 1e6);
+    const subset = await analytics(days, { project: rows.map((row) => row.key).join(',') }, prices);
+    assert.deepEqual(subset.by_project, rows);
+    for (const [data, parts] of [[all, all.by_project], [subset, rows]]) {
+      for (const key of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'total_tokens', 'record_count']) {
+        assert.equal(data.kpi[key], sum(parts, key), key);
+      }
+      assertCost(data.kpi.total_cost_usd, sum(parts, 'cost_usd'));
+      assert.equal(sum(data.by_session, 'record_count'), data.kpi.record_count);
+    }
+  });
+
+  it('never assigns rounding remainders to absent cache components at a 34 percent share', async (t) => {
+    freezeClock(t);
+    const days = [[entry('m', 1, 'cli', { outT: 1 })]];
+    const all = await analytics(days, {}, [['m', 4]]);
+    const selected = await analytics(days, { project: PROJECTS[0].hash, range: 'today' }, [['m', 4]]);
+    assert.equal(selected.kpi.total_tokens, 1);
+    assert.equal(selected.kpi.cache_savings_usd, 0);
+    const fields = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'];
+    assert.deepEqual(fields.map((field) => sum(all.by_project, field)), [1, 1, 0, 0]);
+    for (const row of [...all.by_project, selected.kpi, ...selected.timeseries]) {
+      assert.ok(fields.every((field) => row[field] === 0 || row[field] === 1));
+      assert.equal(row.cache_read_tokens, 0);
+      assert.equal(row.cache_write_tokens, 0);
+      assert.equal(row.input_tokens + row.output_tokens, row.total_tokens);
+    }
+  });
+
+  it('allocates records only to nonempty projects, days, activity slots and sessions', async (t) => {
+    freezeClock(t);
+    const project = PROJECTS[0].hash;
+    for (const [tokens, params, expected] of [[0, {}, 0], [1, { project }, 0], [100, { project }, 34]]) {
+      const data = await analytics([[entry('m', tokens)]], params);
+      assert.equal(data.kpi.total_tokens, expected);
+      assert.equal(data.kpi.record_count, 0);
+      assert.equal(data.heatmap.length, 1);
+      assert.equal(data.heatmap[0].total_tokens, expected);
+      assert.equal(sum(data.activity_rhythm, 'total_tokens'), expected);
+      assert.equal(sum(data.heatmap, 'record_count'), 0);
+      assert.equal(sum(data.activity_rhythm, 'record_count'), 0);
+      assert.deepEqual(data.by_session, []);
+    }
+    const one = await analytics([[entry('m', 1), entry('other', 800, 'cli', { rec: 20 })]], { model: 'm', range: 'today' });
+    assert.equal(one.kpi.record_count, 1);
+    for (const rows of [one.by_project, one.heatmap, one.activity_rhythm, one.by_session]) {
+      assert.equal(sum(rows, 'record_count'), 1);
+      assert.ok(rows.every((row) => row.record_count === 0 || row.total_tokens > 0));
+    }
+    assert.equal(one.by_session.length, 1);
+    assert.equal(one.by_session[0].record_count, 1);
+  });
+
+  async function checkProjectActivity(query) {
+    const all = await query({});
+    assert.equal(all.period.bucket, 'day');
+    assert.equal(all.activity_rhythm.length, 168);
+    assert.ok(all.kpi.total_cost_usd > 0);
+    const parts = await Promise.all(PROJECTS.map(({ hash }) => query({ project: hash })));
+    const cells = parts.map(({ activity_rhythm }) => {
+      const slots = new Map(activity_rhythm.map((row) => [row.weekday * 24 + row.hour, row]));
+      assert.equal(slots.size, 168);
+      return slots;
+    });
+    for (const slot of all.activity_rhythm) {
+      const index = slot.weekday * 24 + slot.hour;
+      const rows = cells.map((part) => part.get(index));
+      assert.equal(sum(rows, 'total_tokens'), slot.total_tokens, `tokens at slot ${index}`);
+      assert.equal(sum(rows, 'record_count'), slot.record_count, `records at slot ${index}`);
+      assertCost(sum(rows, 'cost_usd'), slot.cost_usd);
+    }
+    assert.equal(sum(all.activity_rhythm, 'total_tokens'), all.kpi.total_tokens);
+    assert.equal(sum(all.activity_rhythm, 'record_count'), all.kpi.record_count);
+    assertCost(sum(all.activity_rhythm, 'cost_usd'), all.kpi.total_cost_usd);
+  }
+
+  it('adds daily activity cell by cell across projects for fixture and seeded seven-day data', async (t) => {
+    freezeClock(t);
+    const days = [[entry('m', 101, 'cli', { outT: 33, rec: 13 })], [entry('m', 79, 'codex', { crT: 17, rec: 9 })]];
+    await checkProjectActivity((params) => analytics(days, params, [['m', 3]]));
+    const state = createDemoState();
+    await checkProjectActivity((params) => queryAnalytics(state, { range: '7d', ...params }));
+  });
+
+  it('slices adjacent rolling 24h windows from independent Saturday, Sunday and Monday hours', async (t) => {
+    freezeClock(t);
+    const days = [[entry('sat', 12000)], [entry('sun', 24000)], [entry('mon', 48000)]];
+    const query = (params) => analytics(days, params, [], '2024-03-09');
+    const natural = [];
+    for (const [date, weekday, total] of [['2024-03-09', 5, 12000], ['2024-03-10', 6, 24000], ['2024-03-11', 0, 48000]]) {
+      const day = await query({ range: 'custom', from: date, to: date });
+      assert.equal(day.timeseries.length, 24);
+      assert.equal(sum(day.timeseries, 'total_tokens'), total);
+      const active = day.activity_rhythm.filter((slot) => slot.total_tokens);
+      assert.equal(sum(active, 'total_tokens'), total);
+      assert.ok(active.every((slot) => slot.weekday === weekday));
+      for (const slot of active) assert.equal(slot.total_tokens, day.timeseries[slot.hour].total_tokens);
+      natural.push(...day.timeseries);
+    }
+    const current = await query({ range: '24h', compare: 'previous' });
+    assert.equal(current.period.to, '2024-03-11T10:00:00.000Z');
+    assert.equal(current.period.from, '2024-03-10T10:00:00.000Z');
+    assert.equal(current.previous.period.to, current.period.from);
+    assert.equal(current.previous.period.from, '2024-03-09T10:00:00.000Z');
+    for (const [window, start] of [[current.previous, 10], [current, 34]]) {
+      const expected = natural.slice(start, start + 24);
+      assert.deepEqual(window.timeseries, expected);
+      assert.equal(window.kpi.total_tokens, sum(expected, 'total_tokens'));
+    }
+    for (const [weekday, hours] of [[6, current.timeseries.slice(0, 14)], [0, current.timeseries.slice(14)]]) {
+      const slots = current.activity_rhythm.filter((slot) => slot.weekday === weekday);
+      assert.equal(sum(slots, 'total_tokens'), sum(hours, 'total_tokens'));
+    }
+    const sunday = await query({ range: '24h', model: 'sun' });
+    assert.ok(sunday.kpi.total_tokens > 0);
+    assert.equal(sunday.kpi.total_tokens, sum(natural.slice(34, 48), 'total_tokens'));
+    assert.equal(sunday.by_device[0].total_tokens, sunday.kpi.total_tokens);
+  });
+
+  it('uses elapsed hours for burn rates on 23-hour and 25-hour New York days', async (t) => {
+    freezeClock(t, '2024-11-04T09:37:00Z');
+    for (const [date, hours] of [['2024-03-10', 23], ['2024-11-03', 25]]) {
+      const data = await analytics([[entry('m', 24000)]], { range: 'today', tz: 'America/New_York' }, [], date);
+      assert.equal(data.timeseries.length, hours);
+      assert.equal(data.kpi.total_tokens, 24000);
+      assert.equal(data.kpi.burn_rate_tokens_per_hour, Math.round(24000 / hours));
+    }
+  });
+
+  it('reuses actual New York hours in seeded daily activity, skipping 02 and merging both 01 hours', async (t) => {
+    freezeClock(t);
+    for (const [monday, hours] of [['2024-03-11', 23], ['2024-11-04', 25]]) {
+      t.mock.timers.setTime(Date.parse(monday + 'T09:37:00Z'));
+      const state = createDemoState();
+      const tz = 'America/New_York';
+      const daily = await queryAnalytics(state, { range: '7d', tz });
+      const hourly = await queryAnalytics(state, { range: 'yesterday', tz });
+      assert.equal(daily.period.bucket, 'day');
+      assert.equal(hourly.timeseries.length, hours);
+      const sunday = (data) => data.activity_rhythm.filter((slot) => slot.weekday === 6);
+      assert.equal(sunday(daily).length, 24);
+      assert.deepEqual(sunday(daily), sunday(hourly));
+      const slot = sunday(daily).find((row) => row.hour === (hours === 23 ? 2 : 1));
+      if (hours === 23) {
+        assert.equal(slot.total_tokens, 0);
+        assert.equal(slot.record_count, 0);
+        assert.equal(slot.cost_usd, 0);
+      } else {
+        const repeated = hourly.timeseries.slice(1, 3);
+        assert.ok(repeated.every((row) => row.total_tokens > 0));
+        assert.equal(slot.total_tokens, sum(repeated, 'total_tokens'));
+        assertCost(slot.cost_usd, sum(repeated, 'cost_usd'));
+      }
+    }
+  });
+
+  it('limits session records and tokens to each filtered tool and device quota', async (t) => {
+    freezeClock(t);
+    const days = [[
+      entry('m', 900000, 'cli', { rec: 90 }), entry('m', 10000, 'codex'),
+      { ...entry('m', 1000, 'cli'), device: 'd2' }, entry('other', 500000, 'codex', { rec: 60 }),
+    ]];
+    for (const [params, count] of [[{ device: 'd1' }, 91], [{}, 92], [{ tool: 'codex' }, 1]]) {
+      const data = await analytics(days, { model: 'm', ...params });
+      assert.equal(data.kpi.record_count, count);
+      assert.ok(data.by_session.every((row) => row.record_count > 0 && row.total_tokens > 0));
+      assert.equal(sum(data.by_session, 'record_count'), count);
+      assert.equal(sum(data.by_session, 'total_tokens') + data.detail.unidentified_session_tokens, data.kpi.total_tokens);
+      for (const [tool, device, records, tokens] of [['cli', 'd1', 90, 900000], ['codex', 'd1', 1, 10000], ['cli', 'd2', 1, 1000]]) {
+        const rows = data.by_session.filter((row) => row.tool === tool && row.device_id === device);
+        const excluded = (params.device && params.device !== device) || (params.tool && params.tool !== tool);
+        assert.equal(sum(rows, 'record_count'), excluded ? 0 : records);
+        assert.ok(rows.length <= records);
+        assert.ok(sum(rows, 'total_tokens') <= tokens);
+      }
+    }
+  });
+
+  it('bounds every seeded session by the exclusive yesterday, last month and seven-day windows', async (t) => {
+    freezeClock(t);
+    const state = createDemoState();
+    for (const range of ['yesterday', 'last_month', '7d']) {
+      const data = await queryAnalytics(state, { range });
+      assert.ok(data.by_session.length > 0);
+      const from = Date.parse(data.period.from);
+      const to = Date.parse(data.period.to);
+      for (const row of [...data.by_session, data.detail]) {
+        const first = Date.parse(row.first_at);
+        const last = Date.parse(row.last_at);
+        assert.ok(from <= first && first <= last && last < to, `${range}: ${row.first_at} .. ${row.last_at}`);
+      }
+    }
+  });
+
+  it('uses inclusive custom dates and an exclusive end for adjacent daily comparison windows', async () => {
+    const days = [1, 2, 4, 8, 16, 32, 64].map((n) => [entry('m', n)]);
+    const data = await analytics(days, {
+      range: 'custom', from: '2024-02-03', to: '2024-02-05', compare: 'previous',
+    });
+    assert.equal(data.period.bucket, 'day');
+    assert.equal(data.period.from, '2024-02-03T00:00:00.000Z');
+    assert.equal(data.period.to, '2024-02-06T00:00:00.000Z');
+    assert.equal(data.previous.period.to, data.period.from);
+    assert.equal(data.previous.kpi.total_tokens, 7);
+    assert.equal(data.kpi.total_tokens, 56);
+  });
+
+  it('limits last month to leap February without including January 31', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2024, 2, 1, 12) });
+    const days = Array.from({ length: 61 }, () => [entry('m', 1)]);
+    const data = await analytics(days, { range: 'last_month', compare: 'previous' }, [], '2024-01-01');
+    assert.equal(data.period.from, '2024-02-01T00:00:00.000Z');
+    assert.equal(data.period.to, '2024-03-01T00:00:00.000Z');
+    assert.equal(data.kpi.total_tokens, 29);
+    assert.equal(data.previous.period.from, '2024-01-01T00:00:00.000Z');
+    assert.equal(data.previous.period.to, data.period.from);
+    assert.equal(data.previous.kpi.total_tokens, 31);
+  });
+
+  it('anchors the same demo seed to different local months across UTC midnight', async (t) => {
+    freezeClock(t, '2024-03-01T00:30:00Z');
+    const state = createDemoState();
+    for (const [tz, today, from, to, days] of [
+      ['America/Los_Angeles', '2024-02-29', '2024-01-01T08:00:00.000Z', '2024-02-01T08:00:00.000Z', 31],
+      ['Asia/Tokyo', '2024-03-01', '2024-01-31T15:00:00.000Z', '2024-02-29T15:00:00.000Z', 29],
+    ]) {
+      const data = await queryAnalytics(state, { range: 'last_month', tz, compare: 'previous' });
+      assert.equal(data.heatmap.at(-1).date, today);
+      assert.equal(data.period.from, from);
+      assert.equal(data.period.to, to);
+      assert.equal(data.previous.period.to, from);
+      assert.equal(data.timeseries.length, days);
+      assert.equal(data.timeseries.at(-1).timestamp, days === 31 ? '2024-01-31' : '2024-02-29');
+      assert.equal(sum(data.timeseries, 'total_tokens'), data.kpi.total_tokens);
+    }
+  });
+
+  it('leaves historical windows before the ledger empty without borrowing the latest day', async (t) => {
+    freezeClock(t);
+    const data = await analytics([[entry('m', 100)]], {
+      range: 'custom', from: '2024-01-01', to: '2024-01-01', compare: 'previous',
+    });
+    assert.equal(data.period.from, '2024-01-01T00:00:00.000Z');
+    assert.equal(data.period.to, '2024-01-02T00:00:00.000Z');
+    assert.equal(data.previous.period.to, data.period.from);
+    assert.equal(data.previous.available, false);
+    for (const window of [data, data.previous]) {
+      assert.equal(window.kpi.total_tokens, 0);
+      assert.equal(window.kpi.record_count, 0);
+      assert.equal(window.pricing_coverage.coverage_rate, null);
+      assert.deepEqual(window.timeseries, []);
+    }
+    assert.deepEqual(data.activity_rhythm, []);
+    assert.deepEqual(data.by_session, []);
+  });
 
   it('counts input, cache reads and writes but excludes output from the hit rate', () => {
     const activity = { inputTokens: 1, cacheReadTokens: 4, cacheWriteTokens: 3, outputTokens: 100 };
