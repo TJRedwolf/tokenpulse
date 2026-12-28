@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Monitor, Moon, Sun, X } from 'lucide-react';
+import { Languages, Monitor, Moon, Sun, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ManagementPageShell } from '@/components/ui/management-page-shell';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -83,8 +83,10 @@ export function ProfileCardsPage() {
               </TabsList>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button size="sm" variant="outline" aria-label={translate('common.toggleLanguage')}
+                  className="gap-1.5"
                   onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}>
-                  {locale === 'zh' ? '中文' : 'EN'}
+                  <Languages className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  <span>{locale === 'zh' ? '中文' : 'EN'}</span>
                 </Button>
                 <div className="inline-flex rounded-md border border-border bg-background p-0.5" role="group" aria-label={translate('common.toggleTheme')}>
                   {cardThemeOptions.map(({ value, label, icon: Icon }) => (
@@ -92,7 +94,7 @@ export function ProfileCardsPage() {
                       title={translate(label)}
                       className="h-7 gap-1 px-2 text-xs aria-pressed:bg-muted aria-pressed:text-foreground"
                       onClick={() => setTheme(value)}>
-                      <Icon className="size-3.5" />
+                      <Icon className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">{translate(label)}</span>
                     </Button>
                   ))}
@@ -183,7 +185,7 @@ export function ProfileCardsPage() {
                       onClick={() => setAccentInput('')}
                       className="absolute right-1 rounded p-0.5 text-muted-foreground hover:text-foreground"
                     >
-                      <X className="size-3" />
+                      <X className="h-3 w-3" />
                     </button>
                   )}
                 </div>

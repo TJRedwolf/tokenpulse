@@ -1,11 +1,12 @@
 import * as React from 'react';
 import {
   ArrowUpCircle,
-  BarChart3,
+  BadgeDollarSign,
   Bell,
+  ChartSpline,
   Coins,
-  Globe,
   IdCard,
+  Languages,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -14,7 +15,6 @@ import {
   Search,
   Server,
   Sun,
-  Tags,
   Users,
   X,
 } from 'lucide-react';
@@ -128,7 +128,7 @@ export function MobileBottomNav({
 
   const manageItems = [
     { id: 'notifications' as const, label: t('notify.menuItem'), icon: Bell },
-    { id: 'pricing' as const, label: t('app.pricing'), icon: Tags },
+    { id: 'pricing' as const, label: t('app.pricing'), icon: BadgeDollarSign },
     { id: 'updates' as const, label: t('app.updates'), icon: ArrowUpCircle, dot: hasUpdates },
     { id: 'cards' as const, label: t('cards.title'), icon: IdCard },
   ].filter((item) => canAccessTab(item.id, isAuthenticated));
@@ -152,7 +152,7 @@ export function MobileBottomNav({
         {(
           [
             { id: 'overview', label: t('nav.overview'), icon: LayoutDashboard },
-            { id: 'analytics', label: t('nav.analytics'), icon: BarChart3 },
+            { id: 'analytics', label: t('nav.analytics'), icon: ChartSpline },
             { id: 'devices', label: t('nav.devices'), icon: Server },
           ] as const
         ).map((item) => {
@@ -279,7 +279,7 @@ export function MobileBottomNav({
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left hover:bg-surface-3"
               >
                 <span className="flex items-center gap-2">
-                  <Globe className="h-4 w-4 text-muted-foreground" />
+                  <Languages className="h-4 w-4 text-muted-foreground" />
                   <span>{t('common.toggleLanguage')}</span>
                 </span>
                 <span className="font-mono text-muted-foreground">

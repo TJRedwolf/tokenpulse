@@ -182,8 +182,8 @@ export function KpiCards({
       <div>
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-surface-3 text-foreground/80">
-              <Zap className="h-3 w-3" />
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-violet-500/12 text-violet-600 dark:text-violet-400">
+              <Zap className="h-3.5 w-3.5" />
             </span>
             <span className="truncate">{t('kpi.onlineDevicesBurn')}</span>
           </div>
@@ -254,8 +254,8 @@ export function KpiCards({
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-surface-3 text-foreground/80">
-              <Layers className="h-3 w-3" />
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <Layers className="h-3.5 w-3.5" />
             </span>
             <span className="truncate">{t('kpi.totalTokens')}</span>
           </div>
@@ -325,8 +325,8 @@ export function KpiCards({
       <div className={cardShell}>
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-surface-3 text-foreground/80">
-              <Coins className="h-3 w-3" />
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
+              <Coins className="h-3.5 w-3.5" />
             </span>
             <span className="truncate">
               {t(missingPrices && !unknownCost ? 'kpi.partialCost' : 'kpi.apiCost')}
@@ -371,8 +371,8 @@ export function KpiCards({
       <div className={cardShell}>
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-surface-3 text-foreground/80">
-              <Database className="h-3 w-3" />
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/12 text-sky-600 dark:text-sky-400">
+              <Database className="h-3.5 w-3.5" />
             </span>
             <span className="truncate">{t('kpi.cacheHitRate')}</span>
           </div>

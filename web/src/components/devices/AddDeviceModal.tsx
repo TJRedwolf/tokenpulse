@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { Check, Copy, Terminal, Container } from 'lucide-react';
+import { Check, Copy, Terminal } from 'lucide-react';
+import { OsPlatformIcon } from '@/components/icons/PlatformIcon';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -369,7 +370,7 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
             <Tabs value={tab} onValueChange={setTab}>
               <TabsList>
                 <TabsTrigger value="docker" className="gap-1.5">
-                  <Container className="h-3.5 w-3.5" />
+                  <OsPlatformIcon deployMode="docker" className="h-3.5 w-3.5" />
                   {t('addDevice.tabDocker')}
                 </TabsTrigger>
                 <TabsTrigger value="binary" className="gap-1.5">
@@ -430,14 +431,17 @@ Install-TokenPulseAgent -Url ${quotePowerShellSingle(hubUrl)} -Token ${quotePowe
 
               <TabsContent value="binary" className="space-y-3">
                 <div>
-                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-                    {t('addDevice.linuxMac')}
+                  <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <OsPlatformIcon os="linux" className="h-3.5 w-3.5" />
+                    <OsPlatformIcon os="darwin" className="h-3.5 w-3.5" />
+                    <span>{t('addDevice.linuxMac')}</span>
                   </p>
                   <CopyBlock code={bashInstallSnippet} />
                 </div>
                 <div>
-                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-                    {t('addDevice.windows')}
+                  <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <OsPlatformIcon os="windows" className="h-3.5 w-3.5" />
+                    <span>{t('addDevice.windows')}</span>
                   </p>
                   <CopyBlock code={psInstallSnippet} />
                 </div>

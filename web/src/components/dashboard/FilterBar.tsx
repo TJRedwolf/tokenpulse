@@ -4,6 +4,8 @@ import {
   ChevronRight,
   Coins,
   Download,
+  FileJson,
+  FileSpreadsheet,
   Filter,
   GitCompareArrows,
   RefreshCw,
@@ -112,6 +114,7 @@ export function FilterBar({
   const {
     ownerMap,
     deviceNameMap,
+    deviceMap,
     showGroup,
     showTag,
     showOwner,
@@ -143,6 +146,7 @@ export function FilterBar({
     selectedModels,
     ownerMap,
     deviceNameMap,
+    deviceMap,
     projectAliases,
     onChange,
     t,
@@ -523,7 +527,8 @@ export function FilterBar({
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-surface-2 focus-visible:bg-surface-2 disabled:opacity-50"
                     >
-                      {t('export.csv')}
+                      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span>{t('export.csv')}</span>
                     </button>
                     <button
                       type="button"
@@ -535,7 +540,8 @@ export function FilterBar({
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none hover:bg-surface-2 focus-visible:bg-surface-2 disabled:opacity-50"
                     >
-                      {t('export.json')}
+                      <FileJson className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span>{t('export.json')}</span>
                     </button>
                   </div>
                 )}

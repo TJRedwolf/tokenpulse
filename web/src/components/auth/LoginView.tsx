@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Eye, EyeOff, Languages, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { Eye, EyeOff, Languages, Laptop, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -133,9 +133,15 @@ export function LoginView() {
             <span>{t('login.trustReadOnly')}</span>
           </span>
           <span aria-hidden="true" className="opacity-45">·</span>
-          <span>{t('login.trustPrivacy')}</span>
+          <span className="inline-flex items-center gap-1">
+            <Lock className="h-3 w-3 text-brand" aria-hidden="true" />
+            <span>{t('login.trustPrivacy')}</span>
+          </span>
           <span aria-hidden="true" className="opacity-45">·</span>
-          <span>{t('login.trustMultiDevice')}</span>
+          <span className="inline-flex items-center gap-1">
+            <Laptop className="h-3 w-3 text-brand" aria-hidden="true" />
+            <span>{t('login.trustMultiDevice')}</span>
+          </span>
         </div>
       </div>
     </div>

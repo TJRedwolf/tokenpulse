@@ -1,4 +1,6 @@
-import { ArrowUpCircle, Check, Copy, Laptop } from 'lucide-react';
+import { ArrowUpCircle, Check, CheckCircle2, Copy, Laptop, Webhook } from 'lucide-react';
+import { DeviceFormIcon } from '@/components/devices/DeviceBadges';
+import { OsPlatformIcon } from '@/components/icons/PlatformIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/contexts/I18nContext';
@@ -63,16 +65,22 @@ export function AgentUpdateSection({
   return (
     <section className="min-w-0 rounded-lg border border-border bg-card p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Laptop className="h-4 w-4 text-muted-foreground" />
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/12 text-sky-600 dark:text-sky-400">
+            <Laptop className="h-4 w-4" aria-hidden="true" />
+          </span>
           <h3 className="text-sm font-semibold">{t('updates.agentsSection')}</h3>
           {agentsSummaryBadge?.kind === 'outdated' && (
-            <Badge variant="warning">
-              {t('updates.outdatedCount', { count: agentsSummaryBadge.count })}
+            <Badge variant="warning" className="gap-1">
+              <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
+              <span>{t('updates.outdatedCount', { count: agentsSummaryBadge.count })}</span>
             </Badge>
           )}
           {agentsSummaryBadge?.kind === 'all_up_to_date' && (
-            <Badge variant="success">{t('updates.allUpToDate')}</Badge>
+            <Badge variant="success" className="gap-1">
+              <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+              <span>{t('updates.allUpToDate')}</span>
+            </Badge>
           )}
         </div>
 
@@ -132,6 +140,13 @@ export function AgentUpdateSection({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-3">
+                      <DeviceFormIcon
+                        os={d.os}
+                        osDistro={d.os_distro}
+                        deployMode={d.deploy_mode}
+                      />
+                    </span>
                     <span
                       className={`h-2 w-2 shrink-0 rounded-full ${
                         d.online
@@ -151,7 +166,10 @@ export function AgentUpdateSection({
                     )}
                     <DeployModeBadge mode={d.deploy_mode} />
                     {isDocker && canSelf && (
-                      <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
+                      <Badge variant="outline" className="gap-1">
+                        <Webhook className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                        <span>{t('updates.webhookEnabled')}</span>
+                      </Badge>
                     )}
                     <UpdateStatusBadge
                       badge={deviceBadge}
@@ -217,8 +235,16 @@ export function AgentUpdateSection({
                       return (
                         <div key={item.suffix} className="min-w-0 space-y-1">
                           <div className="flex items-center justify-between gap-2">
-                            <p className="text-[11px] font-medium text-muted-foreground">
-                              {item.label}
+                            <p className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                              {item.suffix === 'unix' ? (
+                                <>
+                                  <OsPlatformIcon os="linux" className="h-3.5 w-3.5" />
+                                  <OsPlatformIcon os="darwin" className="h-3.5 w-3.5" />
+                                </>
+                              ) : (
+                                <OsPlatformIcon os="windows" className="h-3.5 w-3.5" />
+                              )}
+                              <span>{item.label}</span>
                             </p>
                             <Button
                               variant="outline"

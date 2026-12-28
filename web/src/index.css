@@ -101,6 +101,9 @@
   * {
     border-color: var(--border);
   }
+  svg.lucide {
+    stroke-width: 1.75;
+  }
   body {
     background-color: var(--bg);
     color: var(--fg);

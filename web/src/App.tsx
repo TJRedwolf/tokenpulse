@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { Activity } from 'lucide-react';
 import { LoginView } from '@/components/auth/LoginView';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { CurrencyProvider } from '@/contexts/CurrencyContext';
 import { I18nProvider } from '@/contexts/I18nContext';
@@ -13,7 +13,7 @@ const Dashboard = React.lazy(() =>
 function LoadingScreen() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-background">
-      <Activity className="h-5 w-5 animate-pulse text-muted-foreground" />
+      <BrandLogo className="h-7 w-7 animate-pulse" />
     </div>
   );
 }

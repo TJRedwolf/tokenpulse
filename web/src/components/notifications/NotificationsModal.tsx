@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { CalendarClock, Gauge, Send, ShieldAlert } from 'lucide-react';
 import { ManagementPageShell } from '@/components/ui/management-page-shell';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useI18n } from '@/contexts/I18nContext';
@@ -103,17 +104,21 @@ export function NotificationsPage({
       <div className="rounded-2xl border border-border bg-card p-4 sm:p-6">
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList aria-label={t('notify.title')} className="h-auto flex-wrap gap-0.5">
-            <TabsTrigger value="budgets">
-              {t('notify.tabBudgets')} ({budgets.length})
+            <TabsTrigger value="budgets" className="gap-1.5">
+              <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('notify.tabBudgets')} ({budgets.length})</span>
             </TabsTrigger>
-            <TabsTrigger value="reports">
-              {t('notify.tabReports')} ({reports.length})
+            <TabsTrigger value="reports" className="gap-1.5">
+              <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('notify.tabReports')} ({reports.length})</span>
             </TabsTrigger>
-            <TabsTrigger value="deviceAlerts">
-              {t('notify.tabDeviceAlerts')} ({deviceAlerts.length})
+            <TabsTrigger value="deviceAlerts" className="gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('notify.tabDeviceAlerts')} ({deviceAlerts.length})</span>
             </TabsTrigger>
-            <TabsTrigger value="channels">
-              {t('notify.tabChannels')} ({channels.length})
+            <TabsTrigger value="channels" className="gap-1.5">
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('notify.tabChannels')} ({channels.length})</span>
             </TabsTrigger>
           </TabsList>
 

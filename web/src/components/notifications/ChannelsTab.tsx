@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { CheckCircle2, Pencil, Plus, Send, Trash2, XCircle } from 'lucide-react';
+import { ChannelIcon } from '@/components/icons/PlatformIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -224,8 +225,9 @@ export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
             </label>
 
             <div className="space-y-1">
-              <span className="block text-xs font-medium text-muted-foreground">
-                {t('notify.channelType')}
+              <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <ChannelIcon type={type} className="h-3.5 w-3.5" />
+                <span>{t('notify.channelType')}</span>
               </span>
               <Select
                 wrapperClassName="w-full"
@@ -382,58 +384,63 @@ export function ChannelsTab({ channels, onReload }: ChannelsTabProps) {
               className="rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-foreground">{ch.name}</span>
-                    <Badge variant="outline" className="text-[10px]">
-                      {t(CHANNEL_TYPE_LABEL[ch.type] ?? 'notify.typeWebhook')}
-                    </Badge>
-                    <Badge
-                      variant={ch.enabled ? 'secondary' : 'outline'}
-                      className="text-[10px]"
-                    >
-                      {ch.enabled ? t('notify.enabled') : t('notify.disabled')}
-                    </Badge>
-                    {ch.secret_set && (
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-surface-2">
+                    <ChannelIcon type={ch.type} className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">{ch.name}</span>
                       <Badge variant="outline" className="text-[10px]">
-                        {t('notify.secretSet')}
+                        {t(CHANNEL_TYPE_LABEL[ch.type] ?? 'notify.typeWebhook')}
                       </Badge>
-                    )}
-                    {ch.last_status === 'ok' && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 className="h-3 w-3" />
-                        {t('notify.statusOk')}
-                      </span>
-                    )}
-                    {ch.last_status === 'error' && (
-                      <span
-                        className="inline-flex items-center gap-1 text-[11px] text-rose-600 dark:text-rose-400"
-                        title={ch.last_error}
+                      <Badge
+                        variant={ch.enabled ? 'secondary' : 'outline'}
+                        className="text-[10px]"
                       >
-                        <XCircle className="h-3 w-3" />
-                        {t('notify.statusError')}
-                      </span>
+                        {ch.enabled ? t('notify.enabled') : t('notify.disabled')}
+                      </Badge>
+                      {ch.secret_set && (
+                        <Badge variant="outline" className="text-[10px]">
+                          {t('notify.secretSet')}
+                        </Badge>
+                      )}
+                      {ch.last_status === 'ok' && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3 w-3" />
+                          {t('notify.statusOk')}
+                        </span>
+                      )}
+                      {ch.last_status === 'error' && (
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] text-rose-600 dark:text-rose-400"
+                          title={ch.last_error}
+                        >
+                          <XCircle className="h-3 w-3" />
+                          {t('notify.statusError')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                      {ch.type === 'telegram' ? `chat_id: ${ch.chat_id || '-'}` : ch.url_masked || '-'}
+                    </div>
+                    {ch.last_error && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                        {ch.last_error}
+                      </div>
+                    )}
+                    {testNotice?.id === ch.id && (
+                      <div
+                        className={
+                          testNotice.ok
+                            ? 'text-[11px] text-emerald-600 dark:text-emerald-400'
+                            : 'text-[11px] text-rose-600 dark:text-rose-400'
+                        }
+                      >
+                        {testNotice.text}
+                      </div>
                     )}
                   </div>
-                  <div className="truncate font-mono text-[11px] text-muted-foreground">
-                    {ch.type === 'telegram' ? `chat_id: ${ch.chat_id || '-'}` : ch.url_masked || '-'}
-                  </div>
-                  {ch.last_error && (
-                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
-                      {ch.last_error}
-                    </div>
-                  )}
-                  {testNotice?.id === ch.id && (
-                    <div
-                      className={
-                        testNotice.ok
-                          ? 'text-[11px] text-emerald-600 dark:text-emerald-400'
-                          : 'text-[11px] text-rose-600 dark:text-rose-400'
-                      }
-                    >
-                      {testNotice.text}
-                    </div>
-                  )}
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-1">

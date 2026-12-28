@@ -1,13 +1,15 @@
 import * as React from 'react';
 import {
   ArrowUpCircle,
-  BarChart3,
+  BadgeDollarSign,
   Bell,
+  ChartSpline,
   Coins,
-  Download,
+  FileJson,
+  FileSpreadsheet,
   Folder,
-  Globe,
   IdCard,
+  Languages,
   LayoutDashboard,
   Moon,
   Plus,
@@ -16,10 +18,10 @@ import {
   Search,
   Server,
   Sun,
-  Tags,
   X,
 } from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
+import { OsPlatformIcon } from '@/components/icons/PlatformIcon';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
@@ -112,10 +114,10 @@ export function CommandPalette({
       icon: React.ComponentType<{ className?: string }>;
     }> = [
       { id: 'overview', label: t('nav.overview'), keywords: 'overview dashboard home 总览 首页', icon: LayoutDashboard },
-      { id: 'analytics', label: t('nav.analytics'), keywords: 'analytics efficiency rhythm matrix 深度分析 效率 节奏 矩阵', icon: BarChart3 },
+      { id: 'analytics', label: t('nav.analytics'), keywords: 'analytics efficiency rhythm matrix 深度分析 效率 节奏 矩阵', icon: ChartSpline },
       { id: 'devices', label: t('nav.devices'), keywords: 'devices agents hosts 设备 探针', icon: Server },
       { id: 'notifications', label: t('notify.menuItem'), keywords: 'budgets notifications alerts webhook telegram 预算 通知 告警 报告', icon: Bell },
-      { id: 'pricing', label: t('app.pricing'), keywords: 'pricing cost rates litellm 定价 费率 单价 模型', icon: Tags },
+      { id: 'pricing', label: t('app.pricing'), keywords: 'pricing cost rates litellm 定价 费率 单价 模型', icon: BadgeDollarSign },
       { id: 'updates', label: t('app.updates'), keywords: 'updates version release upgrade 更新 版本 升级', icon: ArrowUpCircle },
       { id: 'cards', label: t('cards.title'), keywords: 'profile cards svg badge github 个人主页 卡片 徽章', icon: IdCard },
     ];
@@ -185,7 +187,7 @@ export function CommandPalette({
         group: t('cmd.groupActions'),
         label: t('common.toggleLanguage'),
         keywords: 'language locale zh en 语言 中文 English',
-        icon: renderGlyph(Globe),
+        icon: renderGlyph(Languages),
         run: closeAnd(toggleLocale),
       }
     );
@@ -196,7 +198,7 @@ export function CommandPalette({
           group: t('cmd.groupActions'),
           label: t('cmd.actionExportCsv'),
           keywords: 'export csv download 导出',
-          icon: renderGlyph(Download),
+          icon: renderGlyph(FileSpreadsheet),
           run: closeAnd(() => onExport('csv')),
         },
         {
@@ -204,7 +206,7 @@ export function CommandPalette({
           group: t('cmd.groupActions'),
           label: t('cmd.actionExportJson'),
           keywords: 'export json download 导出',
-          icon: renderGlyph(Download),
+          icon: renderGlyph(FileJson),
           run: closeAnd(() => onExport('json')),
         }
       );
@@ -238,7 +240,15 @@ export function CommandPalette({
         label: name,
         hint: dev.group_name || (dev.online ? t('device.online') : t('device.offline')),
         keywords: `device ${name} ${dev.group_name ?? ''} ${(dev.tags ?? []).join(' ')} 设备`,
-        icon: renderGlyph(Server),
+        icon: (
+          <OsPlatformIcon
+            os={dev.os}
+            osDistro={dev.os_distro}
+            deployMode={dev.deploy_mode}
+            showDockerBadge
+            className="h-4 w-4 text-current"
+          />
+        ),
         run: closeAnd(() => onFilterDevice(dev.device_id)),
       });
     }

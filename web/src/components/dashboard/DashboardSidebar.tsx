@@ -1,10 +1,11 @@
 import * as React from 'react';
 import {
   ArrowUpCircle,
-  BarChart3,
+  BadgeDollarSign,
   Bell,
-  Globe,
+  ChartSpline,
   IdCard,
+  Languages,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -14,7 +15,6 @@ import {
   Search,
   Server,
   Sun,
-  Tags,
   Users,
 } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/brand-logo';
@@ -34,10 +34,10 @@ export interface NavItemDef {
 
 export const SIDEBAR_NAV_ITEMS: readonly NavItemDef[] = [
   { id: 'overview', labelKey: 'nav.overview', icon: LayoutDashboard, section: 'monitor' },
-  { id: 'analytics', labelKey: 'nav.analytics', icon: BarChart3, section: 'monitor' },
+  { id: 'analytics', labelKey: 'nav.analytics', icon: ChartSpline, section: 'monitor' },
   { id: 'devices', labelKey: 'nav.devices', icon: Server, section: 'monitor' },
   { id: 'notifications', labelKey: 'notify.menuItem', icon: Bell, section: 'manage' },
-  { id: 'pricing', labelKey: 'app.pricing', icon: Tags, section: 'manage' },
+  { id: 'pricing', labelKey: 'app.pricing', icon: BadgeDollarSign, section: 'manage' },
   { id: 'updates', labelKey: 'app.updates', icon: ArrowUpCircle, section: 'manage' },
   { id: 'cards', labelKey: 'cards.title', icon: IdCard, section: 'manage' },
 ];
@@ -167,7 +167,16 @@ export function DashboardSidebar({
             className="absolute -left-3 top-2 bottom-2 w-[3px] rounded-r-full bg-brand"
           />
         )}
-        <Icon className={cn('h-4 w-4 shrink-0', isActive ? 'text-brand' : 'text-muted-foreground group-hover:text-foreground')} />
+        <span
+          className={cn(
+            'flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors',
+            isActive
+              ? 'bg-brand-muted text-brand'
+              : 'text-muted-foreground group-hover:text-foreground'
+          )}
+        >
+          <Icon className="h-4 w-4 shrink-0" />
+        </span>
         {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{t(item.labelKey)}</span>}
         {!collapsed && item.id === 'devices' && deviceCounts && (
           <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -383,7 +392,7 @@ export function DashboardSidebar({
                   aria-label={t('common.toggleLanguage')}
                   className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong"
                 >
-                  <Globe className="h-3.5 w-3.5" />
+                  <Languages className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
@@ -421,7 +430,7 @@ export function DashboardSidebar({
                     className="flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-surface-2"
                   >
                     <span className="flex items-center gap-2">
-                      <Globe className="h-3.5 w-3.5 text-muted-foreground" />
+                      <Languages className="h-3.5 w-3.5 text-muted-foreground" />
                       <span>{t('common.toggleLanguage')}</span>
                     </span>
                     <span className="font-mono text-[11px] text-muted-foreground">

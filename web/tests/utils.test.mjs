@@ -39,6 +39,14 @@ import {
   MODEL_ICON_KEYS, resolveModelIconKey, resolveToolIconKey, scopeSvgIds, TOOL_ICON_KEYS,
 } from '../.tmp-test/lib/brandIcons.js';
 import { MODEL_ICON_SVGS, TOOL_ICON_SVGS } from '../.tmp-test/lib/brandIconSvgs.js';
+import {
+  CHANNEL_ICON_KEYS,
+  CHANNEL_ICON_SVGS,
+  OS_PLATFORM_ICON_KEYS,
+  OS_PLATFORM_ICON_SVGS,
+  resolveChannelIconKey,
+  resolveOsPlatformIconKey,
+} from '../.tmp-test/lib/platformIconSvgs.js';
 import { isLoopbackHostname, resolveDockerHubUrl } from '../.tmp-test/lib/dockerHubUrl.js';
 import { escapeYamlDoubleQuoted, quoteBashSingle, quotePowerShellSingle } from '../.tmp-test/lib/shellEscape.js';
 import { canViewDeviceHealth, createSvgPreviewUrl, deviceHealthState, formatPercent, formatProfileWebsiteLabel, formatRelativeTime, formatTokens, formatUSD, isValidHexAccent, isValidProfileWebsite, localDayAsUtcMs, normalizeHexAccent, profileShareLinks } from '../.tmp-test/lib/utils.js';
@@ -2478,12 +2486,48 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
     assert.equal(scoped.includes('id="tp-g"'), false);
   });
 
+  it('resolves notification channel and OS/distro platform icon keys (OS takes priority over docker)', () => {
+    for (const channel of CHANNEL_ICON_KEYS) {
+      assert.equal(resolveChannelIconKey(channel), channel);
+    }
+    assert.equal(resolveChannelIconKey('FEISHU'), 'feishu');
+    assert.equal(resolveChannelIconKey('unknown-channel'), null);
+    assert.equal(resolveChannelIconKey(''), null);
+
+    // OS / distro takes precedence over deployMode=docker (docker renders as a corner badge)
+    assert.equal(resolveOsPlatformIconKey('linux', 'docker'), 'linux');
+    assert.equal(resolveOsPlatformIconKey('darwin', 'docker'), 'macos');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'ubuntu'), 'ubuntu');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'debian'), 'debian');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'arch'), 'arch');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'fedora'), 'fedora');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'alpine'), 'alpine');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'nixos'), 'nixos');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'opensuse-tumbleweed'), 'opensuse');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'rocky'), 'rocky');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'manjaro'), 'manjaro');
+    assert.equal(resolveOsPlatformIconKey('linux', 'binary', 'unknown-custom-linux'), 'linux');
+    assert.equal(resolveOsPlatformIconKey('darwin', 'binary'), 'macos');
+    assert.equal(resolveOsPlatformIconKey('macOS'), 'macos');
+    assert.equal(resolveOsPlatformIconKey('windows'), 'windows');
+    assert.equal(resolveOsPlatformIconKey('linux'), 'linux');
+    assert.equal(resolveOsPlatformIconKey('ubuntu'), 'ubuntu');
+    assert.equal(resolveOsPlatformIconKey('freebsd'), 'linux');
+    assert.equal(resolveOsPlatformIconKey('', 'docker'), 'docker');
+    assert.equal(resolveOsPlatformIconKey(''), null);
+    assert.equal(resolveOsPlatformIconKey(undefined, 'binary'), null);
+  });
+
   it('guarantees every bundled SVG is valid, self-contained, and free of non-mask white boxes', () => {
-    const entries = [
+    const brandEntries = [
       ...MODEL_ICON_KEYS.map((k) => [`model:${k}`, MODEL_ICON_SVGS[k]]),
       ...TOOL_ICON_KEYS.map((k) => [`tool:${k}`, TOOL_ICON_SVGS[k]]),
     ];
-    for (const [label, def] of entries) {
+    const platformEntries = [
+      ...CHANNEL_ICON_KEYS.map((k) => [`channel:${k}`, CHANNEL_ICON_SVGS[k]]),
+      ...OS_PLATFORM_ICON_KEYS.map((k) => [`platform:${k}`, OS_PLATFORM_ICON_SVGS[k]]),
+    ];
+    for (const [label, def] of [...brandEntries, ...platformEntries]) {
       assert.ok(def && def.viewBox && def.body.length > 0, `missing SVG definition for ${label}`);
       const lower = def.body.toLowerCase();
       assert.equal(lower.includes('<script'), false, `unexpected script tag in ${label}`);
@@ -2510,6 +2554,10 @@ describe('brandIcons resolution, ID scoping, and SVG dark-mode safety', () => {
           `non-mask white fill found in ${label}`
         );
       }
+    }
+    for (const [label, def] of platformEntries) {
+      assert.equal(def.viewBox, '0 0 24 24', `expected 24x24 viewBox for ${label}`);
+      assert.equal(def.body.toLowerCase().includes('<filter'), false, `unexpected filter in ${label}`);
     }
 
     assert.equal(resolveToolIconKey('deepseek-harness'), 'deepseek-harness');

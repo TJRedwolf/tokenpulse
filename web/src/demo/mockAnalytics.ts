@@ -356,6 +356,7 @@ function buildDeviceSummaries(
       return {
         ...base,
         os: d.os,
+        os_distro: d.os_distro,
         arch: d.arch,
         agent_version: d.agent_version,
         last_seen_at: new Date(now - d.lastSeenMinAgo * 60000).toISOString(),

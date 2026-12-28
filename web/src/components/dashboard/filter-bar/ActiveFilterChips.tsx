@@ -1,6 +1,16 @@
 import * as React from 'react';
-import { ChevronRight, RotateCcw, X } from 'lucide-react';
+import {
+  ChevronRight,
+  Folder,
+  FolderGit2,
+  MessageSquare,
+  RotateCcw,
+  Tag,
+  User,
+  X,
+} from 'lucide-react';
 import { ModelIcon, ToolIcon } from '@/components/icons/BrandIcon';
+import { OsPlatformIcon } from '@/components/icons/PlatformIcon';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import {
   setDimensionValues,
@@ -9,7 +19,7 @@ import {
   type MultiDimensionKey,
 } from '@/lib/analyticsQuery';
 import { resolveProjectFilterLabel } from '@/lib/projectAliases';
-import type { AnalyticsQuery } from '@/types/api';
+import type { AnalyticsQuery, DeviceSummary } from '@/types/api';
 
 export type FilterChipKey =
   | 'group'
@@ -42,6 +52,7 @@ interface BuildActiveFilterChipsParams {
   selectedModels: string[];
   ownerMap: Map<string, string>;
   deviceNameMap: Map<string, string>;
+  deviceMap?: Map<string, DeviceSummary>;
   projectAliases?: Record<string, string>;
   onChange: (next: AnalyticsQuery) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -58,6 +69,7 @@ export function buildActiveFilterChips({
   selectedModels,
   ownerMap,
   deviceNameMap,
+  deviceMap,
   projectAliases,
   onChange,
   t,
@@ -75,6 +87,7 @@ export function buildActiveFilterChips({
       id: `group:${val}`,
       key: 'group',
       prefix,
+      icon: <Folder className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />,
       valueLabel: val,
       ariaLabel: `${prefix}: ${val}`,
       onRemove: () => removeSingleValue('group', val),
@@ -87,6 +100,7 @@ export function buildActiveFilterChips({
       id: `tag:${val}`,
       key: 'tag',
       prefix,
+      icon: <Tag className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />,
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
       onRemove: () => removeSingleValue('tag', val),
@@ -99,6 +113,7 @@ export function buildActiveFilterChips({
       id: `owner:${val}`,
       key: 'owner',
       prefix,
+      icon: <User className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />,
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
       onRemove: () => removeSingleValue('owner', val),
@@ -107,10 +122,19 @@ export function buildActiveFilterChips({
   for (const val of selectedDevices) {
     const prefix = t('filter.chip.device');
     const valueLabel = deviceNameMap.get(val) ?? val;
+    const dev = deviceMap?.get(val);
     activeChips.push({
       id: `device:${val}`,
       key: 'device',
       prefix,
+      icon: (
+        <OsPlatformIcon
+          os={dev?.os}
+          osDistro={dev?.os_distro}
+          deployMode={dev?.deploy_mode}
+          className="h-3 w-3"
+        />
+      ),
       valueLabel,
       ariaLabel: `${prefix}: ${valueLabel}`,
       onRemove: () => removeSingleValue('device', val),
@@ -142,6 +166,9 @@ export function buildActiveFilterChips({
   }
   if (query.project) {
     const resolved = resolveProjectFilterLabel(query.project, projectAliases ?? {});
+    const projectIcon = (
+      <FolderGit2 className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+    );
     if (resolved.alias) {
       const prefix = t('filter.chip.project');
       const valueLabel =
@@ -150,6 +177,7 @@ export function buildActiveFilterChips({
         id: `project:${query.project}`,
         key: 'project',
         prefix,
+        icon: projectIcon,
         valueLabel,
         ariaLabel: `${prefix}: ${valueLabel}`,
         onRemove: () => onChange(withDimension(selection, 'project', '')),
@@ -164,6 +192,7 @@ export function buildActiveFilterChips({
       activeChips.push({
         id: `project:${query.project}`,
         key: 'project',
+        icon: projectIcon,
         valueLabel: label,
         ariaLabel: label,
         onRemove: () => onChange(withDimension(selection, 'project', '')),
@@ -175,6 +204,7 @@ export function buildActiveFilterChips({
     activeChips.push({
       id: `session:${query.session}`,
       key: 'session',
+      icon: <MessageSquare className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />,
       valueLabel: label,
       ariaLabel: label,
       onRemove: () => onChange(withDimension(selection, 'session', '')),

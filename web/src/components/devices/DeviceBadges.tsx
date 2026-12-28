@@ -5,28 +5,40 @@ import {
   Ban,
   CheckCircle2,
   Clock,
-  Container,
   KeyRound,
-  Laptop,
-  Monitor,
   MoreHorizontal,
   Pencil,
-  Server,
   Stethoscope,
   Trash2,
 } from 'lucide-react';
+import { OsPlatformIcon } from '@/components/icons/PlatformIcon';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/contexts/I18nContext';
 import { canViewDeviceHealth, cn, formatRelativeTime } from '@/lib/utils';
 import type { DeviceSummary } from '@/types/api';
 
-export function DeviceFormIcon({ os, deployMode }: { os?: string; deployMode?: string }) {
-  const cls = 'h-4 w-4 shrink-0 text-foreground/80';
-  if (deployMode === 'docker') return <Container className={cls} />;
-  const lower = (os ?? '').toLowerCase();
-  if (lower.includes('win')) return <Monitor className={cls} />;
-  if (lower.includes('darwin') || lower.includes('mac')) return <Laptop className={cls} />;
-  return <Server className={cls} />;
+export function DeviceFormIcon({
+  os,
+  osDistro,
+  deployMode,
+  showDockerBadge = true,
+  className,
+}: {
+  os?: string;
+  osDistro?: string;
+  deployMode?: string;
+  showDockerBadge?: boolean;
+  className?: string;
+}) {
+  return (
+    <OsPlatformIcon
+      os={os}
+      osDistro={osDistro}
+      deployMode={deployMode}
+      showDockerBadge={showDockerBadge}
+      className={cn('h-4 w-4', className)}
+    />
+  );
 }
 
 export function DeviceStatusPill({ device }: { device: DeviceSummary }) {

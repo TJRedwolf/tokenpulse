@@ -148,6 +148,7 @@ export interface DeviceSummary {
   device_id: string;
   device_name: string;
   os?: string;
+  os_distro?: string;
   arch?: string;
   agent_version?: string;
   last_seen_at?: string;
@@ -298,6 +299,7 @@ export interface DeviceRecord {
   group_name?: string;
   tags?: string[];
   os?: string;
+  os_distro?: string;
   arch?: string;
   agent_version?: string;
   active_tools?: string[];

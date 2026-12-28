@@ -20,6 +20,7 @@
     "src/lib/etagCache.ts",
     "src/lib/modelFamily.ts",
     "src/lib/motion.ts",
+    "src/lib/platformIconSvgs.ts",
     "src/lib/projectAliases.ts",
     "src/lib/rhythm.ts",
     "src/lib/shellEscape.ts",

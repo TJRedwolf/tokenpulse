@@ -63,7 +63,7 @@ export function DeviceListRow({
       <td className="px-4 py-3">
         <div className="flex items-center gap-2.5">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-3">
-            <DeviceFormIcon os={device.os} deployMode={device.deploy_mode} />
+            <DeviceFormIcon os={device.os} osDistro={device.os_distro} deployMode={device.deploy_mode} />
           </span>
           <div className="min-w-0">
             <div className="truncate font-semibold text-foreground">

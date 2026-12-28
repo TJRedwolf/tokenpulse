@@ -115,6 +115,7 @@ export function filterAndSortDevices(
         d.group_name,
         d.owner_name,
         d.os,
+        d.os_distro,
         ...(d.tags ?? []),
         ...(d.active_tools ?? []),
       ]
@@ -156,7 +157,7 @@ export function buildDeviceHostMeta(
       : device.deploy_mode === 'binary'
         ? t('device.deployBinary')
         : '';
-  return [device.os, device.arch, formatAgentVersion(device.agent_version), deployLabel]
+  return [device.os_distro || device.os, device.arch, formatAgentVersion(device.agent_version), deployLabel]
     .filter(Boolean)
     .join(' · ');
 }

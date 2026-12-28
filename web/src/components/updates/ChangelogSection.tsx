@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, ExternalLink, ScrollText, Tag } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/contexts/I18nContext';
 import { formatVersionLabel } from '@/lib/updateStatus';
@@ -21,7 +21,12 @@ export function ChangelogSection({
 
   return (
     <section className="rounded-lg border border-border bg-card p-4">
-      <h3 className="text-sm font-semibold">{t('updates.changelogSection')}</h3>
+      <div className="flex items-center gap-2">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/12 text-violet-600 dark:text-violet-400">
+          <ScrollText className="h-4 w-4" aria-hidden="true" />
+        </span>
+        <h3 className="text-sm font-semibold">{t('updates.changelogSection')}</h3>
+      </div>
       {releases.length === 0 ? (
         <p className="mt-2 text-xs text-muted-foreground">{t('updates.noChangelog')}</p>
       ) : (
@@ -33,8 +38,9 @@ export function ChangelogSection({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs font-semibold text-foreground">
-                    {rel.tag_name || formatVersionLabel(rel.version)}
+                  <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-foreground">
+                    <Tag className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                    <span>{rel.tag_name || formatVersionLabel(rel.version)}</span>
                   </span>
                   {rel.name && rel.name !== rel.tag_name && (
                     <span className="text-xs text-muted-foreground">{rel.name}</span>
@@ -42,7 +48,10 @@ export function ChangelogSection({
                 </div>
                 <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
                   {rel.published_at && (
-                    <span>{formatRelativeTime(rel.published_at, locale)}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-3 w-3" aria-hidden="true" />
+                      <span>{formatRelativeTime(rel.published_at, locale)}</span>
+                    </span>
                   )}
                   {rel.html_url && isSafeHttpUrl(rel.html_url) && (
                     <a

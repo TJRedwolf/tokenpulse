@@ -1,5 +1,6 @@
-import { AlertTriangle, ArrowUpCircle, Check, Copy, Server } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, Check, CheckCircle2, Clock, Copy, Webhook } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/contexts/I18nContext';
 import {
@@ -50,12 +51,17 @@ export function HubUpdateSection({
   return (
     <section className="min-w-0 rounded-lg border border-border bg-card p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Server className="h-4 w-4 text-muted-foreground" />
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand-muted">
+            <BrandLogo className="h-4.5 w-4.5" />
+          </span>
           <h3 className="text-sm font-semibold">{t('updates.hubSection')}</h3>
           {hub && <DeployModeBadge mode={hub.deploy_mode} />}
           {hub?.deploy_mode === 'docker' && hub?.webhook_enabled && (
-            <Badge variant="outline">{t('updates.webhookEnabled')}</Badge>
+            <Badge variant="outline" className="gap-1">
+              <Webhook className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+              <span>{t('updates.webhookEnabled')}</span>
+            </Badge>
           )}
           {hubTaskBadge && (
             <UpdateStatusBadge badge={hubTaskBadge} error={hub?.update_error} />
@@ -64,10 +70,16 @@ export function HubUpdateSection({
 
         <div className="flex items-center gap-2">
           {hubVersionBadge === 'update_available' && (
-            <Badge variant="warning">{t('updates.updateAvailable')}</Badge>
+            <Badge variant="warning" className="gap-1">
+              <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
+              <span>{t('updates.updateAvailable')}</span>
+            </Badge>
           )}
           {hubVersionBadge === 'up_to_date' && (
-            <Badge variant="success">{t('updates.upToDate')}</Badge>
+            <Badge variant="success" className="gap-1">
+              <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+              <span>{t('updates.upToDate')}</span>
+            </Badge>
           )}
 
           {canSelfUpdateHub && !confirmHubOpen && !reconnecting && (
@@ -98,10 +110,13 @@ export function HubUpdateSection({
         </div>
         {checkedAt && (
           <div className="col-span-2 sm:col-span-1 sm:text-right">
-            <span className="text-muted-foreground block">
-              {t('updates.lastChecked', {
-                time: formatRelativeTime(checkedAt, locale),
-              })}
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>
+                {t('updates.lastChecked', {
+                  time: formatRelativeTime(checkedAt, locale),
+                })}
+              </span>
             </span>
           </div>
         )}

@@ -137,6 +137,7 @@ function handleDevicesRequest(
         group_name: d.group_name,
         tags: d.tags,
         os: d.os,
+        os_distro: d.os_distro,
         arch: d.arch,
         agent_version: d.agent_version,
         active_tools: d.tools,

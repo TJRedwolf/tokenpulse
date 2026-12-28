@@ -26,6 +26,7 @@ export interface DeviceDef {
   id: string;
   name: string;
   os: string;
+  os_distro?: string;
   arch: string;
   online: boolean;
   disabled: boolean;
@@ -449,12 +450,13 @@ export function createDemoState(): DemoState {
       id: 'dev-linux-devbox',
       name: 'linux-devbox',
       os: 'linux',
+      os_distro: 'ubuntu',
       arch: 'amd64',
       online: true,
       disabled: false,
-      deploy_mode: 'docker',
+      deploy_mode: 'binary',
       group_name: 'homelab',
-      tags: ['docker', 'server'],
+      tags: ['ubuntu', 'server'],
       lastSeenMinAgo: 2,
       agent_version: 'v0.5.2',
       tools: ['codex', 'opencode', 'claude-code', 'gemini-cli', 'kimi', 'goose', 'openclaw'],
@@ -469,7 +471,7 @@ export function createDemoState(): DemoState {
       disabled: false,
       deploy_mode: 'docker',
       group_name: 'cloud',
-      tags: ['vps', 'remote'],
+      tags: ['vps', 'docker', 'remote'],
       lastSeenMinAgo: 4,
       agent_version: 'v0.5.1',
       tools: ['opencode', 'gemini-cli', 'codex', 'grok', 'pi'],

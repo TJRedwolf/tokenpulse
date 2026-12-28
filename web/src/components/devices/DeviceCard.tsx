@@ -109,7 +109,7 @@ export function DeviceCard({
         {/* Card Header */}
         <div className="flex items-start gap-2.5">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surface-3">
-            <DeviceFormIcon os={device.os} deployMode={device.deploy_mode} />
+            <DeviceFormIcon os={device.os} osDistro={device.os_distro} deployMode={device.deploy_mode} />
           </span>
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-semibold text-foreground" title={displayName}>
