@@ -1314,12 +1314,16 @@ func TestUpdaterBoundaryExistingBackup(t *testing.T) {
 		check(exe, current)
 	}
 
-	// An install failure leaves the executable in place and drops the redundant backup.
+	// An install failure leaves the executable in place.
 	if _, err := applyAndRestart(staged, exe); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected missing staged file, got %v", err)
 	}
 	check(exe, current)
-	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+	if runtime.GOOS == "windows" {
+		// Windows pre-validates the staged binary before moving the running executable,
+		// so a pre-existing backup file is left untouched when the staged file is missing.
+		check(backup, "v1")
+	} else if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected backup cleanup after failed install, got %v", err)
 	}
 }

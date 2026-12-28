@@ -19,6 +19,10 @@ func isRunningUnderServiceManager() bool {
 	return false
 }
 
+func cleanupOldBinary(exe string) {
+	_ = os.Remove(exe + ".old")
+}
+
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
 	return installAndRestart(tmpPath, exePath, os.Rename, restartExecutable)
 }

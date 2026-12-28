@@ -124,5 +124,5 @@ func CleanupOldBinary() {
 			return
 		}
 	}
-	_ = os.Remove(exe + ".old")
+	cleanupOldBinary(exe)
 }

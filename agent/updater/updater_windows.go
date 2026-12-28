@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unsafe"
+	"time"
 )
 
 const platformBinaryName = "tokenpulse-agent.exe"
@@ -78,65 +78,131 @@ exit $LASTEXITCODE`,
 	return cmd
 }
 
+func cleanupOldBinary(exe string) {
+	if exe == "" {
+		return
+	}
+	if info, err := os.Lstat(exe + ".old"); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(exe + ".old")
+	}
+
+	dir := filepath.Dir(exe)
+	prefix := filepath.Base(exe) + ".old."
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || entry.IsDir() {
+			continue
+		}
+		if !isNumericBackupSuffix(strings.TrimPrefix(name, prefix)) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+}
+
+func isNumericBackupSuffix(suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	parts := strings.Split(suffix, ".")
+	if len(parts) > 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func applyAndRestart(tmpPath, exePath string) (ApplyResult, error) {
-	return installAndRestart(tmpPath, exePath, replaceExecutable, restartExecutable)
+	return installAndRestartWindows(tmpPath, exePath, os.Rename, restartExecutable)
 }
 
-// A running image can block MoveFileEx. On supporting Windows filesystems,
-// FileRenameInfoEx lets existing handles keep the old image while replacing
-// its name. If unsupported, leave the running executable in place.
-func replaceExecutable(from, to string) error {
-	err := os.Rename(from, to)
-	if !errors.Is(err, syscall.ERROR_ACCESS_DENIED) && !errors.Is(err, syscall.Errno(32)) { // ERROR_SHARING_VIOLATION
-		return err
-	}
-	if fallbackErr := renameOpenExecutable(from, to); fallbackErr != nil {
-		return errors.Join(err, fmt.Errorf("rename open executable: %w", fallbackErr))
-	}
-	return nil
+func isWindowsRenameLockError(err error) bool {
+	return errors.Is(err, syscall.ERROR_ACCESS_DENIED) || errors.Is(err, syscall.Errno(32)) // ERROR_SHARING_VIOLATION
 }
 
-func renameOpenExecutable(from, to string) error {
-	const (
-		deleteAccess     = 0x10000
-		fileRenameInfoEx = 22
-		replaceIfExists  = 0x1
-		posixSemantics   = 0x2
-	)
-	// FILE_RENAME_INFO has a pointer-sized, naturally aligned RootDirectory.
-	var info struct {
-		flags         uint32
-		rootDirectory syscall.Handle
-		nameLength    uint32
-		name          [32768]uint16
+// Windows forbids deleting or overwriting a running executable image (even with
+// FileRenameInfoEx + POSIX semantics), but allows renaming the running .exe to
+// another name on the same volume. Move exePath aside before moving tmpPath in.
+func backupRunningExecutable(exePath string, rename func(string, string) error) (string, error) {
+	oldPath := exePath + ".old"
+	err := rename(exePath, oldPath)
+	if err == nil {
+		return oldPath, nil
 	}
-	target, err := filepath.Abs(to)
+	if isWindowsRenameLockError(err) {
+		if oldInfo, statErr := os.Lstat(oldPath); statErr == nil && oldInfo.Mode().IsRegular() {
+			candidates := []string{
+				fmt.Sprintf("%s.old.%d", exePath, os.Getpid()),
+				fmt.Sprintf("%s.old.%d.%d", exePath, os.Getpid(), time.Now().UnixNano()),
+			}
+			for _, candidate := range candidates {
+				if fallbackErr := rename(exePath, candidate); fallbackErr == nil {
+					return candidate, nil
+				}
+			}
+		}
+	}
+	return "", err
+}
+
+func installAndRestartWindows(
+	tmpPath, exePath string,
+	rename func(string, string) error,
+	restart func(string) (ApplyResult, error),
+) (ApplyResult, error) {
+	info, err := os.Lstat(exePath)
 	if err != nil {
-		return err
+		return ApplyResult{}, fmt.Errorf("inspect executable: %w", err)
 	}
-	name, err := syscall.UTF16FromString(target)
-	if err != nil || len(name) > len(info.name) {
-		return os.ErrInvalid
+	if !info.Mode().IsRegular() {
+		return ApplyResult{}, errors.New("backup executable: executable is not a regular file")
 	}
-	info.flags = replaceIfExists | posixSemantics
-	info.nameLength = uint32((len(name) - 1) * 2)
-	copy(info.name[:], name)
-	source, err := syscall.UTF16PtrFromString(from)
+
+	tmpInfo, err := os.Lstat(tmpPath)
 	if err != nil {
-		return err
+		return ApplyResult{}, fmt.Errorf("install failed, executable unchanged: %w", err)
 	}
-	handle, err := syscall.CreateFile(source, deleteAccess, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil, syscall.OPEN_EXISTING, 0, 0)
+	if !tmpInfo.Mode().IsRegular() {
+		return ApplyResult{}, errors.New("install failed, executable unchanged: staged binary is not a regular file")
+	}
+
+	oldPath, err := backupRunningExecutable(exePath, rename)
 	if err != nil {
-		return err
+		return ApplyResult{}, fmt.Errorf("backup executable: %w", err)
 	}
-	defer syscall.CloseHandle(handle)
-	setInfo := syscall.NewLazyDLL("kernel32.dll").NewProc("SetFileInformationByHandle")
-	size := unsafe.Offsetof(info.name) + uintptr(len(name))*2
-	ok, _, callErr := setInfo.Call(uintptr(handle), fileRenameInfoEx, uintptr(unsafe.Pointer(&info)), size)
-	if ok == 0 {
-		return callErr
+
+	if err := rename(tmpPath, exePath); err != nil {
+		if rollbackErr := rename(oldPath, exePath); rollbackErr != nil {
+			return ApplyResult{}, errors.Join(fmt.Errorf("install failed: %w", err), fmt.Errorf("rollback failed: %w", rollbackErr))
+		}
+		return ApplyResult{}, fmt.Errorf("install failed, executable unchanged: %w", err)
 	}
-	return nil
+
+	result, err := restart(exePath)
+	if err == nil {
+		return result, nil
+	}
+	if rollbackErr := rename(oldPath, exePath); rollbackErr != nil {
+		return ApplyResult{}, errors.Join(fmt.Errorf("restart failed: %w", err), fmt.Errorf("rollback failed: %w", rollbackErr))
+	}
+	return ApplyResult{}, fmt.Errorf("restart failed, original executable restored: %w", err)
 }
 
 func restartExecutable(exePath string) (ApplyResult, error) {
