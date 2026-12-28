@@ -593,6 +593,103 @@ func TestProfileExtendedCardsAndOptions(test *testing.T) {
 	}
 }
 
+func TestProfileCardBreakdownRankings(test *testing.T) {
+	env := newTestEnv(test)
+	user, auth := env.createUser(test, "ranking@example.invalid", "member", "", false)
+	now := time.Now().UTC()
+	recent, older := now.AddDate(0, 0, -1), now.AddDate(0, 0, -60)
+	// Both aliases rank below the raw top five, but together they lead the model ranking.
+	env.addDeviceUsage(test, auth,
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "tool-a", Model: "beta", InputTokens: 90},
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "tool-b", Model: "gamma", OutputTokens: 80},
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "tool-c", Model: "delta", InputTokens: 70},
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "tool-d", Model: "epsilon", InputTokens: 60},
+		protocol.UsageRecordDTO{RecordedAt: recent, Tool: "idle", Model: "idle"},
+		protocol.UsageRecordDTO{RecordedAt: older, Tool: "tool-e", Model: "zeta", InputTokens: 55},
+		protocol.UsageRecordDTO{RecordedAt: older, Tool: "tool-f", Model: "vendor/ALPHA-latest", CacheReadTokens: 51},
+		protocol.UsageRecordDTO{RecordedAt: older, Tool: "tool-g", Model: "alpha-20260101", CacheWriteTokens: 44},
+		protocol.UsageRecordDTO{RecordedAt: now.AddDate(0, 0, -400), Tool: "tool-h", Model: "eta", InputTokens: 50},
+	)
+	stats, err := queryProfileActivity(test.Context(), env.app, env.pricingSvc, user.Id, now)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if stats.totalTokens != 500 {
+		test.Fatalf("stats total = %d, want 500", stats.totalTokens)
+	}
+	check := func(kind, period string, total int64, want []profileBreakdownItem) profileBreakdown {
+		test.Helper()
+		got, err := queryProfileBreakdown(test.Context(), env.app, user.Id, kind, period, now)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if got.totalTokens != total || !slices.Equal(got.items, want) {
+			test.Fatalf("%s/%s = %d %+v, want %d %+v", kind, period, got.totalTokens, got.items, total, want)
+		}
+		return got
+	}
+
+	six := []profileBreakdownItem{
+		{Name: "alpha", Tokens: 95}, {Name: "beta", Tokens: 90}, {Name: "gamma", Tokens: 80},
+		{Name: "delta", Tokens: 70}, {Name: "epsilon", Tokens: 60}, {Name: "zeta", Tokens: 55},
+	}
+	check("models", "365d", 450, six)
+	models := check("models", "all", stats.totalTokens, append(slices.Clone(six[:5]), profileBreakdownItem{Other: true, Tokens: 105}))
+	// Other exceeds the leading model but must remain the last row.
+	modelSVG := string(renderProfileBreakdownCard(protocol.ProfileCardQuery{Kind: "models", Locale: "en", Range: "all"}, models))
+	for _, want := range []string{
+		"alpha", "19.0% · 95", "beta", "18.0% · 90", "gamma", "16.0% · 80",
+		"delta", "14.0% · 70", "epsilon", "12.0% · 60", "Other", "21.0% · 105", "Total 500 tokens",
+	} {
+		var found bool
+		_, modelSVG, found = strings.Cut(modelSVG, ">"+want+"</text>")
+		if !found {
+			test.Fatalf("models SVG missing or out of order: %q", want)
+		}
+	}
+
+	four := []profileBreakdownItem{
+		{Name: "tool-a", Tokens: 90}, {Name: "tool-b", Tokens: 80},
+		{Name: "tool-c", Tokens: 70}, {Name: "tool-d", Tokens: 60},
+	}
+	recentTools := check("tools", "30d", 300, four)
+	tools := check("tools", "all", stats.totalTokens, append(four,
+		profileBreakdownItem{Name: "tool-e", Tokens: 55}, profileBreakdownItem{Other: true, Tokens: 145}))
+	for _, breakdown := range []profileBreakdown{models, tools} {
+		got := collapseBreakdownItems(breakdown.items, 4)
+		if len(got) != 4 || !slices.Equal(got[:3], breakdown.items[:3]) || !got[3].Other {
+			test.Fatalf("expected top three + Other for %+v, got %+v", breakdown.items, got)
+		}
+		var total int64
+		for _, item := range got {
+			total += item.Tokens
+		}
+		if total != stats.totalTokens {
+			test.Fatalf("folded total = %d, stats = %d for %+v", total, stats.totalTokens, got)
+		}
+	}
+	options := protocol.ProfileCardQuery{Kind: "overview", Locale: "en", Range: "30d"}
+	svg := string(renderProfileOverviewCard(options, stats, recentTools))
+	for _, tool := range four {
+		if !strings.Contains(svg, ">"+tool.Name+"</text>") {
+			test.Errorf("four-tool overview missing %s", tool.Name)
+		}
+	}
+	if strings.Contains(svg, ">Other</text>") {
+		test.Error("four-tool overview should not have Other")
+	}
+	options.Range = "all"
+	svg = string(renderProfileOverviewCard(options, stats, tools))
+	for _, want := range []string{">500</text>", ">tool-a</text>", ">tool-b</text>", ">tool-c</text>", ">Other</text>", ">52.0%</text>"} {
+		if !strings.Contains(svg, want) {
+			test.Errorf("overview missing %q", want)
+		}
+	}
+	if strings.Contains(svg, "tool-d") {
+		test.Error("overview should fold the fourth tool into Other")
+	}
+}
+
 func TestProfileOverviewBadgeSkinsAndAppearance(test *testing.T) {
 	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
 	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")
@@ -946,6 +1043,97 @@ func TestProfileBrandIconsRenderingAndSafety(test *testing.T) {
 			test.Fatalf("%s: auto theme SVG missing .icon-ink adaptive CSS rule", tc.name)
 		}
 	}
+}
+
+func TestProfileCardCostStates(test *testing.T) {
+	env := newTestEnv(test)
+	for _, price := range []protocol.UpdateModelPriceRequest{
+		{Model: "card-paid", InputCostPerToken: 0.125},
+		{Model: "card-zero"},
+	} {
+		if _, err := env.pricingSvc.UpsertManualPrice(price); err != nil {
+			test.Fatal(err)
+		}
+	}
+	now := time.Now().UTC()
+	recent := now.Add(-time.Hour)
+	paid := protocol.UsageRecordDTO{RecordedAt: recent, Model: "card-paid", InputTokens: 10}
+	missing := protocol.UsageRecordDTO{RecordedAt: recent, Model: "card-unpriced", OutputTokens: 20}
+	zero := protocol.UsageRecordDTO{RecordedAt: recent, Model: "card-zero", InputTokens: 30}
+	for _, tc := range []struct {
+		name        string
+		records     []protocol.UsageRecordDTO
+		cost        float64
+		partial     bool
+		unavailable bool
+		text        string
+	}{
+		{name: "partial", records: []protocol.UsageRecordDTO{paid, missing}, cost: 1.25, partial: true, text: "$1.25+"},
+		{name: "unavailable", records: []protocol.UsageRecordDTO{missing}, unavailable: true, text: "—"},
+		{name: "zero", records: []protocol.UsageRecordDTO{zero}, text: "$0.00"},
+		{name: "complete", records: []protocol.UsageRecordDTO{paid, zero, {RecordedAt: recent, Model: missing.Model}}, cost: 1.25, text: "$1.25"},
+	} {
+		test.Run(tc.name, func(t *testing.T) {
+			user, auth := env.createUser(t, tc.name+"@example.invalid", "member", "", false)
+			env.addDeviceUsage(t, auth, tc.records...)
+			activity, err := queryProfileActivity(t.Context(), env.app, env.pricingSvc, user.Id, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if activity.totalCostUSD != tc.cost || activity.costPartial != tc.partial || activity.costUnavailable != tc.unavailable {
+				t.Fatalf("cost=%v partial=%t unavailable=%t, want %v/%t/%t", activity.totalCostUSD, activity.costPartial,
+					activity.costUnavailable, tc.cost, tc.partial, tc.unavailable)
+			}
+			checkSVG := func(opts protocol.ProfileCardQuery, label string, data []byte) {
+				t.Helper()
+				svg := string(data)
+				if !strings.Contains(svg, ">"+strconv.FormatInt(activity.totalTokens, 10)+"</text>") {
+					t.Errorf("%s/%s compact=%t showCost=%t: missing token total", opts.Kind, opts.Locale, opts.Compact, opts.ShowCost)
+				}
+				costValues := strings.Count(svg, "$") + strings.Count(svg, ">—</text>")
+				if !opts.ShowCost {
+					if costValues != 0 || strings.Contains(svg, "Est. cost") || strings.Contains(svg, "估算费用") || strings.Contains(svg, "USD") {
+						t.Errorf("%s/%s compact=%t: cost visible with ShowCost off", opts.Kind, opts.Locale, opts.Compact)
+					}
+					return
+				}
+				if costValues != 1 || !strings.Contains(svg, ">"+label+"</text>") || !strings.Contains(svg, ">"+tc.text+"</text>") {
+					t.Errorf("%s/%s compact=%t: want %q and %q", opts.Kind, opts.Locale, opts.Compact, label, tc.text)
+				}
+			}
+			for locale, label := range map[string]string{"en": "Est. cost", "zh": "估算费用"} {
+				for _, compact := range []bool{false, true} {
+					for _, show := range []bool{true, false} {
+						opts := protocol.ProfileCardQuery{Kind: "stats", Locale: locale, Compact: compact, ShowCost: show}
+						checkSVG(opts, label, renderProfileCard(opts, activity))
+						opts.Kind = "overview"
+						checkSVG(opts, label, renderProfileOverviewCard(opts, activity, profileBreakdown{}))
+					}
+				}
+			}
+		})
+	}
+
+	test.Run("archived", func(t *testing.T) {
+		user, auth := env.createUser(t, "archived@example.invalid", "member", "", false)
+		historical := paid
+		historical.RecordedAt = now.AddDate(0, 0, -30)
+		env.addDeviceUsage(t, auth, historical)
+		if count, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 7); err != nil || count != 1 {
+			t.Fatalf("archive count=%d, err=%v", count, err)
+		}
+		if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: paid.Model, InputCostPerToken: 0.25}); err != nil {
+			t.Fatal(err)
+		}
+		activity, err := queryProfileActivity(t.Context(), env.app, env.pricingSvc, user.Id, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if activity.totalCostUSD != 1.25 || activity.costPartial || activity.costUnavailable {
+			t.Fatalf("archived cost=%v partial=%t unavailable=%t, want original complete $1.25",
+				activity.totalCostUSD, activity.costPartial, activity.costUnavailable)
+		}
+	})
 }
 
 func TestProfileCardUnifiedPricingFallbackUnavailableAndCacheInvalidation(test *testing.T) {

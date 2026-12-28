@@ -284,6 +284,7 @@ type profileActivity struct {
 	cacheWriteTokens int64
 	totalCostUSD     float64
 	costUnavailable  bool
+	costPartial      bool
 	activeDays       int
 	currentStreak    int
 	longestStreak    int
@@ -705,6 +706,7 @@ func queryProfileActivity(ctx context.Context, app core.App, pricingSvc *pricing
 			}
 			activity.totalCostUSD += fallbackCost
 			activity.costUnavailable = activity.totalCostUSD == 0 && (unpriced || (archived && knownZeroTokens < activity.totalTokens))
+			activity.costPartial = activity.totalCostUSD > 0 && unpriced
 		} else {
 			activity.costUnavailable = activity.totalCostUSD == 0 && archived
 		}
@@ -777,14 +779,30 @@ func queryProfileBreakdown(ctx context.Context, app core.App, ownerID, kind, per
 	query := fmt.Sprintf(`SELECT COALESCE(NULLIF(TRIM(%s), ''), 'unknown') AS name,
 		SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) +
 			COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) AS tokens
-		FROM %s WHERE %s GROUP BY name HAVING tokens > 0 ORDER BY tokens DESC, name ASC`,
+		FROM %s WHERE %s GROUP BY name`,
 		col, source, where)
-	var rows []struct {
+	if kind != "models" {
+		query += " HAVING tokens > 0 ORDER BY tokens DESC, name ASC"
+	}
+	type breakdownRow struct {
 		Name   string `db:"name"`
 		Tokens int64  `db:"tokens"`
 	}
+	var rows []breakdownRow
 	if err := reader.NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return profileBreakdown{}, err
+	}
+	if kind == "models" {
+		items := make([]protocol.BreakdownItem, len(rows))
+		for i, row := range rows {
+			items[i] = protocol.BreakdownItem{Key: row.Name, TotalTokens: row.Tokens}
+		}
+		rows = rows[:0]
+		for _, item := range mergeModelBreakdown(items) {
+			if item.TotalTokens > 0 {
+				rows = append(rows, breakdownRow{Name: item.Key, Tokens: item.TotalTokens})
+			}
+		}
 	}
 
 	result := profileBreakdown{

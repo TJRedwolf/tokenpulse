@@ -55,6 +55,14 @@ func (card *profileSVG) renderCompositionBar(clipID string, x, y, w, h int, acti
 	card.WriteString(`</g>`)
 }
 
+func (activity *profileActivity) costText() string {
+	text := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
+	if activity.costPartial {
+		return text + "+"
+	}
+	return text
+}
+
 func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 	total := formatIntWithCommas(activity.totalTokens)
 	last30 := activity.last30DaysTokens()
@@ -68,7 +76,7 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 		}
 		card.text(24, 98, min(32, maxSpan/len(total)), 700, card.accent, "accent", true, "start", total)
 		if showCost {
-			costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
+			costText := activity.costText()
 			fmt.Fprintf(card, `<line x1="484" y1="54" x2="484" y2="104" stroke="%s"%s opacity="0.7"/>`,
 				card.border, card.classAttr("divider", false))
 			card.text(504, 64, 12, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
@@ -119,7 +127,7 @@ func (card *profileSVG) stats(activity *profileActivity, showCost bool) {
 		fmt.Sprintf(card.label("近 30 天 %s · 近 365 天活跃概览", "Last 30d: %s · 365-day activity"), formatCompactTokens(last30)))
 
 	if showCost {
-		costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
+		costText := activity.costText()
 		fmt.Fprintf(card, `<line x1="484" y1="64" x2="484" y2="136" stroke="%s"%s opacity="0.7"/>`,
 			card.border, card.classAttr("divider", false))
 		card.text(504, 74, 13, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
@@ -217,7 +225,7 @@ func (card *profileSVG) overview(activity *profileActivity, breakdown *profileBr
 		card.text(38, kpiTop+53, 25, 700, card.accent, "accent", true, "start", totalCompact)
 		fmt.Fprintf(card, `<line x1="184" y1="%d" x2="184" y2="%d" stroke="%s"%s opacity="0.65"/>`,
 			kpiTop+14, kpiTop+kpiH-12, card.border, card.classAttr("divider", false))
-		costText := formatProfileCost(activity.totalCostUSD, activity.costUnavailable)
+		costText := activity.costText()
 		card.text(198, kpiTop+21, 12, 500, card.muted, "muted", false, "start", card.label("估算费用", "Est. cost"))
 		card.text(198, kpiTop+53, min(23, 220/len(costText)), 700, card.ink, "ink", true, "start", costText)
 	} else {
