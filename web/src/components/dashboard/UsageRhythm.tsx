@@ -406,7 +406,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
   const weekdayPct = summary.metricTotal > 0 ? summary.weekdayGroup.share * 100 : 0;
   const weekendPct = summary.metricTotal > 0 ? summary.weekendGroup.share * 100 : 0;
   const weekdayBarColor = isDark ? '#10b981' : '#059669';
-  const weekendBarColor = isDark ? '#38bdf8' : '#0284c7';
+  const weekendBarColor = isDark ? '#22d3ee' : '#0891b2';
 
   return (
     <Card>
@@ -704,7 +704,7 @@ export function UsageRhythm({ data, period, tz }: UsageRhythmProps) {
                             <span
                               className={cn(
                                 'font-medium',
-                                isWeekend ? 'text-sky-600 dark:text-sky-400' : 'text-foreground'
+                                isWeekend ? 'text-cyan-600 dark:text-cyan-400' : 'text-foreground'
                               )}
                             >
                               {weekdayLabels[bucket.key]}

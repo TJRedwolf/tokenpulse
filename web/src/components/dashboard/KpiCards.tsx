@@ -371,7 +371,7 @@ export function KpiCards({
       <div className={cardShell}>
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/12 text-sky-600 dark:text-sky-400">
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-cyan-500/12 text-cyan-600 dark:text-cyan-400">
               <Database className="h-3.5 w-3.5" />
             </span>
             <span className="truncate">{t('kpi.cacheHitRate')}</span>
@@ -406,7 +406,7 @@ export function KpiCards({
           <div className="-mx-4 -mb-3 mt-2.5">
             <MiniSparkline
               values={cacheSpark}
-              color={isDark ? '#38bdf8' : '#0284c7'}
+              color={isDark ? '#22d3ee' : '#0891b2'}
               height={30}
             />
           </div>

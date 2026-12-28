@@ -239,7 +239,7 @@ export function DeviceCard({
             </div>
             <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-surface-3">
               <div
-                className="h-full rounded-full bg-brand transition-all"
+                className="bg-brand-gradient h-full rounded-full transition-all"
                 style={{
                   width: `${Math.max(sharePct, (device.total_tokens || 0) > 0 ? 3 : 0)}%`,
                 }}

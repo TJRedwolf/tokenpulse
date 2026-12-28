@@ -57,11 +57,12 @@ export function renderBadge(opts: DemoCardOptions, act: DemoCardActivity): strin
   if (!opts.hideBorder) {
     c.write(`<rect x="0.5" y="0.5" width="${totalW - 1}" height="${height - 1}" rx="${rx}" fill="none" stroke="${c.pal.border}"${c.cls('bg-stroke')}/>`);
   }
-  if (c.compact) {
-    c.write(`<g transform="translate(6,5)"><path d="M0.5 6H2.8L4.3 2.5L6.5 9.5L8 6H10.3" stroke="${c.pal.accent}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"${c.cls('accent-stroke')}/></g>`);
-  } else {
-    c.write(`<g transform="translate(7,7)"><path d="M0.5 7H3.2L5 2.8L7.6 11.2L9.4 7H12.2" stroke="${c.pal.accent}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"${c.cls('accent-stroke')}/></g>`);
-  }
+  const logoX = c.compact ? 4 : 5;
+  const logoY = c.compact ? 5 : 7;
+  const logoSize = c.compact ? 12 : 14;
+  c.write(
+    `<svg x="${logoX}" y="${logoY}" width="${logoSize}" height="${logoSize}" viewBox="0 0 64 64" fill="none"><defs><radialGradient id="tp-badge-bg" cx="34%" cy="26%" r="74%"><stop offset="0%" stop-color="#11272b"/><stop offset="58%" stop-color="#091216"/><stop offset="100%" stop-color="#05090c"/></radialGradient><linearGradient id="tp-badge-rim" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#6ee7b7"/><stop offset="50%" stop-color="#10b981"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient><linearGradient id="tp-badge-top" x1="14" y1="12" x2="50" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#6ee7b7"/><stop offset="52%" stop-color="#10b981"/><stop offset="100%" stop-color="#059669"/></linearGradient><linearGradient id="tp-badge-bot" x1="14" y1="30" x2="50" y2="52" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67e8f9"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#0284c7"/></linearGradient><clipPath id="tp-badge-shape"><path d="M29.4 13Q32 11.5 34.6 13L46.9 20.1Q49.5 21.6 49.5 24.6V39.4Q49.5 42.4 46.9 43.9L34.6 51Q32 52.5 29.4 51L17.1 43.9Q14.5 42.4 14.5 39.4V24.6Q14.5 21.6 17.1 20.1Z"/></clipPath><mask id="tp-badge-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect x="0" y="0" width="64" height="64" fill="#ffffff"/><path d="M8 32H19.5L25.5 20.5L35 43.5L40.5 32H56" stroke="#000000" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/></mask></defs><circle cx="32" cy="32" r="29.5" fill="url(#tp-badge-bg)"/><circle cx="32" cy="32" r="28.4" stroke="url(#tp-badge-rim)" stroke-width="2.2"/><g mask="url(#tp-badge-cut)"><g clip-path="url(#tp-badge-shape)"><path d="M8 8H56V32H40.5L35 43.5L25.5 20.5L19.5 32H8Z" fill="url(#tp-badge-top)"/><path d="M8 32H19.5L25.5 20.5L35 43.5L40.5 32H56V56H8Z" fill="url(#tp-badge-bot)"/></g></g></svg>`
+  );
   c.text(c.compact ? iconBlock + 1 : iconBlock, baseline, fontSize, 600, c.pal.badgeLeftInk, 'blink', false, 'start', leftText);
   c.text(Math.round(leftW + rightW / 2), baseline, fontSize, 700, c.pal.accentInk, 'accent-ink', true, 'middle', rightText);
   c.write('</svg>');

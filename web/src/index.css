@@ -22,6 +22,9 @@
   --color-brand: var(--brand);
   --color-brand-muted: var(--brand-muted);
   --color-brand-border: var(--brand-border);
+  --color-brand-secondary: var(--brand-secondary);
+  --color-brand-secondary-muted: var(--brand-secondary-muted);
+  --color-brand-secondary-border: var(--brand-secondary-border);
   --color-up: var(--up);
   --color-down: var(--down);
   --color-destructive: var(--destructive);
@@ -52,6 +55,11 @@
   --brand: #059669;
   --brand-muted: rgba(5, 150, 105, 0.09);
   --brand-border: rgba(5, 150, 105, 0.32);
+  --brand-secondary: #0891b2;
+  --brand-secondary-muted: rgba(8, 145, 178, 0.09);
+  --brand-secondary-border: rgba(8, 145, 178, 0.32);
+  --brand-gradient: linear-gradient(135deg, #059669 0%, #0891b2 100%);
+  --brand-gradient-v: linear-gradient(180deg, #059669 0%, #0891b2 100%);
   --up: #059669;
   --down: #e11d48;
   --destructive: #dc2626;
@@ -59,6 +67,7 @@
   --track: #e5e7eb;
   --grid-dot: rgba(9, 9, 11, 0.075);
   --telemetry-glow: rgba(5, 150, 105, 0.065);
+  --telemetry-glow-secondary: rgba(8, 145, 178, 0.065);
   --scrollbar-thumb: rgba(0, 0, 0, 0.16);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.30);
   --scrollbar-thumb-active: rgba(0, 0, 0, 0.42);
@@ -85,6 +94,11 @@
   --brand: #10b981;
   --brand-muted: rgba(16, 185, 129, 0.12);
   --brand-border: rgba(16, 185, 129, 0.34);
+  --brand-secondary: #22d3ee;
+  --brand-secondary-muted: rgba(34, 211, 238, 0.12);
+  --brand-secondary-border: rgba(34, 211, 238, 0.34);
+  --brand-gradient: linear-gradient(135deg, #10b981 0%, #06b6d4 100%);
+  --brand-gradient-v: linear-gradient(180deg, #34d399 0%, #22d3ee 100%);
   --up: #34d399;
   --down: #fb7185;
   --destructive: #ef4444;
@@ -92,6 +106,7 @@
   --track: rgba(255, 255, 255, 0.08);
   --grid-dot: rgba(255, 255, 255, 0.065);
   --telemetry-glow: rgba(16, 185, 129, 0.075);
+  --telemetry-glow-secondary: rgba(6, 182, 212, 0.085);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
   --scrollbar-thumb-active: rgba(255, 255, 255, 0.38);
@@ -158,11 +173,20 @@
   display: none;
 }
 
+.bg-brand-gradient {
+  background-image: var(--brand-gradient);
+}
+
+.bg-brand-gradient-v {
+  background-image: var(--brand-gradient-v);
+}
+
 .bg-telemetry-backdrop {
   background-image:
-    radial-gradient(ellipse 68% 48% at 50% 0%, var(--telemetry-glow), transparent 72%),
+    radial-gradient(ellipse 52% 44% at 34% 0%, var(--telemetry-glow), transparent 72%),
+    radial-gradient(ellipse 52% 44% at 66% 0%, var(--telemetry-glow-secondary), transparent 72%),
     radial-gradient(var(--grid-dot) 1px, transparent 1px);
-  background-size: 100% 100%, 24px 24px;
+  background-size: 100% 100%, 100% 100%, 24px 24px;
 }
 
 @media (prefers-reduced-motion: reduce) {

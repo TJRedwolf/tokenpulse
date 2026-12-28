@@ -85,7 +85,7 @@ export function MobileTopHeader({
         type="button"
         onClick={onOpenMore}
         aria-label={t('app.accountSettings')}
-        className="flex h-7 w-7 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-purple-500 text-[10.5px] font-semibold text-white"
+        className="bg-brand-gradient flex h-7 w-7 items-center justify-center rounded-full text-[10.5px] font-semibold text-white"
       >
         {displayName.trim().slice(0, 2).toUpperCase()}
       </button>

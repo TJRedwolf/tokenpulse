@@ -164,7 +164,7 @@ export function DashboardSidebar({
         {isActive && (
           <span
             aria-hidden="true"
-            className="absolute -left-3 top-2 bottom-2 w-[3px] rounded-r-full bg-brand"
+            className="absolute -left-3 top-2 bottom-2 w-[3px] rounded-r-full bg-brand-gradient-v"
           />
         )}
         <span
@@ -368,7 +368,7 @@ export function DashboardSidebar({
                 collapsed && 'w-full justify-center'
               )}
             >
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-purple-500 text-[11px] font-semibold text-white">
+              <span className="bg-brand-gradient flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white">
                 {getInitials(displayName)}
               </span>
               {!collapsed && (

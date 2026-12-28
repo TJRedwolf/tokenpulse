@@ -154,7 +154,7 @@ export function BudgetProgress({ statuses, onManage, stacked = false }: BudgetPr
                       ? 'bg-rose-500 dark:bg-rose-400'
                       : level === 'warn'
                         ? 'bg-amber-500 dark:bg-amber-400'
-                        : 'bg-brand'
+                        : 'bg-brand-gradient'
                   )}
                   style={{ width: `${barWidth}%` }}
                 />
