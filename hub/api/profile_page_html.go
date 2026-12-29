@@ -168,7 +168,10 @@ var publicProfileHTML = template.Must(template.New("profile").Parse(`<!doctype h
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" href="/favicon.ico?v=2" sizes="48x48">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
 <title>{{if .Nickname}}{{.Nickname}}{{else}}@{{.Username}}{{end}} · TokenPulse</title>
 <style>
 :root{color-scheme:light;--bg:{{.Palette.BgL}};--text:{{.Palette.TextL}};--muted:{{.Palette.MutedL}};--accent:{{.Palette.AccentL}};--border:{{.Palette.BorderL}};--pill:{{.Palette.PillBgL}}}

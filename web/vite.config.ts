@@ -10,9 +10,11 @@ function demoSitePlugin(outDir: string): Plugin {
     transformIndexHtml(html) {
       return html
         .replace(/<title>TokenPulse<\/title>/, '<title>TokenPulse — Live Demo</title>')
-        .replace(/\s*<link rel="manifest" href="\.?\/manifest\.json" \/>/, '')
-        .replace(/href="\/favicon\.svg"/, 'href="./favicon.svg"')
-        .replace(/href="\/apple-touch-icon\.png"/, 'href="./apple-touch-icon.png"');
+        .replace(/\s*<link rel="manifest" href="\.?\/manifest\.json(?:\?[^"]*)?" \/>/, '')
+        .replace(
+          /href="\/(favicon\.ico|favicon\.svg|icon-192\.png|apple-touch-icon\.png)([^"]*)"/g,
+          'href="./$1$2"'
+        );
     },
     closeBundle() {
       const dir = path.resolve(import.meta.dirname, outDir);

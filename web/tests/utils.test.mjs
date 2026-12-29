@@ -2578,15 +2578,41 @@ describe('PWA manifest and static assets', () => {
     return `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`;
   };
 
-  it('keeps manifest.json, index.html links, and PNG icon dimensions consistent', () => {
+  const readIcoSizes = (filePath) => {
+    const buf = fs.readFileSync(filePath);
+    assert.ok(buf.length >= 6, `ICO too small: ${filePath}`);
+    assert.equal(buf.readUInt16LE(0), 0, `invalid ICO reserved field: ${filePath}`);
+    assert.equal(buf.readUInt16LE(2), 1, `invalid ICO type field: ${filePath}`);
+    const count = buf.readUInt16LE(4);
+    assert.ok(count >= 1 && buf.length >= 6 + count * 16, `truncated ICO directory: ${filePath}`);
+    const sizes = [];
+    for (let i = 0; i < count; i += 1) {
+      const offset = 6 + i * 16;
+      const w = buf[offset] || 256;
+      const h = buf[offset + 1] || 256;
+      sizes.push(`${w}x${h}`);
+    }
+    return sizes;
+  };
+
+  it('keeps manifest.json, index.html links, and PNG/ICO icon dimensions consistent', () => {
     const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
     assert.ok(html.includes('viewport-fit=cover'), 'index.html should include viewport-fit=cover');
-    assert.ok(html.includes('<link rel="manifest" href="/manifest.json" />'), 'index.html should link manifest.json');
-    assert.ok(
-      html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />'),
-      'index.html should link apple-touch-icon.png'
+    assert.match(html, /<link rel="manifest" href="\/manifest\.json\?v=\d+" \/>/, 'index.html should link versioned manifest.json');
+    assert.match(html, /<link rel="icon" href="\/favicon\.ico\?v=\d+" sizes="48x48" \/>/, 'index.html should link versioned favicon.ico');
+    assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\/favicon\.svg\?v=\d+" \/>/, 'index.html should link versioned favicon.svg');
+    assert.match(
+      html,
+      /<link rel="icon" type="image\/png" sizes="192x192" href="\/icon-192\.png\?v=\d+" \/>/,
+      'index.html should link versioned 192x192 PNG icon'
+    );
+    assert.match(
+      html,
+      /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png\?v=\d+" \/>/,
+      'index.html should link versioned apple-touch-icon.png'
     );
     assert.equal(readPngSize(path.join(publicDir, 'apple-touch-icon.png')), '180x180');
+    assert.deepEqual(readIcoSizes(path.join(publicDir, 'favicon.ico')), ['16x16', '32x32', '48x48']);
 
     const manifest = JSON.parse(fs.readFileSync(path.join(publicDir, 'manifest.json'), 'utf8'));
     assert.equal(manifest.name, 'TokenPulse');
@@ -2598,7 +2624,9 @@ describe('PWA manifest and static assets', () => {
     const purposes = new Set();
     for (const icon of manifest.icons) {
       assert.ok(icon.src.startsWith('/'), `icon src should be root-relative: ${icon.src}`);
-      const iconPath = path.join(publicDir, icon.src.slice(1));
+      const [pathname, query = ''] = icon.src.split('?', 2);
+      assert.match(query, /^v=\d+$/, `manifest icon should carry cache-busting version query: ${icon.src}`);
+      const iconPath = path.join(publicDir, pathname.slice(1));
       assert.ok(fs.existsSync(iconPath), `missing icon asset: ${icon.src}`);
       if (icon.type === 'image/png') {
         assert.equal(readPngSize(iconPath), icon.sizes, `PNG dimension mismatch for ${icon.src}`);
