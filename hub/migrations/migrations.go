@@ -1,7 +1,9 @@
 package migrations
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -88,9 +90,19 @@ func RemoveDeletedDeviceFromAlerts(app core.App, deviceID string) error {
 		return err
 	}
 	for _, row := range rows {
+		if err := removeDeletedDeviceFromAlert(app.DB(), row.ID, row.DeviceIDs, deviceID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeDeletedDeviceFromAlert(db dbx.Builder, alertID, rawIDs, deviceID string) error {
+	const maxAttempts = 5
+	for attempts := 0; ; attempts++ {
 		var ids []string
-		if err := json.Unmarshal([]byte(row.DeviceIDs), &ids); err != nil || len(ids) == 0 {
-			continue
+		if err := json.Unmarshal([]byte(rawIDs), &ids); err != nil || len(ids) == 0 {
+			return nil
 		}
 		filtered := make([]string, 0, len(ids))
 		changed := false
@@ -102,20 +114,40 @@ func RemoveDeletedDeviceFromAlerts(app core.App, deviceID string) error {
 			filtered = append(filtered, id)
 		}
 		if !changed {
-			continue
+			return nil
+		}
+		if attempts == maxAttempts {
+			return fmt.Errorf("device_alerts %s changed during all %d cleanup attempts", alertID, maxAttempts)
 		}
 		encoded, err := json.Marshal(filtered)
 		if err != nil {
 			return err
 		}
-		if _, err := app.DB().
-			NewQuery("UPDATE device_alerts SET device_ids = {:device_ids} WHERE id = {:id}").
-			Bind(dbx.Params{"device_ids": string(encoded), "id": row.ID}).
-			Execute(); err != nil {
+		// An empty selection normally means all devices. Never broaden an explicit rule.
+		query := "UPDATE device_alerts SET device_ids = {:device_ids}"
+		if len(filtered) == 0 {
+			query += ", enabled = 0"
+		}
+		result, err := db.NewQuery(query + " WHERE id = {:id} AND device_ids = {:old_device_ids}").
+			Bind(dbx.Params{"device_ids": string(encoded), "id": alertID, "old_device_ids": rawIDs}).
+			Execute()
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
+
+		// A concurrent edit or deletion invalidated the selection. Recheck before retrying.
+		err = db.NewQuery("SELECT COALESCE(device_ids, '') FROM device_alerts WHERE id = {:id}").
+			Bind(dbx.Params{"id": alertID}).Row(&rawIDs)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 	}
-	return nil
 }
 
 func isAdminRecordRequest(e *core.RecordRequestEvent) bool {
@@ -157,8 +189,7 @@ func EnsureSchema(app core.App) error {
 	if err != nil {
 		return err
 	}
-	migrateReportedCosts, err := ensureUsageRecordsCollection(app, devicesCol.Id, usersCol.Id)
-	if err != nil {
+	if err := ensureUsageRecordsCollection(app, devicesCol.Id, usersCol.Id); err != nil {
 		return err
 	}
 	if err := ensureModelPricesCollection(app); err != nil {
@@ -167,14 +198,8 @@ func EnsureSchema(app core.App) error {
 	if err := ensureUsageHourlyRollupsTable(app); err != nil {
 		return err
 	}
-	if migrateReportedCosts {
-		if _, err := app.DB().NewQuery(`
-			UPDATE usage_records
-			SET reported_cost_usd = cost_usd, cost_usd = 0
-			WHERE cost_reported = 1
-		`).Execute(); err != nil {
-			return fmt.Errorf("migrate reported_cost_usd: %w", err)
-		}
+	if err := migrateReportedCosts(app); err != nil {
+		return fmt.Errorf("migrate reported_cost_usd: %w", err)
 	}
 	channelsCol, err := ensureNotificationChannelsCollection(app, usersCol.Id)
 	if err != nil {
@@ -432,14 +457,26 @@ func ensureDevicesCollection(app core.App, usersColID string) (*core.Collection,
 	return col, nil
 }
 
-func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string) (bool, error) {
+func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string) error {
 	col, err := app.FindCollectionByNameOrId("usage_records")
 	isNew := err != nil
 	if isNew {
 		col = core.NewBaseCollection("usage_records")
 	}
 
-	addedReportedCostField := !isNew && col.Fields.GetByName("reported_cost_usd") == nil
+	// Persist the intent before Save can commit the new field. Existing installations
+	// can legitimately have a reported zero alongside a positive Hub estimate.
+	if _, err := app.DB().NewQuery(`CREATE TABLE IF NOT EXISTS usage_pending_migrations (
+		name TEXT PRIMARY KEY
+	) WITHOUT ROWID`).Execute(); err != nil {
+		return fmt.Errorf("ensure usage_pending_migrations: %w", err)
+	}
+	if !isNew && col.Fields.GetByName("reported_cost_usd") == nil {
+		if _, err := app.DB().NewQuery(`INSERT OR IGNORE INTO usage_pending_migrations (name)
+			VALUES ('reported_cost_usd')`).Execute(); err != nil {
+			return fmt.Errorf("mark reported_cost_usd migration pending: %w", err)
+		}
+	}
 	changed := isNew
 	addFieldIfMissing := func(f core.Field) {
 		if col.Fields.GetByName(f.GetName()) == nil {
@@ -538,10 +575,29 @@ func ensureUsageRecordsCollection(app core.App, devicesColID, usersColID string)
 
 	if changed {
 		if err := app.Save(col); err != nil {
-			return false, fmt.Errorf("save usage_records collection: %w", err)
+			return fmt.Errorf("save usage_records collection: %w", err)
 		}
 	}
-	return addedReportedCostField, nil
+	return nil
+}
+
+// Run after the rollup triggers are installed. A failed copy rolls back the marker deletion too.
+func migrateReportedCosts(app core.App) error {
+	return app.RunInTransaction(func(tx core.App) error {
+		result, err := tx.DB().NewQuery(`DELETE FROM usage_pending_migrations WHERE name = 'reported_cost_usd'`).Execute()
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.DB().NewQuery(`
+			UPDATE usage_records
+			SET reported_cost_usd = cost_usd, cost_usd = 0
+			WHERE cost_reported = 1
+		`).Execute()
+		return err
+	})
 }
 
 func ensureModelPricesCollection(app core.App) error {
@@ -580,6 +636,26 @@ func ensureModelPricesCollection(app core.App) error {
 	if changed {
 		if err := app.Save(col); err != nil {
 			return fmt.Errorf("save model_prices collection: %w", err)
+		}
+	}
+	// Count committed mutations even when a temporary override leaves the catalog unchanged.
+	if _, err := app.DB().NewQuery(`CREATE TABLE IF NOT EXISTS model_prices_version (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version >= 0)
+	) WITHOUT ROWID`).Execute(); err != nil {
+		return fmt.Errorf("ensure model_prices_version: %w", err)
+	}
+	if _, err := app.DB().NewQuery(`INSERT OR IGNORE INTO model_prices_version (id, version) VALUES (1, 0)`).Execute(); err != nil {
+		return fmt.Errorf("initialize model_prices_version: %w", err)
+	}
+	for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
+		stmt := fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS model_prices_version_%s
+			AFTER %s ON model_prices
+			BEGIN
+				UPDATE model_prices_version SET version = version + 1 WHERE id = 1;
+			END`, strings.ToLower(event), event)
+		if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
+			return fmt.Errorf("ensure model_prices version trigger for %s: %w", event, err)
 		}
 	}
 	return nil

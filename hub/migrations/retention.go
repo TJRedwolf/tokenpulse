@@ -113,6 +113,7 @@ func StartRetentionLoop(ctx context.Context, app core.App, prices ...*pricing.Se
 
 type retentionRecord struct {
 	ID               string  `db:"id"`
+	RecordedAt       string  `db:"recorded_at"`
 	Model            string  `db:"model"`
 	CostUSD          float64 `db:"cost_usd"`
 	InputTokens      int64   `db:"input_tokens"`
@@ -135,21 +136,27 @@ func retentionPricingPending(ctx context.Context, txApp core.App) (bool, error) 
 	return pending, err
 }
 
-// Model aliases and prefix matching can depend on other catalog entries. A
-// timestamp alone misses deletes and edits within the same millisecond.
-func retentionPriceSnapshot(ctx context.Context, app core.App) (string, error) {
-	var snapshot string
-	err := app.DB().NewQuery(`SELECT json_group_array(json_array(
+type retentionPriceState struct {
+	version int64
+	catalog string
+}
+
+// Read the entire catalog (including aliases) and its revision in one SQLite snapshot.
+// The revision also detects a temporary free override removed before we take the write lock.
+func retentionPriceSnapshot(ctx context.Context, app core.App) (retentionPriceState, error) {
+	var snapshot retentionPriceState
+	err := app.DB().NewQuery(`SELECT version, (SELECT json_group_array(json_array(
 		id, model, input_cost_per_token, output_cost_per_token, cache_read_cost_per_token,
 		cache_read_price_set, cache_write_cost_per_token, is_override, updated_at
-	) ORDER BY model) FROM model_prices`).WithContext(ctx).Row(&snapshot)
+	) ORDER BY model) FROM model_prices) FROM model_prices_version WHERE id = 1`).
+		WithContext(ctx).Row(&snapshot.version, &snapshot.catalog)
 	return snapshot, err
 }
 
-func loadRetentionPrices(ctx context.Context, app core.App) (*pricing.Service, string, error) {
+func loadRetentionPrices(ctx context.Context, app core.App) (*pricing.Service, retentionPriceState, error) {
 	snapshot, err := retentionPriceSnapshot(ctx, app)
 	if err != nil {
-		return nil, "", err
+		return nil, snapshot, err
 	}
 	// Standalone pruning has no loop to supply the Hub service. Cache the
 	// local reader per app so its price hooks are installed only once.
@@ -157,10 +164,10 @@ func loadRetentionPrices(ctx context.Context, app core.App) (*pricing.Service, s
 		return pricing.NewService(app)
 	}).(*pricing.Service)
 	if prices == nil {
-		return nil, "", errors.New("retention pricing is unavailable")
+		return nil, snapshot, errors.New("retention pricing is unavailable")
 	}
 	if err := prices.LoadFromDB(); err != nil {
-		return nil, "", err
+		return nil, snapshot, err
 	}
 	return prices, snapshot, nil
 }
@@ -200,7 +207,8 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(retentionTimeLayout)
 
 	var prices *pricing.Service
-	var snapshot string
+	var snapshot retentionPriceState
+	var afterTime, afterID string
 	var priceRetries int
 	var totalDeleted int64
 	for {
@@ -209,10 +217,11 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 		}
 		var batch []retentionRecord
 		if err := app.DB().
-			NewQuery(`SELECT id, model, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-				FROM usage_records WHERE recorded_at < {:cutoff} ORDER BY recorded_at, id LIMIT {:limit}`).
+			NewQuery(`SELECT id, recorded_at, model, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+				FROM usage_records WHERE recorded_at < {:cutoff} AND (recorded_at, id) > ({:afterTime}, {:afterID})
+				ORDER BY recorded_at, id LIMIT {:limit}`).
 			WithContext(ctx).
-			Bind(dbx.Params{"cutoff": cutoff, "limit": retentionBatchSize}).
+			Bind(dbx.Params{"cutoff": cutoff, "afterTime": afterTime, "afterID": afterID, "limit": retentionBatchSize}).
 			All(&batch); err != nil {
 			return totalDeleted, fmt.Errorf("select expired usage_records: %w", err)
 		}
@@ -220,39 +229,40 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 			break
 		}
 
-		placeholders := make([]string, len(batch))
+		placeholders := make([]string, 0, len(batch))
 		params := make(dbx.Params, len(batch)+1)
 		var paid, unpriced, free []string
 		for i, row := range batch {
 			key := fmt.Sprintf("id_%d", i)
-			placeholders[i] = "{:" + key + "}"
-			params[key] = row.ID
+			placeholder := "{:" + key + "}"
 			if row.CostUSD > 0 {
-				paid = append(paid, placeholders[i])
-				continue
-			}
-			if row.InputTokens+row.OutputTokens+row.CacheReadTokens+row.CacheWriteTokens <= 0 {
-				continue
-			}
-			// A lookup may refresh the catalog from SQLite. Resolve it before taking the write lock.
-			if prices == nil {
-				var err error
-				prices, snapshot, err = loadRetentionPrices(ctx, app)
-				if err != nil {
-					return totalDeleted, fmt.Errorf("load retention prices: %w", err)
+				paid = append(paid, placeholder)
+			} else if row.InputTokens+row.OutputTokens+row.CacheReadTokens+row.CacheWriteTokens > 0 {
+				// A lookup may refresh the catalog from SQLite. Resolve it before taking the write lock.
+				if prices == nil {
+					var err error
+					prices, snapshot, err = loadRetentionPrices(ctx, app)
+					if err != nil {
+						return totalDeleted, fmt.Errorf("load retention prices: %w", err)
+					}
+				}
+				cost, quoted := prices.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
+				if !quoted {
+					unpriced = append(unpriced, placeholder)
+				} else if cost == 0 {
+					free = append(free, placeholder)
+				} else {
+					// Startup backfill still needs the raw row to adjust its hourly cost.
+					continue
 				}
 			}
-			cost, quoted := prices.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
-			if !quoted {
-				unpriced = append(unpriced, placeholders[i])
-			} else if cost == 0 {
-				free = append(free, placeholders[i])
-			}
+			placeholders = append(placeholders, placeholder)
+			params[key] = row.ID
 		}
 		params["cutoff"] = cutoff
 		filter := " WHERE recorded_at < {:cutoff} AND id IN (" + strings.Join(placeholders, ", ") + ")"
 		// A paid row that became zero needs a fresh quote before it can be deleted.
-		if len(paid) == len(batch) {
+		if len(paid) == len(placeholders) {
 			filter += " AND cost_usd > 0"
 		} else if len(paid) > 0 {
 			filter += " AND (cost_usd > 0 OR id NOT IN (" + strings.Join(paid, ", ") + "))"
@@ -272,7 +282,7 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 				return nil
 			}
 			// A zero amount cannot tell us whether a free quote appeared or disappeared.
-			if len(unpriced)+len(free) > 0 {
+			if len(unpriced)+len(free) > 0 || len(placeholders) < len(batch) {
 				current, err := retentionPriceSnapshot(ctx, txApp)
 				if err != nil {
 					return fmt.Errorf("verify retention prices: %w", err)
@@ -280,6 +290,9 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 				if current != snapshot {
 					return errRetentionPricesChanged
 				}
+			}
+			if len(placeholders) == 0 {
+				return nil
 			}
 			if _, err := txApp.DB().NewQuery(`INSERT INTO usage_archived_keys (device, dedup_key)
 				SELECT device, dedup_key FROM usage_records` + filter + ` ON CONFLICT(device, dedup_key) DO NOTHING`).
@@ -303,7 +316,7 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 				return err
 			}
 			affected, err = result.RowsAffected()
-			if err == nil && affected != int64(len(batch)) {
+			if err == nil && affected != int64(len(placeholders)) {
 				return errRetentionPricesChanged
 			}
 			return err
@@ -320,6 +333,9 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 		}
 		priceRetries = 0
 		totalDeleted += affected
+		// Advance past deferred rows only after a successful batch. Retries re-read the same page.
+		last := batch[len(batch)-1]
+		afterTime, afterID = last.RecordedAt, last.ID
 		if err := ctx.Err(); err != nil {
 			return totalDeleted, err
 		}

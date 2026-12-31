@@ -3,6 +3,7 @@ package migrations_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
@@ -325,6 +328,173 @@ func TestEnsureSchemaLocksSignupByDefaultAndHonorsEnv(t *testing.T) {
 	}
 	if usersCol.CreateRule == nil || *usersCol.CreateRule != "" {
 		t.Fatalf("expected users.CreateRule to be empty string when TOKENPULSE_ALLOW_SIGNUP=true, got %v", usersCol.CreateRule)
+	}
+}
+
+func newMigrationMemoryApp(t *testing.T) core.App {
+	t.Helper()
+	app := core.NewBaseApp(core.BaseAppConfig{
+		DataDir: ".",
+		DBConnect: func(path string) (*dbx.DB, error) {
+			return dbx.Open("sqlite", "file:"+t.Name()+"-"+path+"?mode=memory&cache=shared")
+		},
+	})
+	t.Cleanup(func() { app.ResetBootstrapState() })
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func execMigrationSQL(t *testing.T, app core.App, statements ...string) {
+	t.Helper()
+	for _, stmt := range statements {
+		if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestModelPricesVersionTracksCommittedWrites(t *testing.T) {
+	app := newMigrationMemoryApp(t)
+	check := func(want int64) {
+		t.Helper()
+		var got int64
+		if err := app.DB().NewQuery("SELECT version FROM model_prices_version WHERE id = 1").Row(&got); err != nil || got != want {
+			t.Fatalf("version = %d, want %d, err=%v", got, want, err)
+		}
+	}
+	check(0)
+	execMigrationSQL(t, app, `INSERT INTO model_prices (id, model) VALUES ('a', 'price-a'), ('b', 'price-b')`)
+	check(2)
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	execMigrationSQL(t, app, `UPDATE model_prices SET input_cost_per_token = 1 WHERE id = 'a'`)
+	check(3)
+	if err := app.RunInTransaction(func(tx core.App) error {
+		if _, err := tx.DB().NewQuery("DELETE FROM model_prices").Execute(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}); err != context.Canceled {
+		t.Fatalf("rollback: %v", err)
+	}
+	check(3)
+	execMigrationSQL(t, app, "DELETE FROM model_prices")
+	check(5)
+}
+
+// Install a free override after the initial snapshot, then clear it after the quote.
+// Both edits finish their real recalculations before the pruning transaction starts.
+type retentionABAApp struct {
+	core.App
+	writer   *pricing.Service
+	inserted bool
+	attempts int
+}
+
+func (app *retentionABAApp) FindAllRecords(collection any, conditions ...dbx.Expression) ([]*core.Record, error) {
+	if collection == "model_prices" && !app.inserted {
+		app.inserted = true
+		if _, err := app.writer.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "temporary-free"}); err != nil {
+			return nil, err
+		}
+	}
+	return app.App.FindAllRecords(collection, conditions...)
+}
+
+func (app *retentionABAApp) RunInTransaction(fn func(core.App) error) error {
+	app.attempts++
+	if app.attempts == 1 {
+		if err := app.writer.ResetManualOverride("temporary-free"); err != nil {
+			return err
+		}
+	}
+	return app.App.RunInTransaction(fn)
+}
+
+func TestPruneRetriesAfterTemporaryFreeOverride(t *testing.T) {
+	base := newMigrationMemoryApp(t)
+	execMigrationSQL(t, base, `INSERT INTO usage_records (id, dedup_key, model, input_tokens, recorded_at)
+		VALUES ('a', 'a', 'temporary-free', 17, '2020-01-01 00:00:00.000Z')`)
+	if err := migrations.EnsureSchema(base); err != nil {
+		t.Fatal(err)
+	}
+	app := &retentionABAApp{App: base, writer: pricing.NewService(base)}
+	if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != 1 || app.attempts != 2 {
+		t.Fatalf("pruned=%d attempts=%d err=%v", n, app.attempts, err)
+	}
+	var unpriced, free, pending int
+	if err := app.DB().NewQuery(`SELECT archived_unpriced_tokens, archived_free_tokens,
+		(SELECT COUNT(*) FROM pricing_pending_recalculations) FROM usage_hourly_rollups`).
+		Row(&unpriced, &free, &pending); err != nil || unpriced != 17 || free != 0 || pending != 0 {
+		t.Fatalf("unpriced=%d free=%d pending=%d err=%v", unpriced, free, pending, err)
+	}
+}
+
+func TestPruneSkipsBillableZeroCostsAcrossBatches(t *testing.T) {
+	app := newMigrationMemoryApp(t)
+	prices := pricing.NewService(app)
+	if _, err := prices.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "billable", InputCostPerToken: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prices.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "free-model"}); err != nil {
+		t.Fatal(err)
+	}
+	// A full deferred page and a mixed page share the same timestamp.
+	execMigrationSQL(t, app,
+		`WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 1001)
+		INSERT INTO usage_records (id, dedup_key, model, input_tokens, recorded_at)
+		SELECT printf('a%04d', n), printf('a%04d', n), 'billable', 2, '2020-01-01 00:00:00.000Z' FROM rows`,
+		`INSERT INTO usage_records (id, dedup_key, model, input_tokens, cost_usd, recorded_at) VALUES
+			('b', 'b', 'paid-model', 2, 1, '2020-01-01 00:00:00.000Z'),
+			('c', 'c', 'free-model', 3, 0, '2020-01-01 00:00:00.000Z'),
+			('d', 'd', 'missing-model', 4, 0, '2020-01-01 00:00:00.000Z')`,
+		`INSERT INTO pricing_pending_recalculations (model, last_row_id) VALUES ('pending-model', 50)`)
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	prune := func(want int64) {
+		t.Helper()
+		if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != want {
+			t.Fatalf("pruned=%d want=%d err=%v", n, want, err)
+		}
+	}
+	prune(0)
+	execMigrationSQL(t, app, "DELETE FROM pricing_pending_recalculations")
+	prune(3)
+	var raw, archived, unpriced, free int
+	if err := app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records WHERE model = 'billable'),
+		(SELECT COUNT(*) FROM usage_archived_keys), SUM(archived_unpriced_tokens), SUM(archived_free_tokens)
+		FROM usage_hourly_rollups`).Row(&raw, &archived, &unpriced, &free); err != nil {
+		t.Fatal(err)
+	}
+	if raw != 1001 || archived != 3 || unpriced != 4 || free != 3 {
+		t.Fatalf("raw=%d archived=%d unpriced=%d free=%d", raw, archived, unpriced, free)
+	}
+	if n, err := prices.BackfillZeroCosts(); err != nil || n != 1001 {
+		t.Fatalf("backfill=%d err=%v", n, err)
+	}
+	var priced int
+	if err := app.DB().NewQuery(`SELECT COUNT(*) FROM usage_records WHERE model = 'billable' AND cost_usd > 0`).
+		Row(&priced); err != nil || priced != 1001 {
+		t.Fatalf("positive-cost rows after backfill=%d err=%v", priced, err)
+	}
+	prune(1001)
+	if err := app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records WHERE model = 'billable'),
+		(SELECT COUNT(*) FROM usage_archived_keys WHERE dedup_key GLOB 'a*')`).
+		Row(&raw, &archived); err != nil || raw != 0 || archived != 1001 {
+		t.Fatalf("billable rows after prune: raw=%d archived=%d err=%v", raw, archived, err)
+	}
+	var cost float64
+	if err := app.DB().NewQuery(`SELECT cost_usd FROM usage_hourly_rollups WHERE model = 'billable'`).
+		Row(&cost); err != nil || cost != 1001 {
+		t.Fatalf("archived billable cost=%v err=%v", cost, err)
 	}
 }
 
@@ -719,6 +889,162 @@ func TestNotificationSchemaIdempotentUpgrade(t *testing.T) {
 	if err := app.Save(repRec); err != nil {
 		t.Fatalf("expected upgraded report_schedules to accept frequency=monthly: %v", err)
 	}
+}
+
+func TestRemoveDeletedDeviceDisablesOnlyEmptiedRules(t *testing.T) {
+	app := newMigrationMemoryApp(t)
+	execMigrationSQL(t, app, `INSERT INTO device_alerts (id, device_ids, enabled) VALUES
+		('last', '["gone"]', 1), ('some', '["gone","keep"]', 1),
+		('all', '[]', 1), ('off', '["keep","gone"]', 0)`)
+	checkRule := func(id, wantIDs string, wantEnabled bool) {
+		t.Helper()
+		var ids string
+		var enabled bool
+		if err := app.DB().NewQuery("SELECT device_ids, enabled FROM device_alerts WHERE id = {:id}").
+			Bind(dbx.Params{"id": id}).Row(&ids, &enabled); err != nil || ids != wantIDs || enabled != wantEnabled {
+			t.Fatalf("rule %s: ids=%s enabled=%t, want ids=%s enabled=%t, err=%v", id, ids, enabled, wantIDs, wantEnabled, err)
+		}
+	}
+	for _, device := range []string{"gone", "unrelated"} {
+		if err := migrations.RemoveDeletedDeviceFromAlerts(app, device); err != nil {
+			t.Fatal(err)
+		}
+		checkRule("last", "[]", false)
+		checkRule("some", `["keep"]`, true)
+		checkRule("all", "[]", true)
+		checkRule("off", `["keep"]`, false)
+	}
+	if err := migrations.RemoveDeletedDeviceFromAlerts(app, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	checkRule("some", "[]", false)
+	checkRule("all", "[]", true)
+}
+
+type alertCleanupApp struct {
+	core.App
+	db dbx.Builder
+}
+
+func (app *alertCleanupApp) DB() dbx.Builder { return app.db }
+
+type alertCleanupDB struct {
+	dbx.Builder
+	beforeUpdate func()
+}
+
+func (db *alertCleanupDB) NewQuery(query string) *dbx.Query {
+	// Interleave a committed edit between the cleanup read and write.
+	if db.beforeUpdate != nil && strings.HasPrefix(query, "UPDATE device_alerts ") {
+		db.beforeUpdate()
+	}
+	return db.Builder.NewQuery(query)
+}
+
+func TestRemoveDeletedDeviceFromAlertsConcurrentChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, initial, edit, wantIDs string
+		wantEnabled                  bool
+	}{
+		{"reselected", `["A"]`, `UPDATE device_alerts SET device_ids = '["B"]'`, `["B"]`, true},
+		{"added device", `["A"]`, `UPDATE device_alerts SET device_ids = '["A","B"]'`, `["B"]`, true},
+		{"removed other device", `["A","B"]`, `UPDATE device_alerts SET device_ids = '["A"]'`, "[]", false},
+		{"deleted rule", `["A"]`, "DELETE FROM device_alerts", "", false},
+		{"no conflict", `["A"]`, "", "[]", false},
+		{"empty array", "[]", "", "[]", true},
+		{"invalid JSON", `["A"`, "", `["A"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newMigrationMemoryApp(t)
+			if _, err := app.DB().NewQuery("INSERT INTO device_alerts (id, device_ids, enabled) VALUES ('rule', {:ids}, 1)").
+				Bind(dbx.Params{"ids": tc.initial}).Execute(); err != nil {
+				t.Fatal(err)
+			}
+			db := &alertCleanupDB{Builder: app.DB()}
+			if tc.edit != "" {
+				db.beforeUpdate = sync.OnceFunc(func() { execMigrationSQL(t, app, tc.edit) })
+			}
+			if err := migrations.RemoveDeletedDeviceFromAlerts(&alertCleanupApp{App: app, db: db}, "A"); err != nil {
+				t.Fatal(err)
+			}
+			var ids string
+			var enabled bool
+			err := app.DB().NewQuery("SELECT device_ids, enabled FROM device_alerts WHERE id = 'rule'").Row(&ids, &enabled)
+			if tc.wantIDs == "" {
+				if err != sql.ErrNoRows {
+					t.Fatalf("expected deleted rule, got ids=%s err=%v", ids, err)
+				}
+				return
+			}
+			if err != nil || ids != tc.wantIDs || enabled != tc.wantEnabled {
+				t.Fatalf("ids=%s enabled=%t, want ids=%s enabled=%t, err=%v", ids, enabled, tc.wantIDs, tc.wantEnabled, err)
+			}
+		})
+	}
+}
+
+func TestRemoveDeletedDeviceFromAlertsPersistentConflict(t *testing.T) {
+	app := newMigrationMemoryApp(t)
+	execMigrationSQL(t, app, `INSERT INTO device_alerts (id, device_ids, enabled) VALUES ('rule', '["A"]', 1)`)
+	db := &alertCleanupDB{Builder: app.DB()}
+	attempts := 0
+	db.beforeUpdate = func() {
+		attempts++
+		if attempts > 5 {
+			t.Fatal("cleanup exceeded 5 write attempts")
+		}
+		execMigrationSQL(t, app, fmt.Sprintf(`UPDATE device_alerts SET device_ids = '["A","B%d"]' WHERE id = 'rule'`, attempts))
+	}
+	err := migrations.RemoveDeletedDeviceFromAlerts(&alertCleanupApp{App: app, db: db}, "A")
+	if attempts != 5 || err == nil || !strings.Contains(err.Error(), "device_alerts rule") || !strings.Contains(err.Error(), "5 cleanup attempts") {
+		t.Fatalf("expected conflict error for rule after 5 attempts, got attempts=%d err=%v", attempts, err)
+	}
+	var ids string
+	var enabled bool
+	if err := app.DB().NewQuery("SELECT device_ids, enabled FROM device_alerts WHERE id = 'rule'").
+		Row(&ids, &enabled); err != nil || ids != `["A","B5"]` || !enabled {
+		t.Fatalf("expected latest edit to survive, got ids=%s enabled=%t err=%v", ids, enabled, err)
+	}
+}
+
+func TestReportedCostMigrationResumesAfterCopyFailure(t *testing.T) {
+	app := newMigrationMemoryApp(t)
+	usage, err := app.FindCollectionByNameOrId("usage_records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage.Fields.RemoveByName("reported_cost_usd")
+	if err := app.Save(usage); err != nil {
+		t.Fatal(err)
+	}
+	execMigrationSQL(t, app,
+		`INSERT INTO usage_records (id, dedup_key, cost_reported, cost_usd, recorded_at)
+			VALUES ('old', 'old', 1, 12.5, '2020-01-01 00:00:00.000Z')`,
+		`CREATE TRIGGER interrupt_copy BEFORE UPDATE OF cost_usd ON usage_records
+			BEGIN SELECT RAISE(ABORT, 'interrupted copy'); END`)
+	if err := migrations.EnsureSchema(app); err == nil || !strings.Contains(err.Error(), "interrupted copy") {
+		t.Fatalf("expected interrupted copy, got %v", err)
+	}
+	check := func(wantReported, wantCost float64) {
+		t.Helper()
+		var reported, cost, rollup float64
+		if err := app.DB().NewQuery(`SELECT reported_cost_usd, cost_usd,
+			(SELECT cost_usd FROM usage_hourly_rollups) FROM usage_records WHERE id = 'old'`).
+			Row(&reported, &cost, &rollup); err != nil || reported != wantReported || cost != wantCost || rollup != wantCost {
+			t.Fatalf("reported=%v cost=%v rollup=%v err=%v", reported, cost, rollup, err)
+		}
+	}
+	check(0, 12.5)
+	execMigrationSQL(t, app, "DROP TRIGGER interrupt_copy")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	check(12.5, 0)
+	execMigrationSQL(t, app, "UPDATE usage_records SET cost_usd = 3 WHERE id = 'old'")
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	check(12.5, 3)
 }
 
 func TestEnsureSchemaMigratesLegacyReportedCostToReportedCostUSD(t *testing.T) {
