@@ -52,7 +52,16 @@ type otlpResourceMetrics struct {
 	ScopeMetrics []otlpScopeMetrics `json:"scopeMetrics"`
 }
 
+// All new watermarks include this separator, even for empty scopes, so an
+// unscoped sample can never become a legacy baseline for a different scope.
+const otlpScopeSeparator = "#"
+
 type otlpScopeMetrics struct {
+	Scope struct {
+		Name       string     `json:"name"`
+		Version    string     `json:"version"`
+		Attributes []struct{} `json:"attributes"` // Count only, never retain attribute values.
+	} `json:"scope"`
 	Metrics []otlpMetric `json:"metrics"`
 }
 
@@ -165,8 +174,17 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		resAttrs := attrsToMap(resource.Resource.Attributes)
-		for _, scope := range resource.ScopeMetrics {
-			for _, metric := range scope.Metrics {
+		for _, sm := range resource.ScopeMetrics {
+			if len(sm.Scope.Attributes) > maxOTLPAttrsPerEntity {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, errOTLPLimitExceeded.Error())
+				return
+			}
+			var scopeHash string
+			if sm.Scope.Name != "" || sm.Scope.Version != "" {
+				encoded, _ := json.Marshal([2]string{sm.Scope.Name, sm.Scope.Version})
+				scopeHash = protocol.HashOneWay(string(encoded))
+			}
+			for _, metric := range sm.Metrics {
 				if !strings.Contains(strings.ToLower(metric.Name), "token") {
 					continue
 				}
@@ -227,7 +245,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 							sessionID:   sessionID,
 							projectPath: projectPath,
 							bucket:      bucket,
-							streamKey:   "otlp:" + protocol.HashOneWay(string(stream)),
+							streamKey:   "otlp:" + protocol.HashOneWay(string(stream)) + otlpScopeSeparator + scopeHash,
 							tsNano:      tsNano,
 						})
 						if len(prepared) > maxOTLPRecordsPerRequest {
@@ -274,7 +292,8 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 					hasPendingWM = true
 				}
 				tsNano := p.tsNano
-				messageID := fmt.Sprintf("%s|%t|%d|%d", p.streamKey, p.isGauge, p.temporality, tsNano)
+				// Preserve the original dedup key for absent or empty scopes.
+				messageID := fmt.Sprintf("%s|%t|%d|%d", strings.TrimSuffix(p.streamKey, otlpScopeSeparator), p.isGauge, p.temporality, tsNano)
 				if tsNano <= 0 {
 					tsNano = now.UnixNano()
 					messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, r.seq.Add(1))
@@ -311,7 +330,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 		}()
 	}
 
-	r.persistAndAck(w, len(records))
+	r.persistAndAck(w, len(records), mediaType)
 }
 
 func isValidOTLPTimestamp(tsNano int64, now time.Time) bool {
@@ -331,8 +350,20 @@ func isValidOTLPTimestamp(tsNano int64, now time.Time) bool {
 
 func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) (int64, store.TokenWatermark, bool) {
 	prev, exists := r.cumState[key]
+	baselineOnly := false
 	if checkpoint != nil {
 		prev, exists = checkpoint.GetWatermark(key)
+		if !exists {
+			// Old keys identify the stream without its scope. Resume empty scopes
+			// directly. For named/versioned scopes the old total cannot be attributed,
+			// so use only its timestamp and start accounting after the first fresh sample.
+			legacyKey, scopeHash, _ := strings.Cut(key, otlpScopeSeparator)
+			prev, exists = checkpoint.GetWatermark(legacyKey)
+			baselineOnly = exists && scopeHash != ""
+			if baselineOnly && ts == 0 && prev.SampleUnixNano > 0 {
+				return 0, store.TokenWatermark{}, false
+			}
+		}
 	}
 	// A new start time creates a separate stream. Within one stream, ignore
 	// duplicate or older timestamps even if the counter also fell. Only a
@@ -340,7 +371,11 @@ func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key stri
 	if exists && ts > 0 && ts <= prev.SampleUnixNano {
 		return 0, store.TokenWatermark{}, false
 	}
-	wm := store.TokenWatermark{Total: val, SampleUnixNano: ts}
+	// Untimestamped samples can change the total but must preserve the last known timestamp for replay checks.
+	wm := store.TokenWatermark{Total: val, SampleUnixNano: max(ts, prev.SampleUnixNano)}
+	if baselineOnly {
+		return 0, wm, true
+	}
 	if !exists || val < prev.Total {
 		return val, wm, true
 	}

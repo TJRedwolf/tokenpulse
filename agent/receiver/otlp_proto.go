@@ -286,6 +286,38 @@ func decodeOTLPAnyValue(data []byte, dst *otlpAttribute) error {
 	return nil
 }
 
+func decodeOTLPInstrumentationScope(data []byte, sm *otlpScopeMetrics) error {
+	c := protoCursor{b: data}
+	for !c.eof() {
+		field, wt, err := c.readTag()
+		if err != nil {
+			return err
+		}
+		if wt != wireBytes || field > 3 {
+			if err := c.skip(wt); err != nil {
+				return err
+			}
+			continue
+		}
+		raw, err := c.readBytes()
+		if err != nil {
+			return err
+		}
+		switch field {
+		case 1:
+			sm.Scope.Name = string(raw)
+		case 2:
+			sm.Scope.Version = string(raw)
+		case 3: // Count repeated attributes across merged scope messages without decoding their values.
+			if len(sm.Scope.Attributes) >= maxOTLPAttrsPerEntity {
+				return errOTLPLimitExceeded
+			}
+			sm.Scope.Attributes = append(sm.Scope.Attributes, struct{}{})
+		}
+	}
+	return nil
+}
+
 func decodeOTLPScopeMetrics(data []byte, lim *protoDecodeLimits) (otlpScopeMetrics, error) {
 	var sm otlpScopeMetrics
 	c := protoCursor{b: data}
@@ -293,6 +325,16 @@ func decodeOTLPScopeMetrics(data []byte, lim *protoDecodeLimits) (otlpScopeMetri
 		field, wt, err := c.readTag()
 		if err != nil {
 			return sm, err
+		}
+		if field == 1 && wt == wireBytes { // InstrumentationScope scope
+			raw, err := c.readBytes()
+			if err != nil {
+				return sm, err
+			}
+			if err := decodeOTLPInstrumentationScope(raw, &sm); err != nil {
+				return sm, err
+			}
+			continue
 		}
 		if field == 2 && wt == wireBytes { // repeated Metric metrics
 			if err := lim.addContainer(); err != nil {

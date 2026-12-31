@@ -176,7 +176,7 @@ func (r *Receiver) stageRecords(checkpoint *store.Checkpoint, records []protocol
 	}
 }
 
-func (r *Receiver) persistAndAck(w http.ResponseWriter, accepted int) {
+func (r *Receiver) persistAndAck(w http.ResponseWriter, accepted int, mediaType string) {
 	if r.store != nil {
 		if r.store.Dirty() {
 			if err := r.store.Save(); err != nil {
@@ -188,12 +188,18 @@ func (r *Receiver) persistAndAck(w http.ResponseWriter, accepted int) {
 			r.onQueued()
 		}
 	}
+	if mediaType == "application/x-protobuf" || mediaType == "application/protobuf" {
+		// A successful ExportMetricsServiceResponse has no fields on the wire.
+		w.Header().Set("Content-Type", mediaType)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": accepted})
 }
 
 func (r *Receiver) accept(w http.ResponseWriter, checkpoint *store.Checkpoint, records []protocol.UsageRecordDTO) {
 	r.stageRecords(checkpoint, records)
-	r.persistAndAck(w, len(records))
+	r.persistAndAck(w, len(records), "application/json")
 }
 
 // Handler returns the HTTP handler for /healthz, /v1/metrics, /v1/traces, /v1/logs, and /hook.

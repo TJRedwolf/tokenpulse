@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -629,6 +630,338 @@ func encodeProtoKV(k, v string) []byte {
 	anyVal := appendProtoBytes(nil, 1, []byte(v))
 	kv := appendProtoBytes(nil, 1, []byte(k))
 	return appendProtoBytes(kv, 2, anyVal)
+}
+
+type metricScopeSample struct {
+	name, version    string
+	start, ts, total int64
+}
+
+func scopedMetricsRequest(mediaType string, samples ...metricScopeSample) *http.Request {
+	if mediaType == "application/json" {
+		var scopes []string
+		for _, s := range samples {
+			scope := "" // Omit the scope in JSON and encode an empty message in Protobuf.
+			if s.name != "" || s.version != "" {
+				scope = fmt.Sprintf(`"scope":{"name":%q,"version":%q,"attributes":[{"key":"ignored","value":{"stringValue":"private-attribute"}}]},`, s.name, s.version)
+			}
+			scopes = append(scopes, fmt.Sprintf(`{%s"metrics":[{"name":"fixture.tokens","sum":{"aggregationTemporality":2,"dataPoints":[{
+				"startTimeUnixNano":"%d","timeUnixNano":"%d","asInt":"%d","attributes":[{"key":"model","value":{"stringValue":"m"}},{"key":"type","value":{"stringValue":"input"}}]
+			}]}}]}`, scope, s.start, s.ts, s.total))
+		}
+		payload := fmt.Sprintf(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.instance.id","value":{"stringValue":"private-instance"}}]},"scopeMetrics":[%s]}]}`, strings.Join(scopes, ","))
+		return newJSONPostRequest("/v1/metrics", strings.NewReader(payload))
+	}
+	resource := appendProtoBytes(nil, 1, encodeProtoKV("service.instance.id", "private-instance"))
+	rm := appendProtoBytes(nil, 1, resource)
+	for _, s := range samples {
+		var scope []byte
+		if s.name != "" || s.version != "" {
+			scope = appendProtoBytes(scope, 1, []byte(s.name))
+			scope = appendProtoBytes(scope, 2, []byte(s.version))
+			scope = appendProtoBytes(scope, 3, encodeProtoKV("ignored", "private-other"))
+		}
+		point := appendProtoFixed64(nil, 2, uint64(s.start))
+		point = appendProtoFixed64(point, 3, uint64(s.ts))
+		point = appendProtoFixed64(point, 6, uint64(s.total))
+		point = appendProtoBytes(point, 7, encodeProtoKV("model", "m"))
+		point = appendProtoBytes(point, 7, encodeProtoKV("type", "input"))
+		sum := appendProtoBytes(nil, 1, point)
+		sum = appendProtoVarint(appendProtoVarint(sum, 2<<3|wireVarint), 2)
+		metric := appendProtoBytes(nil, 1, []byte("fixture.tokens"))
+		metric = appendProtoBytes(metric, 7, sum)
+		sm := appendProtoBytes(nil, 1, scope)
+		rm = appendProtoBytes(rm, 2, appendProtoBytes(sm, 2, metric))
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(appendProtoBytes(nil, 1, rm)))
+	req.Header.Set("Content-Type", mediaType)
+	return req
+}
+
+func sendScopedMetrics(t *testing.T, h http.Handler, mediaType string, samples ...metricScopeSample) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, scopedMetricsRequest(mediaType, samples...))
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != mediaType {
+		t.Fatalf("metrics response: status %d, type %q", w.Code, w.Header().Get("Content-Type"))
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("private-")) || (mediaType != "application/json" && w.Body.Len() != 0) {
+		t.Fatal("unexpected metrics response body")
+	}
+}
+
+func openMetricStore(t *testing.T, path string) *store.Store {
+	t.Helper()
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func checkMetricQueue(t *testing.T, st *store.Store, want ...int64) {
+	t.Helper()
+	seen := make(map[string]bool)
+	var got []int64
+	for _, record := range st.PeekBatch(st.QueueLen()) {
+		if protocol.ValidateUsageRecord(record) != nil || seen[record.DedupKey] {
+			t.Fatal("invalid or duplicate metric record")
+		}
+		seen[record.DedupKey] = true
+		got = append(got, record.InputTokens)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("queued input tokens = %v, want %v", got, want)
+	}
+}
+
+func TestOTLPMetricScopeStreams(t *testing.T) {
+	for _, format := range []string{"application/json", "application/x-protobuf"} {
+		for _, tc := range []struct {
+			label string
+			a, b  metricScopeSample
+		}{
+			{"name", metricScopeSample{"private-a", "private-v1", 1, 10, 100}, metricScopeSample{"private-b", "private-v1", 1, 10, 200}},
+			{"version", metricScopeSample{"private-a", "private-v1", 1, 10, 100}, metricScopeSample{"private-a", "private-v2", 1, 10, 200}},
+			{"different start", metricScopeSample{"private-a", "private-v1", 1, 10, 100}, metricScopeSample{"private-b", "private-v1", 2, 10, 200}},
+			{"unnamed first", metricScopeSample{"", "", 1, 10, 100}, metricScopeSample{"private-b", "", 1, 10, 200}},
+			{"unnamed last", metricScopeSample{"private-b", "", 1, 10, 100}, metricScopeSample{"", "", 1, 10, 200}},
+			{"version only", metricScopeSample{"", "private-v1", 1, 10, 100}, metricScopeSample{"", "", 1, 10, 200}},
+		} {
+			t.Run(format+"/"+tc.label, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "state.json")
+				st := openMetricStore(t, path)
+				h := NewPersistent("", st, nil).Handler()
+				a, b := tc.a, tc.b
+				sendScopedMetrics(t, h, format, a, b)
+				checkMetricQueue(t, st, 100, 200)
+				sendScopedMetrics(t, h, format, a, b)
+				checkMetricQueue(t, st, 100, 200)
+
+				st = openMetricStore(t, path)
+				h = NewPersistent("", st, nil).Handler()
+				sendScopedMetrics(t, h, "application/json", b, a)
+				sendScopedMetrics(t, h, "application/x-protobuf", a, b)
+				checkMetricQueue(t, st, 100, 200)
+				a.ts, a.total, b.ts, b.total = 20, 130, 20, 205
+				sendScopedMetrics(t, h, "application/protobuf", b, a)
+				sendScopedMetrics(t, h, "application/json", tc.a, tc.b) // stale after the increase
+				a.ts, a.total, b.ts, b.total = 30, 7, 30, 215
+				sendScopedMetrics(t, h, "application/json", a, b) // only the first counter reset
+				checkMetricQueue(t, openMetricStore(t, path), 100, 200, 5, 30, 7, 10)
+				data, err := os.ReadFile(path)
+				if err != nil || bytes.Contains(data, []byte("private-")) {
+					t.Fatal("could not verify private scope and attributes are absent from state")
+				}
+			})
+		}
+	}
+}
+
+// This is the pre-scope identity for the fixture with startTimeUnixNano=1.
+var legacyMetricKey = "otlp:" + protocol.HashOneWay(`["private-instance","fixture.tokens","otlp","m","","","input","1"]`)
+
+func TestOTLPMetricScopeDedupKeys(t *testing.T) {
+	var keys []string
+	send := func(format string, samples ...metricScopeSample) {
+		h := New("", "fixture", func(records []protocol.UsageRecordDTO) {
+			for _, record := range records {
+				keys = append(keys, record.DedupKey)
+			}
+		}).Handler()
+		sendScopedMetrics(t, h, format, samples...)
+	}
+	a := metricScopeSample{"private-a", "private-v1", 1, 10, 100}
+	b := metricScopeSample{"private-a", "private-v2", 1, 10, 200}
+	empty := metricScopeSample{"", "", 1, 10, 50}
+	send("application/json", a, b, empty)
+	send("application/x-protobuf", empty)
+	send("application/x-protobuf", b)
+	send("application/x-protobuf", a)
+	old := protocol.MakeDedupKey("fixture", "otlp", "", legacyMetricKey+"|false|2|10")
+	if len(keys) != 6 || keys[0] == keys[1] || keys[0] == old || keys[1] == old || keys[2] != old ||
+		keys[0] != keys[5] || keys[1] != keys[4] || keys[2] != keys[3] {
+		t.Fatal("scope keys must distinguish versions, match across encodings and preserve the unscoped key")
+	}
+}
+
+func TestOTLPMetricScopeLegacyWatermark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st := openMetricStore(t, path)
+	st.SetWatermark(legacyMetricKey, store.TokenWatermark{Total: 100, SampleUnixNano: 10})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	st = openMetricStore(t, path)
+	h := NewPersistent("", st, nil).Handler()
+	// Samples without a newer timestamp or with an invalid total cannot establish the baseline.
+	sendScopedMetrics(t, h, "application/json",
+		metricScopeSample{"private-a", "", 1, 0, 10},
+		metricScopeSample{"private-a", "", 1, 9, 40},
+		metricScopeSample{"private-a", "", 1, 10, 100},
+		metricScopeSample{"private-a", "", 1, 11, protocol.MaxTokenCount + 1})
+	a := metricScopeSample{"private-a", "", 1, 20, 130}
+	b := metricScopeSample{"", "private-v1", 1, 20, 200}
+	sendScopedMetrics(t, h, "application/x-protobuf", a, b)
+	checkMetricQueue(t, st)
+
+	// Both baselines must survive a restart even though the queue was empty.
+	st = openMetricStore(t, path)
+	h = NewPersistent("", st, nil).Handler()
+	sendScopedMetrics(t, h, "application/json", metricScopeSample{"private-a", "", 1, 15, 3},
+		metricScopeSample{"private-a", "", 1, 30, 150},
+		metricScopeSample{"", "private-v1", 1, 30, 205},
+		metricScopeSample{"", "", 1, 30, 160},         // still resumes from 100
+		metricScopeSample{"private-a", "", 2, 30, 90}) // different start, no migration
+	sendScopedMetrics(t, h, "application/json", b, a)
+	checkMetricQueue(t, openMetricStore(t, path), 20, 5, 60, 90)
+}
+
+func TestOTLPMetricScopeLegacyWatermarkMixedTimestamps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st := openMetricStore(t, path)
+	st.SetWatermark(legacyMetricKey, store.TokenWatermark{Total: 100, SampleUnixNano: 10})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	st = openMetricStore(t, path)
+	h := NewPersistent("", st, nil).Handler()
+	sendScopedMetrics(t, h, "application/json", metricScopeSample{"a", "", 1, 20, 130})
+	checkMetricQueue(t, st) // ambiguous legacy total, establish the baseline only
+	sendScopedMetrics(t, h, "application/x-protobuf", metricScopeSample{"a", "", 1, 0, 135})
+	checkMetricQueue(t, st, 5)
+
+	st = openMetricStore(t, path)
+	h = NewPersistent("", st, nil).Handler()
+	sendScopedMetrics(t, h, "application/json", metricScopeSample{"a", "", 1, 10, 100})
+	sendScopedMetrics(t, h, "application/json", metricScopeSample{"a", "", 1, 30, 150})
+	checkMetricQueue(t, openMetricStore(t, path), 5, 15)
+}
+
+func TestOTLPMetricScopeMixedTimestampsAndResets(t *testing.T) {
+	st := openMetricStore(t, filepath.Join(t.TempDir(), "state.json"))
+	h := NewPersistent("", st, nil).Handler()
+	sendScopedMetrics(t, h, "application/json",
+		metricScopeSample{"a", "", 1, 20, 100},
+		metricScopeSample{"b", "", 1, 12, 50},
+		metricScopeSample{"a", "", 2, 0, 40}) // new start, untimestamped stream
+	sendScopedMetrics(t, h, "application/x-protobuf",
+		metricScopeSample{"a", "", 1, 0, 105},
+		metricScopeSample{"b", "", 1, 0, 55},
+		metricScopeSample{"a", "", 2, 0, 45})
+	checkMetricQueue(t, st, 100, 50, 40, 5, 5, 5)
+	sendScopedMetrics(t, h, "application/json",
+		metricScopeSample{"a", "", 1, 20, 100}, // same timestamp
+		metricScopeSample{"b", "", 1, 11, 25},  // older timestamp
+		metricScopeSample{"a", "", 2, 0, 45})   // untimestamped retry
+	checkMetricQueue(t, st, 100, 50, 40, 5, 5, 5)
+	sendScopedMetrics(t, h, "application/json",
+		metricScopeSample{"a", "", 1, 30, 4}, // fresh reset
+		metricScopeSample{"a", "", 1, 0, 6},
+		metricScopeSample{"a", "", 1, 29, 110}, // stale before reset
+		metricScopeSample{"a", "", 1, 31, 9},
+		metricScopeSample{"b", "", 1, 14, 58}, // independent timestamp bound
+		metricScopeSample{"a", "", 2, 0, 7},   // untimestamped reset
+		metricScopeSample{"a", "", 2, 8, 11})
+	checkMetricQueue(t, st, 100, 50, 40, 5, 5, 5, 4, 2, 3, 3, 7, 4)
+}
+
+func TestOTLPMetricScopeNewUnscopedWatermark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	h := NewPersistent("", openMetricStore(t, path), nil).Handler()
+	sendScopedMetrics(t, h, "application/json", metricScopeSample{"", "", 1, 10, 100})
+	st := openMetricStore(t, path)
+	h = NewPersistent("", st, nil).Handler()
+	sendScopedMetrics(t, h, "application/x-protobuf", metricScopeSample{"private-a", "", 1, 10, 200}, metricScopeSample{"", "", 1, 20, 110})
+	checkMetricQueue(t, st, 100, 200, 10)
+}
+
+func TestOTLPMetricScopeLimits(t *testing.T) {
+	h := New("", "fixture", nil).Handler()
+	check := func(req *http.Request, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != status {
+			t.Errorf("scope status = %d, want %d", w.Code, status)
+		}
+	}
+	protoRequest := func(scopes ...[]byte) *http.Request {
+		var sm []byte
+		for _, scope := range scopes {
+			sm = appendProtoBytes(sm, 1, scope)
+		}
+		payload := appendProtoBytes(nil, 1, appendProtoBytes(nil, 2, sm))
+		req := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		return req
+	}
+	attrs := strings.Repeat("{},", maxOTLPAttrsPerEntity) + "{}"
+	body := fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"scope":{"attributes":[%s]}}]}]}`, attrs)
+	check(newJSONPostRequest("/v1/metrics", strings.NewReader(body)), http.StatusRequestEntityTooLarge)
+	attr := appendProtoBytes(nil, 3, nil)
+	atLimit := bytes.Repeat(attr, maxOTLPAttrsPerEntity)
+	check(protoRequest(atLimit), http.StatusOK)
+	check(protoRequest(atLimit, attr), http.StatusRequestEntityTooLarge)
+	check(protoRequest([]byte{0x0a, 0x02, 'a'}), http.StatusBadRequest) // truncated scope name
+}
+
+func TestOTLPMetricScopeConcurrentRetry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	h := NewPersistent("", openMetricStore(t, path), nil).Handler()
+	a := metricScopeSample{"private-a", "", 1, 10, 100}
+	b := metricScopeSample{"private-b", "", 1, 10, 200}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			format := []string{"application/json", "application/x-protobuf"}[i%2]
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, scopedMetricsRequest(format, a, b))
+			if w.Code != http.StatusOK {
+				t.Errorf("concurrent retry status = %d", w.Code)
+			}
+		})
+	}
+	wg.Wait()
+	checkMetricQueue(t, openMetricStore(t, path), 100, 200)
+}
+
+func TestOTLPMetricScopeSaveRetry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	path := filepath.Join(dir, "state.json")
+	st := openMetricStore(t, path)
+	if err := os.WriteFile(dir, nil, 0o600); err != nil { // block the first save
+		t.Fatal(err)
+	}
+	h := NewPersistent("", st, nil).Handler()
+	a := metricScopeSample{"private-a", "", 1, 10, 100}
+	b := metricScopeSample{"private-b", "", 1, 10, 200}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, scopedMetricsRequest("application/x-protobuf", a, b))
+	if w.Code != http.StatusServiceUnavailable || !st.Dirty() {
+		t.Fatalf("failed save returned %d, dirty = %t", w.Code, st.Dirty())
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	sendScopedMetrics(t, h, "application/protobuf", a, b)
+	st = openMetricStore(t, path)
+	sendScopedMetrics(t, NewPersistent("", st, nil).Handler(), "application/json", a, b)
+	checkMetricQueue(t, st, 100, 200)
+}
+
+func TestOTLPMetricsProtobufSuccessResponse(t *testing.T) {
+	for _, mediaType := range []string{"application/x-protobuf", "application/protobuf"} {
+		t.Run(mediaType, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/metrics", nil)
+			req.Header.Set("Content-Type", mediaType)
+			w := httptest.NewRecorder()
+			New("", "fixture", nil).Handler().ServeHTTP(w, req)
+			if w.Code != http.StatusOK || w.Header().Get("Content-Type") != mediaType || w.Body.Len() != 0 {
+				t.Fatalf("expected empty protobuf success, got status %d, type %q, %d bytes", w.Code, w.Header().Get("Content-Type"), w.Body.Len())
+			}
+		})
+	}
 }
 
 func TestReceiverAuthHealthzGzipProtobufTracesAndLogs(t *testing.T) {
