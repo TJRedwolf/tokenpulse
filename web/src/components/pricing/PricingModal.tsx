@@ -21,6 +21,26 @@ function perMillion(perToken: number): string {
   return (perToken * 1_000_000).toFixed(4).replace(/\.?0+$/, '');
 }
 
+// Shift the decimal exponent before converting to a number. Multiplication can
+// turn a price such as 1.23456 per million into 1.2345599999999999 in the input.
+function scalePrice(text: string, places: 6 | -6): number {
+  const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match) return NaN;
+  const [, digits, exponent = '0'] = match;
+  const value = Number(`${digits}e${Number(exponent) + places}`);
+  // Never silently convert a positive cache rate into an explicit free rate.
+  return value === 0 && /[1-9]/.test(digits) ? NaN : value;
+}
+
+function editPerMillion(perToken: number): string {
+  return String(scalePrice(String(perToken), 6));
+}
+
+function editedPerToken(raw: string, original: number): number {
+  const text = raw.trim();
+  return text === editPerMillion(original) ? original : scalePrice(text, -6);
+}
+
 function hasCacheReadPrice(p: ModelPrice): boolean {
   return Boolean(p.cache_read_price_set || p.cache_read_cost_per_token > 0);
 }
@@ -37,7 +57,7 @@ export function PricingPage({
   const [visibleCount, setVisibleCount] = React.useState(PAGE_SIZE);
   const [error, setError] = React.useState<string | null>(null);
 
-  const [editingModel, setEditingModel] = React.useState<string | null>(null);
+  const [editingPrice, setEditingPrice] = React.useState<ModelPrice | null>(null);
   const [inPerM, setInPerM] = React.useState('');
   const [outPerM, setOutPerM] = React.useState('');
   const [cacheReadPerM, setCacheReadPerM] = React.useState('');
@@ -84,11 +104,11 @@ export function PricingPage({
 
   function startEdit(p: ModelPrice) {
     if (!canEdit) return;
-    setEditingModel(p.model);
-    setInPerM(perMillion(p.input_cost_per_token));
-    setOutPerM(perMillion(p.output_cost_per_token));
-    setCacheReadPerM(hasCacheReadPrice(p) ? perMillion(p.cache_read_cost_per_token) : '');
-    setCacheWritePerM(perMillion(p.cache_write_cost_per_token));
+    setEditingPrice(p);
+    setInPerM(editPerMillion(p.input_cost_per_token));
+    setOutPerM(editPerMillion(p.output_cost_per_token));
+    setCacheReadPerM(hasCacheReadPrice(p) ? editPerMillion(p.cache_read_cost_per_token) : '');
+    setCacheWritePerM(editPerMillion(p.cache_write_cost_per_token));
   }
 
   const parseNonNegative = (raw: string): number => {
@@ -97,16 +117,21 @@ export function PricingPage({
     return Number(trimmed);
   };
 
-  async function saveEdit(model: string) {
-    const parsedIn = parseNonNegative(inPerM);
-    const parsedOut = parseNonNegative(outPerM);
+  async function saveEdit() {
+    if (!canEdit || !editingPrice) return;
+    const { model } = editingPrice;
+    const parsedIn = editedPerToken(inPerM, editingPrice.input_cost_per_token);
+    const parsedOut = editedPerToken(outPerM, editingPrice.output_cost_per_token);
     const hasCachePrice = cacheReadPerM.trim() !== '';
-    const parsedCacheRead = hasCachePrice ? parseNonNegative(cacheReadPerM) : 0;
-    const parsedCacheWrite = cacheWritePerM.trim() === '' ? 0 : parseNonNegative(cacheWritePerM);
+    const parsedCacheRead = hasCachePrice
+      ? editedPerToken(cacheReadPerM, editingPrice.cache_read_cost_per_token) : 0;
+    const parsedCacheWrite = cacheWritePerM.trim() === ''
+      ? 0 : editedPerToken(cacheWritePerM, editingPrice.cache_write_cost_per_token);
 
+    // Match the Hub's USD per-token limit after converting edited fields.
     if (
       ![parsedIn, parsedOut, parsedCacheRead, parsedCacheWrite].every(
-        (v) => Number.isFinite(v) && v >= 0
+        (v) => Number.isFinite(v) && v >= 0 && v <= 1
       )
     ) {
       setError(t('pricing.invalidPrice'));
@@ -118,15 +143,15 @@ export function PricingPage({
     try {
       const updated = await updatePricing({
         model,
-        input_cost_per_token: parsedIn / 1_000_000,
-        output_cost_per_token: parsedOut / 1_000_000,
-        cache_read_cost_per_token: parsedCacheRead / 1_000_000,
+        input_cost_per_token: parsedIn,
+        output_cost_per_token: parsedOut,
+        cache_read_cost_per_token: parsedCacheRead,
         cache_read_price_set: hasCachePrice,
-        cache_write_cost_per_token: parsedCacheWrite / 1_000_000,
+        cache_write_cost_per_token: parsedCacheWrite,
         is_override: true,
       });
       setPrices((prev) => prev.map((item) => (item.model === model ? updated : item)));
-      setEditingModel(null);
+      setEditingPrice(null);
       onUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : t('pricing.saveFailed'));
@@ -360,7 +385,7 @@ export function PricingPage({
               </div>
             ) : (
               visibleItems.map((p) => {
-                const isEditing = canEdit && editingModel === p.model;
+                const isEditing = canEdit && editingPrice?.model === p.model;
                 return (
                   <div key={p.model} className="space-y-2 p-3 text-xs">
                     <div className="flex items-start justify-between gap-2">
@@ -386,7 +411,7 @@ export function PricingPage({
                                 variant="ghost"
                                 className="h-7 w-7 text-emerald-700 dark:text-emerald-400"
                                 disabled={saving}
-                                onClick={() => saveEdit(p.model)}
+                                onClick={saveEdit}
                                 title={t('common.save')}
                                 aria-label={t('common.save')}
                               >
@@ -396,7 +421,7 @@ export function PricingPage({
                                 size="icon"
                                 variant="ghost"
                                 className="h-7 w-7"
-                                onClick={() => setEditingModel(null)}
+                                onClick={() => setEditingPrice(null)}
                                 title={t('pricing.cancelEdit')}
                                 aria-label={t('pricing.cancelEdit')}
                               >
@@ -536,7 +561,7 @@ export function PricingPage({
                 </tr>
               ) : (
                 visibleItems.map((p) => {
-                  const isEditing = canEdit && editingModel === p.model;
+                  const isEditing = canEdit && editingPrice?.model === p.model;
                   return (
                     <tr key={p.model} className="hover:bg-accent/40">
                       <td className="px-3 py-2 font-mono font-medium">
@@ -612,7 +637,7 @@ export function PricingPage({
                                 variant="ghost"
                                 className="h-7 w-7 text-emerald-700 dark:text-emerald-400"
                                 disabled={saving}
-                                onClick={() => saveEdit(p.model)}
+                                onClick={saveEdit}
                                 title={t('common.save')}
                                 aria-label={t('common.save')}
                               >
@@ -622,7 +647,7 @@ export function PricingPage({
                                 size="icon"
                                 variant="ghost"
                                 className="h-7 w-7"
-                                onClick={() => setEditingModel(null)}
+                                onClick={() => setEditingPrice(null)}
                                 title={t('pricing.cancelEdit')}
                                 aria-label={t('pricing.cancelEdit')}
                               >

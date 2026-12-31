@@ -630,6 +630,137 @@ describe('local project aliases', () => {
   });
 });
 
+describe('pricing editor', async () => {
+  // Capture both layouts at the JSX boundary, keeping PricingPage and its API client intact.
+  const entry = 'virtual:pricing-editor';
+  const { module: { PricingPage, controls } } = await runnerImport(entry, {
+    configFile: false,
+    envDir: false,
+    resolve: { alias: [
+      { find: '@/contexts/I18nContext', replacement: entry + '/controls' },
+      { find: '@', replacement: fileURLToPath(new URL('../src', import.meta.url)) },
+    ] },
+    oxc: { jsx: { importSource: entry } },
+    plugins: [{
+      name: 'pricing-editor-test',
+      resolveId(id) {
+        if (id === entry) return id;
+        if (id.startsWith(entry + '/')) return entry + '/controls';
+      },
+      load(id) {
+        if (id === entry) return `
+          export { PricingPage } from '@/components/pricing/PricingModal';
+          export { controls } from '${entry}/controls';
+        `;
+        if (id === entry + '/controls') return `
+          const t = key => key;
+          export const useI18n = () => ({ t }), controls = [], Fragment = Symbol();
+          function capture(type, props) {
+            if (props['aria-label']) controls.push(props);
+            return null;
+          }
+          export { capture as jsx, capture as jsxs, capture as jsxDEV };
+        `;
+      },
+    }],
+  });
+
+  const price = {
+    model: 'fixture', input_cost_per_token: 1.23456e-6, output_cost_per_token: 9.7e-12,
+    cache_read_cost_per_token: 4e-11, cache_read_price_set: true, cache_write_cost_per_token: 1.2345e-7,
+    is_override: true,
+  };
+
+  async function editor(t, initial = price) {
+    const puts = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      assert.equal(url, '/api/tokenpulse/pricing');
+      if (!init.method) return Response.json([{ ...initial, source: 'litellm' }]);
+      assert.equal(init.method, 'PUT');
+      const body = JSON.parse(init.body);
+      puts.push(body);
+      return Response.json({ ...body, source: 'manual' });
+    });
+    const win = globalThis.window;
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.window = { setTimeout, clearTimeout, HTMLIFrameElement: class {} };
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const root = createRoot(Object.assign(new EventTarget(), {
+      nodeType: 1, tagName: 'DIV', ownerDocument: new EventTarget(),
+    }));
+    t.after(async () => {
+      await act(async () => root.unmount());
+      if (win === undefined) delete globalThis.window;
+      else globalThis.window = win;
+      if (prevAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      else globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+    });
+    const render = (action, ...args) => act(async () => { controls.length = 0; await action(...args); });
+    const control = (label, layout) => controls.filter((p) => p['aria-label'] === label)[layout];
+    const field = (key, layout = 1) => control('fixture pricing.col' + key, layout);
+    await render(() => root.render(createElement(PricingPage)));
+    return {
+      puts, field,
+      edit: (layout = 1) => render(control('pricing.overrideRate', layout).onClick),
+      change: (key, value, layout) => render(field(key, layout).onChange, { target: { value } }),
+      save: (layout = 1) => render(control('common.save', layout).onClick),
+    };
+  }
+
+  it('preserves untouched per-token prices in the PUT body across desktop and mobile edits', async (t) => {
+    const { edit, field, change, save, puts } = await editor(t);
+    await edit();
+    const values = ['Input', 'Output', 'CacheRead', 'CacheWrite'].map((key) => field(key).value);
+    await change('Output', '2.75');
+    await save();
+    const updated = { ...price, output_cost_per_token: 2.75e-6 };
+    assert.deepEqual(puts, [updated]);
+    assert.deepEqual(values, ['1.23456', '0.0000097', '0.00004', '0.12345']);
+    await edit(0);
+    assert.equal(field('Output', 0).value, '2.75');
+    await change('CacheWrite', '0.0000001', 0);
+    await save(0);
+    assert.deepEqual(puts[1], { ...updated, cache_write_cost_per_token: 1e-13 });
+  });
+
+  it('distinguishes missing, explicit zero and cleared cache prices without rounding other fields', async (t) => {
+    // Rounding to the nearest representable per-million number loses a digit here.
+    const unset = { ...price, input_cost_per_token: 9.345794392523365e-9, cache_read_cost_per_token: 0, cache_read_price_set: false };
+    const { edit, field, change, save, puts } = await editor(t, unset);
+    await edit();
+    assert.equal(field('CacheRead').value, '');
+    await save();
+    assert.deepEqual(puts[0], unset);
+    await edit();
+    await change('CacheRead', '0');
+    await save();
+    assert.deepEqual(puts[1], { ...unset, cache_read_price_set: true });
+    await edit();
+    assert.equal(field('CacheRead').value, '0');
+    await change('CacheRead', '  ');
+    await change('CacheWrite', '');
+    await save();
+    assert.deepEqual(puts[2], { ...unset, cache_write_cost_per_token: 0 });
+  });
+
+  it('rejects invalid edits before PUT and preserves legacy positive cache rates', async (t) => {
+    const { edit, field, change, save, puts } = await editor(t, { ...price, cache_read_price_set: undefined });
+    await edit();
+    for (const [key, invalid] of [
+      ['Input', ' '], ['Output', '-1'], ['CacheRead', 'NaN'], ['CacheWrite', 'Infinity'],
+      ['CacheRead', '1e-320'], ['Input', '1000001'],
+    ]) {
+      const before = field(key).value;
+      await change(key, invalid);
+      await save();
+      assert.equal(puts.length, 0);
+      await change(key, before);
+    }
+    await save();
+    assert.deepEqual(puts, [price]);
+  });
+});
+
 describe('pricing coverage across periods', () => {
   const complete = { reported_tokens: 10, estimated_tokens: 0, unpriced_tokens: 0, archived_tokens: 0, coverage_rate: 1 };
   const previous = { available: true, kpi: { total_cost_usd: 0 }, pricing_coverage: complete };
