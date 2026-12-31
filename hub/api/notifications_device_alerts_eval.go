@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +25,75 @@ type deviceAlertState struct {
 	HealthAlerted   bool   `json:"health_alerted,omitempty"`
 }
 
-func updateDeviceAlertState(app core.App, id string, states map[string]deviceAlertState, lastErr string, triggeredAt *time.Time) error {
+// PATCH can reset a rule while a check is in flight. Match the inputs and
+// original state in the UPDATE itself so stale results are discarded atomically.
+func updateDeviceAlertIfCurrent(app core.App, rec *core.Record, changes dbx.Params) error {
+	applied, err := tryUpdateDeviceAlert(app, rec, changes)
+	if _, hasState := changes["device_states"]; err != nil || applied || !hasState {
+		return err
+	}
+	// Delivery may have succeeded. Retry only the write, never the dispatch.
+	return app.RunInTransaction(func(tx core.App) error {
+		current, err := tx.FindRecordById("device_alerts", rec.Id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// The raw state comparison includes the reset version. Treat an unset
+		// target list and an empty one identically, as PATCH normalizes the former.
+		if current.GetString("owner") != rec.GetString("owner") ||
+			current.GetString("scope") != rec.GetString("scope") ||
+			!slices.Equal(decodeStringSlice(current.Get("device_ids")), decodeStringSlice(rec.Get("device_ids"))) ||
+			current.GetString("device_states") != rec.GetString("device_states") {
+			return nil
+		}
+		if current.GetString("last_error") != rec.GetString("last_error") ||
+			current.GetBool("enabled") != rec.GetBool("enabled") ||
+			!slices.Equal(current.GetStringSlice("channels"), rec.GetStringSlice("channels")) {
+			delete(changes, "last_error")
+		}
+		applied, err := tryUpdateDeviceAlert(tx, current, changes)
+		if err != nil {
+			return err
+		}
+		if !applied {
+			return errors.New("device alert changed during state retry")
+		}
+		return nil
+	})
+}
+
+func tryUpdateDeviceAlert(app core.App, rec *core.Record, changes dbx.Params) (bool, error) {
+	channels, err := json.Marshal(nonNilStrings(rec.GetStringSlice("channels")))
+	if err != nil {
+		return false, err
+	}
+	result, err := app.DB().Update("device_alerts", changes, dbx.And(
+		dbx.HashExp{
+			"id":                    rec.Id,
+			"owner":                 rec.GetString("owner"),
+			"scope":                 rec.GetString("scope"),
+			"enabled":               rec.GetBool("enabled"),
+			"offline_minutes":       rec.GetInt("offline_minutes"),
+			"notify_recovery":       rec.GetBool("notify_recovery"),
+			"include_health_errors": rec.GetBool("include_health_errors"),
+			"channels":              string(channels),
+			"last_error":            rec.GetString("last_error"),
+		},
+		// PocketBase exposes unset JSON columns as the text "null".
+		dbx.NewExp(`COALESCE(device_ids, 'null') = {:ids} AND COALESCE(device_states, 'null') = {:previous}`,
+			dbx.Params{"ids": rec.GetString("device_ids"), "previous": rec.GetString("device_states")}),
+	)).Execute()
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows > 0, err
+}
+
+func updateDeviceAlertState(app core.App, rec *core.Record, states map[string]deviceAlertState, lastErr string, triggeredAt *time.Time) error {
 	if states == nil {
 		states = map[string]deviceAlertState{}
 	}
@@ -30,44 +101,20 @@ func updateDeviceAlertState(app core.App, id string, states map[string]deviceAle
 	if err != nil {
 		return err
 	}
-	if triggeredAt != nil {
-		_, err = app.DB().NewQuery(`
-			UPDATE device_alerts
-			SET device_states = {:states},
-				last_error = {:last_error},
-				last_triggered_at = {:triggered_at}
-			WHERE id = {:id}
-		`).Bind(dbx.Params{
-			"id":           id,
-			"states":       string(encoded),
-			"last_error":   lastErr,
-			"triggered_at": triggeredAt.UTC().Format(sqliteTimeLayout),
-		}).Execute()
-		return err
-	}
-	_, err = app.DB().NewQuery(`
-		UPDATE device_alerts
-		SET device_states = {:states},
-			last_error = {:last_error}
-		WHERE id = {:id}
-	`).Bind(dbx.Params{
-		"id":         id,
-		"states":     string(encoded),
+	changes := dbx.Params{
+		"device_states": dbx.NewExp(`CASE WHEN json_type(device_states, '$._reset') = 'object'
+			THEN json_set({:states}, '$._reset', json_extract(device_states, '$._reset'))
+			ELSE {:states} END`, dbx.Params{"states": string(encoded)}),
 		"last_error": lastErr,
-	}).Execute()
-	return err
+	}
+	if triggeredAt != nil {
+		changes["last_triggered_at"] = triggeredAt.UTC().Format(sqliteTimeLayout)
+	}
+	return updateDeviceAlertIfCurrent(app, rec, changes)
 }
 
-func updateDeviceAlertError(app core.App, id, lastErr string) error {
-	_, err := app.DB().NewQuery(`
-		UPDATE device_alerts
-		SET last_error = {:last_error}
-		WHERE id = {:id}
-	`).Bind(dbx.Params{
-		"id":         id,
-		"last_error": lastErr,
-	}).Execute()
-	return err
+func updateDeviceAlertError(app core.App, rec *core.Record, lastErr string) error {
+	return updateDeviceAlertIfCurrent(app, rec, dbx.Params{"last_error": lastErr})
 }
 
 func decodeDeviceAlertStates(rec *core.Record) map[string]deviceAlertState {
@@ -76,6 +123,7 @@ func decodeDeviceAlertStates(rec *core.Record) map[string]deviceAlertState {
 		return out
 	}
 	_ = rec.UnmarshalJSONField("device_states", &out)
+	delete(out, "_reset")
 	if out == nil {
 		return make(map[string]deviceAlertState)
 	}
@@ -145,8 +193,11 @@ func extractDeviceHealthAnomaly(d *core.Record, now time.Time) (deviceHealthStat
 	if d == nil {
 		return deviceHealthUnknown, "", nil
 	}
-	var snapshot storedCollectionHealth
-	if err := d.UnmarshalJSONField("collection_health", &snapshot); err != nil {
+	var snapshot struct {
+		storedCollectionHealth
+		Offline bool `json:"offline"`
+	}
+	if err := d.UnmarshalJSONField("collection_health", &snapshot); err != nil || snapshot.Offline {
 		return deviceHealthUnknown, "", nil
 	}
 	if snapshot.ReceivedAt.IsZero() || snapshot.Health == nil || protocol.ValidateCollectionHealth(snapshot.Health) != nil {
@@ -225,23 +276,23 @@ func (n *notifier) evaluateDeviceAlertWithDispatch(
 	ownerID := rec.GetString("owner")
 	scope := rec.GetString("scope")
 	if scope != protocol.NotifyScopePersonal && scope != protocol.NotifyScopeGlobal {
-		_ = updateDeviceAlertError(n.app, rec.Id, "invalid device alert scope")
+		_ = updateDeviceAlertError(n.app, rec, "invalid device alert scope")
 		return nil
 	}
 	owners, isAll, err := n.scopeOwners(ownerID, scope, "")
 	if err != nil {
-		_ = updateDeviceAlertError(n.app, rec.Id, notify.SanitizeError(err))
+		_ = updateDeviceAlertError(n.app, rec, notify.SanitizeError(err))
 		return nil
 	}
 	loc, err := protocol.ValidateTimeZone(rec.GetString("tz"))
 	if err != nil {
-		_ = updateDeviceAlertError(n.app, rec.Id, notify.SanitizeError(err))
+		_ = updateDeviceAlertError(n.app, rec, notify.SanitizeError(err))
 		return nil
 	}
 
 	devices, err := findDevicesByOwners(n.app, owners, isAll)
 	if err != nil {
-		_ = updateDeviceAlertError(n.app, rec.Id, notify.SanitizeError(err))
+		_ = updateDeviceAlertError(n.app, rec, notify.SanitizeError(err))
 		return nil
 	}
 
@@ -430,7 +481,7 @@ func (n *notifier) evaluateDeviceAlertWithDispatch(
 	}
 
 	if stateDirty || triggeredAt != nil || lastErr != rec.GetString("last_error") {
-		return updateDeviceAlertState(n.app, rec.Id, states, lastErr, triggeredAt)
+		return updateDeviceAlertState(n.app, rec, states, lastErr, triggeredAt)
 	}
 	return nil
 }

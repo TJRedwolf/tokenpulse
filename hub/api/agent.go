@@ -64,10 +64,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 		}
 
 		now := time.Now().UTC()
-		setClauses := []string{
-			"last_seen = {:last_seen}",
-			"offline = {:offline}",
-		}
+		var setClauses []string
 		params := dbx.Params{
 			"id":        device.Id,
 			"last_seen": now.Format(sqliteTimeLayout),
@@ -110,9 +107,25 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			setClauses = append(setClauses, "active_tools = {:active_tools}")
 			params["active_tools"] = string(toolsJSON)
 		}
-		if req.CollectionHealth != nil && protocol.ValidateCollectionHealth(req.CollectionHealth) == nil {
-			sentAt := req.Timestamp.UTC()
-			if sentAt.IsZero() || sentAt.Year() < 1970 || sentAt.Year() > 2200 {
+		sentAt := req.Timestamp.UTC()
+		validTimestamp := !sentAt.IsZero() && sentAt.Year() >= 1970 && sentAt.Year() <= 2200
+		lastSeen, offline := "{:last_seen}", "{:offline}"
+		if req.Offline {
+			// Keep diagnostics and the latest shutdown on the agent's clock. Legacy
+			// shutdowns without a timestamp can only fence the last known sample.
+			params["offline_at"] = nil
+			if validTimestamp {
+				params["offline_at"] = sentAt.UnixNano()
+			}
+			setClauses = append(setClauses, `collection_health = CASE
+				WHEN json_valid(collection_health) AND collection_health != 'null'
+				THEN json_set(collection_health, '$.offline', json('true'),
+					'$.offline_at', max(COALESCE(json_extract(collection_health, '$.offline_at'), 0),
+						COALESCE({:offline_at}, json_extract(collection_health, '$.sent_at'), 0)))
+				WHEN {:offline_at} IS NOT NULL THEN json_object('offline', json('true'), 'offline_at', {:offline_at})
+				ELSE NULLIF(collection_health, '') END`)
+		} else if req.CollectionHealth != nil && protocol.ValidateCollectionHealth(req.CollectionHealth) == nil {
+			if !validTimestamp {
 				sentAt = now
 			}
 			snapshot := storedCollectionHealth{SentAt: sentAt.UnixNano(), ReceivedAt: now, Health: req.CollectionHealth}
@@ -120,8 +133,13 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			if err != nil {
 				return e.BadRequestError("Invalid collection health payload.", nil)
 			}
+			// A late pre-shutdown sample cannot bring the device back online either.
+			const late = `(CASE WHEN json_valid(collection_health) THEN json_extract(collection_health, '$.offline_at') END) >= {:health_sent}`
+			lastSeen = "CASE WHEN " + late + " THEN last_seen ELSE {:last_seen} END"
+			offline = "CASE WHEN " + late + " THEN offline ELSE {:offline} END"
 			setClauses = append(setClauses, `collection_health = CASE
 				WHEN NOT COALESCE(json_valid(collection_health), 0) THEN {:collection_health}
+				WHEN json_extract(collection_health, '$.offline_at') >= {:health_sent} THEN collection_health
 				WHEN json_extract(collection_health, '$.sent_at') = {:health_sent} THEN collection_health
 				WHEN json_extract(collection_health, '$.sent_at') > {:health_sent}
 					AND unixepoch(json_extract(collection_health, '$.received_at')) > {:health_cutoff} THEN collection_health
@@ -130,6 +148,7 @@ func handleHeartbeat(updatesSvc *updates.Service) func(*core.RequestEvent) error
 			params["health_cutoff"] = now.Add(-onlineThreshold).Unix()
 			params["collection_health"] = string(encoded)
 		}
+		setClauses = append(setClauses, "last_seen = "+lastSeen, "offline = "+offline)
 		dm := device.GetString("deploy_mode")
 		if v := clampUTF8Bytes(strings.TrimSpace(req.DeployMode), maxHeartbeatShortLen); v != "" {
 			dm = v

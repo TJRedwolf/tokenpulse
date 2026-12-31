@@ -508,13 +508,9 @@ func (n *notifier) scopeOwners(ownerID, scope, teamGroup string) ([]string, bool
 				return nil, false, fmt.Errorf("team scope requires active team view sharing")
 			}
 		}
-		peers, err := n.app.FindRecordsByFilter(
+		peers, err := n.app.FindAllRecords(
 			"users",
-			"team_group = {:team_group} && share_team_view = true",
-			"",
-			0,
-			0,
-			map[string]any{"team_group": tg},
+			dbx.HashExp{"team_group": tg, "share_team_view": true},
 		)
 		if err != nil {
 			return nil, false, fmt.Errorf("load team members: %w", err)

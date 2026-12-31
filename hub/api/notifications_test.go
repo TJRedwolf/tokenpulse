@@ -1526,7 +1526,7 @@ func TestStartNotificationLoopWaitsForCanceledGeneration(t *testing.T) {
 	}
 }
 
-func newDeviceHealthAlertFixture(t *testing.T) (*testEnv, *core.Record, *core.Record) {
+func newDeviceHealthAlertFixture(t *testing.T) (*testEnv, *core.Record, *core.Record, string) {
 	t.Helper()
 	env := newTestEnv(t)
 	owner, auth := env.createUser(t, "health@example.com", "member", "", false)
@@ -1559,11 +1559,376 @@ func newDeviceHealthAlertFixture(t *testing.T) (*testEnv, *core.Record, *core.Re
 		"offline_minutes": 15, "notify_recovery": true,
 		"include_health_errors": true, "channels": []string{channel.Id},
 	})
-	return env, dev, rule
+	return env, dev, rule, auth
+}
+
+func TestDeviceAlertHealthDispatchDuringThresholdPatch(t *testing.T) {
+	env, dev, rule, auth := newDeviceHealthAlertFixture(t)
+	now := time.Now().UTC()
+	dev.Set("last_seen", now)
+	dev.Set("collection_health", storedCollectionHealth{ReceivedAt: now, Health: &protocol.CollectionHealth{
+		StartedAt: now.Add(-time.Hour), SharedRootError: true, Tools: []protocol.ToolHealth{},
+	}})
+	if err := env.app.Save(dev); err != nil {
+		t.Fatal(err)
+	}
+	rule.Set("device_states", map[string]deviceAlertState{
+		dev.Id: {HealthSig: "shared_root_error", HealthSeenCount: 1},
+	})
+	if err := env.app.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	var events []string
+	dispatch := func(_ context.Context, _ string, _ []string, msg notify.Message) (int, int, string) {
+		events = append(events, msg.Event)
+		resp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+rule.Id, auth,
+			map[string]any{"offline_minutes": 30})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("patch threshold: HTTP %d", resp.Code)
+		}
+		return 1, 1, ""
+	}
+	for i := range 2 {
+		if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		rule, err = env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := decodeDeviceAlertStates(rule)[dev.Id]
+		if rule.GetInt("offline_minutes") != 30 || !st.HealthAlerted || st.HealthSeenCount != 2+i ||
+			rule.GetDateTime("last_triggered_at").IsZero() || !slices.Equal(events, []string{"device.health_error"}) {
+			t.Fatalf("check %d lost delivery state or repeated alert: state=%+v events=%v", i, st, events)
+		}
+	}
+}
+
+func TestDeviceAlertScopeResetABA(t *testing.T) {
+	env, dev, rule, auth := newDeviceHealthAlertFixture(t)
+	owner, err := env.app.FindRecordById("users", rule.GetString("owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Set("role", "admin")
+	if err := env.app.Save(owner); err != nil {
+		t.Fatal(err)
+	}
+	rule.Set("device_ids", []string{dev.Id})
+	rule.Set("device_states", map[string]deviceAlertState{})
+	if err := env.app.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{protocol.NotifyScopeGlobal, protocol.NotifyScopePersonal} {
+		resp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+rule.Id, auth,
+			map[string]any{"scope": scope})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("patch scope: HTTP %d", resp.Code)
+		}
+	}
+	write := func(snapshot *core.Record, states map[string]deviceAlertState) *core.Record {
+		t.Helper()
+		if err := updateDeviceAlertState(env.app, snapshot, states, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		current, err := env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	states := map[string]deviceAlertState{dev.Id: {OfflineAlerted: true}}
+	current := write(rule, states)
+	if current.GetString("scope") != protocol.NotifyScopePersonal || len(decodeDeviceAlertStates(current)) != 0 ||
+		current.GetString("device_states") == rule.GetString("device_states") {
+		t.Fatal("stale evaluation crossed a scope reset")
+	}
+	// A fresh check can write and clear alerts without losing the reset version.
+	active := write(current, states)
+	if !decodeDeviceAlertStates(active)[dev.Id].OfflineAlerted {
+		t.Fatal("fresh evaluation after reset was discarded")
+	}
+	if cleared := write(active, nil); cleared.GetString("device_states") != current.GetString("device_states") {
+		t.Fatal("clearing the last alert lost the reset version")
+	}
+}
+
+func TestDeviceAlertResetVersionIsInternal(t *testing.T) {
+	env, dev, rule, auth := newDeviceHealthAlertFixture(t)
+	const path = "/api/tokenpulse/notify/device-alerts"
+	patch := env.doJSON(t, http.MethodPatch, path+"/"+rule.Id, auth, map[string]any{"device_ids": []string{dev.Id}})
+	list := env.doJSON(t, http.MethodGet, path, auth, nil)
+	for _, resp := range []*httptest.ResponseRecorder{patch, list} {
+		body := resp.Body.String()
+		if resp.Code != http.StatusOK || !strings.Contains(body, rule.Id) {
+			t.Fatalf("expected device alert in response, HTTP %d", resp.Code)
+		}
+		if strings.Contains(body, "device_states") || strings.Contains(body, "_reset") {
+			t.Fatal("device alert response exposed internal state")
+		}
+	}
+	load := func() *core.Record {
+		t.Helper()
+		current, err := env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]json.RawMessage
+		if err := current.UnmarshalJSONField("device_states", &raw); err != nil || raw["_reset"] == nil {
+			t.Fatal("missing persisted reset metadata")
+		}
+		return current
+	}
+	rule = load()
+	if len(decodeDeviceAlertStates(rule)) != 0 {
+		t.Fatal("reset metadata was decoded as a device")
+	}
+	now := time.Now().UTC()
+	dev.Set("last_seen", now)
+	dev.Set("collection_health", storedCollectionHealth{ReceivedAt: now, Health: &protocol.CollectionHealth{
+		StartedAt: now.Add(-time.Hour), SharedRootError: true, Tools: []protocol.ToolHealth{},
+	}})
+	if err := env.app.Save(dev); err != nil {
+		t.Fatal(err)
+	}
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, func(context.Context, string, []string, notify.Message) (int, int, string) {
+		t.Fatal("unexpected dispatch on first health check")
+		return 0, 0, ""
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := decodeDeviceAlertStates(load())
+	if len(got) != 1 || got[dev.Id].HealthSeenCount != 1 {
+		t.Fatal("expected only the monitored device after evaluation")
+	}
+}
+
+func TestDeviceAlertOfflineCleanupAfterScopePatch(t *testing.T) {
+	env, dev, rule, auth := newDeviceHealthAlertFixture(t)
+	owner, err := env.app.FindRecordById("users", rule.GetString("owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Set("role", "admin")
+	if err := env.app.Save(owner); err != nil {
+		t.Fatal(err)
+	}
+	dev.Set("last_seen", time.Now().UTC())
+	dev.Set("offline", true)
+	if err := env.app.Save(dev); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the pending streak would still write the old offline alert back.
+	rule.Set("device_ids", []string{dev.Id})
+	rule.Set("device_states", map[string]deviceAlertState{
+		dev.Id: {OfflineAlerted: true, HealthSig: "shared_root_error", HealthSeenCount: 1},
+	})
+	if err := env.app.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	resp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/notify/device-alerts/"+rule.Id, auth,
+		map[string]any{"scope": protocol.NotifyScopeGlobal})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("patch scope: HTTP %d", resp.Code)
+	}
+	n := newNotifier(env.app, env.pricingSvc)
+	if err := n.evaluateDeviceAlert(t.Context(), rule); err != nil {
+		t.Fatal(err)
+	}
+	current, err := env.app.FindRecordById("device_alerts", rule.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.GetString("scope") != protocol.NotifyScopeGlobal || len(decodeDeviceAlertStates(current)) != 0 {
+		t.Fatal("stale offline cleanup restored pre-PATCH state")
+	}
+}
+
+func TestDeviceAlertOfflineCleanupPersistsWithoutPatch(t *testing.T) {
+	env, dev, rule, _ := newDeviceHealthAlertFixture(t)
+	now := time.Now().UTC()
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	dev.Set("last_seen", now)
+	dev.Set("collection_health", storedCollectionHealth{ReceivedAt: now, Health: &protocol.CollectionHealth{
+		StartedAt: now.Add(-time.Hour), SharedRootError: true, Tools: []protocol.ToolHealth{},
+	}})
+	rule.Set("device_ids", []string{dev.Id})
+	if err := env.app.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	dispatch := func(_ context.Context, _ string, _ []string, msg notify.Message) (int, int, string) {
+		events = append(events, msg.Event)
+		return 1, 1, ""
+	}
+	check := func(offline bool, want deviceAlertState, wantEvents ...string) {
+		t.Helper()
+		dev.Set("offline", offline)
+		if err := env.app.Save(dev); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		rule, err = env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		states := decodeDeviceAlertStates(rule)
+		if states[dev.Id] != want || !slices.Equal(events, wantEvents) {
+			t.Fatalf("persisted state=%+v events=%v, want %+v %v", states[dev.Id], events, want, wantEvents)
+		}
+	}
+	pending := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 1}
+	check(false, pending)
+	check(true, deviceAlertState{})
+	if rule.GetString("device_states") != "{}" {
+		t.Fatal("offline cleanup did not persist an empty state map")
+	}
+	check(false, pending)
+	check(false, deviceAlertState{HealthSig: pending.HealthSig, HealthSeenCount: 2, HealthAlerted: true}, "device.health_error")
+}
+
+func TestDeviceHealthAlertShutdownWithEmptySnapshot(t *testing.T) {
+	env, _, _, auth := newDeviceHealthAlertFixture(t)
+	device := env.createDevice(t, auth, "empty")
+	params := dbx.Params{"id": device.DeviceID}
+	if _, err := env.app.DB().NewQuery("UPDATE devices SET collection_health = '' WHERE id = {:id}").Bind(params).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", device.DeviceToken, protocol.HeartbeatRequest{Offline: true})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("shutdown heartbeat: HTTP %d", resp.Code)
+	}
+	var count int
+	if err := env.app.DB().NewQuery(`SELECT COUNT(*) FROM devices
+		WHERE id = {:id} AND offline = 1 AND collection_health IS NULL`).Bind(params).Row(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatal("shutdown should leave the device offline with no snapshot")
+	}
+}
+
+func TestDeviceHealthAlertShutdownRequiresNewSnapshot(t *testing.T) {
+	for _, via := range []string{"direct", "status", "ingest"} {
+		t.Run(via, func(t *testing.T) {
+			env, _, rule, auth := newDeviceHealthAlertFixture(t)
+			device := env.createDevice(t, auth, "restarted")
+			active := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 2, HealthAlerted: true}
+			rule.Set("device_states", map[string]deviceAlertState{device.DeviceID: active})
+			if err := env.app.Save(rule); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Add(-3 * time.Second)
+			healthy := &protocol.CollectionHealth{StartedAt: now.Add(-time.Hour), Tools: []protocol.ToolHealth{}}
+			heartbeat := func(req protocol.HeartbeatRequest) {
+				t.Helper()
+				resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", device.DeviceToken, req)
+				if resp.Code != http.StatusOK {
+					t.Fatalf("heartbeat: HTTP %d", resp.Code)
+				}
+			}
+			heartbeat(protocol.HeartbeatRequest{Timestamp: now.Add(-2 * time.Second), CollectionHealth: healthy})
+			shutdown := protocol.HeartbeatRequest{Offline: true, Timestamp: now.Add(-time.Second)}
+			if via == "status" {
+				shutdown.CollectionHealth = healthy
+			}
+			heartbeat(shutdown)
+			late := protocol.HeartbeatRequest{Timestamp: shutdown.Timestamp.Add(-500 * time.Millisecond), CollectionHealth: healthy}
+			heartbeat(late)
+			if dev, err := env.app.FindRecordById("devices", device.DeviceID); err != nil || !dev.GetBool("offline") {
+				t.Fatalf("late heartbeat brought shutdown device online: %v", err)
+			}
+			if via == "status" {
+				heartbeat(protocol.HeartbeatRequest{})
+			} else if via == "ingest" {
+				env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{{
+					DedupKey: "restart", Tool: "fixture", Model: "fixture", InputTokens: 1, RecordedAt: now,
+				}})
+			}
+			checkSnapshot := func(marked bool, sent time.Time) {
+				t.Helper()
+				dev, err := env.app.FindRecordById("devices", device.DeviceID)
+				wantOnline := via != "direct" || !marked
+				if err != nil || isDeviceOnline(dev, time.Now().UTC()) != wantOnline {
+					t.Fatalf("expected online=%t: %v", wantOnline, err)
+				}
+				var snapshot struct {
+					storedCollectionHealth
+					Offline   json.RawMessage `json:"offline"`
+					OfflineAt json.RawMessage `json:"offline_at"`
+				}
+				if err := dev.UnmarshalJSONField("collection_health", &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				if snapshot.SentAt != sent.UnixNano() {
+					t.Fatal("unexpected stored snapshot timestamp")
+				}
+				if marked {
+					if string(snapshot.Offline) != "true" || string(snapshot.OfflineAt) != strconv.FormatInt(shutdown.Timestamp.UnixNano(), 10) {
+						t.Fatal("shutdown marker or watermark changed before a new sample")
+					}
+				} else if snapshot.Offline != nil || snapshot.OfflineAt != nil {
+					t.Fatal("new online snapshot retained shutdown metadata")
+				}
+			}
+			n := newNotifier(env.app, env.pricingSvc)
+			var events []string
+			dispatch := func(_ context.Context, _ string, _ []string, msg notify.Message) (int, int, string) {
+				events = append(events, msg.Event)
+				return 1, 1, ""
+			}
+			check := func(want deviceAlertState, wantEvents ...string) {
+				t.Helper()
+				if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				rule, err = env.app.FindRecordById("device_alerts", rule.Id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := decodeDeviceAlertStates(rule)[device.DeviceID]; got != want || !slices.Equal(events, wantEvents) {
+					t.Fatalf("state=%+v events=%v, want %+v %v", got, events, want, wantEvents)
+				}
+			}
+			checkSnapshot(true, now.Add(-2*time.Second))
+			check(active)
+			// The last online sample predates both of these late arrivals.
+			for _, sent := range []time.Time{late.Timestamp, shutdown.Timestamp} {
+				heartbeat(protocol.HeartbeatRequest{Timestamp: sent, CollectionHealth: healthy})
+				checkSnapshot(true, now.Add(-2*time.Second))
+				check(active)
+			}
+			heartbeat(protocol.HeartbeatRequest{Timestamp: now, CollectionHealth: healthy})
+			checkSnapshot(false, now)
+			check(deviceAlertState{}, "device.health_recovered")
+			// A second evaluation must not emit the same recovery again.
+			check(deviceAlertState{}, "device.health_recovered")
+
+			unhealthy := *healthy
+			unhealthy.SharedRootError = true
+			heartbeat(protocol.HeartbeatRequest{Timestamp: now.Add(time.Second), CollectionHealth: &unhealthy})
+			checkSnapshot(false, now.Add(time.Second))
+			check(deviceAlertState{HealthSig: active.HealthSig, HealthSeenCount: 1}, "device.health_recovered")
+			check(active, "device.health_recovered", "device.health_error")
+			heartbeat(protocol.HeartbeatRequest{Timestamp: now.Add(2 * time.Second), CollectionHealth: healthy})
+			checkSnapshot(false, now.Add(2*time.Second))
+			check(deviceAlertState{}, "device.health_recovered", "device.health_error", "device.health_recovered")
+		})
+	}
 }
 
 func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
-	env, dev, rule := newDeviceHealthAlertFixture(t)
+	env, dev, rule, _ := newDeviceHealthAlertFixture(t)
 	id := dev.Id
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	health := protocol.CollectionHealth{
@@ -1660,7 +2025,7 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 }
 
 func TestDeviceHealthAlertOfflineTransitions(t *testing.T) {
-	env, dev, rule := newDeviceHealthAlertFixture(t)
+	env, dev, rule, _ := newDeviceHealthAlertFixture(t)
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	n := newNotifier(env.app, env.pricingSvc)
 	n.now = func() time.Time { return now }
@@ -2089,6 +2454,54 @@ func newDailyReportFixture(t *testing.T) (*testEnv, string, *core.Record, time.T
 	rec.Set("locale", "en")
 	rec.Set("include_cost", true)
 	return env, auth, rec, now
+}
+
+func TestBudgetAndReportScopeOwnersLiteralBOM(t *testing.T) {
+	env := newTestEnv(t)
+	const group = "\uFEFFteam"
+	day := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	member := func(name, team string, share bool, count int64) string {
+		t.Helper()
+		user, auth := env.createUser(t, name+"@example.com", "member", team, share)
+		env.addDeviceUsage(t, auth, protocol.UsageRecordDTO{RecordedAt: day, InputTokens: count})
+		return user.Id
+	}
+	owner := member("owner", group, true, 1)
+	member("peer", group, true, 2)
+	private := member("private", group, false, 4)
+	other := member("other", "team", true, 8)
+	n := newNotifier(env.app, env.pricingSvc)
+	for _, id := range []string{private, other} {
+		if _, _, err := n.scopeOwners(id, protocol.NotifyScopeTeam, group); err == nil {
+			t.Fatal("team scope accepted an owner without access")
+		}
+	}
+	rule := func(collection string) *core.Record {
+		t.Helper()
+		col, err := env.app.FindCollectionByNameOrId(collection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := core.NewRecord(col)
+		rec.Set("owner", owner)
+		rec.Set("scope", protocol.NotifyScopeTeam)
+		rec.Set("team_group", group)
+		rec.Set("tz", "UTC")
+		return rec
+	}
+	budget := rule("budgets")
+	budget.Set("period", protocol.BudgetPeriodDay)
+	budget.Set("metric", protocol.BudgetMetricTokens)
+	usage, err := n.computeBudgetUsageDetails(t.Context(), budget, day.Add(time.Hour))
+	if err != nil || usage.tokens != 3 {
+		t.Errorf("budget got %d, want 3: %v", usage.tokens, err)
+	}
+	report := rule("report_schedules")
+	report.Set("frequency", protocol.ReportFrequencyDaily)
+	msg, err := n.buildReportMessage(t.Context(), report, day.AddDate(0, 0, 1))
+	if err != nil || msg.Payload["total_tokens"] != int64(3) {
+		t.Errorf("daily report got %v, want 3: %v", msg.Payload["total_tokens"], err)
+	}
 }
 
 func TestBudgetAndDailyReportArchivedPricing(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/TJRedwolf/tokenpulse/hub/auth"
@@ -323,11 +324,17 @@ func handleUpdateDeviceAlert(e *core.RequestEvent) error {
 		"channels":              string(chIDsJSON),
 		"enabled":               dto.Enabled,
 	}
-	if resetStates {
-		setClauses = append(setClauses, "device_states = {:device_states}", "last_error = {:last_error}")
-		params["device_states"] = "{}"
-		params["last_error"] = ""
-	} else if clearErr {
+	if resetStates || !slices.Equal(decodeStringSlice(rec.Get("device_ids")), dto.DeviceIDs) {
+		// This collection has no updated column. Advance a version inside the
+		// hidden state atomically, even if a scope reset clears an empty map.
+		base := "COALESCE(NULLIF(device_states, 'null'), '{}')"
+		if resetStates {
+			base = "'{}'"
+		}
+		setClauses = append(setClauses, `device_states = json_set(`+base+`, '$._reset',
+			json_object('version', COALESCE(json_extract(device_states, '$._reset.version'), 0) + 1))`)
+	}
+	if resetStates || clearErr {
 		setClauses = append(setClauses, "last_error = {:last_error}")
 		params["last_error"] = ""
 	}
