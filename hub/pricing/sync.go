@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,42 +69,10 @@ func (s *Service) SyncAndRecalculate(ctx context.Context) (int, int, error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	synced, changedModels, syncErr := s.syncFromLiteLLM(ctx)
-	pending, pendingErr := s.pendingRecalculationModels(ctx)
-	if pendingErr != nil {
-		syncErr = errors.Join(syncErr, pendingErr)
-	} else {
-		models := make([]string, 0, len(pending))
-		for _, marker := range pending {
-			models = append(models, marker.Model)
-		}
-		changedModels = mergeModelNames(changedModels, models...)
-	}
 	if ctx.Err() != nil {
 		return synced, 0, errors.Join(syncErr, ctx.Err())
 	}
-	recalculated := 0
-	var recalcErr error
-	if len(changedModels) > 0 {
-		targets, err := s.resolveRecalculateTargetsBatch(ctx, changedModels)
-		if err != nil {
-			recalcErr = err
-		} else if ctx.Err() != nil {
-			recalcErr = ctx.Err()
-		} else {
-			if len(targets) > 0 {
-				n, err := s.recalculateTargetModels(ctx, targets)
-				recalculated += n
-				if err != nil {
-					recalcErr = err
-				}
-			}
-			if recalcErr == nil {
-				if err := s.clearPendingRecalculations(ctx, pending); err != nil {
-					recalcErr = err
-				}
-			}
-		}
-	}
+	recalculated, recalcErr := s.resumePendingRecalculations(ctx, changedModels)
 	var fillErr error
 	if ctx.Err() == nil {
 		filled, err := s.backfillZeroCosts(ctx, false)
@@ -178,6 +147,10 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 
 	// Build a lookup of existing records and compute diffs outside the SQLite write lock.
+	s.mu.RLock()
+	syncStartRevision := s.modelPricesRevision
+	staleBeforeSync := s.dbRatesStale
+	s.mu.RUnlock()
 	existingRecords, err := s.app.FindAllRecords("model_prices")
 	if err != nil {
 		return 0, nil, fmt.Errorf("list existing model_prices: %w", err)
@@ -242,20 +215,11 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 		toSave = append(toSave, rec)
 	}
 
-	s.mu.RLock()
-	syncStartRevision := s.modelPricesRevision
-	staleBeforeSync := s.dbRatesStale
-	s.mu.RUnlock()
-
 	updated := 0
 	changedModels := make([]string, 0, len(toSave))
 	syncVersion := ""
 	if len(toSave) > 0 {
-		s.pendingVersion++
-		if now := time.Now().UTC().UnixNano(); now > s.pendingVersion {
-			s.pendingVersion = now
-		}
-		syncVersion = fmt.Sprintf("%d", s.pendingVersion)
+		syncVersion = s.nextPendingVersion()
 	}
 	for start := 0; start < len(toSave); start += syncTxBatchSize {
 		end := start + syncTxBatchSize
@@ -263,25 +227,39 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 			end = len(toSave)
 		}
 		chunk := toSave[start:end]
+		names := make([]any, len(chunk))
+		for i, rec := range chunk {
+			names[i] = rec.GetString("model")
+		}
+		saved := make([]*core.Record, 0, len(chunk))
 		err = s.app.RunInTransaction(func(txApp core.App) error {
+			// An override may have been created or enabled since the initial snapshot.
+			// Check all candidates together on the same writer connection as Save.
+			var overrides []string
+			if err := txApp.DB().Select("model").From("model_prices").Where(dbx.In("model", names...)).
+				AndWhere(dbx.HashExp{"is_override": true}).Column(&overrides); err != nil {
+				return fmt.Errorf("check model price overrides: %w", err)
+			}
 			for _, rec := range chunk {
+				if slices.Contains(overrides, rec.GetString("model")) {
+					continue
+				}
 				if err := txApp.Save(rec); err != nil {
 					modelName := rec.GetString("model")
 					log.Printf("[pricing] save synced price for %s failed: %v", modelName, err)
 					return fmt.Errorf("save synced price for %s: %w", modelName, err)
 				}
-				if _, err := txApp.DB().NewQuery(
-					"INSERT INTO " + pendingRecalculationTable + " (model, version) VALUES ({:model}, {:version}) ON CONFLICT(model) DO UPDATE SET version = excluded.version",
-				).Bind(dbx.Params{"model": rec.GetString("model"), "version": syncVersion}).Execute(); err != nil {
-					return fmt.Errorf("mark pending recalculation for %s: %w", rec.GetString("model"), err)
+				if err := markPendingRecalculation(txApp, rec.GetString("model"), syncVersion); err != nil {
+					return err
 				}
+				saved = append(saved, rec)
 			}
 			return nil
 		})
 		if err != nil {
 			return updated, changedModels, err
 		}
-		for _, rec := range chunk {
+		for _, rec := range saved {
 			modelName := rec.GetString("model")
 			syncedRates[modelName] = recordToRate(rec)
 			changedModels = append(changedModels, modelName)
@@ -297,21 +275,22 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 	}
 
 	s.mu.Lock()
-	if respETag != "" {
-		s.etag = respETag
-	}
-	for k, v := range syncedRates {
-		if cur, ok := s.rates[k]; ok && cur.IsOverride {
-			continue
+	// Each committed save bumps the revision once. A concurrent edit may have
+	// invalidated the ETag or refreshed the cache while the chunks were running.
+	if s.modelPricesRevision == syncStartRevision+uint64(updated) {
+		if respETag != "" {
+			s.etag = respETag
 		}
-		s.rates[k] = v
-	}
-	s.rebuildIndexLocked()
-	// Each successful save bumps modelPricesRevision exactly once via the model_prices hook.
-	// Clear the stale flag only when every bump came from this sync; any concurrent admin
-	// create/update/delete adds another revision and must keep lazy DB reload enabled.
-	if !staleBeforeSync && s.modelPricesRevision == syncStartRevision+uint64(len(toSave)) {
-		s.dbRatesStale = false
+		for k, v := range syncedRates {
+			if cur, ok := s.rates[k]; ok && cur.IsOverride {
+				continue
+			}
+			s.rates[k] = v
+		}
+		s.rebuildIndexLocked()
+		s.dbRatesStale = staleBeforeSync
+	} else {
+		s.dbRatesStale = true
 	}
 	s.mu.Unlock()
 
@@ -319,6 +298,8 @@ func (s *Service) syncFromLiteLLM(ctx context.Context) (int, []string, error) {
 }
 
 func (s *Service) ensurePendingRecalculationTable() error {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
 	if s.app == nil {
 		return errors.New("pricing app is not configured")
 	}
@@ -347,6 +328,65 @@ func (s *Service) ensurePendingRecalculationTable() error {
 type pendingRecalculation struct {
 	Model   string `db:"model"`
 	Version string `db:"version"`
+}
+
+func (s *Service) nextPendingVersion() string {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	s.pendingVersion = max(s.pendingVersion+1, time.Now().UTC().UnixNano())
+	return fmt.Sprintf("%d", s.pendingVersion)
+}
+
+func markPendingRecalculation(tx core.App, model, version string) error {
+	if _, err := tx.DB().NewQuery(
+		"INSERT INTO " + pendingRecalculationTable + " (model, version) VALUES ({:model}, {:version}) ON CONFLICT(model) DO UPDATE SET version = excluded.version",
+	).Bind(dbx.Params{"model": model, "version": version}).Execute(); err != nil {
+		return fmt.Errorf("mark pending recalculation for %s: %w", model, err)
+	}
+	return nil
+}
+
+// pendingReset recovers the deleted model and its pre-reset variants as one job.
+func pendingReset(tx core.App, model string) ([]pendingRecalculation, error) {
+	var pending []pendingRecalculation
+	if err := tx.DB().NewQuery("SELECT model, version FROM " + pendingRecalculationTable +
+		" WHERE version = (SELECT version FROM " + pendingRecalculationTable + " WHERE model = {:model} AND version != '')").
+		Bind(dbx.Params{"model": model}).All(&pending); err != nil {
+		return nil, fmt.Errorf("load pending reset: %w", err)
+	}
+	if len(pending) == 0 {
+		return nil, errors.New("model price not found")
+	}
+	return pending, nil
+}
+
+func (s *Service) resumePendingRecalculations(ctx context.Context, changed []string) (int, error) {
+	pending, loadErr := s.pendingRecalculationModels(ctx)
+	// A restarted service may only have fallbacks, even after a 304 or a
+	// manifest that omitted overrides. Resolve durable work against the DB.
+	if len(pending) > 0 {
+		if err := s.LoadFromDB(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := s.recalculateAndClear(ctx, changed, pending)
+	return n, errors.Join(loadErr, err)
+}
+
+func (s *Service) recalculateAndClear(ctx context.Context, changed []string, pending []pendingRecalculation) (int, error) {
+	models := make([]string, 0, len(pending))
+	for _, marker := range pending {
+		models = append(models, marker.Model)
+	}
+	targets, err := s.resolveRecalculateTargetsBatch(ctx, mergeModelNames(changed, models...))
+	if err != nil {
+		return 0, err
+	}
+	n, err := s.recalculateTargetModels(ctx, targets)
+	if err != nil {
+		return n, err
+	}
+	return n, s.clearPendingRecalculations(ctx, pending)
 }
 
 func (s *Service) pendingRecalculationModels(ctx context.Context) ([]pendingRecalculation, error) {
@@ -455,6 +495,14 @@ func (s *Service) StartSyncLoop(ctx context.Context) {
 		}
 
 		if !s.syncEnabled {
+			// Opting out of upstream requests must not disable local crash recovery.
+			if err := s.ensurePendingRecalculationTable(); err != nil {
+				log.Printf("[pricing] prepare local recalculation failed: %v", err)
+			} else if n, err := s.resumePendingRecalculations(ctx, nil); err != nil {
+				log.Printf("[pricing] local recalculation failed: %v", err)
+			} else if n > 0 {
+				s.notifyPricingChanged()
+			}
 			return
 		}
 

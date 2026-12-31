@@ -11,12 +11,15 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/apis"
+	"github.com/pocketbase/pocketbase/core"
 )
 
 func TestDeviceLifecycleHeartbeatIngestAndAnalytics(t *testing.T) {
@@ -950,6 +953,109 @@ func TestIngestBatchCapAndTargetedDeviceUpdate(t *testing.T) {
 	}
 	if after.GetString("desired_version") != "0.9.0" {
 		t.Fatalf("expected desired_version to be preserved, got %q", after.GetString("desired_version"))
+	}
+}
+
+type ingestTransactionProbe struct {
+	core.App
+	before func()
+}
+
+func (a *ingestTransactionProbe) RunInTransaction(fn func(core.App) error) error {
+	a.before()
+	return a.App.RunInTransaction(fn)
+}
+
+func TestIngestRepricesBatchChangedBeforeTransaction(t *testing.T) {
+	env := newTestEnv(t)
+	_, token := env.createUser(t, "price-race@example.invalid", "admin", "", false)
+	dev := env.createDevice(t, token, "price-race")
+	const model = "ingest-price"
+	setPrice := func(price float64) {
+		t.Helper()
+		resp := env.doJSON(t, http.MethodPut, "/api/tokenpulse/pricing", token,
+			protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: price / 1e6})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("set price: HTTP %d %s", resp.Code, resp.Body.String())
+		}
+	}
+	setPrice(2)
+	// Pause the real HTTP request after preparation, before it takes the SQLite writer.
+	ready := make(chan struct{})
+	resume := make(chan struct{})
+	probe := &ingestTransactionProbe{App: env.app, before: sync.OnceFunc(func() {
+		close(ready)
+		<-resume
+	})}
+	router, err := apis.NewRouter(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Register(router, env.pricingSvc, env.updatesSvc)
+	handler, err := router.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+
+	reported := 17.0
+	when := time.Now().UTC().Truncate(time.Hour)
+	records := make([]protocol.UsageRecordDTO, 1000)
+	for i := range records {
+		records[i] = protocol.UsageRecordDTO{DedupKey: strconv.Itoa(i), Tool: "fixture", Model: model,
+			InputTokens: 1_000_000, CostUSD: &reported, RecordedAt: when}
+	}
+	payload, err := json.Marshal(protocol.IngestBatchRequest{Records: records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/api/tokenpulse/ingest", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+dev.DeviceToken)
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		var ack protocol.IngestBatchResponse
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&ack) != nil || ack.Accepted != len(records) || ack.Duplicates != 0 {
+			t.Errorf("ingest: HTTP %d %+v", resp.StatusCode, ack)
+		}
+	}()
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatal("ingest never reached the transaction")
+	}
+	setPrice(9)
+	release()
+	<-done
+
+	retry := env.doJSON(t, http.MethodPost, "/api/tokenpulse/ingest", dev.DeviceToken, protocol.IngestBatchRequest{Records: records})
+	var ack protocol.IngestBatchResponse
+	if retry.Code != http.StatusOK || json.Unmarshal(retry.Body.Bytes(), &ack) != nil || ack.Duplicates != len(records) || ack.Accepted != 0 {
+		t.Fatalf("retry: HTTP %d %+v", retry.Code, ack)
+	}
+	var count, reportedCount, rollupCount int
+	var raw, hourly float64
+	if err := env.app.DB().NewQuery(`SELECT COUNT(*), SUM(cost_usd), SUM(cost_reported AND reported_cost_usd = 17),
+		(SELECT SUM(record_count) FROM usage_hourly_rollups), (SELECT SUM(cost_usd) FROM usage_hourly_rollups)
+		FROM usage_records`).Row(&count, &raw, &reportedCount, &rollupCount, &hourly); err != nil {
+		t.Fatal(err)
+	}
+	current := env.pricingSvc.CalculateCost(model, 1_000_000_000, 0, 0, 0)
+	if count != 1000 || reportedCount != count || rollupCount != count || raw != 9000 || hourly != raw || current != raw {
+		t.Fatalf("records=%d reported=%d rollup=%d costs raw=%g hourly=%g current=%g, want 1000 each at $9000", count, reportedCount, rollupCount, raw, hourly, current)
 	}
 }
 

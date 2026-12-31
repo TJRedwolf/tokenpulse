@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
 )
 
 func effectiveCacheReadRate(rate ModelRate) float64 {
@@ -138,16 +139,28 @@ const (
 	costUpdateBatchYield = 10 * time.Millisecond
 )
 
-func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inRate, outRate, cacheReadRate, cacheWriteRate float64, onlyZeroCost bool) (int, error) {
+// bindCostRates also binds zero rates for a deleted price without a fallback.
+func (s *Service) bindCostRates(model string, params dbx.Params) bool {
+	rate, _ := s.LookupRate(model)
+	in := sanitizeCostRate(rate.InputCostPerToken)
+	out := sanitizeCostRate(rate.OutputCostPerToken)
+	read := effectiveCacheReadRate(rate)
+	write := sanitizeCostRate(rate.CacheWriteCostPerToken)
+	params["inRate"], params["outRate"] = in, out
+	params["cacheReadRate"], params["cacheWriteRate"] = read, write
+	return in > 0 || out > 0 || read > 0 || write > 0
+}
+
+func (s *Service) updateModelCostsBatched(ctx context.Context, model string, onlyZeroCost bool) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	inRate = sanitizeCostRate(inRate)
-	outRate = sanitizeCostRate(outRate)
-	cacheReadRate = sanitizeCostRate(cacheReadRate)
-	cacheWriteRate = sanitizeCostRate(cacheWriteRate)
+	selParams := dbx.Params{"model": model, "limit": costUpdateBatchSize}
 	whereClause := "model = {:model}"
 	if onlyZeroCost {
+		if !s.bindCostRates(model, selParams) {
+			return 0, nil
+		}
 		whereClause += ` AND cost_usd <= 0 AND (
 			CAST(COALESCE(input_tokens, 0) AS REAL) * {:inRate} +
 			CAST(COALESCE(output_tokens, 0) AS REAL) * {:outRate} +
@@ -168,29 +181,12 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 		}
 		var rows []batchRow
 		selSQL := "SELECT rowid, id FROM usage_records WHERE " + whereClause
-		selParams := dbx.Params{
-			"model":          model,
-			"inRate":         inRate,
-			"outRate":        outRate,
-			"cacheReadRate":  cacheReadRate,
-			"cacheWriteRate": cacheWriteRate,
-			"limit":          costUpdateBatchSize,
+		if lastRowID > 0 {
+			selSQL += " AND rowid > {:last_rowid}"
+			selParams["last_rowid"] = lastRowID
 		}
-		if onlyZeroCost {
-			if lastRowID > 0 {
-				selSQL += " AND rowid > {:last_rowid}"
-				selParams["last_rowid"] = lastRowID
-			}
-			// The rowid cursor keeps the scan stable when another writer prices selected rows.
-			selSQL += " ORDER BY rowid ASC LIMIT {:limit}"
-		} else {
-			if lastRowID > 0 {
-				selSQL += " AND rowid > {:last_rowid}"
-				selParams["last_rowid"] = lastRowID
-			}
-			// idx_usage_records_model stores (model, rowid) in ascending rowid order, avoiding temp B-tree sort.
-			selSQL += " ORDER BY rowid ASC LIMIT {:limit}"
-		}
+		// The rowid cursor keeps the scan stable when another writer prices selected rows.
+		selSQL += " ORDER BY rowid ASC LIMIT {:limit}"
 
 		if err := s.app.DB().NewQuery(selSQL).WithContext(ctx).Bind(selParams).All(&rows); err != nil {
 			return totalAffected, fmt.Errorf("select batch for model %s: %w", model, err)
@@ -201,12 +197,7 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 		lastRowID = rows[len(rows)-1].RowID
 
 		placeholders := make([]string, len(rows))
-		updParams := dbx.Params{
-			"inRate":         inRate,
-			"outRate":        outRate,
-			"cacheReadRate":  cacheReadRate,
-			"cacheWriteRate": cacheWriteRate,
-		}
+		updParams := make(dbx.Params, len(rows)+4)
 		for i, r := range rows {
 			k := fmt.Sprintf("id_%d", i)
 			placeholders[i] = "{:" + k + "}"
@@ -227,13 +218,21 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, inR
 			// Another writer may have priced a row since the batch was selected.
 			updateSQL += " AND cost_usd <= 0"
 		}
-		res, err := s.app.DB().NewQuery(updateSQL).WithContext(ctx).Bind(updParams).Execute()
+		// A newer edit can finish while this job selects IDs or yields between
+		// batches. Bind the current rates for each write, including old jobs.
+		var affected int64
+		err := s.RunPricedTransaction(ctx, s.app, func() {
+			s.bindCostRates(model, updParams)
+		}, func(tx core.App) error {
+			res, err := tx.DB().NewQuery(updateSQL).WithContext(ctx).Bind(updParams).Execute()
+			if err != nil {
+				return err
+			}
+			affected, err = res.RowsAffected()
+			return err
+		})
 		if err != nil {
 			return totalAffected, fmt.Errorf("update cost batch for model %s: %w", model, err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return totalAffected, fmt.Errorf("rows affected for model %s: %w", model, err)
 		}
 		totalAffected += int(affected)
 		if len(rows) < costUpdateBatchSize {
@@ -277,18 +276,7 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 		if ctx.Err() != nil {
 			return updated, ctx.Err()
 		}
-		rate, ok := s.LookupRate(model)
-		if !ok {
-			continue
-		}
-		cacheReadRate := effectiveCacheReadRate(rate)
-		if sanitizeCostRate(rate.InputCostPerToken) <= 0 &&
-			sanitizeCostRate(rate.OutputCostPerToken) <= 0 &&
-			cacheReadRate <= 0 &&
-			sanitizeCostRate(rate.CacheWriteCostPerToken) <= 0 {
-			continue
-		}
-		affected, err := s.updateModelCostsBatched(ctx, model, rate.InputCostPerToken, rate.OutputCostPerToken, cacheReadRate, rate.CacheWriteCostPerToken, true)
+		affected, err := s.updateModelCostsBatched(ctx, model, true)
 		if err != nil {
 			log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
 			return updated, err
@@ -368,6 +356,37 @@ func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []s
 	return targets, nil
 }
 
+// priorUsageModels runs before the price mutation on the same SQLite writer.
+// Seek to the next distinct key in idx_usage_records_model instead of scanning
+// every retained record while other writers wait.
+func (s *Service) priorUsageModels(tx core.App, model string) ([]string, error) {
+	var names []string
+	if err := tx.DB().NewQuery(`WITH RECURSIVE names(model) AS (
+		SELECT MIN(model) FROM usage_records WHERE model > ''
+		UNION ALL
+		SELECT (SELECT MIN(model) FROM usage_records WHERE model > names.model)
+		FROM names WHERE names.model IS NOT NULL
+	) SELECT model FROM names WHERE model IS NOT NULL`).Column(&names); err != nil {
+		return nil, fmt.Errorf("query usage models before price change: %w", err)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.dbRatesStale {
+		return nil, errStalePriceIndex
+	}
+	models := []string{model}
+	for _, name := range names {
+		raw := strings.TrimSpace(name)
+		if _, exact := s.rates[raw]; exact {
+			continue // the changed model is already included, other exact matches cannot lose it
+		}
+		if rate, ok := s.lookupRateSlowLocked(raw); ok && rate.Model == model {
+			models = append(models, raw)
+		}
+	}
+	return models, nil
+}
+
 func (s *Service) resolveRecalculateTargets(ctx context.Context, model string) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -420,15 +439,7 @@ func (s *Service) recalculateTargetModels(ctx context.Context, targets []string)
 		if ctx.Err() != nil {
 			return totalAffected, ctx.Err()
 		}
-		var inRate, outRate, cacheReadRate, cacheWriteRate float64
-		if rate, ok := s.LookupRate(targetModel); ok {
-			inRate = rate.InputCostPerToken
-			outRate = rate.OutputCostPerToken
-			cacheReadRate = effectiveCacheReadRate(rate)
-			cacheWriteRate = rate.CacheWriteCostPerToken
-		}
-
-		affected, err := s.updateModelCostsBatched(ctx, targetModel, inRate, outRate, cacheReadRate, cacheWriteRate, false)
+		affected, err := s.updateModelCostsBatched(ctx, targetModel, false)
 		if err != nil {
 			return totalAffected, fmt.Errorf("recalculate usage_records for model %s: %w", targetModel, err)
 		}

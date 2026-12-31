@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -80,6 +81,7 @@ type Service struct {
 	loopWG sync.WaitGroup
 	syncMu sync.Mutex
 
+	pendingMu      sync.Mutex
 	pendingVersion int64
 
 	beforeListPricesPublish func()
@@ -106,6 +108,7 @@ func NewService(app core.App) *Service {
 		syncEnabled:  syncEnabled,
 		maxBodyBytes: maxLiteLLMBodyBytes,
 		rates:        make(map[string]ModelRate),
+		dbRatesStale: app != nil,
 		lookupCache:  make(map[string]lookupCacheEntry),
 	}
 	for _, r := range FallbackRates() {
@@ -126,22 +129,26 @@ func NewService(app core.App) *Service {
 
 func (s *Service) markModelPricesChanged() {
 	s.mu.Lock()
-	s.dbPricesValid = false
-	s.dbRatesStale = true
-	s.modelPricesRevision++
+	s.markModelPricesChangedLocked()
 	s.mu.Unlock()
 }
 
+func (s *Service) markModelPricesChangedLocked() {
+	s.dbPricesValid = false
+	s.dbRatesStale = true
+	s.modelPricesRevision++
+}
+
 // ensureDBRatesFresh lazily reloads rates after direct PocketBase admin edits of model_prices.
-func (s *Service) ensureDBRatesFresh() {
+func (s *Service) ensureDBRatesFresh() error {
 	if s.app == nil {
-		return
+		return nil
 	}
 	s.mu.RLock()
 	stale := s.dbRatesStale
 	s.mu.RUnlock()
 	if !stale {
-		return
+		return nil
 	}
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
@@ -149,10 +156,53 @@ func (s *Service) ensureDBRatesFresh() {
 	stale = s.dbRatesStale
 	s.mu.RUnlock()
 	if !stale {
-		return
+		return nil
 	}
 	if err := s.loadFromDBLocked(); err != nil {
 		log.Printf("[pricing] reload model_prices failed: %v", err)
+		return err
+	}
+	return nil
+}
+
+// RunPricedTransaction prices a batch outside SQLite and retries only the
+// pricing step if the catalog changed while waiting for the writer. write must
+// use the prepared costs and must not call back into the pricing service.
+func (s *Service) RunPricedTransaction(ctx context.Context, app core.App, price func(), write func(core.App) error) error {
+	if s == nil {
+		return app.RunInTransaction(write)
+	}
+	errReprice := errors.New("pricing changed before write")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.ensureDBRatesFresh(); err != nil {
+			return err
+		}
+		s.mu.RLock()
+		gen := s.indexGen
+		s.mu.RUnlock()
+		price()
+
+		err := app.RunInTransaction(func(tx core.App) error {
+			// Take the read lock only after acquiring the writer. Hold it through
+			// commit so a delayed price change hook cannot start a recalculation
+			// that misses these rows. Never reload rates inside the transaction.
+			s.mu.RLock()
+			if s.dbRatesStale || s.indexGen != gen {
+				s.mu.RUnlock()
+				return errReprice
+			}
+			tx.TxInfo().OnComplete(func(error) error {
+				s.mu.RUnlock()
+				return nil
+			})
+			return write(tx)
+		})
+		if !errors.Is(err, errReprice) {
+			return err
+		}
 	}
 }
 
@@ -361,129 +411,150 @@ func (s *Service) UpsertManualPrice(req protocol.UpdateModelPriceRequest) (proto
 		return protocol.ModelPriceDTO{}, fmt.Errorf("cost per token must be finite and between 0 and %.2f USD", maxCostPerTokenUSD)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId("model_prices")
-	if err != nil {
-		return protocol.ModelPriceDTO{}, fmt.Errorf("find model_prices collection: %w", err)
-	}
-
-	rec, err := s.app.FindFirstRecordByData("model_prices", "model", model)
-	if err != nil || rec == nil {
-		rec = core.NewRecord(col)
-		rec.Set("model", model)
-	}
-
-	isOverride := true
-	if req.IsOverride != nil {
-		isOverride = *req.IsOverride
-	}
-
-	now := time.Now().UTC()
-	rec.Set("input_cost_per_token", req.InputCostPerToken)
-	rec.Set("output_cost_per_token", req.OutputCostPerToken)
-	rec.Set("cache_read_cost_per_token", req.CacheReadCostPerToken)
-	rec.Set("cache_read_price_set", req.CacheReadPriceSet || req.CacheReadCostPerToken > 0)
-	rec.Set("cache_write_cost_per_token", req.CacheWriteCostPerToken)
-	rec.Set("source", "manual")
-	rec.Set("is_override", isOverride)
-	rec.Set("updated_at", now)
-
-	if err := s.app.Save(rec); err != nil {
-		return protocol.ModelPriceDTO{}, fmt.Errorf("save model price: %w", err)
-	}
-
-	rate := recordToRate(rec)
-	s.mu.Lock()
-	if !isOverride {
-		s.etag = ""
-	}
-	s.rates[model] = rate
-	s.rebuildIndexLocked()
-	s.mu.Unlock()
-
-	if _, err := s.RecalculateModelCosts(model); err != nil {
-		return protocol.ModelPriceDTO{}, fmt.Errorf("recalculate costs for %s: %w", model, err)
-	}
-	s.notifyPricingChanged()
-
-	return rateToDTO(rate), nil
+	return s.changeManualPrice(model, &req)
 }
 
-// ResetManualOverride deletes a manual price override (restoring the built-in fallback rate if one exists)
-// and recalculates stored costs for the affected model.
+// ResetManualOverride restores the built-in price, or deletes a model without a fallback.
 func (s *Service) ResetManualOverride(model string) error {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return fmt.Errorf("model must not be empty")
 	}
+	_, err := s.changeManualPrice(model, nil)
+	return err
+}
 
-	rec, err := s.app.FindFirstRecordByData("model_prices", "model", model)
-	if err != nil || rec == nil {
-		return fmt.Errorf("model price not found")
+var errStalePriceIndex = errors.New("price index invalidated before price change")
+
+// A nil request resets the price. Commit the affected names with the change so
+// a crash or failed cost batch leaves enough information for the next attempt.
+func (s *Service) changeManualPrice(model string, req *protocol.UpdateModelPriceRequest) (protocol.ModelPriceDTO, error) {
+	if err := s.ensurePendingRecalculationTable(); err != nil {
+		return protocol.ModelPriceDTO{}, err
 	}
-
-	preTargets, err := s.resolveRecalculateTargets(context.Background(), model)
+	col, err := s.app.FindCollectionByNameOrId("model_prices")
 	if err != nil {
-		return fmt.Errorf("resolve affected models before reset for %s: %w", model, err)
+		return protocol.ModelPriceDTO{}, fmt.Errorf("find model_prices collection: %w", err)
 	}
 
-	var fallback *ModelRate
-	for _, fr := range FallbackRates() {
-		if fr.Model == model {
-			cp := fr
-			fallback = &cp
-			break
+	ctx := context.Background()
+	var rate ModelRate
+	if req != nil {
+		rate = ModelRate{
+			Model:                  model,
+			InputCostPerToken:      req.InputCostPerToken,
+			OutputCostPerToken:     req.OutputCostPerToken,
+			CacheReadCostPerToken:  req.CacheReadCostPerToken,
+			CacheReadPriceSet:      req.CacheReadPriceSet || req.CacheReadCostPerToken > 0,
+			CacheWriteCostPerToken: req.CacheWriteCostPerToken,
+			Source:                 "manual",
+			IsOverride:             req.IsOverride == nil || *req.IsOverride,
 		}
-	}
-
-	if fallback != nil {
-		now := time.Now().UTC()
-		rec.Set("input_cost_per_token", fallback.InputCostPerToken)
-		rec.Set("output_cost_per_token", fallback.OutputCostPerToken)
-		rec.Set("cache_read_cost_per_token", fallback.CacheReadCostPerToken)
-		rec.Set("cache_read_price_set", fallback.CacheReadPriceSet)
-		rec.Set("cache_write_cost_per_token", fallback.CacheWriteCostPerToken)
-		rec.Set("source", "litellm")
-		rec.Set("is_override", false)
-		rec.Set("updated_at", now)
-		if err := s.app.Save(rec); err != nil {
-			return fmt.Errorf("restore fallback price: %w", err)
-		}
-		rate := recordToRate(rec)
-		s.mu.Lock()
-		s.etag = ""
-		s.rates[model] = rate
-		s.rebuildIndexLocked()
-		s.mu.Unlock()
 	} else {
-		if err := s.app.Delete(rec); err != nil {
-			return fmt.Errorf("delete manual price: %w", err)
-		}
-		s.mu.Lock()
-		s.etag = ""
-		delete(s.rates, model)
-		s.rebuildIndexLocked()
-		s.mu.Unlock()
-	}
-
-	postTargets, err := s.resolveRecalculateTargets(context.Background(), model)
-	if err != nil {
-		return fmt.Errorf("resolve affected models after reset for %s: %w", model, err)
-	}
-	seen := make(map[string]struct{}, len(preTargets)+len(postTargets))
-	targets := make([]string, 0, len(preTargets)+len(postTargets))
-	for _, list := range [][]string{preTargets, postTargets} {
-		for _, m := range list {
-			if _, ok := seen[m]; !ok {
-				seen[m] = struct{}{}
-				targets = append(targets, m)
+		for _, fallback := range FallbackRates() {
+			if fallback.Model == model {
+				rate = fallback
+				break
 			}
 		}
 	}
-	if _, err := s.recalculateTargetModels(context.Background(), targets); err != nil {
-		return fmt.Errorf("recalculate costs after reset for %s: %w", model, err)
+
+	version := s.nextPendingVersion()
+	captureVariants := !rate.IsOverride
+	var pending []pendingRecalculation
+	change := func(tx core.App) error {
+		rec, err := tx.FindFirstRecordByData(col, "model", model)
+		if errors.Is(err, sql.ErrNoRows) {
+			if req == nil {
+				// A previous DELETE may have committed before recalculation failed.
+				pending, err = pendingReset(tx, model)
+				return err
+			}
+			rec = core.NewRecord(col)
+			rec.Set("model", model)
+		} else if err != nil {
+			return fmt.Errorf("find model price: %w", err)
+		}
+		models := []string{model}
+		committing := false
+		if captureVariants {
+			// Include variants first ingested while this change waited for the writer.
+			models, err = s.priorUsageModels(tx, model)
+			if err != nil {
+				return err
+			}
+			// Register before Save/Delete queues its record hooks. The next writer
+			// can start as soon as SQLite commits, before those hooks invalidate
+			// the old index. Only hold mu across the commit itself.
+			tx.TxInfo().OnComplete(func(txErr error) error {
+				if committing {
+					if txErr == nil {
+						s.markModelPricesChangedLocked()
+					}
+					s.mu.Unlock()
+				}
+				return nil
+			})
+		}
+		if rate.Model == "" {
+			if err := tx.Delete(rec); err != nil {
+				return fmt.Errorf("delete manual price: %w", err)
+			}
+		} else {
+			rec.Set("input_cost_per_token", rate.InputCostPerToken)
+			rec.Set("output_cost_per_token", rate.OutputCostPerToken)
+			rec.Set("cache_read_cost_per_token", rate.CacheReadCostPerToken)
+			rec.Set("cache_read_price_set", rate.CacheReadPriceSet)
+			rec.Set("cache_write_cost_per_token", rate.CacheWriteCostPerToken)
+			rec.Set("source", rate.Source)
+			rec.Set("is_override", rate.IsOverride)
+			rec.Set("updated_at", time.Now().UTC())
+			if err := tx.Save(rec); err != nil {
+				return fmt.Errorf("save model price: %w", err)
+			}
+			rate = recordToRate(rec)
+		}
+		pending = make([]pendingRecalculation, 0, len(models))
+		for _, name := range models {
+			if err := markPendingRecalculation(tx, name, version); err != nil {
+				return err
+			}
+			pending = append(pending, pendingRecalculation{Model: name, Version: version})
+		}
+		if captureVariants {
+			s.mu.Lock()
+			committing = true
+		}
+		return nil
 	}
-	s.notifyPricingChanged()
-	return nil
+	for {
+		// Never reload the catalog on the SQLite writer connection.
+		if captureVariants {
+			if err := s.ensureDBRatesFresh(); err != nil {
+				return protocol.ModelPriceDTO{}, err
+			}
+		}
+		err = s.app.RunInTransaction(change)
+		if !errors.Is(err, errStalePriceIndex) {
+			break
+		}
+	}
+	if err != nil {
+		return protocol.ModelPriceDTO{}, err
+	}
+	if !rate.IsOverride {
+		s.mu.Lock()
+		s.etag = ""
+		s.mu.Unlock()
+	}
+	defer s.notifyPricingChanged()
+	if err := s.ensureDBRatesFresh(); err != nil {
+		return protocol.ModelPriceDTO{}, err
+	}
+	if _, err := s.recalculateAndClear(ctx, nil, pending); err != nil {
+		return protocol.ModelPriceDTO{}, fmt.Errorf("recalculate costs for %s: %w", model, err)
+	}
+	return rateToDTO(rate), nil
 }
 
 // ListPrices returns all stored model prices sorted alphabetically by model name.

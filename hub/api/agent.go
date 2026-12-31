@@ -435,7 +435,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			bucketHour      string
 		}
 		prepared := make([]preparedRecord, 0, len(req.Records))
-		// Validate, price, and generate IDs outside the SQLite write transaction to minimize write lock duration.
+		// Validate and generate IDs once, independently of any pricing retries.
 		for i, item := range req.Records {
 			if err := protocol.ValidateUsageRecord(item); err != nil {
 				resp.Rejected++
@@ -457,18 +457,7 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			}
 			batchTokenTotal += recordTokens
 
-			// Always calculate billing cost from Hub's unified pricing table (manual override > LiteLLM > fallback).
-			// Preserve any device/tool-reported price separately in reported_cost_usd without affecting cost_usd.
-			costUSD := 0.0
-			if pricingSvc != nil {
-				costUSD = pricingSvc.CalculateCost(
-					item.Model,
-					item.InputTokens,
-					item.OutputTokens,
-					item.CacheReadTokens,
-					item.CacheWriteTokens,
-				)
-			}
+			// Preserve device quotes separately from the Hub's billing cost.
 			reportedCostUSD := 0.0
 			if item.CostUSD != nil {
 				reportedCostUSD = *item.CostUSD
@@ -481,7 +470,6 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 				item:            item,
 				tool:            strings.TrimSpace(item.Tool),
 				model:           strings.TrimSpace(item.Model),
-				costUSD:         costUSD,
 				reportedCostUSD: reportedCostUSD,
 				recordedStr:     recordedStr,
 				bucketHour:      utcTime.Format("2006-01-02 15") + ":00:00Z",
@@ -519,7 +507,13 @@ func handleIngest(pricingSvc *pricing.Service) func(*core.RequestEvent) error {
 			count           int64
 		}
 
-		if err := e.App.RunInTransaction(func(txApp core.App) error {
+		priceBatch := func() {
+			for i := range prepared {
+				p := &prepared[i]
+				p.costUSD = pricingSvc.CalculateCost(p.model, p.item.InputTokens, p.item.OutputTokens, p.item.CacheReadTokens, p.item.CacheWriteTokens)
+			}
+		}
+		if err := pricingSvc.RunPricedTransaction(e.Request.Context(), e.App, priceBatch, func(txApp core.App) error {
 			var deviceExists int
 			if err := txApp.DB().
 				NewQuery("SELECT COUNT(*) FROM devices WHERE id = {:id} AND disabled = 0").

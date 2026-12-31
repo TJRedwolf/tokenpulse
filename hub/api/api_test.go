@@ -198,6 +198,38 @@ func (env *testEnv) addDeviceUsage(test *testing.T, token string, records ...pro
 	return device
 }
 
+func TestResetPricingRetriesPendingDeletion(t *testing.T) {
+	env := newTestEnv(t)
+	_, admin := env.createUser(t, "pricing-retry@example.invalid", "admin", "", false)
+	const path = "/api/tokenpulse/pricing"
+	const model = "manual-only"
+	if res := env.doJSON(t, http.MethodPut, path, admin, protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 9e-6}); res.Code != http.StatusOK {
+		t.Fatalf("manual price: HTTP %d", res.Code)
+	}
+	env.addDeviceUsage(t, admin, protocol.UsageRecordDTO{Model: model + "-high", InputTokens: 1_000_000, RecordedAt: time.Now().UTC()})
+	if _, err := env.app.DB().NewQuery(`CREATE TRIGGER fail_reset BEFORE UPDATE OF cost_usd ON usage_records
+		BEGIN SELECT RAISE(ABORT, 'fixture reset failure'); END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	reset := func(want int) {
+		t.Helper()
+		if res := env.doJSON(t, http.MethodDelete, path+"?model="+model, admin, nil); res.Code != want {
+			t.Fatalf("reset: HTTP %d, want %d", res.Code, want)
+		}
+	}
+	reset(http.StatusInternalServerError)
+	if _, err := env.app.DB().NewQuery("DROP TRIGGER fail_reset").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	reset(http.StatusNoContent)
+	reset(http.StatusNotFound)
+	var raw, hourly float64
+	if err := env.app.DB().NewQuery(`SELECT r.cost_usd, h.cost_usd FROM usage_records r
+		JOIN usage_hourly_rollups h ON r.model=h.model`).Row(&raw, &hourly); err != nil || raw != 0 || hourly != 0 {
+		t.Fatalf("reset retry detail=%g hour=%g err=%v", raw, hourly, err)
+	}
+}
+
 func TestRateLimiterLRUEvictionAndTTL(t *testing.T) {
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
