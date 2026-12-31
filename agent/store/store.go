@@ -481,6 +481,7 @@ type Checkpoint struct {
 	offsets      map[string]int64
 	fingerprints map[string]string
 	watermarks   map[string]TokenWatermark
+	onFileCommit []func()
 }
 
 func (s *Store) BeginCollection(tool string, scope ScanScope) *Checkpoint {
@@ -568,10 +569,15 @@ func (c *Checkpoint) SetWatermark(key string, wm TokenWatermark) {
 	}
 }
 
+// OnFileCommit publishes a collector's in-memory file cache only after its
+// offsets and records have been committed together. Discarding the pass drops it.
+func (c *Checkpoint) OnFileCommit(publish func()) {
+	c.onFileCommit = append(c.onFileCommit, publish)
+}
+
 func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 	s := c.store
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.enqueueLocked(records)
 	for path, offset := range c.offsets {
 		s.setOffsetLocked(c.tool+"\x00"+path, offset)
@@ -592,6 +598,11 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 	for key, wm := range c.watermarks {
 		s.setWatermarkLocked(key, wm)
 	}
+	s.mu.Unlock()
+	for _, publish := range c.onFileCommit {
+		publish()
+	}
+	c.onFileCommit = nil
 }
 
 // PruneMissingOffsets removes offset entries whose file paths no longer exist on disk,

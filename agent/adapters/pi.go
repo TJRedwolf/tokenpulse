@@ -130,24 +130,15 @@ func NewStepCodeAdapter() AgentAdapter {
 	}
 }
 
-func readPiHeaderMeta(ctx context.Context, path string, limitOffset int64, meta *piSessionMeta) bool {
-	f, _, err := openRegularReadOnly(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-
-	reader := acquireJSONLReader(f)
+func readPiHeaderMeta(ctx context.Context, prefix io.Reader, meta *piSessionMeta) bool {
+	reader := acquireJSONLReader(prefix)
 	defer releaseJSONLReader(reader)
-
-	var pos int64
-	for pos < limitOffset {
+	for {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
 		line, n, oversized, _, rerr := readLineBoundedCtx(ctx, reader, maxJSONLLineBytes, maxOversizedLineDrainBytes)
 		if n > 0 {
-			pos += n
 			if !oversized && (rerr == nil || rerr == io.EOF) {
 				trimmed := bytes.TrimSpace(line)
 				if len(trimmed) > 0 && (bytes.Contains(trimmed, []byte(`"session"`)) || bytes.Contains(trimmed, []byte(`"model"`))) {
@@ -214,21 +205,14 @@ func collectPiJSONLFiles(
 			break
 		}
 		activePaths[path] = struct{}{}
-		if !canReadTrackedFile(state, path) {
-			continue
-		}
-		info, statErr := statRegularFile(path)
-		if statErr != nil {
-			noteReadFailure(ctx, state, path, statErr)
-			continue
-		}
-		startOffset := resumeJSONLOffset(state, path, info.Size())
-		if startOffset == 0 && cache != nil {
-			cache.mu.Lock()
-			delete(cache.meta, path)
-			cache.mu.Unlock()
-		}
-		if startOffset == info.Size() {
+		scan := prepareTrackedJSONL(ctx, path, state, func() {
+			if cache != nil {
+				cache.mu.Lock()
+				delete(cache.meta, path)
+				cache.mu.Unlock()
+			}
+		})
+		if scan == nil {
 			continue
 		}
 
@@ -244,12 +228,12 @@ func collectPiJSONLFiles(
 			meta = piSessionMeta{
 				sessionID: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
 			}
-			if startOffset > 0 {
-				metaOK = readPiHeaderMeta(ctx, path, startOffset, &meta)
+			if scan.start > 0 {
+				metaOK = readPiHeaderMeta(ctx, scan.prefix(), &meta)
 			}
 		}
 
-		scanErr := scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
+		scanErr := scan.readFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"usage"`)) ||
 				bytes.Contains(line, []byte(`"model_usage"`)) ||
 				bytes.Contains(line, []byte(`"session"`))

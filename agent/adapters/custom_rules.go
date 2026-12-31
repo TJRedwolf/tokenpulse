@@ -46,10 +46,14 @@ var reservedCustomToolNames = map[string]struct{}{
 
 // CustomRulesAdapter executes user-defined YAML/JSON log parsing rules in read-only mode.
 type CustomRulesAdapter struct {
-	Rules     []config.CustomRule
-	mu        sync.Mutex
-	fileSigs  map[string]fileSizeMtimeSig
-	msgStates map[string]*fileEmittedIndices
+	Rules []config.CustomRule
+	mu    sync.Mutex
+	files map[string]customJSONFile
+}
+
+type customJSONFile struct {
+	sig     fileSizeMtimeSig
+	emitted *fileEmittedIndices
 }
 
 type ruleOffsets struct {
@@ -257,7 +261,12 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 	deviceID := deviceIDFromStore(state)
 	var records []protocol.UsageRecordDTO
 	var scanErr error
-	activeKeys := make(map[string]struct{})
+	// Published snapshots are immutable. A discarded checkpoint must leave both
+	// the fast path and the per-message history at the last successful collection.
+	a.mu.Lock()
+	previous := a.files
+	a.mu.Unlock()
+	pending := make(map[string]customJSONFile)
 	filesByRule := make([][]string, len(rules))
 	readers := make(map[string]int)
 	for i, rule := range rules {
@@ -295,58 +304,44 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				if scoped != nil {
 					sigKey = scoped.(ruleOffsets).prefix + path
 				}
-				activeKeys[sigKey] = struct{}{}
+				prev, cached := previous[sigKey]
+				if cached {
+					pending[sigKey] = prev
+				}
 				sig, ok, cacheable := statFileSig(path)
 				if !ok {
 					_, err := statRegularFile(path)
 					noteReadFailure(ctx, state, path, err)
 					continue
 				}
-				if cacheable {
-					a.mu.Lock()
-					prevSig, hasSig := a.fileSigs[sigKey]
-					a.mu.Unlock()
-					if hasSig && prevSig == sig {
-						continue
-					}
+				if cacheable && cached && prev.sig == sig {
+					continue
 				}
 				data, err := readFileBounded(ctx, state, path, maxReadFileBytes)
 				if err != nil {
 					continue
 				}
-				a.mu.Lock()
-				prevEmitted := a.msgStates[sigKey]
-				a.mu.Unlock()
+				prevEmitted := prev.emitted
 				if prevEmitted == nil {
 					prevEmitted = loadCustomJSONMessageState(state, sigKey)
 				}
-				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, rule.Name, path, compiledFields, data, prevEmitted)
+				// Before per-item checkpoints, the Hub only knew idx-N. Replay those
+				// keys until this pass commits, even when the file length is unchanged.
+				legacyIndex := prevEmitted == nil && state != nil && state.GetOffset(sigKey) > 0
+				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, rule.Name, path, compiledFields, data, prevEmitted, legacyIndex)
 				if !valid {
 					continue
 				}
 				records = append(records, recs...)
-				a.mu.Lock()
-				if nextEmitted != nil {
-					if a.msgStates == nil {
-						a.msgStates = make(map[string]*fileEmittedIndices)
-					}
-					a.msgStates[sigKey] = nextEmitted
-				}
+				next := customJSONFile{emitted: nextEmitted}
 				if cacheable {
-					if a.fileSigs == nil {
-						a.fileSigs = make(map[string]fileSizeMtimeSig)
-					}
-					a.fileSigs[sigKey] = sig
-				} else {
-					delete(a.fileSigs, sigKey)
+					next.sig = sig
 				}
-				a.mu.Unlock()
-				if nextEmitted != nil {
-					saveCustomJSONMessageState(state, sigKey, nextEmitted)
-				}
+				pending[sigKey] = next
 				if readerState != nil {
 					readerState.SetOffset(path, int64(len(data)))
 				}
+				saveCustomJSONMessageState(state, sigKey, nextEmitted)
 			default: // "jsonl"
 				if err := scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
 					var obj map[string]any
@@ -364,25 +359,28 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 		}
 	}
 
-	if ctx.Err() == nil {
+	if scanErr != nil {
+		return records, scanErr
+	}
+	if ctx.Err() != nil {
+		// The caller can still commit a partial pass. Keep unvisited files intact.
+		for path, cached := range previous {
+			if _, visited := pending[path]; !visited {
+				pending[path] = cached
+			}
+		}
+	}
+	publish := func() {
 		a.mu.Lock()
-		for k := range a.fileSigs {
-			if _, ok := activeKeys[k]; !ok {
-				delete(a.fileSigs, k)
-			}
-		}
-		for k := range a.msgStates {
-			if _, ok := activeKeys[k]; !ok {
-				delete(a.msgStates, k)
-			}
-		}
+		a.files = pending
 		a.mu.Unlock()
 	}
-
-	if ctx.Err() != nil {
-		return records, nil
+	if checkpoint, ok := state.(interface{ OnFileCommit(func()) }); ok {
+		checkpoint.OnFileCommit(publish)
+	} else {
+		publish()
 	}
-	return records, scanErr
+	return records, nil
 }
 
 type compiledCustomFields struct {
@@ -440,11 +438,20 @@ func customJSONItemKey(fields compiledCustomFields, obj map[string]any) string {
 		}
 		return "id:" + protocol.HashOneWay(identity+msgID)
 	}
-	data, err := json.Marshal(obj)
+	// Use only configured usage metadata. A missing timestamp must stay zero here:
+	// buildRecord's wall-clock fallback would change the key on every replay.
+	data, err := json.Marshal([]any{
+		lookupStringParts(obj, fields.model),
+		protocol.HashOneWay(lookupStringParts(obj, fields.sessionID)),
+		protocol.HashOneWay(lookupStringParts(obj, fields.projectPath)),
+		parseTimestamp(lookupAnyParts(obj, fields.timestamp)),
+		lookupInt64Parts(obj, fields.input), lookupInt64Parts(obj, fields.output),
+		lookupInt64Parts(obj, fields.cacheRead), lookupInt64Parts(obj, fields.cacheWrite),
+	})
 	if err != nil {
 		return ""
 	}
-	return "body:" + protocol.HashOneWay(string(data))
+	return "usage:" + protocol.HashOneWay(string(data))
 }
 
 func loadCustomJSONMessageState(state OffsetStore, path string) *fileEmittedIndices {
@@ -479,11 +486,51 @@ func saveCustomJSONMessageState(state OffsetStore, path string, emitted *fileEmi
 }
 
 func extractCustomJSON(deviceID, toolName, path string, fields compiledCustomFields, data []byte) ([]protocol.UsageRecordDTO, bool) {
-	recs, valid, _ := extractCustomJSONIncremental(deviceID, toolName, path, fields, data, nil)
+	recs, valid, _ := extractCustomJSONIncremental(deviceID, toolName, path, fields, data, nil, false)
 	return recs, valid
 }
 
-func extractCustomJSONIncremental(deviceID, toolName, path string, fields compiledCustomFields, data []byte, prev *fileEmittedIndices) ([]protocol.UsageRecordDTO, bool, *fileEmittedIndices) {
+func nextCustomJSONOccurrence(counts map[string]int, key string) string {
+	counts[key]++
+	return key + ":" + strconv.Itoa(counts[key])
+}
+
+// Each distinct v1 body was already sent once. Reserve a free occurrence for
+// every match before assigning keys to this array, even across partial replays.
+func migrateCustomJSONBodies(fields compiledCustomFields, items []map[string]any, emitted map[string]struct{}, remaining int) {
+	reserved := make(map[string]int)
+	for _, obj := range items {
+		if lookupStringParts(obj, fields.messageID) != "" {
+			continue
+		}
+		encoded, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		old := "body:" + protocol.HashOneWay(string(encoded))
+		if _, known := emitted[old]; !known {
+			continue
+		}
+		key := customJSONItemKey(fields, obj)
+		if key == "" {
+			continue
+		}
+		for {
+			slot := nextCustomJSONOccurrence(reserved, key)
+			if _, used := emitted[slot]; !used {
+				emitted[slot] = struct{}{}
+				break
+			}
+		}
+		delete(emitted, old)
+		remaining--
+		if remaining == 0 {
+			return
+		}
+	}
+}
+
+func extractCustomJSONIncremental(deviceID, toolName, path string, fields compiledCustomFields, data []byte, prev *fileEmittedIndices, legacyIndex bool) ([]protocol.UsageRecordDTO, bool, *fileEmittedIndices) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return nil, false, nil
@@ -494,21 +541,36 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 			return nil, false, nil
 		}
 		emitted := make(map[string]struct{})
+		legacyBodies := 0
 		if prev != nil {
 			for key := range prev.emittedKeys {
 				emitted[key] = struct{}{}
+				if strings.HasPrefix(key, "body:") {
+					legacyBodies++
+				}
 			}
 		}
+		if legacyBodies > 0 {
+			migrateCustomJSONBodies(fields, items, emitted, legacyBodies)
+		}
+		occurrences := make(map[string]int)
 		var out []protocol.UsageRecordDTO
 		for i, obj := range items {
 			key := customJSONItemKey(fields, obj)
 			if key == "" {
 				continue
 			}
+			if strings.HasPrefix(key, "usage:") {
+				key = nextCustomJSONOccurrence(occurrences, key)
+			}
 			if _, already := emitted[key]; already {
 				continue
 			}
-			if rec, ok := extractCustomRecord(deviceID, toolName, path, fmt.Sprintf("idx-%d", i), fields, obj); ok {
+			fallback := key
+			if legacyIndex {
+				fallback = fmt.Sprintf("idx-%d", i)
+			}
+			if rec, ok := extractCustomRecord(deviceID, toolName, path, fallback, fields, obj); ok {
 				out = append(out, rec)
 				emitted[key] = struct{}{}
 			}

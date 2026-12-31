@@ -364,6 +364,69 @@ func TestAgentConfirmsRotationBeforeUpload(test *testing.T) {
 	}
 }
 
+func TestCustomArrayUploadDedup(t *testing.T) {
+	const first = `{"model":"fixture","in":31}`
+	const second = `{"model":"fixture","in":52}`
+	for _, order := range []string{"prepend", "append"} {
+		t.Run(order, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := adapters.NewCustomRulesAdapter([]config.CustomRule{{
+				Name: "local-array", Glob: "events.json", Format: "json",
+				Fields: config.CustomRuleFields{Model: "model", InputTokens: "in"},
+			}})
+			// Apply the Hub's ON CONFLICT(device, dedup_key) DO NOTHING to the upload batches.
+			seen := make(map[[2]string]bool)
+			var total int64
+			ingest := func(_ context.Context, device string, batch []protocol.UsageRecordDTO) (*protocol.IngestBatchResponse, error) {
+				resp := &protocol.IngestBatchResponse{}
+				for _, rec := range batch {
+					if err := protocol.ValidateUsageRecord(rec); err != nil {
+						t.Fatal(err)
+					}
+					key := [2]string{device, rec.DedupKey}
+					if seen[key] {
+						resp.Duplicates++
+						continue
+					}
+					seen[key] = true
+					resp.Accepted++
+					total += rec.InputTokens
+				}
+				return resp, nil
+			}
+			send := func(want int, items ...string) {
+				t.Helper()
+				data := "[" + strings.Join(items, ",") + "]"
+				if err := os.WriteFile(filepath.Join(dir, "events.json"), []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cp := st.BeginCollection(a.Name(), store.ToolRoots)
+				recs, _, err := adapters.CollectWithDiagnostics(t.Context(), a, []string{dir}, cp)
+				if err != nil || len(recs) != want {
+					t.Fatalf("collected %d records, want %d, err=%v", len(recs), want, err)
+				}
+				enqueueCollected(t.Context(), st, cp, false, nil, nil, recs)
+				flushBatches(t.Context(), st, ingest, func(bool) {})
+			}
+			send(1, first)
+			if order == "prepend" {
+				send(1, second, first)
+			} else {
+				send(1, first, second)
+			}
+			send(0, first, second)
+			send(0, second, first)
+			if total != 83 || len(seen) != 2 {
+				t.Fatalf("after device dedup: %d tokens, %d keys; want 83, 2", total, len(seen))
+			}
+		})
+	}
+}
+
 func TestEnqueueCollectedStreamsLargeBackfillWithoutDrops(t *testing.T) {
 	st, err := store.OpenWithMaxQueue(filepath.Join(t.TempDir(), "state.json"), 10)
 	if err != nil {

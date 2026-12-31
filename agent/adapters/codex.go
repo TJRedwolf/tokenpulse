@@ -355,22 +355,16 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			continue
 		}
 
-		info, statErr := statRegularFile(path)
-		if statErr != nil {
-			noteReadFailure(ctx, state, path, statErr)
-			continue
-		}
-		startOffset := resumeJSONLOffset(state, path, info.Size())
-		if startOffset == 0 {
+		scan := prepareTrackedJSONL(ctx, path, state, func() {
 			a.mu.Lock()
 			delete(a.metaCache, path)
 			a.mu.Unlock()
-		}
-		if startOffset == info.Size() {
+		})
+		if scan == nil {
 			continue
 		}
-		if startOffset > 0 {
-			// Use cached session metadata when available; fall back to scanning [0, startOffset) once.
+		if scan.start > 0 {
+			// Use cached session metadata when available; fall back to scanning [0, scan.start) once.
 			a.mu.Lock()
 			cached, ok := a.metaCache[path]
 			a.mu.Unlock()
@@ -390,7 +384,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				meta.hasPendingTUR = cached.hasPendingTUR
 				meta.pendingTUR = cached.pendingTUR
 			} else {
-				peeked := peekCodexSessionMeta(ctx, path, startOffset)
+				peeked := peekCodexSessionMeta(ctx, scan.prefix())
 				if peeked.sessionID != "" {
 					meta.sessionID = peeked.sessionID
 				}
@@ -408,7 +402,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 			}
 		}
 
-		if err := scanJSONLIncrementalFiltered(ctx, path, state, &records, codexLineMatches, func(line []byte, offset int64) error { return handleLine(line, offset, true) }); err != nil {
+		if err := scan.readFiltered(ctx, path, state, &records, codexLineMatches, func(line []byte, offset int64) error { return handleLine(line, offset, true) }); err != nil {
 			continue
 		}
 
@@ -568,18 +562,9 @@ func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo
 	return nil
 }
 
-func peekCodexSessionMeta(ctx context.Context, path string, maxOffset int64) codexFileMeta {
+func peekCodexSessionMeta(ctx context.Context, prefix io.Reader) codexFileMeta {
 	var meta codexFileMeta
-	if maxOffset <= 0 {
-		return meta
-	}
-	f, _, err := openRegularReadOnly(path)
-	if err != nil {
-		return meta
-	}
-	defer f.Close()
-
-	r := acquireJSONLReader(io.LimitReader(f, maxOffset))
+	r := acquireJSONLReader(prefix)
 	defer releaseJSONLReader(r)
 	for {
 		line, n, oversized, _, readErr := readLineBoundedCtx(ctx, r, maxJSONLLineBytes, maxOversizedLineDrainBytes)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"regexp"
@@ -281,38 +282,89 @@ type fileFingerprintStore interface {
 	SetFileFingerprint(path, fingerprint string)
 }
 
-const fileFingerprintBytes = 4096
-
-func fileHeadFingerprint(path string, offset int64) (string, error) {
-	f, _, err := openRegularReadOnly(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	hash := sha256.New()
-	limit := offset
-	if limit < 0 {
-		limit = 0
-	}
-	if _, err := io.Copy(hash, io.LimitReader(f, limit)); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+// Use one open file for fingerprinting, metadata replay and scanning so a rename
+// cannot pair records from the old file with a fingerprint from the new one.
+type jsonlScan struct {
+	file   *os.File
+	start  int64
+	digest hash.Hash
 }
 
-func updateFileFingerprint(state OffsetStore, path string) {
-	store, ok := state.(fileFingerprintStore)
-	if !ok {
-		return
+func openJSONLScan(path string, state OffsetStore) (*jsonlScan, error) {
+	s := &jsonlScan{}
+	if state != nil {
+		s.start = state.GetOffset(path)
 	}
-	offset := state.GetOffset(path)
-	if offset <= 0 {
-		return
+	fingerprints, tracked := state.(fileFingerprintStore)
+	if !tracked && s.start > 0 {
+		if info, err := statRegularFile(path); err == nil && s.start == info.Size() {
+			return s, nil
+		}
 	}
-	if fingerprint, err := fileHeadFingerprint(path, offset); err == nil {
-		store.SetFileFingerprint(path, fingerprint)
+	f, info, err := openRegularReadOnly(path)
+	if err != nil {
+		return nil, err
 	}
+	if s.start < 0 || s.start > info.Size() {
+		s.start = 0
+		state.SetOffset(path, 0)
+	}
+	if tracked {
+		s.digest = sha256.New()
+		if s.start > 0 {
+			if _, err := io.CopyN(s.digest, f, s.start); err != nil {
+				f.Close()
+				return nil, err
+			}
+			current := hex.EncodeToString(s.digest.Sum(nil))
+			stored := fingerprints.GetFileFingerprint(path)
+			if stored == "" {
+				// Preserve a legacy cursor and establish its first fingerprint.
+				state.SetOffset(path, s.start)
+				fingerprints.SetFileFingerprint(path, current)
+			} else if stored != current {
+				s.start = 0
+				s.digest.Reset()
+				state.SetOffset(path, 0)
+			}
+		}
+	}
+	if s.start == info.Size() {
+		f.Close()
+		return s, nil
+	}
+	s.file = f
+	return s, nil
+}
+
+// Session adapters need the verified offset before consulting path-based caches.
+func prepareTrackedJSONL(ctx context.Context, path string, state OffsetStore, reset func()) *jsonlScan {
+	if !canReadTrackedFile(state, path) {
+		return nil
+	}
+	s, err := openJSONLScan(path, state)
+	if err != nil {
+		noteReadFailure(ctx, state, path, err)
+		return nil
+	}
+	if s.start == 0 {
+		reset() // This includes truncation to an empty file.
+	}
+	if s.file == nil {
+		return nil
+	}
+	return s
+}
+
+func (s *jsonlScan) prefix() io.Reader {
+	return io.NewSectionReader(s.file, 0, s.start)
+}
+
+func (s *jsonlScan) readFiltered(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, prefilter func([]byte) bool, handleLine func([]byte, int64) error) error {
+	defer s.file.Close()
+	return scanTrackedFile(ctx, path, state, records, func() error {
+		return s.read(ctx, path, state, maxJSONLLineBytes, prefilter, handleLine)
+	})
 }
 
 func claimTrackedFile(state OffsetStore, path string) {
@@ -348,68 +400,43 @@ func resumeJSONLOffset(state OffsetStore, path string, size int64) int64 {
 }
 
 func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, state OffsetStore, maxLineBytes int, prefilter func([]byte) bool, handleLine func(line []byte, lineOffset int64) error) error {
+	s, err := openJSONLScan(path, state)
+	if err != nil || s.file == nil {
+		return err
+	}
+	defer s.file.Close()
+	return s.read(ctx, path, state, maxLineBytes, prefilter, handleLine)
+}
+
+func (s *jsonlScan) read(ctx context.Context, path string, state OffsetStore, maxLineBytes int, prefilter func([]byte) bool, handleLine func([]byte, int64) error) error {
 	if maxLineBytes <= 0 {
 		maxLineBytes = maxJSONLLineBytes
 	}
-	// Fast path: stat before open so unchanged historical JSONL files avoid open/close syscalls.
-	if state != nil {
-		if stInfo, stErr := statRegularFile(path); stErr == nil {
-			if off := state.GetOffset(path); off > 0 && off <= stInfo.Size() {
-				fingerprintOK := true
-				if fingerprintStore, ok := state.(fileFingerprintStore); ok {
-					if current, fingerprintErr := fileHeadFingerprint(path, off); fingerprintErr == nil {
-						stored := fingerprintStore.GetFileFingerprint(path)
-						if stored == "" {
-							fingerprintStore.SetFileFingerprint(path, current)
-						} else if stored != current {
-							state.SetOffset(path, 0)
-							fingerprintStore.SetFileFingerprint(path, current)
-						}
-					} else {
-						fingerprintOK = false
-					}
-				}
-				off = state.GetOffset(path)
-				if fingerprintOK && off > 0 && off == stInfo.Size() {
-					return nil
-				}
-			}
-		}
-	}
-	f, info, err := openRegularReadOnly(path)
-	if err != nil {
+	if _, err := s.file.Seek(s.start, io.SeekStart); err != nil {
 		return err
 	}
-	defer f.Close()
-
-	startOffset := resumeJSONLOffset(state, path, info.Size())
-	if startOffset == info.Size() {
-		updateFileFingerprint(state, path)
-		return nil
-	}
-
-	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-		return err
-	}
-
-	reader := acquireJSONLReader(f)
+	reader := acquireJSONLReader(s.file)
 	defer releaseJSONLReader(reader)
-	curOffset := startOffset
+	curOffset := s.start
 
 	for {
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		line, n, oversized, hasNewline, readErr := readLineBoundedCtx(ctx, reader, maxLineBytes, maxOversizedLineDrainBytes)
+		line, n, oversized, hasNewline, readErr := readLineBoundedWithDigest(ctx, reader, maxLineBytes, maxOversizedLineDrainBytes, s.digest)
 		if n > 0 {
 			if oversized {
-				// Skip oversized line while advancing offset so we don't stall.
+				// The reader already hashed the discarded fragments.
 				curOffset += n
 			} else if readErr == nil || readErr == io.EOF {
 				trimmed := bytes.TrimSpace(line)
 				if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
 					// Incomplete line at EOF; do not advance offset past it.
 					break
+				}
+				// Hash exactly the bytes consumed, before callbacks can change the file.
+				if s.digest != nil {
+					s.digest.Write(line)
 				}
 				lineStart := curOffset
 				curOffset += n
@@ -424,16 +451,22 @@ func scanJSONLIncrementalFilteredWithLimit(ctx context.Context, path string, sta
 			if readErr == io.EOF {
 				break
 			}
-			if errors.Is(readErr, errLineDrainExceeded) && state != nil && curOffset != startOffset {
-				state.SetOffset(path, curOffset)
+			if errors.Is(readErr, errLineDrainExceeded) {
+				s.advance(state, path, curOffset)
 			}
 			return readErr
 		}
 	}
-
-	if state != nil && curOffset != startOffset {
-		state.SetOffset(path, curOffset)
-	}
-	updateFileFingerprint(state, path)
+	s.advance(state, path, curOffset)
 	return nil
+}
+
+func (s *jsonlScan) advance(state OffsetStore, path string, end int64) {
+	if state == nil || end == s.start {
+		return
+	}
+	state.SetOffset(path, end)
+	if s.digest != nil {
+		state.(fileFingerprintStore).SetFileFingerprint(path, hex.EncodeToString(s.digest.Sum(nil)))
+	}
 }

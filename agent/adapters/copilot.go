@@ -67,21 +67,14 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 			break
 		}
 		activePaths[path] = struct{}{}
-		if !canReadTrackedFile(state, path) {
+		scan := prepareTrackedJSONL(ctx, path, state, func() {
+			a.mu.Lock()
+			delete(a.covered, path)
+			a.mu.Unlock()
+		})
+		if scan == nil {
 			continue
 		}
-		if info, statErr := statRegularFile(path); statErr == nil {
-			startOffset := resumeJSONLOffset(state, path, info.Size())
-			if startOffset == 0 {
-				a.mu.Lock()
-				delete(a.covered, path)
-				a.mu.Unlock()
-			}
-			if startOffset == info.Size() {
-				continue
-			}
-		}
-
 		fileSession := strings.TrimSuffix(filepathBaseNoExt(path), "")
 
 		type candidate struct {
@@ -104,7 +97,7 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 		a.mu.Unlock()
 		var fallbacks []candidate
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
+		_ = scan.readFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte("gen_ai.usage")) || bytes.Contains(line, []byte(`"session.usage_record"`))
 		}, func(line []byte, lineOffset int64) error {
 			if bytes.Contains(line, []byte(`"session.usage_record"`)) {

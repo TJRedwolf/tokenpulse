@@ -65,21 +65,15 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		active[path] = struct{}{}
 		defaultSession := filepath.Base(filepath.Dir(path))
 
-		info, statErr := statRegularFile(path)
-		if statErr != nil {
-			noteReadFailure(ctx, state, path, statErr)
-			continue
-		}
-		startOffset := resumeJSONLOffset(state, path, info.Size())
-		if startOffset == 0 {
+		scan := prepareTrackedJSONL(ctx, path, state, func() {
 			a.mu.Lock()
 			delete(a.files, path)
 			a.mu.Unlock()
 			if savedTotal, ok := loadTotalWatermark(state, "grok:"+path); ok && savedTotal != 0 {
 				saveTotalWatermark(state, "grok:"+path, 0)
 			}
-		}
-		if startOffset == info.Size() {
+		})
+		if scan == nil {
 			continue
 		}
 
@@ -91,7 +85,7 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 		}
 
 		// Restore persisted watermark on cold start when resuming mid-file.
-		if startOffset > 0 && !inMem {
+		if scan.start > 0 && !inMem {
 			if savedTotal, ok := loadTotalWatermark(state, "grok:"+path); ok {
 				fstate.lastTotal = savedTotal
 			}
@@ -130,7 +124,7 @@ func (a *GrokAdapter) Collect(ctx context.Context, roots []string, state OffsetS
 			}
 		}
 
-		_ = scanJSONLIncrementalFiltered(ctx, path, state, &records, func(line []byte) bool {
+		_ = scan.readFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte(`"session/update"`))
 		}, func(line []byte, _ int64) error {
 			var entry struct {

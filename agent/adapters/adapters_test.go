@@ -3,6 +3,7 @@ package adapters
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -414,6 +415,120 @@ func TestJSONLTruncateAndRefill(test *testing.T) {
 				test.Fatalf("unexpected records after refill: %+v", records)
 			}
 		})
+	}
+}
+
+// Replacements sharing the entire legacy prefix must still be detected.
+const fileFingerprintBytes = 4096
+
+func TestJSONLSessionAdaptersVerifyReadPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		newAdapter func() AgentAdapter
+		file, log  string
+	}{
+		{func() AgentAdapter { return &CodexAdapter{} }, "rollout.jsonl",
+			`{"type":"session_meta","payload":{"id":"%s","model":"fixture"}}
+{"id":"one","usage":{"input_tokens":%d}}
+`},
+		{func() AgentAdapter { return &CopilotAdapter{} }, "events.jsonl",
+			`{"name":"chat","traceId":"trace","spanId":"one","attributes":{"gen_ai.conversation.id":"%s","gen_ai.usage.input_tokens":%d}}
+`},
+		{func() AgentAdapter { return &PiAdapter{} }, "session.jsonl",
+			`{"type":"session","id":"%s","timestamp":1700000000}
+{"type":"usage","id":"one","timestamp":1700000001,"model":"fixture","usage":{"input":%d}}
+`},
+		{func() AgentAdapter { return &GrokAdapter{} }, "updates.jsonl",
+			`{"method":"session/update","params":{"sessionId":"%s","totalTokens":%d}}
+`},
+		{func() AgentAdapter { return &LiveAgentAdapter{} }, "session.jsonl",
+			`{"type":"session_meta","payload":{"id":"%s","model":"fixture","fork_seq":1}}
+{"type":"message","payload":{"seq":2,"message":{"id":"one","usage":{"input_tokens":%d}}}}
+`},
+	} {
+		for _, scenario := range []string{"append", "equal", "longer", "truncate", "restart"} {
+			t.Run(tc.newAdapter().Name()+"/"+scenario, func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, tc.file)
+				statePath := filepath.Join(t.TempDir(), "state.json")
+				st, err := store.Open(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := tc.newAdapter()
+				collect := func(session string, tokens int64) string {
+					t.Helper()
+					cp := st.BeginCollection(a.Name(), store.ToolRoots)
+					recs, err := a.Collect(t.Context(), []string{dir}, cp)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cp.Commit(recs)
+					if tokens == 0 && len(recs) == 0 {
+						return ""
+					}
+					if len(recs) != 1 || recs[0].InputTokens != tokens || recs[0].SessionHash != protocol.HashOneWay(session) {
+						t.Fatalf("want %d tokens for %s, got %+v", tokens, session, recs)
+					}
+					assertNoSecretLeak(t, recs)
+					return recs[0].DedupKey
+				}
+				prefix := strings.Repeat(" ", fileFingerprintBytes) + "\n"
+				original := prefix + fmt.Sprintf(tc.log, "session-a", 71)
+				writeFixture(t, path, original)
+				first := collect("session-a", 71)
+				collect("", 0)
+				// Stale Copilot coverage, Pi start time or LiveAgent fork sequence would hide the new usage.
+				replacement := strings.NewReplacer("chat", "span", "1700000000", "null      ", "1700000001", "1600000001",
+					`"fork_seq":1`, `"fork_seq":0`, `"seq":2`, `"seq":1`).Replace(prefix + fmt.Sprintf(tc.log, "session-b", 31))
+				if len(original) != len(replacement) {
+					t.Fatal("replacement must preserve file size")
+				}
+				switch scenario {
+				case "append":
+					f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = f.WriteString(strings.ReplaceAll(fmt.Sprintf(tc.log, "session-a", 82), "one", "two"))
+					if closeErr := f.Close(); err != nil || closeErr != nil {
+						t.Fatalf("append: %v, close: %v", err, closeErr)
+					}
+					want := int64(82)
+					if a.Name() == protocol.ToolGrok {
+						want -= 71
+					}
+					collect("session-a", want)
+					collect("", 0)
+					return
+				case "longer":
+					replacement += "\n"
+				case "truncate":
+					writeFixture(t, path, "")
+					collect("", 0)
+					if got := st.BeginCollection(a.Name(), store.ToolRoots).GetOffset(path); got != 0 {
+						t.Fatalf("offset after truncation = %d", got)
+					}
+				case "restart":
+					if err := st.Save(); err != nil {
+						t.Fatal(err)
+					}
+					st, err = store.Open(statePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					a = tc.newAdapter()
+					collect("", 0)
+				}
+				writeFixture(t, path+".new", replacement)
+				if err := os.Rename(path+".new", path); err != nil {
+					t.Fatal(err)
+				}
+				if next := collect("session-b", 31); next == first {
+					t.Fatal("replacement reused previous dedup key")
+				}
+				collect("", 0)
+			})
+		}
 	}
 }
 
@@ -2797,7 +2912,12 @@ func TestCodexDedupTokenUsageRecordAndDuplicateSnapshots(t *testing.T) {
 	}
 	_, _ = f2.WriteString(`{"timestamp":"2026-10-10T10:00:35Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"collaboration_mode":{"settings":{"model":"gpt-5.6-sol"}}}}}` + "\n")
 	_ = f2.Close()
-	if peeked := peekCodexSessionMeta(context.Background(), logPath, 1<<20); peeked.model != "gpt-5.6-sol" {
+	log, err := os.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if peeked := peekCodexSessionMeta(context.Background(), log); peeked.model != "gpt-5.6-sol" {
 		t.Fatalf("expected peekCodexSessionMeta to pick up collaboration_mode model gpt-5.6-sol, got %q", peeked.model)
 	}
 }
@@ -4156,6 +4276,16 @@ func TestSecurityReadLineBoundedDrainAndCancel(t *testing.T) {
 	if !oversized || hasNL || n >= int64(len(huge)) {
 		t.Fatalf("unexpected result: n=%d oversized=%v hasNL=%v", n, oversized, hasNL)
 	}
+	// Cross the size limit after buffering a full fragment, then stop mid-drain.
+	r.Reset(strings.NewReader(huge))
+	digest := sha256.New()
+	_, n, _, _, err = readLineBoundedWithDigest(t.Context(), r, 5*1024, 4096, digest)
+	if !errors.Is(err, errLineDrainExceeded) || n <= 5*1024 || n >= int64(len(huge)) {
+		t.Fatalf("unexpected drain length %d, err=%v", n, err)
+	}
+	if fmt.Sprintf("%x", digest.Sum(nil)) != fmt.Sprintf("%x", sha256.Sum256([]byte(huge[:n]))) {
+		t.Fatal("digest must cover both the buffered prefix and the drained fragments")
+	}
 
 	// Pre-canceled context returns context.Canceled immediately.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -4739,7 +4869,7 @@ func TestAuditFixesRegressions(t *testing.T) {
 }
 
 func TestScanJSONLIncrementalTracksFileFingerprints(t *testing.T) {
-	scan := func(t *testing.T, path string, state *store.Store) []string {
+	scan := func(t *testing.T, path string, state OffsetStore) []string {
 		t.Helper()
 		var lines []string
 		records := make([]protocol.UsageRecordDTO, 0)
@@ -4788,6 +4918,129 @@ func TestScanJSONLIncrementalTracksFileFingerprints(t *testing.T) {
 		if len(got) != 1 || got[0] != `{"id":"two"}` {
 			t.Fatalf("append scan = %v, want only new line", got)
 		}
+	})
+
+	checkPrefix := func(t *testing.T, state interface {
+		OffsetStore
+		fileFingerprintStore
+	}, path, prefix string) {
+		t.Helper()
+		want := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix)))
+		if got := state.GetOffset(path); got != int64(len(prefix)) {
+			t.Errorf("offset = %d, want %d", got, len(prefix))
+		}
+		if got := state.GetFileFingerprint(path); got != want {
+			t.Errorf("fingerprint does not match the %d consumed bytes", len(prefix))
+		}
+	}
+
+	for _, change := range []string{"rename", "in-place rewrite"} {
+		t.Run(change+" during scan survives restart", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			const first, second = "{\"id\":1}\n", "{\"id\":2}\n"
+			writeFixture(t, path, first)
+			st, err := store.Open(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp := st.BeginCollection(protocol.ToolCodex, store.ToolRoots)
+			var records []protocol.UsageRecordDTO
+			var lines []string
+			err = scanJSONLIncremental(t.Context(), path, cp, &records, func(line []byte, _ int64) error {
+				lines = append(lines, string(line))
+				if change == "rename" {
+					writeFixture(t, path+".new", second)
+					return os.Rename(path+".new", path)
+				}
+				return os.WriteFile(path, []byte(second), 0o600)
+			})
+			if change == "rename" && runtime.GOOS == "windows" && os.IsPermission(err) {
+				t.Skip("Windows denied replacing an open file")
+			}
+			if err != nil || len(lines) != 1 || lines[0] != `{"id":1}` {
+				t.Fatalf("first scan = %v, err=%v", lines, err)
+			}
+			cp.Commit(records)
+			if err := st.Save(); err != nil {
+				t.Fatal(err)
+			}
+			st, err = store.Open(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp = st.BeginCollection(protocol.ToolCodex, store.ToolRoots)
+			checkPrefix(t, cp, path, first)
+			if got := scan(t, path, cp); len(got) != 1 || got[0] != `{"id":2}` {
+				t.Fatalf("resumed scan = %v, want id 2", got)
+			}
+			checkPrefix(t, cp, path, second)
+		})
+	}
+
+	t.Run("fingerprint excludes buffered lines after cancellation", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		const first = " \t{\"id\":1}  \r\n"
+		writeFixture(t, path, first+"{\"id\":2}\n")
+		st := newStore(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var records []protocol.UsageRecordDTO
+		if err := scanJSONLIncremental(ctx, path, st, &records, func([]byte, int64) error {
+			cancel()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		checkPrefix(t, st, path, first)
+		if got := scan(t, path, st); len(got) != 1 || got[0] != `{"id":2}` {
+			t.Fatalf("scan after cancellation = %v", got)
+		}
+	})
+
+	t.Run("skipped bytes and incomplete tail across append and restart", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		// Both single-buffer and multi-buffer oversized lines advance the cursor.
+		prefix := " \r\n" + strings.Repeat("x", 128) + "\n" + strings.Repeat("y", 160<<10) + "\r\n" +
+			"{\"skip\":true}\n  {\"id\":1}\t\r\n"
+		const partial = "  {\"id\":"
+		writeFixture(t, path, prefix+partial)
+		check := func(wantLine, consumed string) {
+			t.Helper()
+			st, err := store.Open(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp := st.BeginCollection(protocol.ToolCodex, store.ToolRoots)
+			var lines []string
+			err = scanJSONLIncrementalFilteredWithLimit(t.Context(), path, cp, 64, func(line []byte) bool {
+				return !strings.Contains(string(line), "skip")
+			}, func(line []byte, _ int64) error {
+				lines = append(lines, string(line))
+				return nil
+			})
+			if err != nil || strings.Join(lines, ",") != wantLine {
+				t.Fatalf("scan = %v, want %q, err=%v", lines, wantLine, err)
+			}
+			checkPrefix(t, cp, path, consumed)
+			cp.Commit(nil)
+			if err := st.Save(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(`{"id":1}`, prefix)
+		check("", prefix)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString("2}")
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			t.Fatalf("append: %v, close: %v", err, closeErr)
+		}
+		check(`{"id":2}`, prefix+partial+"2}")
+		check("", prefix+partial+"2}")
 	})
 
 	t.Run("equal length replacement is rescanned", func(t *testing.T) {
@@ -5037,6 +5290,340 @@ func TestCustomRulesCollection(t *testing.T) {
 	}
 }
 
+// Remove the second file after globbing, without depending on user permissions or timing.
+type disappearingJSONL struct {
+	*store.Checkpoint
+	path string
+}
+
+func (s disappearingJSONL) GetOffset(path string) int64 {
+	if path == s.path {
+		_ = os.Remove(path)
+	}
+	return s.Checkpoint.GetOffset(path)
+}
+
+func TestCustomRulesCheckpointRetry(t *testing.T) {
+	fields := config.CustomRuleFields{Model: "model", InputTokens: "in"}
+	rules := []config.CustomRule{
+		{Name: "array-log", Glob: "events.json", Format: "json", Fields: fields},
+		{Name: "line-log", Glob: "events.jsonl", Format: "jsonl", Fields: fields},
+	}
+	for _, scenario := range []string{"read error", "cached signature", "restart before retry", "discard checkpoint", "failed save"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			array, line := filepath.Join(dir, "events.json"), filepath.Join(dir, "events.jsonl")
+			const row = `{"model":"fixture","in":52}` + "\n"
+			writeFixture(t, array, `[{"model":"fixture","in":31}]`)
+			writeFixture(t, line, row)
+			if scenario == "cached signature" {
+				old := time.Now().Add(-time.Hour)
+				if err := os.Chtimes(array, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			var st *store.Store
+			var a *CustomRulesAdapter
+			restart := func() {
+				t.Helper()
+				var err error
+				st, err = store.Open(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a = NewCustomRulesAdapter(rules)
+			}
+			restart()
+			next := func() *store.Checkpoint { return st.BeginCollection(a.Name(), store.ToolRoots) }
+			collect := func() {
+				t.Helper()
+				cp := next()
+				recs, err := a.Collect(t.Context(), []string{dir}, cp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cp.Commit(recs)
+			}
+			var originalOffset int64
+			if scenario == "failed save" {
+				// Simulate an upgrade from an offset-only array checkpoint.
+				originalOffset = int64(len(`[{"model":"fixture","in":31}]`))
+				cp := next()
+				cp.SetOffset(array, originalOffset)
+				cp.Commit(nil)
+			}
+			checkQueue := func() {
+				t.Helper()
+				batch := st.PeekBatch(10)
+				assertNoSecretLeak(t, batch)
+				if len(batch) != 2 || batch[0].InputTokens != 31 || batch[1].InputTokens != 52 || batch[0].DedupKey == batch[1].DedupKey {
+					t.Errorf("want exactly 31 + 52, queued %+v", batch)
+				} else if originalOffset > 0 && batch[0].DedupKey != protocol.MakeDedupKey(st.DeviceID(), "array-log", "events", "idx-0") {
+					t.Error("failed migration changed the legacy upload key")
+				}
+			}
+			if err := st.Save(); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "failed save":
+				collect()
+				if err := os.Rename(statePath, statePath+".prev"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(statePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Save(); err == nil || !st.Dirty() {
+					t.Fatal("a failed save must leave the queued snapshot pending")
+				}
+				collect()
+				checkQueue()
+				if err := os.Remove(statePath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(statePath+".prev", statePath); err != nil {
+					t.Fatal(err)
+				}
+				restart()
+			case "discard checkpoint":
+				if recs, err := a.Collect(t.Context(), []string{dir}, next()); err != nil || len(recs) != 2 {
+					t.Fatalf("uncommitted collection: count=%d err=%v", len(recs), err)
+				}
+			default:
+				recs, err := a.Collect(t.Context(), []string{dir}, disappearingJSONL{next(), line})
+				if !errors.Is(err, os.ErrNotExist) || len(recs) != 1 || recs[0].InputTokens != 31 {
+					t.Fatalf("expected partial read and missing file, count=%d err=%v", len(recs), err)
+				}
+				writeFixture(t, line, row)
+				if scenario == "restart before retry" {
+					restart()
+				}
+			}
+			if st.QueueLen() != 0 || next().GetOffset(array) != originalOffset || next().GetOffset(line) != 0 || next().GetFileFingerprint(array) != "" {
+				t.Fatal("uncommitted collection advanced state")
+			}
+			collect()
+			collect()
+			checkQueue()
+			if err := st.Save(); err != nil {
+				t.Fatal(err)
+			}
+			restart()
+			collect()
+			checkQueue()
+		})
+	}
+}
+
+func TestCustomJSONArrayCheckpoints(t *testing.T) {
+	const first = `{"in":31,"model":"fixture"}`
+	const second = `{"in":52,"model":"fixture"}`
+	const ignored = `{"in":31,"model":"fixture","extra":"SECRET_PROMPT_DO_NOT_LEAK"}`
+	const withID = `{"id":"stable","in":31,"model":"fixture","session":"session-a"}`
+	rules := []config.CustomRule{{
+		Name: "local-array", Glob: "events.json", Format: "json",
+		Fields: config.CustomRuleFields{Model: "model", InputTokens: "in", MessageID: "id", SessionID: "session"},
+	}}
+	for _, scenario := range []string{"occurrences", "stable ID", "v1", "offset only", "offset with append"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "events.json")
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			var st *store.Store
+			var a *CustomRulesAdapter
+			restart := func() {
+				t.Helper()
+				if st != nil {
+					if err := st.Save(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				st, err = store.Open(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a = NewCustomRulesAdapter(rules)
+			}
+			restart()
+			next := func() *store.Checkpoint { return st.BeginCollection(protocol.ToolCustom, store.ToolRoots) }
+			collect := func(commit bool, rows []string, want ...int64) []protocol.UsageRecordDTO {
+				t.Helper()
+				writeFixture(t, path, "["+strings.Join(rows, ",")+"]")
+				cp := next()
+				recs, err := a.Collect(t.Context(), []string{dir}, cp)
+				if err != nil || len(recs) != len(want) {
+					t.Fatalf("got %d records, want %v, err=%v", len(recs), want, err)
+				}
+				assertNoSecretLeak(t, recs)
+				for i, n := range want {
+					if recs[i].InputTokens != n {
+						t.Fatalf("record %d: got %d, want %d", i, recs[i].InputTokens, n)
+					}
+				}
+				if commit {
+					cp.Commit(recs)
+				}
+				return recs
+			}
+			oldKey := func(i int) string {
+				return protocol.MakeDedupKey(st.DeviceID(), rules[0].Name, "events", fmt.Sprintf("idx-%d", i))
+			}
+			switch scenario {
+			case "occurrences":
+				initial := collect(true, []string{first, first}, 31, 31)
+				if initial[0].DedupKey == initial[1].DedupKey || initial[0].DedupKey == oldKey(0) {
+					t.Fatal("fresh array must distinguish repeated usage independently of array position")
+				}
+				restart()
+				collect(true, []string{ignored, first})
+				added := collect(true, []string{second, first, first, first}, 52, 31)
+				if added[1].DedupKey == initial[0].DedupKey || added[1].DedupKey == initial[1].DedupKey {
+					t.Fatal("third occurrence reused a key")
+				}
+				restart()
+				collect(true, []string{first, second})
+				collect(true, []string{first, first, second, first})
+				// Replaying the same rows from scratch must give the same keys after reordering.
+				a = NewCustomRulesAdapter(rules)
+				fresh := newMemStore()
+				fresh.deviceID = st.DeviceID()
+				replay, err := a.Collect(t.Context(), []string{dir}, fresh)
+				if err != nil || len(replay) != 4 {
+					t.Fatalf("replayed %d records, err=%v", len(replay), err)
+				}
+				for i, rec := range []protocol.UsageRecordDTO{initial[0], initial[1], added[0], added[1]} {
+					if replay[i].DedupKey != rec.DedupKey {
+						t.Fatalf("reordered replay changed usage key %d", i)
+					}
+				}
+			case "stable ID":
+				got := collect(true, []string{withID, withID}, 31)
+				if got[0].DedupKey != protocol.MakeDedupKey(st.DeviceID(), rules[0].Name, "session-a", "stable") {
+					t.Fatal("explicit ID changed")
+				}
+				restart()
+				collect(true, []string{strings.ReplaceAll(withID, "31", "52"), strings.ReplaceAll(withID, "session-a", "session-b")}, 31)
+			case "v1":
+				cp := next()
+				cp.SetOffset(path, int64(len(first)+len(withID)+3))
+				cp.SetFileFingerprint(path, "v1:body:"+protocol.HashOneWay(first)+",id:"+protocol.HashOneWay("session-a\x00stable"))
+				cp.Commit(nil)
+				restart()
+				rows := []string{second, withID, first}
+				for _, commit := range []bool{false, true} {
+					got := collect(commit, rows, 52)
+					if got[0].DedupKey == oldKey(0) {
+						t.Error("new usage collided with an already uploaded v1 index")
+					}
+				}
+				restart()
+				collect(true, []string{withID, ignored, second})
+				collect(true, []string{first, first, second, withID}, 31)
+			default:
+				cp := next()
+				cp.SetOffset(path, int64(len(first)+2))
+				cp.Commit(nil)
+				restart()
+				rows, want := []string{first}, []int64{31}
+				if scenario == "offset with append" {
+					rows, want = append(rows, second), append(want, 52)
+				}
+				for i := range 3 {
+					if i == 2 {
+						restart()
+					}
+					if next().GetFileFingerprint(path) != "" || st.QueueLen() != 0 {
+						t.Fatal("migration published before commit")
+					}
+					for j, rec := range collect(i == 2, rows, want...) {
+						if rec.DedupKey != oldKey(j) {
+							t.Fatal("migration lost the legacy upload identity")
+						}
+					}
+				}
+				restart()
+				collect(true, rows)
+				if scenario == "offset only" {
+					if added := collect(true, []string{second, first}, 52); added[0].DedupKey == oldKey(0) {
+						t.Error("post-migration insertion reused an index")
+					}
+				}
+				restart()
+				collect(true, []string{first, second})
+				if st.QueueLen() != 2 || next().GetFileFingerprint(path) == "" {
+					t.Fatal("migration did not persist the two records and their checkpoint together")
+				}
+			}
+		})
+	}
+}
+
+func TestCustomJSONArrayV1PartialMigration(t *testing.T) {
+	const a = `{"extra":"a","in":31,"model":"fixture"}`
+	const b = `{"extra":"b","in":31,"model":"fixture"}`
+	rules := []config.CustomRule{{
+		Name: "local-array", Glob: "events.json", Format: "json",
+		Fields: config.CustomRuleFields{Model: "model", InputTokens: "in"},
+	}}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.json")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	open := func() *store.Store {
+		t.Helper()
+		st, err := store.Open(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	st := open()
+	cp := st.BeginCollection(protocol.ToolCustom, store.ToolRoots)
+	cp.SetOffset(path, int64(len(a)+len(b)+3))
+	cp.SetFileFingerprint(path, "v1:body:"+protocol.HashOneWay(a)+",body:"+protocol.HashOneWay(b))
+	cp.Commit(nil)
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each old body was sent once, but both map to the same usage metadata.
+	collect := func(commit bool, rows ...string) []protocol.UsageRecordDTO {
+		t.Helper()
+		writeFixture(t, path, "["+strings.Join(rows, ",")+"]")
+		st := open()
+		cp := st.BeginCollection(protocol.ToolCustom, store.ToolRoots)
+		recs, err := NewCustomRulesAdapter(rules).Collect(t.Context(), []string{dir}, cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoSecretLeak(t, recs)
+		if commit {
+			cp.Commit(recs)
+		}
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return recs
+	}
+	// A discarded attempt with an extra occurrence at the front must choose the
+	// same new key as a retry with that occurrence at the end.
+	const extra = `{"in":31,"model":"fixture"}`
+	attempt := collect(false, extra, a, b)
+	var counts [4]int
+	for i, rows := range [][]string{{b}, {a, b}, {b, a}, {a, b, a}} {
+		counts[i] = len(collect(true, rows...))
+	}
+	if counts != [4]int{0, 0, 0, 1} {
+		t.Errorf("new records across restarts = %v, want [0 0 0 1]", counts)
+	}
+	batch := open().PeekBatch(10)
+	if len(attempt) != 1 || len(batch) != 1 || batch[0].InputTokens != 31 || batch[0].DedupKey != attempt[0].DedupKey {
+		t.Fatal("expected one stable third occurrence across the discarded attempt and retry")
+	}
+}
+
 func TestCustomAdapterRegressionCoverage(t *testing.T) {
 	t.Run("fingerprint detects equal length replacement after prefix", func(t *testing.T) {
 		dir := t.TempDir()
@@ -5077,7 +5664,13 @@ func TestCustomAdapterRegressionCoverage(t *testing.T) {
 	})
 
 	t.Run("fingerprint failure does not produce a false fast path", func(t *testing.T) {
-		if _, err := fileHeadFingerprint(filepath.Join(t.TempDir(), "missing.jsonl"), 1); err == nil {
+		path := filepath.Join(t.TempDir(), "missing.jsonl")
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.SetOffset(path, 1)
+		if _, err := openJSONLScan(path, st); err == nil {
 			t.Fatal("missing file fingerprint unexpectedly succeeded")
 		}
 	})

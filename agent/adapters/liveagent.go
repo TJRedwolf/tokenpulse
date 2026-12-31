@@ -84,13 +84,8 @@ func (a *LiveAgentAdapter) Collect(ctx context.Context, roots []string, state Of
 	return records, nil
 }
 
-func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSessionMeta) bool {
-	f, _, err := openRegularReadOnly(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
+func readLiveAgentHeaderMeta(ctx context.Context, prefix io.Reader, meta *liveAgentSessionMeta) bool {
+	r := bufio.NewReaderSize(prefix, 64*1024)
 	for i := 0; i < 4; i++ {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -133,22 +128,13 @@ func readLiveAgentHeaderMeta(ctx context.Context, path string, meta *liveAgentSe
 }
 
 func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, deviceID string, state OffsetStore) []protocol.UsageRecordDTO {
-	if !canReadTrackedFile(state, path) {
-		return nil
-	}
 	var out []protocol.UsageRecordDTO
-	info, statErr := statRegularFile(path)
-	if statErr != nil {
-		noteReadFailure(ctx, state, path, statErr)
-		return nil
-	}
-	startOffset := resumeJSONLOffset(state, path, info.Size())
-	if startOffset == 0 {
+	scan := prepareTrackedJSONL(ctx, path, state, func() {
 		a.mu.Lock()
 		delete(a.meta, path)
 		a.mu.Unlock()
-	}
-	if startOffset == info.Size() {
+	})
+	if scan == nil {
 		return nil
 	}
 
@@ -158,12 +144,12 @@ func (a *LiveAgentAdapter) collectLiveAgentFile(ctx context.Context, path, devic
 	metaOK := true
 	if !hasMeta {
 		meta = liveAgentSessionMeta{sessionID: filepath.Base(filepath.Dir(path))}
-		if startOffset > 0 {
-			metaOK = readLiveAgentHeaderMeta(ctx, path, &meta)
+		if scan.start > 0 {
+			metaOK = readLiveAgentHeaderMeta(ctx, scan.prefix(), &meta)
 		}
 	}
 
-	scanErr := scanJSONLIncrementalFiltered(ctx, path, state, &out, func(line []byte) bool {
+	scanErr := scan.readFiltered(ctx, path, state, &out, func(line []byte) bool {
 		return bytes.Contains(line, []byte(`"session_meta"`)) || bytes.Contains(line, []byte(`"usage"`))
 	}, func(line []byte, lineOffset int64) error {
 		var row struct {
