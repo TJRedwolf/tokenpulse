@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TJRedwolf/tokenpulse/hub/pricing"
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
@@ -18,7 +20,11 @@ const (
 	retentionBatchYield    = 10 * time.Millisecond
 	retentionCheckInterval = 6 * time.Hour
 	retentionTimeLayout    = "2006-01-02 15:04:05.000Z"
+	retentionPricingKey    = "tokenpulse.retention.pricing"
+	retentionPriceAttempts = 3
 )
+
+var errRetentionPricesChanged = errors.New("model prices changed during retention")
 
 var retentionLoopState struct {
 	sync.Mutex
@@ -40,9 +46,10 @@ func RetentionDays() int {
 
 // StartRetentionLoop launches a background job that prunes expired raw usage_records
 // while preserving usage_hourly_rollups summaries whenever TOKENPULSE_RETENTION_DAYS > 0.
+// The Hub supplies its pricing service to avoid registering duplicate catalog hooks.
 // The first caller's context controls the loop. Repeated calls for the same app
 // wait for that same loop to exit.
-func StartRetentionLoop(ctx context.Context, app core.App) func() {
+func StartRetentionLoop(ctx context.Context, app core.App, prices ...*pricing.Service) func() {
 	retentionLoopState.Lock()
 	if retentionLoopState.running == nil {
 		retentionLoopState.running = make(map[core.App]chan struct{})
@@ -60,6 +67,9 @@ func StartRetentionLoop(ctx context.Context, app core.App) func() {
 	retentionLoopState.running[app] = done
 	retentionLoopState.Unlock()
 
+	if len(prices) > 0 && prices[0] != nil {
+		app.Store().Set(retentionPricingKey, prices[0])
+	}
 	go func() {
 		defer func() {
 			retentionLoopState.Lock()
@@ -101,8 +111,82 @@ func StartRetentionLoop(ctx context.Context, app core.App) func() {
 	return func() { <-done }
 }
 
-// PruneExpiredUsageRecords deletes raw usage_records older than retentionDays in bounded batches
-// so SQLite write locks remain short. Pre-aggregated usage_hourly_rollups rows are kept intact.
+type retentionRecord struct {
+	ID               string  `db:"id"`
+	Model            string  `db:"model"`
+	CostUSD          float64 `db:"cost_usd"`
+	InputTokens      int64   `db:"input_tokens"`
+	OutputTokens     int64   `db:"output_tokens"`
+	CacheReadTokens  int64   `db:"cache_read_tokens"`
+	CacheWriteTokens int64   `db:"cache_write_tokens"`
+}
+
+// Pricing creates this table lazily and commits markers with the new rates.
+// A single marker can affect aliases and variants of multiple usage models.
+// Check the whole queue in the pruning transaction, even for paid rows.
+func retentionPricingPending(ctx context.Context, txApp core.App) (bool, error) {
+	var exists, pending bool
+	err := txApp.DB().NewQuery(`SELECT EXISTS(SELECT 1 FROM sqlite_schema
+		WHERE type = 'table' AND name = 'pricing_pending_recalculations')`).WithContext(ctx).Row(&exists)
+	if err != nil || !exists {
+		return false, err
+	}
+	err = txApp.DB().NewQuery(`SELECT EXISTS(SELECT 1 FROM pricing_pending_recalculations)`).WithContext(ctx).Row(&pending)
+	return pending, err
+}
+
+// Model aliases and prefix matching can depend on other catalog entries. A
+// timestamp alone misses deletes and edits within the same millisecond.
+func retentionPriceSnapshot(ctx context.Context, app core.App) (string, error) {
+	var snapshot string
+	err := app.DB().NewQuery(`SELECT json_group_array(json_array(
+		id, model, input_cost_per_token, output_cost_per_token, cache_read_cost_per_token,
+		cache_read_price_set, cache_write_cost_per_token, is_override, updated_at
+	) ORDER BY model) FROM model_prices`).WithContext(ctx).Row(&snapshot)
+	return snapshot, err
+}
+
+func loadRetentionPrices(ctx context.Context, app core.App) (*pricing.Service, string, error) {
+	snapshot, err := retentionPriceSnapshot(ctx, app)
+	if err != nil {
+		return nil, "", err
+	}
+	// Standalone pruning has no loop to supply the Hub service. Cache the
+	// local reader per app so its price hooks are installed only once.
+	prices, _ := app.Store().GetOrSet(retentionPricingKey, func() any {
+		return pricing.NewService(app)
+	}).(*pricing.Service)
+	if prices == nil {
+		return nil, "", errors.New("retention pricing is unavailable")
+	}
+	if err := prices.LoadFromDB(); err != nil {
+		return nil, "", err
+	}
+	return prices, snapshot, nil
+}
+
+// Only the selected rows still present and still at zero cost can contribute.
+// The rollup already contains their usage and cost, including any late arrivals.
+func addArchivedPricing(ctx context.Context, app core.App, column string, ids []string, params dbx.Params) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	query := `UPDATE usage_hourly_rollups AS h SET ` + column + ` = MIN(9223372036854775807, h.` + column + ` + d.tokens)
+		FROM (
+			SELECT substr(recorded_at, 1, 13) || ':00:00Z' AS bucket_hour, device, owner, tool, model,
+				SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens
+			FROM usage_records WHERE cost_usd = 0 AND recorded_at < {:cutoff} AND id IN (` + strings.Join(ids, ", ") + `)
+			GROUP BY bucket_hour, device, owner, tool, model
+		) AS d
+		WHERE h.bucket_hour = d.bucket_hour AND h.device = d.device AND h.owner = d.owner
+			AND h.tool = d.tool AND h.model = d.model`
+	_, err := app.DB().NewQuery(query).WithContext(ctx).Bind(params).Execute()
+	return err
+}
+
+// PruneExpiredUsageRecords deletes raw usage_records older than retentionDays in bounded batches.
+// Only price provenance changes on the rollups, never their amounts or usage totals.
+// Pending price recalculations defer the remaining batches until the next run.
 func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays int) (int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -115,41 +199,98 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(retentionTimeLayout)
 
+	var prices *pricing.Service
+	var snapshot string
+	var priceRetries int
 	var totalDeleted int64
 	for {
 		if ctx.Err() != nil {
 			return totalDeleted, ctx.Err()
 		}
-		var ids []string
+		var batch []retentionRecord
 		if err := app.DB().
-			NewQuery("SELECT id FROM usage_records WHERE recorded_at < {:cutoff} ORDER BY recorded_at, id LIMIT {:limit}").
+			NewQuery(`SELECT id, model, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+				FROM usage_records WHERE recorded_at < {:cutoff} ORDER BY recorded_at, id LIMIT {:limit}`).
 			WithContext(ctx).
 			Bind(dbx.Params{"cutoff": cutoff, "limit": retentionBatchSize}).
-			Column(&ids); err != nil {
+			All(&batch); err != nil {
 			return totalDeleted, fmt.Errorf("select expired usage_records: %w", err)
 		}
-		if len(ids) == 0 {
+		if len(batch) == 0 {
 			break
 		}
 
-		placeholders := make([]string, len(ids))
-		params := make(dbx.Params, len(ids))
-		for i, id := range ids {
+		placeholders := make([]string, len(batch))
+		params := make(dbx.Params, len(batch)+1)
+		var paid, unpriced, free []string
+		for i, row := range batch {
 			key := fmt.Sprintf("id_%d", i)
 			placeholders[i] = "{:" + key + "}"
-			params[key] = id
+			params[key] = row.ID
+			if row.CostUSD > 0 {
+				paid = append(paid, placeholders[i])
+				continue
+			}
+			if row.InputTokens+row.OutputTokens+row.CacheReadTokens+row.CacheWriteTokens <= 0 {
+				continue
+			}
+			// A lookup may refresh the catalog from SQLite. Resolve it before taking the write lock.
+			if prices == nil {
+				var err error
+				prices, snapshot, err = loadRetentionPrices(ctx, app)
+				if err != nil {
+					return totalDeleted, fmt.Errorf("load retention prices: %w", err)
+				}
+			}
+			cost, quoted := prices.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
+			if !quoted {
+				unpriced = append(unpriced, placeholders[i])
+			} else if cost == 0 {
+				free = append(free, placeholders[i])
+			}
 		}
 		params["cutoff"] = cutoff
 		filter := " WHERE recorded_at < {:cutoff} AND id IN (" + strings.Join(placeholders, ", ") + ")"
+		// A paid row that became zero needs a fresh quote before it can be deleted.
+		if len(paid) == len(batch) {
+			filter += " AND cost_usd > 0"
+		} else if len(paid) > 0 {
+			filter += " AND (cost_usd > 0 OR id NOT IN (" + strings.Join(paid, ", ") + "))"
+		}
 		var affected int64
+		var pending bool
 		if err := app.RunInTransaction(func(txApp core.App) error {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			var err error
+			pending, err = retentionPricingPending(ctx, txApp)
+			if err != nil {
+				return fmt.Errorf("check pending price recalculations: %w", err)
+			}
+			if pending {
+				return nil
+			}
+			// A zero amount cannot tell us whether a free quote appeared or disappeared.
+			if len(unpriced)+len(free) > 0 {
+				current, err := retentionPriceSnapshot(ctx, txApp)
+				if err != nil {
+					return fmt.Errorf("verify retention prices: %w", err)
+				}
+				if current != snapshot {
+					return errRetentionPricesChanged
+				}
 			}
 			if _, err := txApp.DB().NewQuery(`INSERT INTO usage_archived_keys (device, dedup_key)
 				SELECT device, dedup_key FROM usage_records` + filter + ` ON CONFLICT(device, dedup_key) DO NOTHING`).
 				WithContext(ctx).Bind(params).Execute(); err != nil {
 				return fmt.Errorf("archive dedup keys: %w", err)
+			}
+			if err := addArchivedPricing(ctx, txApp, "archived_unpriced_tokens", unpriced, params); err != nil {
+				return fmt.Errorf("archive unpriced tokens: %w", err)
+			}
+			if err := addArchivedPricing(ctx, txApp, "archived_free_tokens", free, params); err != nil {
+				return fmt.Errorf("archive free tokens: %w", err)
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -162,15 +303,27 @@ func PruneExpiredUsageRecords(ctx context.Context, app core.App, retentionDays i
 				return err
 			}
 			affected, err = result.RowsAffected()
+			if err == nil && affected != int64(len(batch)) {
+				return errRetentionPricesChanged
+			}
 			return err
 		}); err != nil {
+			if errors.Is(err, errRetentionPricesChanged) && priceRetries+1 < retentionPriceAttempts {
+				priceRetries++
+				prices = nil
+				continue
+			}
 			return totalDeleted, fmt.Errorf("prune expired usage_records batch: %w", err)
 		}
+		if pending {
+			break
+		}
+		priceRetries = 0
 		totalDeleted += affected
 		if err := ctx.Err(); err != nil {
 			return totalDeleted, err
 		}
-		if len(ids) < retentionBatchSize {
+		if len(batch) < retentionBatchSize {
 			break
 		}
 		select {

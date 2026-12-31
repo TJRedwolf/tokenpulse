@@ -496,6 +496,340 @@ func TestArchivedUsageSurvivesReplayAndRepricing(test *testing.T) {
 	}
 }
 
+func prunePricingRecords(t *testing.T, env *testEnv, want int64) {
+	t.Helper()
+	if n, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 30); err != nil || n != want {
+		t.Fatalf("pruned %d records, want %d: %v", n, want, err)
+	}
+}
+
+func readPricingAnalytics(t *testing.T, env *testEnv, token, query string) protocol.AnalyticsResponse {
+	t.Helper()
+	resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?"+query, token, nil)
+	var data protocol.AnalyticsResponse
+	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil {
+		t.Fatalf("analytics %q: HTTP %d %s", query, resp.Code, resp.Body.String())
+	}
+	return data
+}
+
+func TestAnalyticsArchivedPricing(t *testing.T) {
+	const model = "fixture-archive"
+	const million = 1_000_000
+	for _, tc := range []struct {
+		name      string
+		oldPrice  *protocol.UpdateModelPriceRequest
+		cacheRead bool
+		nextModel string
+		delay     time.Duration
+		oldUSD    float64
+	}{
+		{"missing same hour", nil, false, model, time.Minute, 0},
+		{"missing different hour", nil, false, model, time.Hour, 0},
+		{"missing different model", nil, false, "fixture-current", time.Hour, 0},
+		{"free input", &protocol.UpdateModelPriceRequest{Model: model}, false, model, time.Minute, 0},
+		{"free cache read", &protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 1e-6, CacheReadPriceSet: true}, true, model, time.Hour, 0},
+		{"priced before change", &protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 2e-6}, false, model, time.Minute, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			_, token := env.createUser(t, "archive@example.invalid", "member", "", false)
+			at := time.Now().UTC().AddDate(0, 0, -45).Truncate(24 * time.Hour).Add(18 * time.Hour)
+			old := protocol.UsageRecordDTO{Tool: "fixture-tool", Model: model, InputTokens: million, RecordedAt: at}
+			if tc.cacheRead {
+				old.InputTokens, old.CacheReadTokens = 0, million
+			}
+			if tc.oldPrice != nil {
+				if _, err := env.pricingSvc.UpsertManualPrice(*tc.oldPrice); err != nil {
+					t.Fatal(err)
+				}
+			}
+			device := env.addDeviceUsage(t, token, old)
+			prunePricingRecords(t, env, 1)
+			if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: tc.nextModel, InputCostPerToken: 1e-6}); err != nil {
+				t.Fatal(err)
+			}
+			read := func(filters string) protocol.AnalyticsResponse {
+				t.Helper()
+				return readPricingAnalytics(t, env, token, "range=all"+filters)
+			}
+			missing := tc.oldPrice == nil
+			archive := read("")
+			if k := archive.KPI; k.TotalTokens != million || k.RecordCount != 1 || k.TotalCostUSD != tc.oldUSD || k.CostUnavailable != missing || k.PartialCost {
+				t.Errorf("archive after price change: %+v, want $%g unavailable=%t", k, tc.oldUSD, missing)
+			}
+			if len(archive.Timeseries) != 1 || archive.Timeseries[0].CostUnavailable != missing ||
+				len(archive.Heatmap) != 1 || archive.Heatmap[0].CostUnavailable != missing ||
+				len(archive.ActivityRhythm) != 1 || archive.ActivityRhythm[0].CostUnavailable != missing {
+				t.Errorf("archive buckets must have unavailable=%t", missing)
+			}
+			// A late arrival can share the exact hourly rollup key with the deleted record.
+			env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{{
+				DedupKey: "late", Tool: old.Tool, Model: tc.nextModel, InputTokens: million, RecordedAt: at.Add(tc.delay),
+			}})
+			check := func(stage string, data protocol.AnalyticsResponse, retained int64) {
+				t.Helper()
+				k := data.KPI
+				if k.TotalTokens != 2*million || k.RecordCount != 2 || k.TotalCostUSD != 1+tc.oldUSD || k.CostUnavailable || k.PartialCost != missing {
+					t.Errorf("%s: tokens=%d records=%d cost=%g unavailable=%t partial=%t, want 2000000/2/$%g/false/%t", stage, k.TotalTokens, k.RecordCount, k.TotalCostUSD, k.CostUnavailable, k.PartialCost, 1+tc.oldUSD, missing)
+				}
+				if len(data.ByTool) != 1 || data.ByTool[0].PartialCost != missing ||
+					len(data.ByOwner) != 1 || data.ByOwner[0].PartialCost != missing ||
+					len(data.ByDevice) != 1 || data.ByDevice[0].PartialCost != missing {
+					t.Errorf("%s: tool, owner and device must have partial=%t", stage, missing)
+				}
+				if tc.nextModel == model && (len(data.ByModel) != 1 || data.ByModel[0].PartialCost != missing ||
+					len(data.ByToolModel) != 1 || data.ByToolModel[0].PartialCost != missing) {
+					t.Errorf("%s: model and tool/model must have partial=%t", stage, missing)
+				}
+				c := data.PricingCoverage
+				if c == nil || c.ArchivedTokens != 2*million-retained || c.EstimatedTokens != retained || c.UnpricedTokens != 0 ||
+					(retained == 0) != (c.CoverageRate == nil) || (c.CoverageRate != nil && *c.CoverageRate != 1) {
+					t.Errorf("%s: coverage must include only %d retained tokens: %+v", stage, retained, c)
+				}
+			}
+			check("mixed", read(""), million)
+			check("filtered", read("&tz=Asia%2FKolkata&tool="+old.Tool+"&device="+device.DeviceID), million)
+			if tc.nextModel != model {
+				if k := read("&model=" + tc.nextModel).KPI; k.TotalTokens != million || k.TotalCostUSD != 1 || k.PartialCost || k.CostUnavailable {
+					t.Errorf("priced model filter included archived usage: %+v", k)
+				}
+			}
+			if k := read("&project=unknown").KPI; k.TotalTokens != million || k.RecordCount != 1 || k.TotalCostUSD != 1 || k.PartialCost || k.CostUnavailable {
+				t.Errorf("retained detail: %+v", k)
+			}
+			prunePricingRecords(t, env, 1)
+			check("archived only", read(""), 0)
+		})
+	}
+}
+
+func TestAnalyticsArchivedPricingScopes(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
+	priceHooks := func() [3]int {
+		return [3]int{env.app.OnRecordAfterCreateSuccess("model_prices").Length(),
+			env.app.OnRecordAfterUpdateSuccess("model_prices").Length(), env.app.OnRecordAfterDeleteSuccess("model_prices").Length()}
+	}
+	before := priceHooks()
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := migrations.StartRetentionLoop(ctx, env.app, env.pricingSvc)
+	t.Cleanup(func() { cancel(); wait() })
+	_, admin := env.createUser(t, "archive@example.invalid", "admin", "", false)
+	other, member := env.createUser(t, "other@example.invalid", "member", "", false)
+	at := time.Now().UTC().AddDate(0, 0, -45).Truncate(24 * time.Hour).Add(18 * time.Hour)
+	const model = "provider/fixture-shared"
+	first := env.addDeviceUsage(t, admin, protocol.UsageRecordDTO{
+		Tool: "fixture-tool", Model: model, InputTokens: 100, RecordedAt: at,
+	})
+	prunePricingRecords(t, env, 1)
+	// Match the provider-prefixed model through Hub's normal lookup rules.
+	price := protocol.UpdateModelPriceRequest{Model: "fixture-shared", InputCostPerToken: 1e-6, CacheReadPriceSet: true}
+	if _, err := env.pricingSvc.UpsertManualPrice(price); err != nil {
+		t.Fatal(err)
+	}
+	free := protocol.UsageRecordDTO{DedupKey: "free", Tool: "fixture-tool", Model: model, CacheReadTokens: 200, RecordedAt: at.Add(time.Minute)}
+	env.ingestRecords(t, first.DeviceToken, []protocol.UsageRecordDTO{free})
+	second := env.createDevice(t, member, "other-device")
+	env.ingestRecords(t, second.DeviceToken, []protocol.UsageRecordDTO{free})
+	prunePricingRecords(t, env, 2)
+	if got := priceHooks(); got != before {
+		t.Fatalf("retention installed extra price hooks: %v -> %v", before, got)
+	}
+	price.CacheReadCostPerToken = 2e-6
+	if _, err := env.pricingSvc.UpsertManualPrice(price); err != nil {
+		t.Fatal(err)
+	}
+	// Still the same UTC hour, but after local midnight in Kolkata.
+	paid := protocol.UsageRecordDTO{DedupKey: "paid", Tool: free.Tool, Model: model, InputTokens: 1_000_000, RecordedAt: at.Add(40 * time.Minute)}
+	for _, device := range []protocol.CreateDeviceResponse{first, second} {
+		env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{paid, free})
+	}
+	var missing, freeTokens int64
+	if err := env.app.DB().NewQuery(`SELECT archived_unpriced_tokens, archived_free_tokens FROM usage_hourly_rollups
+		WHERE device = {:id}`).Bind(dbx.Params{"id": first.DeviceID}).Row(&missing, &freeTokens); err != nil || missing != 100 || freeTokens != 200 {
+		t.Fatalf("late upsert: missing=%d free=%d err=%v", missing, freeTokens, err)
+	}
+	day := at.AddDate(0, 0, 1).Format(time.DateOnly)
+	for _, tc := range []struct {
+		token, query string
+		tokens       int64
+		partial      bool
+	}{
+		{admin, "range=all&device=" + first.DeviceID, 1_000_300, true},
+		{admin, "range=all&owner=" + other.Id, 1_000_200, false},
+		{member, "range=all", 1_000_200, false},
+		{admin, "range=custom&tz=Asia%2FKolkata&from=" + day + "&to=" + day + "&device=" + first.DeviceID, 1_000_000, false},
+	} {
+		k := readPricingAnalytics(t, env, tc.token, tc.query).KPI
+		if k.TotalTokens != tc.tokens || k.TotalCostUSD != 1 || k.CostUnavailable || k.PartialCost != tc.partial {
+			t.Errorf("%s: got %+v, want %d tokens, $1, partial=%t", tc.query, k, tc.tokens, tc.partial)
+		}
+	}
+}
+
+type repriceBeforeRetentionApp struct {
+	core.App
+	beforeWrite func()
+}
+
+func (a *repriceBeforeRetentionApp) RunInTransaction(fn func(core.App) error) error {
+	a.beforeWrite()
+	return a.App.RunInTransaction(fn)
+}
+
+func TestArchivedPricingChangesBeforeWrite(t *testing.T) {
+	for _, change := range []string{"missing to free", "free to missing", "paid to missing", "continuous changes"} {
+		t.Run(change, func(t *testing.T) {
+			env := newTestEnv(t)
+			_, token := env.createUser(t, "reprice@example.invalid", "member", "", false)
+			const model = "fixture-reprice"
+			setQuote := func(quoted bool) {
+				t.Helper()
+				if quoted {
+					price := protocol.UpdateModelPriceRequest{Model: model}
+					if change == "paid to missing" {
+						price.InputCostPerToken = 1e-6
+					}
+					if _, err := env.pricingSvc.UpsertManualPrice(price); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := env.pricingSvc.ResetManualOverride(model); err != nil {
+					t.Fatal(err)
+				}
+			}
+			quoted := change == "free to missing" || change == "paid to missing"
+			if quoted {
+				setQuote(true)
+			}
+			env.addDeviceUsage(t, token, protocol.UsageRecordDTO{RecordedAt: time.Now().UTC().AddDate(0, 0, -45), Model: model, InputTokens: 100})
+			// Change the quote between the preflight read and acquiring the writer.
+			// A switch between missing and free leaves cost_usd at zero.
+			writes := 0
+			app := &repriceBeforeRetentionApp{App: env.app, beforeWrite: func() {
+				writes++
+				if writes > 10 {
+					t.Fatal("unbounded retry")
+				}
+				if writes == 1 || change == "continuous changes" {
+					quoted = !quoted
+					setQuote(quoted)
+				}
+			}}
+			n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30)
+			var missing, zero, raw, keys int64
+			if queryErr := env.app.DB().NewQuery(`SELECT archived_unpriced_tokens, archived_free_tokens,
+				(SELECT COUNT(*) FROM usage_records), (SELECT COUNT(*) FROM usage_archived_keys)
+				FROM usage_hourly_rollups`).Row(&missing, &zero, &raw, &keys); queryErr != nil {
+				t.Fatal(queryErr)
+			}
+			if change == "continuous changes" {
+				if err == nil || n != 0 || raw != 1 || keys != 0 || missing != 0 || zero != 0 {
+					t.Fatalf("unstable catalog: deleted=%d raw=%d keys=%d missing=%d free=%d err=%v", n, raw, keys, missing, zero, err)
+				}
+				return
+			}
+			if err != nil || n != 1 || raw != 0 || keys != 1 || missing+zero != 100 || (zero == 100) != quoted {
+				t.Fatalf("deleted=%d raw=%d keys=%d missing=%d free=%d err=%v", n, raw, keys, missing, zero, err)
+			}
+		})
+	}
+}
+
+func TestArchivedPricingWaitsForRecalculation(t *testing.T) {
+	for _, oldUSD := range []float64{0, 2} {
+		t.Run(fmt.Sprintf("%g to 9", oldUSD), func(t *testing.T) {
+			env := newTestEnv(t)
+			_, token := env.createUser(t, "pending@example.invalid", "member", "", false)
+			if oldUSD > 0 {
+				override := false
+				if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{
+					Model: "review-late-change", InputCostPerToken: oldUSD / 1e6, IsOverride: &override,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env.addDeviceUsage(t, token, protocol.UsageRecordDTO{
+				RecordedAt: time.Now().UTC().AddDate(0, 0, -45), Model: "provider/review-late-change-high", InputTokens: 1_000_000,
+			})
+			env.pricingSvc.SetSourceURL("https://prices.example.invalid")
+			env.pricingSvc.SetHTTPTransport(inMemoryUpdatesTransport(func(*http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				w.WriteString(`{"review-late-change":{"input_cost_per_token":0.000009}}`)
+				return w.Result(), nil
+			}))
+			check := func(wantRaw, wantKeys, wantPending int, wantCost float64) {
+				t.Helper()
+				var raw, keys, pending, missing, free int
+				var cost, rawCost float64
+				if err := env.app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records),
+					(SELECT COALESCE(SUM(cost_usd), 0) FROM usage_records), (SELECT COUNT(*) FROM usage_archived_keys),
+					(SELECT COUNT(*) FROM pricing_pending_recalculations), cost_usd, archived_unpriced_tokens, archived_free_tokens
+					FROM usage_hourly_rollups`).Row(&raw, &rawCost, &keys, &pending, &cost, &missing, &free); err != nil {
+					t.Fatal(err)
+				}
+				if raw != wantRaw || rawCost != float64(wantRaw)*wantCost || keys != wantKeys || pending != wantPending || cost != wantCost || missing != 0 || free != 0 {
+					t.Fatalf("raw=%d rawCost=%g keys=%d pending=%d rollup=%g missing=%d free=%d", raw, rawCost, keys, pending, cost, missing, free)
+				}
+			}
+			// Fail after the new price and pending marker commit, before the usage update.
+			hold := func() {
+				t.Helper()
+				if _, err := env.app.DB().NewQuery(`CREATE TRIGGER hold_price BEFORE UPDATE OF cost_usd ON usage_records
+					BEGIN SELECT RAISE(ABORT, 'hold'); END`).Execute(); err != nil {
+					t.Fatal(err)
+				}
+				if synced, _, err := env.pricingSvc.SyncAndRecalculate(t.Context()); synced != 1 || err == nil || !strings.Contains(err.Error(), "hold") {
+					t.Fatalf("expected interrupted recalculation, synced=%d err=%v", synced, err)
+				}
+				if _, err := env.app.DB().NewQuery("DROP TRIGGER hold_price").Execute(); err != nil {
+					t.Fatal(err)
+				}
+				check(1, 0, 1, oldUSD)
+			}
+			var app core.App = env.app
+			if oldUSD == 0 {
+				hold()
+			} else {
+				// Paid rows skip quote lookup. The marker can appear after batch selection.
+				app = &repriceBeforeRetentionApp{App: env.app, beforeWrite: sync.OnceFunc(hold)}
+			}
+			if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != 0 {
+				t.Errorf("pending recalculation: pruned=%d err=%v", n, err)
+			}
+			check(1, 0, 1, oldUSD)
+			if synced, updated, err := env.pricingSvc.SyncAndRecalculate(t.Context()); err != nil || synced != 0 || updated != 1 {
+				t.Fatalf("recover recalculation: synced=%d updated=%d err=%v", synced, updated, err)
+			}
+			check(1, 0, 0, 9)
+			prunePricingRecords(t, env, 1)
+			prunePricingRecords(t, env, 0)
+			check(0, 1, 0, 9)
+		})
+	}
+}
+
+func TestArchivedPricingUnavailableCatalog(t *testing.T) {
+	env := newTestEnv(t)
+	_, token := env.createUser(t, "unavailable@example.invalid", "member", "", false)
+	env.addDeviceUsage(t, token, protocol.UsageRecordDTO{RecordedAt: time.Now().UTC().AddDate(0, 0, -45), InputTokens: 100})
+	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := migrations.StartRetentionLoop(ctx, env.app, pricing.NewService(nil))
+	t.Cleanup(func() { cancel(); wait() })
+	if n, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 30); err == nil || n != 0 {
+		t.Fatalf("unavailable catalog: deleted=%d, err=%v", n, err)
+	}
+	var raw, keys, missing, free int64
+	if err := env.app.DB().NewQuery(`SELECT (SELECT COUNT(*) FROM usage_records), (SELECT COUNT(*) FROM usage_archived_keys),
+		archived_unpriced_tokens, archived_free_tokens FROM usage_hourly_rollups`).Row(&raw, &keys, &missing, &free); err != nil {
+		t.Fatal(err)
+	}
+	if raw != 1 || keys != 0 || missing != 0 || free != 0 {
+		t.Fatalf("unavailable catalog: raw=%d keys=%d missing=%d free=%d", raw, keys, missing, free)
+	}
+}
+
 func TestAnalyticsMixedPricingExports(test *testing.T) {
 	env := newTestEnv(test)
 	_, token := env.createUser(test, "coverage@example.invalid", "member", "", false)

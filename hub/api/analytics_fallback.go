@@ -91,10 +91,13 @@ type fallbackCost struct {
 	CacheWriteTokens int64   `db:"cache_write_tokens"`
 	Quoted           bool    `db:"-"`
 	CostUSD          float64 `db:"-"`
+
+	ArchivedFreeTokens int64 `db:"archived_free_tokens"`
+	ArchivedUnpriced   bool  `db:"archived_unpriced"`
 }
 
 func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, groupProjects bool) ([]fallbackCost, error) {
-	if scope.pricing == nil {
+	if scope.pricing == nil && !scope.archived {
 		return nil, nil
 	}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
@@ -117,10 +120,37 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
+		COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+		0 AS archived_free_tokens, 0 AS archived_unpriced
 	FROM usage_records
 	WHERE %s AND cost_usd <= 0
 	GROUP BY model, tool, owner, device_id, bucket, project_key, slot`, bucketExpr, projectExpr, rhythmSelect, where)
+	if scope.archived {
+		// Read both sources in one snapshot. Rollups already contributed to the
+		// totals, so only project the pricing evidence at the archived UTC hour.
+		first, end := window.enclosingHours()
+		params["first_hour"] = first.Format(rollupHourLayout)
+		params["end_hour"] = end.Format(rollupHourLayout)
+		archive := fmt.Sprintf(`SELECT
+			CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+			tool, CASE WHEN owner = '' THEN 'unknown' ELSE owner END AS owner,
+			device AS device_id, %s AS bucket, '' AS project_key, %s AS slot,
+			0 AS input_tokens, 0 AS output_tokens, 0 AS cache_read_tokens, 0 AS cache_write_tokens,
+			SUM(archived_free_tokens) AS archived_free_tokens, MAX(archived_unpriced_tokens) > 0 AS archived_unpriced
+		FROM (
+			SELECT substr(bucket_hour, 1, 19) || '.000Z' AS recorded_at, owner, device, tool, model,
+				archived_free_tokens, archived_unpriced_tokens
+			FROM usage_hourly_rollups
+			WHERE bucket_hour >= {:first_hour} AND bucket_hour < {:end_hour}
+				AND (archived_free_tokens > 0 OR archived_unpriced_tokens > 0)
+		) WHERE %s
+		GROUP BY model, tool, owner, device_id, bucket, slot`, bucketExpr, rhythmSelect, where)
+		if scope.pricing == nil {
+			query = archive
+		} else {
+			query += " UNION ALL " + archive
+		}
+	}
 	var rows []fallbackCost
 	if err := scope.app.DB().NewQuery(query).WithContext(ctx).Bind(params).All(&rows); err != nil {
 		return nil, err
@@ -128,6 +158,9 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 	for index := range rows {
 		row := &rows[index]
 		row.Tool = canonicalToolName(row.Tool)
+		if row.ArchivedUnpriced || row.ArchivedFreeTokens > 0 {
+			continue
+		}
 		row.CostUSD, row.Quoted = scope.pricing.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
 	}
 	return rows, nil

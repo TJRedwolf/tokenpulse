@@ -1993,6 +1993,56 @@ func newDailyReportFixture(t *testing.T) (*testEnv, string, *core.Record, time.T
 	return env, auth, rec, now
 }
 
+func TestBudgetAndDailyReportArchivedPricing(t *testing.T) {
+	env, auth, report, now := newDailyReportFixture(t)
+	day := now.AddDate(0, 0, -1)
+	const model = "fixture-archive"
+	device := env.addDeviceUsage(t, auth, protocol.UsageRecordDTO{
+		RecordedAt: day, Tool: "fixture-tool", Model: model, InputTokens: 1_000_000,
+	})
+	prunePricingRecords(t, env, 1)
+	if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 1e-6}); err != nil {
+		t.Fatal(err)
+	}
+	env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{
+		{DedupKey: "late", RecordedAt: day.Add(time.Minute), Tool: "fixture-tool", Model: model, InputTokens: 1_000_000},
+		{DedupKey: "prior", RecordedAt: day.AddDate(0, 0, -1), Tool: "fixture-tool", Model: model, InputTokens: 2_000_000},
+	})
+	n := newNotifier(env.app, env.pricingSvc)
+	col, err := env.app.FindCollectionByNameOrId("budgets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := core.NewRecord(col)
+	budget.Set("owner", report.GetString("owner"))
+	budget.Set("scope", protocol.NotifyScopePersonal)
+	budget.Set("period", protocol.BudgetPeriodDay)
+	budget.Set("metric", protocol.BudgetMetricCost)
+	budget.Set("tz", "UTC")
+	usage, err := n.computeBudgetUsageDetails(t.Context(), budget, day.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.tokens != 2_000_000 || usage.used != 1 || usage.costUnavailable || !usage.partialCost {
+		t.Errorf("budget: tokens=%d cost=%g unavailable=%t partial=%t", usage.tokens, usage.used, usage.costUnavailable, usage.partialCost)
+	}
+	msg, err := n.buildReportMessage(t.Context(), report, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Payload["total_cost_usd"] != 1.0 || msg.Payload["prev_total_cost_usd"] != 2.0 || msg.Payload["cost_partial"] != true ||
+		msg.Payload["cost_unavailable"] == true || msg.Payload["prior_cost_partial"] != false ||
+		!slices.Contains(msg.Lines, notifyLine("en", "cost", formatUSD(1)+" (partial pricing)")) {
+		t.Errorf("daily report: cost=%v partial=%v lines=%v", msg.Payload["total_cost_usd"], msg.Payload["cost_partial"], msg.Lines)
+	}
+	for _, key := range []string{"top_tools", "top_models"} {
+		items, _ := msg.Payload[key].([]map[string]any)
+		if len(items) != 1 || items[0]["cost_usd"] != 1.0 || items[0]["cost_partial"] != true || items[0]["cost_unavailable"] != false {
+			t.Errorf("daily report %s: %v", key, items)
+		}
+	}
+}
+
 func TestBuildReportMessagePartialCostPayload(t *testing.T) {
 	env, auth, rec, now := newDailyReportFixture(t)
 	cur, prior := now.AddDate(0, 0, -1), now.AddDate(0, 0, -2)

@@ -18,6 +18,8 @@ type costAdjustments map[string]costAdjustment
 func (adjustments costAdjustments) add(key string, row fallbackCost) {
 	adjustment := adjustments[key]
 	adjustment.amount += row.CostUSD
+	adjustment.knownZeroTokens += row.ArchivedFreeTokens
+	adjustment.unpriced = adjustment.unpriced || row.ArchivedUnpriced
 	tokens := row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheWriteTokens
 	if row.Quoted {
 		adjustment.knownZeroTokens += tokens
@@ -29,8 +31,10 @@ func (adjustments costAdjustments) add(key string, row fallbackCost) {
 
 func (adjustment costAdjustment) apply(amount float64, tokens int64, archived bool) (float64, bool, bool) {
 	amount += adjustment.amount
-	missingArchived := archived && amount == 0 && adjustment.knownZeroTokens < tokens
-	unavailable := amount == 0 && (adjustment.unpriced || missingArchived)
+	// Legacy zero-cost archives lack provenance. Preserve their unavailable
+	// display without treating them as confirmed gaps in a paid group.
+	unknownArchived := archived && adjustment.knownZeroTokens < tokens
+	unavailable := amount == 0 && (adjustment.unpriced || unknownArchived)
 	partial := amount > 0 && adjustment.unpriced
 	return amount, unavailable, partial
 }

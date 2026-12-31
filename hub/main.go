@@ -118,7 +118,7 @@ func setupApp(app core.App) error {
 		pricingSvc.StartSyncLoop(ctx)
 		updatesSvc.StartCheckLoop(ctx)
 		fxSvc.StartSyncLoop(ctx)
-		wr := migrations.StartRetentionLoop(ctx, app)
+		wr := migrations.StartRetentionLoop(ctx, app, pricingSvc)
 		wn := api.StartNotificationLoop(ctx, app, pricingSvc)
 		bgWaitMu.Lock()
 		waitRetention = wr

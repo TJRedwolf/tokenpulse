@@ -627,6 +627,22 @@ func ensureUsageHourlyRollupsTable(app core.App) error {
 		}
 	}
 
+	// Only retention can establish these counts. A legacy cost of zero does not
+	// distinguish free usage from an absent quote, so never backfill either one.
+	columns, err := app.TableColumns("usage_hourly_rollups")
+	if err != nil {
+		return fmt.Errorf("inspect usage_hourly_rollups: %w", err)
+	}
+	for _, name := range []string{"archived_unpriced_tokens", "archived_free_tokens"} {
+		if slices.Contains(columns, name) {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE usage_hourly_rollups ADD COLUMN %s INTEGER NOT NULL DEFAULT 0 CHECK (%s >= 0)", name, name)
+		if _, err := app.DB().NewQuery(stmt).Execute(); err != nil {
+			return fmt.Errorf("add usage_hourly_rollups.%s: %w", name, err)
+		}
+	}
+
 	// Idempotent one-time backfill when upgrading an existing database with usage_records.
 	var rollupCnt, rawCnt int
 	_ = app.DB().NewQuery("SELECT COUNT(*) FROM usage_hourly_rollups").Row(&rollupCnt)

@@ -328,6 +328,46 @@ func TestEnsureSchemaLocksSignupByDefaultAndHonorsEnv(t *testing.T) {
 	}
 }
 
+func TestArchivedPricingMigration(t *testing.T) {
+	app, err := tests.NewTestApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Cleanup()
+	// The old schema has no price provenance, even for a model with a current rate.
+	if _, err := app.DB().NewQuery(`CREATE TABLE usage_hourly_rollups (
+		bucket_hour TEXT, device TEXT, owner TEXT, tool TEXT, model TEXT,
+		input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+		cost_usd REAL, record_count INTEGER, PRIMARY KEY (bucket_hour, device, owner, tool, model))`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_hourly_rollups VALUES
+		('2024-01-01 10:00:00Z', 'device', 'owner', 'tool', 'gpt-4o', 100, 0, 0, 0, 0, 1),
+		('2024-01-01 11:00:00Z', 'device', 'owner', 'tool', 'fixture', 200, 0, 0, 0, 2, 2)`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := migrations.EnsureSchema(app); err != nil {
+			t.Fatal(err)
+		}
+		var input, count, missing, free int64
+		var cost float64
+		if err := app.DB().NewQuery(`SELECT SUM(input_tokens), SUM(record_count), SUM(cost_usd),
+			SUM(archived_unpriced_tokens), SUM(archived_free_tokens) FROM usage_hourly_rollups`).
+			Row(&input, &count, &cost, &missing, &free); err != nil {
+			t.Fatal(err)
+		}
+		if input != 300 || count != 3 || cost != 2 || missing != 0 || free != 0 {
+			t.Fatalf("legacy rollups changed: input=%d count=%d cost=%g missing=%d free=%d", input, count, cost, missing, free)
+		}
+	}
+	for _, column := range []string{"archived_unpriced_tokens", "archived_free_tokens"} {
+		if _, err := app.DB().NewQuery("UPDATE usage_hourly_rollups SET " + column + " = -1").Execute(); err == nil {
+			t.Errorf("%s accepted a negative count", column)
+		}
+	}
+}
+
 func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 	app, err := tests.NewTestApp()
 	if err != nil {
@@ -401,6 +441,10 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 		rec.Set("input_tokens", 100)
 		rec.Set("output_tokens", 50)
 		rec.Set("cost_usd", 0.01)
+		if i == 0 {
+			rec.Set("model", "fixture-missing")
+			rec.Set("cost_usd", 0)
+		}
 		rec.Set("recorded_at", ts)
 		if err := app.Save(rec); err != nil {
 			t.Fatal(err)
@@ -416,6 +460,17 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 		t.Fatalf("expected 2 backfilled rollup rows, got %d (err=%v)", rollupRows, err)
 	}
 
+	checkArchivedPricing := func(want int64) {
+		t.Helper()
+		var missing, free int64
+		if err := app.DB().NewQuery(`SELECT archived_unpriced_tokens, archived_free_tokens
+			FROM usage_hourly_rollups WHERE model = 'fixture-missing'`).Row(&missing, &free); err != nil {
+			t.Fatal(err)
+		}
+		if missing != want || free != 0 {
+			t.Fatalf("archived missing=%d free=%d, want %d and 0", missing, free, want)
+		}
+	}
 	if _, err := app.DB().NewQuery(`CREATE TRIGGER fail_retention BEFORE DELETE ON usage_records
 		BEGIN SELECT RAISE(ABORT, 'forced retention failure'); END`).Execute(); err != nil {
 		t.Fatal(err)
@@ -432,6 +487,7 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 	if rawCount != 2 || archivedCount != 0 {
 		t.Fatalf("after rollback: raw=%d archived=%d, want 2 and 0", rawCount, archivedCount)
 	}
+	checkArchivedPricing(0)
 	if _, err := app.DB().NewQuery("DROP TRIGGER fail_retention").Execute(); err != nil {
 		t.Fatal(err)
 	}
@@ -457,6 +513,14 @@ func TestHourlyRollupsAndRetentionPruning(t *testing.T) {
 	if remRaw != 1 || remRollup != 2 {
 		t.Fatalf("expected remRaw=1 remRollup=2, got %d / %d", remRaw, remRollup)
 	}
+	checkArchivedPricing(150)
+	if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != 0 {
+		t.Fatalf("repeat prune: deleted=%d err=%v", n, err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	checkArchivedPricing(150)
 }
 
 func TestDeviceDirectDeleteCleanupAndProfilePageUsernameSchema(t *testing.T) {
@@ -930,6 +994,7 @@ func newRetentionTestApp(t *testing.T) *retentionTestApp {
 	for _, stmt := range []string{
 		`CREATE TABLE usage_records (id TEXT PRIMARY KEY, dedup_key TEXT, device TEXT,
 			owner TEXT, tool TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
+			cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
 			cost_usd REAL, recorded_at TEXT, UNIQUE(device, dedup_key))`,
 		`CREATE TABLE usage_archived_keys (device TEXT, dedup_key TEXT, PRIMARY KEY(device, dedup_key)) WITHOUT ROWID`,
 	} {
