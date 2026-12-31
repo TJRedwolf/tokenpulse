@@ -441,6 +441,15 @@ func decodeOTLPMetricData(data []byte, lim *protoDecodeLimits) (*otlpMetricData,
 				return nil, err
 			}
 			md.AggregationTemporality = otlpTemporality(v)
+		case field == 3 && wt == wireVarint: // Sum.is_monotonic
+			v, err := c.readVarint()
+			if err != nil {
+				return nil, err
+			}
+			// Older token exporters omit field 3. Only an explicit zero
+			// on the wire opts out of the historical counter behavior.
+			monotonic := v != 0
+			md.IsMonotonic = &monotonic
 		default:
 			if err := c.skip(wt); err != nil {
 				return nil, err

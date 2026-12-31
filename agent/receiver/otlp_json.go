@@ -74,6 +74,7 @@ type otlpMetric struct {
 type otlpMetricData struct {
 	DataPoints             []otlpDataPoint `json:"dataPoints"`
 	AggregationTemporality otlpTemporality `json:"aggregationTemporality"`
+	IsMonotonic            *bool           `json:"isMonotonic"`
 }
 
 type otlpDataPoint struct {
@@ -155,6 +156,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 	// do not contend on JSON marshaling or SHA-256 hashing while holding the cumulative lock.
 	type preparedMetricPoint struct {
 		cumulative  bool
+		monotonic   bool
 		isGauge     bool
 		temporality otlpTemporality
 		value       int64
@@ -237,6 +239,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 						stream, _ := json.Marshal(identity)
 						prepared = append(prepared, preparedMetricPoint{
 							cumulative:  cumulative,
+							monotonic:   series.IsMonotonic == nil || *series.IsMonotonic,
 							isGauge:     isGauge,
 							temporality: series.AggregationTemporality,
 							value:       value,
@@ -283,7 +286,7 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 				var pendingWM store.TokenWatermark
 				var hasPendingWM bool
 				if p.cumulative {
-					delta, wm, shouldUpdate := r.computeCumulativeDelta(checkpoint, p.streamKey, value, p.tsNano)
+					delta, wm, shouldUpdate := r.computeSumDelta(checkpoint, p.streamKey, value, p.tsNano, p.monotonic)
 					if !shouldUpdate {
 						continue
 					}
@@ -292,8 +295,18 @@ func (r *Receiver) handleOTLPMetrics(w http.ResponseWriter, req *http.Request) {
 					hasPendingWM = true
 				}
 				tsNano := p.tsNano
-				// Preserve the original dedup key for absent or empty scopes.
-				messageID := fmt.Sprintf("%s|%t|%d|%d", strings.TrimSuffix(p.streamKey, otlpScopeSeparator), p.isGauge, p.temporality, tsNano)
+				legacyKey, scopeHash, _ := strings.Cut(p.streamKey, otlpScopeSeparator)
+				dedupStream := p.streamKey
+				if scopeHash == "" {
+					dedupStream = legacyKey
+				} else if tsNano > 0 && (p.isGauge || p.temporality == otlpTempDelta) {
+					// Only replays within this stream's pre-scope boundary can use
+					// the old Hub identity. New samples keep their scope and version.
+					if legacy, ok := r.metricWatermark(checkpoint, legacyKey); ok && tsNano <= legacy.SampleUnixNano {
+						dedupStream = legacyKey
+					}
+				}
+				messageID := fmt.Sprintf("%s|%t|%d|%d", dedupStream, p.isGauge, p.temporality, tsNano)
 				if tsNano <= 0 {
 					tsNano = now.UnixNano()
 					messageID = fmt.Sprintf("%s|%d|%d", messageID, tsNano, r.seq.Add(1))
@@ -348,21 +361,26 @@ func isValidOTLPTimestamp(tsNano int64, now time.Time) bool {
 	return !ts.After(now.Add(24 * time.Hour))
 }
 
-func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) (int64, store.TokenWatermark, bool) {
-	prev, exists := r.cumState[key]
-	baselineOnly := false
+func (r *Receiver) metricWatermark(checkpoint *store.Checkpoint, key string) (store.TokenWatermark, bool) {
 	if checkpoint != nil {
-		prev, exists = checkpoint.GetWatermark(key)
-		if !exists {
-			// Old keys identify the stream without its scope. Resume empty scopes
-			// directly. For named/versioned scopes the old total cannot be attributed,
-			// so use only its timestamp and start accounting after the first fresh sample.
-			legacyKey, scopeHash, _ := strings.Cut(key, otlpScopeSeparator)
-			prev, exists = checkpoint.GetWatermark(legacyKey)
+		return checkpoint.GetWatermark(key)
+	}
+	wm, ok := r.cumState[key]
+	return wm, ok
+}
+
+func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key string, val, ts int64) (int64, store.TokenWatermark, bool) {
+	return r.computeSumDelta(checkpoint, key, val, ts, true)
+}
+
+func (r *Receiver) computeSumDelta(checkpoint *store.Checkpoint, key string, val, ts int64, monotonic bool) (int64, store.TokenWatermark, bool) {
+	prev, exists := r.metricWatermark(checkpoint, key)
+	baselineOnly := false
+	if !exists {
+		// Only an empty scope can resume the old total directly.
+		if legacyKey, scopeHash, scoped := strings.Cut(key, otlpScopeSeparator); scoped {
+			prev, exists = r.metricWatermark(checkpoint, legacyKey)
 			baselineOnly = exists && scopeHash != ""
-			if baselineOnly && ts == 0 && prev.SampleUnixNano > 0 {
-				return 0, store.TokenWatermark{}, false
-			}
 		}
 	}
 	// A new start time creates a separate stream. Within one stream, ignore
@@ -373,7 +391,19 @@ func (r *Receiver) computeCumulativeDelta(checkpoint *store.Checkpoint, key stri
 	}
 	// Untimestamped samples can change the total but must preserve the last known timestamp for replay checks.
 	wm := store.TokenWatermark{Total: val, SampleUnixNano: max(ts, prev.SampleUnixNano)}
+	// After untimed growth, only monotonic sums need a fresh timed baseline.
+	// Non-monotonic sums continue from the scope's high-water total.
+	wm.UntimedBaseline = ts == 0 && prev.SampleUnixNano > 0 && (baselineOnly || prev.UntimedBaseline)
 	if baselineOnly {
+		return 0, wm, true
+	}
+	if !monotonic && val < prev.Total {
+		// Keep the scope's high-water total even on its first timed sample
+		// so a rebound cannot replay usage.
+		wm.Total = prev.Total
+		return 0, wm, true
+	}
+	if monotonic && prev.UntimedBaseline && ts > 0 {
 		return 0, wm, true
 	}
 	if !exists || val < prev.Total {

@@ -24,11 +24,12 @@ import (
 
 const (
 	// DefaultMaxQueueSize bounds the offline pending queue to prevent unbounded disk growth.
-	DefaultMaxQueueSize         = 100000
-	maxDailyHistoryDays         = 30
-	maxPersistedWatermarks      = 20000
+	DefaultMaxQueueSize = 100000
+	maxDailyHistoryDays = 30
+	// Legacy baselines and active OTLP streams each have their own quota.
 	maxPersistedOTLPWatermarks  = 5000
-	maxPersistedLocalWatermarks = maxPersistedWatermarks - maxPersistedOTLPWatermarks
+	maxPersistedLocalWatermarks = 15000
+	maxPersistedWatermarks      = maxPersistedLocalWatermarks + 2*maxPersistedOTLPWatermarks
 	maxPersistedOffsets         = 100000
 	watermarkTTL                = 30 * 24 * time.Hour
 )
@@ -49,6 +50,9 @@ type TokenWatermark struct {
 	CacheWrite     int64     `json:"cw,omitempty"`
 	Total          int64     `json:"total,omitempty"`
 	UpdatedAt      time.Time `json:"updated_at"`
+
+	// A scoped OTLP total established without a timestamp during migration.
+	UntimedBaseline bool `json:"untimed_baseline,omitempty"`
 }
 
 type persistedState struct {
@@ -347,9 +351,8 @@ func (s *Store) setOffsetLocked(path string, offset int64) {
 }
 
 func (s *Store) pruneOffsetsCapLocked(keepKey string) bool {
-	changed := s.pruneOrphanFileFingerprintsLocked()
 	if len(s.state.Offsets) <= maxPersistedOffsets {
-		return changed
+		return false
 	}
 	targetEvict := len(s.state.Offsets) - maxPersistedOffsets + maxPersistedOffsets/10
 	type offAge struct {
@@ -366,17 +369,10 @@ func (s *Store) pruneOffsetsCapLocked(keepKey string) bool {
 		return items[i].at.Before(items[j].at)
 	})
 	for i := 0; i < targetEvict && i < len(items); i++ {
-		key := items[i].key
-		delete(s.state.Offsets, key)
-		if _, ok := s.state.FileFingerprints[key]; ok {
-			delete(s.state.FileFingerprints, key)
-			changed = true
-		}
+		delete(s.state.Offsets, items[i].key)
 	}
-	if changed && len(s.state.FileFingerprints) == 0 {
-		s.state.FileFingerprints = nil
-	}
-	return changed
+	s.pruneOrphanFileFingerprintsLocked()
+	return true
 }
 
 func (s *Store) pruneOrphanFileFingerprintsLocked() bool {
@@ -409,6 +405,7 @@ func (s *Store) SetWatermark(key string, wm TokenWatermark) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setWatermarkLocked(key, wm)
+	s.pruneWatermarksCapLocked(key)
 }
 
 func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
@@ -417,24 +414,43 @@ func (s *Store) setWatermarkLocked(key string, wm TokenWatermark) {
 	}
 	wm.UpdatedAt = s.nowFn().UTC()
 	s.state.Watermarks[key] = wm
-	s.pruneWatermarksCapLocked(key)
 	s.version++
 	s.dirty = true
 }
 
+const (
+	localWatermarks = iota
+	legacyOTLPWatermarks
+	scopedOTLPWatermarks
+)
+
+func watermarkPartition(key string) int {
+	if !strings.HasPrefix(key, "otlp:") {
+		return localWatermarks
+	}
+	// New OTLP keys include the separator even when the scope is empty.
+	if strings.Contains(key, "#") {
+		return scopedOTLPWatermarks
+	}
+	return legacyOTLPWatermarks
+}
+
 func (s *Store) pruneWatermarksCapLocked(keepKey string) bool {
+	if len(s.state.Watermarks) <= maxPersistedOTLPWatermarks {
+		return false
+	}
+	limits := [...]int{
+		localWatermarks:      maxPersistedLocalWatermarks,
+		legacyOTLPWatermarks: maxPersistedOTLPWatermarks,
+		scopedOTLPWatermarks: maxPersistedOTLPWatermarks,
+	}
+	var counts [len(limits)]int
+	for k := range s.state.Watermarks {
+		counts[watermarkPartition(k)]++
+	}
 	changed := false
-	for _, isOTLP := range []bool{false, true} {
-		capLimit := maxPersistedLocalWatermarks
-		if isOTLP {
-			capLimit = maxPersistedOTLPWatermarks
-		}
-		partCount := 0
-		for k := range s.state.Watermarks {
-			if strings.HasPrefix(k, "otlp:") == isOTLP {
-				partCount++
-			}
-		}
+	for partition, capLimit := range limits {
+		partCount := counts[partition]
 		if partCount <= capLimit {
 			continue
 		}
@@ -447,7 +463,7 @@ func (s *Store) pruneWatermarksCapLocked(keepKey string) bool {
 		}
 		items := make([]wmAge, 0, partCount)
 		for k, v := range s.state.Watermarks {
-			if k != keepKey && strings.HasPrefix(k, "otlp:") == isOTLP {
+			if k != keepKey && watermarkPartition(k) == partition {
 				items = append(items, wmAge{key: k, at: v.UpdatedAt})
 			}
 		}
@@ -606,8 +622,18 @@ func (c *Checkpoint) Commit(records []protocol.UsageRecordDTO) {
 			s.dirty = true
 		}
 	}
+	// Sweep once per file batch, never once per offset or reader claim.
+	if (len(c.offsets) > 0 || len(c.claimed) > 0) && s.pruneOrphanFileFingerprintsLocked() {
+		s.version++
+		s.dirty = true
+	}
+	var lastWatermark string
 	for key, wm := range c.watermarks {
 		s.setWatermarkLocked(key, wm)
+		lastWatermark = key
+	}
+	if lastWatermark != "" {
+		s.pruneWatermarksCapLocked(lastWatermark)
 	}
 	s.mu.Unlock()
 	for _, publish := range c.onFileCommit {
