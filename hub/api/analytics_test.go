@@ -28,6 +28,40 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 )
 
+func TestAnalyticsTeamSharingLiteralGroups(t *testing.T) {
+	for _, teamGroup := range []string{"fixture-team", "\uFEFFfixture-team", "quote\"team", "slash\\team"} {
+		t.Run(teamGroup, func(t *testing.T) {
+			env := newTestEnv(t)
+			_, firstToken := env.createUser(t, "first@example.com", "member", teamGroup, true)
+			_, secondToken := env.createUser(t, "second@example.com", "member", teamGroup, true)
+			_, hiddenToken := env.createUser(t, "hidden@example.com", "member", teamGroup, false)
+			_, otherToken := env.createUser(t, "other@example.com", "member", "other-team", true)
+			for _, member := range []struct {
+				token  string
+				tokens int64
+			}{{firstToken, 3}, {secondToken, 4}, {hiddenToken, 8}, {otherToken, 16}} {
+				env.addDeviceUsage(t, member.token, protocol.UsageRecordDTO{
+					InputTokens: member.tokens,
+					RecordedAt:  time.Now().UTC(),
+				})
+			}
+			for _, member := range []struct {
+				token string
+				want  int64
+			}{{firstToken, 7}, {secondToken, 7}, {hiddenToken, 8}, {otherToken, 16}} {
+				resp := env.doJSON(t, http.MethodGet, "/api/tokenpulse/analytics?range=all&tz=UTC", member.token, nil)
+				var result protocol.AnalyticsResponse
+				if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &result) != nil {
+					t.Fatalf("analytics status=%d body=%s", resp.Code, resp.Body.String())
+				}
+				if result.KPI.TotalTokens != member.want {
+					t.Errorf("total tokens=%d, want %d", result.KPI.TotalTokens, member.want)
+				}
+			}
+		})
+	}
+}
+
 func TestAnalyticsSQLAggregationAccuracy(t *testing.T) {
 	env := newTestEnv(t)
 

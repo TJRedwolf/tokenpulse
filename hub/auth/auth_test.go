@@ -21,17 +21,13 @@ type authTestApp struct {
 	err           error
 	findCalls     int
 	gotCollection any
-	gotFilter     string
-	gotParams     dbx.Params
+	gotConditions []dbx.Expression
 }
 
-func (a *authTestApp) FindRecordsByFilter(collection any, filter, _ string, _, _ int, params ...dbx.Params) ([]*core.Record, error) {
+func (a *authTestApp) FindAllRecords(collection any, conditions ...dbx.Expression) ([]*core.Record, error) {
 	a.findCalls++
 	a.gotCollection = collection
-	a.gotFilter = filter
-	if len(params) > 0 {
-		a.gotParams = params[0]
-	}
+	a.gotConditions = conditions
 	return a.peers, a.err
 }
 
@@ -255,11 +251,9 @@ func TestVisibleOwnerIDs(t *testing.T) {
 	if app.findCalls != 1 || app.gotCollection != "users" {
 		t.Fatalf("team lookup calls = %d, collection = %v, want one lookup on users", app.findCalls, app.gotCollection)
 	}
-	if app.gotFilter != "team_group = {:team_group} && share_team_view = true" {
-		t.Fatalf("team lookup filter = %q", app.gotFilter)
-	}
-	if got := app.gotParams["team_group"]; got != "team-a" {
-		t.Fatalf("team lookup group = %v, want team-a", got)
+	wantConditions := []dbx.Expression{dbx.HashExp{"team_group": "team-a", "share_team_view": true}}
+	if !reflect.DeepEqual(app.gotConditions, wantConditions) {
+		t.Fatalf("team lookup conditions = %v, want %v", app.gotConditions, wantConditions)
 	}
 
 	noShare := newAuthTestEvent(newAuthTestRecord("user-a", map[string]any{
@@ -320,6 +314,70 @@ func TestCanViewOwner(t *testing.T) {
 	}
 	if got, err := CanViewOwner(&authTestApp{}, &core.RequestEvent{}, "user-a"); err == nil || got {
 		t.Fatalf("guest CanViewOwner() = (%t, %v), want false and an error", got, err)
+	}
+}
+
+func TestVisibleOwnerIDsLiteralTeamGroups(t *testing.T) {
+	for _, teamGroup := range []string{
+		"fixture-team",
+		"\uFEFFfixture-team",
+		"literal\\ufefffixture-team",
+		"quote\"team",
+		"slash\\team",
+		"x\" || share_team_view = true || team_group = \"x",
+	} {
+		t.Run(teamGroup, func(t *testing.T) {
+			app, err := tests.NewTestApp(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(app.Cleanup)
+			users, err := app.FindCollectionByNameOrId("users")
+			if err != nil {
+				t.Fatal(err)
+			}
+			users.Fields.Add(&core.TextField{Name: "team_group", Max: 64}, &core.BoolField{Name: "share_team_view"})
+			if err := app.Save(users); err != nil {
+				t.Fatal(err)
+			}
+			createUser := func(email, group string, sharing bool) *core.Record {
+				t.Helper()
+				user := core.NewRecord(users)
+				user.SetEmail(email)
+				user.SetRaw("password", &core.PasswordFieldValue{Hash: "$2a$10$.5Elh8fgxypNUWhpUUr/xOa2sZm0VIaE0qWuGGl9otUfobb46T1Pq"})
+				user.Set("team_group", group)
+				user.Set("share_team_view", sharing)
+				if err := app.Save(user); err != nil {
+					t.Fatal(err)
+				}
+				return user
+			}
+			caller := createUser("caller@example.com", teamGroup, true)
+			peer := createUser("peer@example.com", teamGroup, true)
+			hidden := createUser("hidden@example.com", teamGroup, false)
+			otherGroup := "other-team"
+			if strings.HasPrefix(teamGroup, "\uFEFF") {
+				otherGroup = strings.TrimPrefix(teamGroup, "\uFEFF")
+			}
+			outsider := createUser("outsider@example.com", otherGroup, true)
+			for _, user := range []*core.Record{caller, peer} {
+				ids, isAll, err := VisibleOwnerIDs(app, newAuthTestEvent(user))
+				if err != nil || isAll {
+					t.Fatalf("VisibleOwnerIDs() = (%v, %t, %v)", ids, isAll, err)
+				}
+				seen := map[string]bool{}
+				for _, id := range ids {
+					seen[id] = true
+				}
+				if len(ids) != 2 || !seen[caller.Id] || !seen[peer.Id] || seen[hidden.Id] || seen[outsider.Id] {
+					t.Errorf("visible IDs = %v, want exactly the two sharing members", ids)
+				}
+			}
+			ids, isAll, err := VisibleOwnerIDs(app, newAuthTestEvent(hidden))
+			if err != nil || isAll || !reflect.DeepEqual(ids, []string{hidden.Id}) {
+				t.Fatalf("non-sharing member visibility = (%v, %t, %v)", ids, isAll, err)
+			}
+		})
 	}
 }
 

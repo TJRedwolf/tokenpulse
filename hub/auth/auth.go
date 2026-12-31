@@ -143,13 +143,11 @@ func VisibleOwnerIDs(app core.App, e *core.RequestEvent) (ownerIDs []string, isA
 
 	teamGroup := strings.TrimSpace(e.Auth.GetString("team_group"))
 	if e.Auth.GetBool("share_team_view") && teamGroup != "" {
-		peers, err := app.FindRecordsByFilter(
+		// Bind the literal group directly so filter-language escaping cannot
+		// change Unicode group names such as those containing a BOM.
+		peers, err := app.FindAllRecords(
 			"users",
-			"team_group = {:team_group} && share_team_view = true",
-			"",
-			0,
-			0,
-			map[string]any{"team_group": teamGroup},
+			dbx.HashExp{"team_group": teamGroup, "share_team_view": true},
 		)
 		if err != nil {
 			return nil, false, fmt.Errorf("find team_group peers: %w", err)
