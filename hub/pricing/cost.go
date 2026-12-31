@@ -151,7 +151,7 @@ func (s *Service) bindCostRates(model string, params dbx.Params) bool {
 	return in > 0 || out > 0 || read > 0 || write > 0
 }
 
-func (s *Service) updateModelCostsBatched(ctx context.Context, model string, onlyZeroCost bool) (int, error) {
+func (s *Service) updateModelCostsBatched(ctx context.Context, model string, onlyZeroCost bool, marker *pendingRecalculation) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -171,6 +171,9 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, onl
 
 	var totalAffected int
 	var lastRowID int64
+	if marker != nil {
+		lastRowID = marker.LastRowID
+	}
 	type batchRow struct {
 		RowID int64  `db:"rowid"`
 		ID    string `db:"id"`
@@ -229,6 +232,13 @@ func (s *Service) updateModelCostsBatched(ctx context.Context, model string, onl
 				return err
 			}
 			affected, err = res.RowsAffected()
+			if err == nil && marker != nil {
+				// Commit the scan position with the costs. A stale worker must
+				// neither advance a replacement job nor rewind another worker.
+				_, err = tx.DB().NewQuery("UPDATE " + pendingRecalculationTable +
+					" SET last_row_id = MAX(last_row_id, {:last}) WHERE model = {:model} AND version = {:version}").
+					WithContext(ctx).Bind(dbx.Params{"model": model, "version": marker.Version, "last": lastRowID}).Execute()
+			}
 			return err
 		})
 		if err != nil {
@@ -276,7 +286,7 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 		if ctx.Err() != nil {
 			return updated, ctx.Err()
 		}
-		affected, err := s.updateModelCostsBatched(ctx, model, true)
+		affected, err := s.updateModelCostsBatched(ctx, model, true, nil)
 		if err != nil {
 			log.Printf("[pricing] backfill cost_usd for model %s failed: %v", model, err)
 			return updated, err
@@ -289,7 +299,11 @@ func (s *Service) backfillZeroCosts(ctx context.Context, notify bool) (int, erro
 	return updated, nil
 }
 
-func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []string) ([]string, error) {
+type recalculationTarget struct {
+	model, source string
+}
+
+func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []string) ([]recalculationTarget, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -311,7 +325,7 @@ func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []s
 	}
 
 	exactSet := make(map[string]struct{}, len(models))
-	normSet := make(map[string]struct{}, len(models))
+	normalized := make(map[string]string, len(models))
 	for _, m := range models {
 		trimmed := strings.TrimSpace(m)
 		if trimmed == "" {
@@ -319,38 +333,30 @@ func (s *Service) resolveRecalculateTargetsBatch(ctx context.Context, models []s
 		}
 		exactSet[trimmed] = struct{}{}
 		if norm := stripProviderPrefix(strings.ToLower(trimmed)); norm != "" {
-			normSet[norm] = struct{}{}
+			normalized[norm] = trimmed
 		}
 	}
 
-	targets := make([]string, 0, len(distinctRows))
-	seen := make(map[string]struct{}, len(distinctRows))
+	sourceFor := func(name string) string {
+		if _, ok := exactSet[name]; ok {
+			return name
+		}
+		return normalized[stripProviderPrefix(strings.ToLower(strings.TrimSpace(name)))]
+	}
+	targets := make([]recalculationTarget, 0, len(distinctRows))
 	for _, row := range distinctRows {
-		if _, dup := seen[row.Model]; dup {
-			continue
-		}
-		if _, ok := exactSet[row.Model]; ok {
-			seen[row.Model] = struct{}{}
-			targets = append(targets, row.Model)
-			continue
-		}
-		rowNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(row.Model)))
-		if _, ok := normSet[rowNorm]; ok {
-			seen[row.Model] = struct{}{}
-			targets = append(targets, row.Model)
-			continue
-		}
+		source := sourceFor(row.Model)
+		// An exact pending name may just be a variant's old cursor. Prefer
+		// the actual quote when it has a job, including after a restart.
 		if rate, ok := s.LookupRate(row.Model); ok {
-			if _, ok := exactSet[rate.Model]; ok {
-				seen[row.Model] = struct{}{}
-				targets = append(targets, row.Model)
-				continue
+			if _, pending := exactSet[rate.Model]; pending {
+				source = rate.Model
+			} else if source == "" {
+				source = sourceFor(rate.Model)
 			}
-			rateNorm := stripProviderPrefix(strings.ToLower(strings.TrimSpace(rate.Model)))
-			if _, ok := normSet[rateNorm]; ok {
-				seen[row.Model] = struct{}{}
-				targets = append(targets, row.Model)
-			}
+		}
+		if source != "" {
+			targets = append(targets, recalculationTarget{model: row.Model, source: source})
 		}
 	}
 	return targets, nil
@@ -430,7 +436,7 @@ func (s *Service) resolveRecalculateTargets(ctx context.Context, model string) (
 	return targets, nil
 }
 
-func (s *Service) recalculateTargetModels(ctx context.Context, targets []string) (int, error) {
+func (s *Service) recalculateTargetModels(ctx context.Context, targets []string, markers map[string]*pendingRecalculation) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -439,11 +445,11 @@ func (s *Service) recalculateTargetModels(ctx context.Context, targets []string)
 		if ctx.Err() != nil {
 			return totalAffected, ctx.Err()
 		}
-		affected, err := s.updateModelCostsBatched(ctx, targetModel, false)
+		affected, err := s.updateModelCostsBatched(ctx, targetModel, false, markers[targetModel])
+		totalAffected += affected
 		if err != nil {
 			return totalAffected, fmt.Errorf("recalculate usage_records for model %s: %w", targetModel, err)
 		}
-		totalAffected += affected
 	}
 	return totalAffected, nil
 }
@@ -460,5 +466,5 @@ func (s *Service) RecalculateModelCostsContext(ctx context.Context, model string
 	if err != nil {
 		return 0, err
 	}
-	return s.recalculateTargetModels(ctx, targets)
+	return s.recalculateTargetModels(ctx, targets, nil)
 }

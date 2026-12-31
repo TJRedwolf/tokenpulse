@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/migrations"
@@ -139,8 +140,8 @@ func TestPricingFallbackSyncAndOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	for model, want := range map[string]float64{"explicit-free-cache": 0, "custom-synced-model": 0.25} {
-		if got := svc.CalculateCost(model, 0, 0, 1_000_000, 0); math.Abs(got-want) > 1e-12 {
-			t.Errorf("%s cache cost %g, want %g", model, got, want)
+		if got, quoted := svc.CalculateCostQuoted(model, 0, 0, 1_000_000, 0); !quoted || math.Abs(got-want) > 1e-12 {
+			t.Errorf("%s quoted=%v cache cost %g, want quoted and %g", model, quoted, got, want)
 		}
 	}
 	customRate, ok := svc.LookupRate("custom-synced-model")
@@ -272,6 +273,136 @@ func TestDirectDBPriceEditRefreshesMemoryRates(t *testing.T) {
 	}
 }
 
+func TestRateSnapshotEmpty(t *testing.T) {
+	var svc *pricing.Service
+	if view, err := svc.Snapshot(); err == nil || view != nil {
+		t.Fatalf("nil service returned snapshot=%v err=%v", view, err)
+	}
+	for _, view := range []*pricing.RateSnapshot{nil, {}} {
+		if rate, ok := view.LookupRate("gpt-4o"); ok || rate != (pricing.ModelRate{}) {
+			t.Fatalf("empty snapshot returned rate=%+v ok=%v", rate, ok)
+		}
+		if cost, ok := view.CalculateCostQuoted("gpt-4o", 1, 1, 1, 1); ok || cost != 0 {
+			t.Fatalf("empty snapshot returned cost=%g ok=%v", cost, ok)
+		}
+	}
+}
+
+func TestRateSnapshotConcurrentSyncAndCacheRead(t *testing.T) {
+	_, svc := newCostTestService(t)
+	const model = "snapshot-cache"
+	const variant = "provider/snapshot-cache-high"
+	payload := `{"snapshot-cache":{"input_cost_per_token":0.000004,"cache_read_input_token_cost":0}}`
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, payload, ""), nil
+	}))
+	syncSnapshot := func() *pricing.RateSnapshot {
+		t.Helper()
+		if n, err := svc.SyncFromLiteLLM(t.Context()); err != nil || n != 1 {
+			t.Fatalf("sync updated=%d err=%v", n, err)
+		}
+		view, err := svc.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	old := syncSnapshot()
+	unchanged := func() bool {
+		rate, found := old.LookupRate(model)
+		cost, quoted := old.CalculateCostQuoted(variant, 0, 0, 1e6, 0)
+		return found && rate.InputCostPerToken == 4e-6 && rate.CacheReadPriceSet && quoted && cost == 0
+	}
+	var readers, ready sync.WaitGroup
+	done := make(chan struct{})
+	for range 2 {
+		ready.Add(1)
+		readers.Go(func() {
+			ready.Done()
+			for {
+				if !unchanged() {
+					t.Error("old snapshot lost its explicit free cache read price")
+					return
+				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+		})
+	}
+	defer readers.Wait()
+	defer close(done)
+	ready.Wait()
+	payload = `{"snapshot-cache":{"input_cost_per_token":0.000008}}`
+	fresh := syncSnapshot()
+	if rate, ok := fresh.LookupRate(model); !ok || rate.InputCostPerToken != 8e-6 || rate.CacheReadPriceSet {
+		t.Fatalf("new snapshot rate=%+v ok=%v", rate, ok)
+	}
+	if cost, ok := fresh.CalculateCostQuoted(variant, 0, 0, 1e6, 0); !ok || cost != 2 {
+		t.Fatalf("default cache read cost=%g ok=%v, want 25%% of 8", cost, ok)
+	}
+	if !unchanged() {
+		t.Fatal("new sync changed the old snapshot")
+	}
+}
+
+func TestRateSnapshotPinsPricesWithoutDatabaseQueries(t *testing.T) {
+	app, svc := newCostTestService(t)
+	const model = "snapshot-model"
+	const variant = "provider/snapshot-model-high"
+	payload := `{"snapshot-model":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000004,"cache_creation_input_token_cost":0.000001}}`
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, payload, ""), nil
+	}))
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	view, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload = `{"snapshot-model":{"input_cost_per_token":0.000007}}`
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rate, ok := svc.LookupRate(model); !ok || rate.InputCostPerToken != 7e-6 {
+		t.Fatalf("live price after sync: %+v", rate)
+	}
+	rec, err := app.FindFirstRecordByData("model_prices", "model", model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Set("input_cost_per_token", 9e-6)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	db := app.ConcurrentDB().(*dbx.DB)
+	previous := db.QueryLogFunc
+	defer func() { db.QueryLogFunc = previous }()
+	queries := 0
+	db.QueryLogFunc = func(context.Context, time.Duration, string, *sql.Rows, error) { queries++ }
+	for _, name := range []string{model, variant} {
+		if rate, ok := view.LookupRate(name); !ok || rate.Model != model || rate.InputCostPerToken != 2e-6 {
+			t.Fatalf("snapshot price for %s: %+v", name, rate)
+		}
+		if cost, ok := view.CalculateCostQuoted(name, 1e6, 1e6, 1e6, 1e6); !ok || cost != 7.5 {
+			t.Fatalf("snapshot quote for %s: cost=%g ok=%v", name, cost, ok)
+		}
+	}
+	if cost, ok := view.CalculateCostQuoted("unpriced", 1, 1, 1, 1); ok || cost != 0 || queries != 0 {
+		t.Fatalf("missing quote: cost=%g ok=%v snapshot queries=%d", cost, ok, queries)
+	}
+	fresh, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rate, ok := fresh.LookupRate(variant); !ok || rate.InputCostPerToken != 9e-6 || queries == 0 {
+		t.Fatalf("new snapshot did not reload: rate=%+v queries=%d", rate, queries)
+	}
+}
+
 func TestLoadFromDBDoesNotLoseInvalidationDuringReload(t *testing.T) {
 	app, svc := newPricingTestEnv(t, true)
 	rec, err := app.FindFirstRecordByData("model_prices", "model", "gpt-4o")
@@ -337,8 +468,13 @@ func TestSyncDoesNotClearStaleFlagAfterConcurrentPriceEdit(t *testing.T) {
 		}`))
 	})
 	svc.SetSourceURL("https://pricing.test/model_prices.json")
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, "{}", "old"), nil
+	}))
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	svc.SetHTTPTransport(pricingHandlerTransport(srv))
-
 	synced, err := svc.SyncFromLiteLLM(context.Background())
 	if err != nil || synced != 1 {
 		t.Fatalf("SyncFromLiteLLM: synced=%d err=%v", synced, err)
@@ -352,6 +488,15 @@ func TestSyncDoesNotClearStaleFlagAfterConcurrentPriceEdit(t *testing.T) {
 	rate, ok := svc.LookupRate("gpt-4o")
 	if !ok || math.Abs(rate.InputCostPerToken-0.000777) > 1e-12 {
 		t.Fatalf("sync cleared dbRatesStale after concurrent admin edit: rate=%+v ok=%v", rate, ok)
+	}
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if got := req.Header.Get("If-None-Match"); got != "" {
+			t.Errorf("stale conditional request after concurrent edit: %q", got)
+		}
+		return newPricingTestResponse(req, http.StatusOK, "{}", "old"), nil
+	}))
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -420,6 +565,78 @@ func TestSyncPreservesManualOverrideBetweenChunks(t *testing.T) {
 	}
 	if synced != 499 || pending != 499 || versions != 1 {
 		t.Fatalf("synced=%d pending=%d versions=%d, want 499/499/1", synced, pending, versions)
+	}
+}
+
+func TestSyncDiscardsObsoleteETag(t *testing.T) {
+	for _, mode := range []string{"failure", "cancel", "no-etag"} {
+		t.Run(mode, func(t *testing.T) {
+			app, svc := newCostTestService(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const old = `"old"`
+			payload, etag := "{}", old
+			var sent string
+			svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				sent = req.Header.Get("If-None-Match")
+				return newPricingTestResponse(req, http.StatusOK, payload, etag), nil
+			}))
+			if _, err := svc.SyncFromLiteLLM(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "no-etag" {
+				etag = ""
+			} else {
+				var entries []string
+				for i := range 251 {
+					entries = append(entries, fmt.Sprintf(`"etag-model-%d":{"input_cost_per_token":0.000007}`, i))
+				}
+				payload, etag = "{"+strings.Join(entries, ",")+"}", `"partial"`
+			}
+			created := 0
+			app.OnRecordCreate("model_prices").BindFunc(func(e *core.RecordEvent) error {
+				created++
+				if created == 251 && mode == "failure" {
+					return errors.New("second chunk")
+				}
+				return e.Next()
+			})
+			var committed string
+			app.OnRecordAfterCreateSuccess("model_prices").BindFunc(func(e *core.RecordEvent) error {
+				committed = e.Record.GetString("model")
+				if mode == "cancel" {
+					cancel()
+				}
+				return e.Next()
+			})
+			n, err := svc.SyncFromLiteLLM(ctx)
+			if sent != old {
+				t.Fatalf("initial conditional request sent %q", sent)
+			}
+			switch mode {
+			case "failure":
+				if n != 250 || err == nil || !strings.Contains(err.Error(), "second chunk") {
+					t.Fatalf("partial sync: updated=%d err=%v", n, err)
+				}
+			case "cancel":
+				if n != 250 || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled sync: updated=%d err=%v", n, err)
+				}
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n > 0 {
+				if rate, ok := svc.LookupRate(committed); !ok || rate.Model != committed || rate.InputCostPerToken != 7e-6 {
+					t.Fatalf("committed price not refreshed: %+v", rate)
+				}
+			}
+			payload = "{}"
+			if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil || sent != "" {
+				t.Fatalf("next conditional request sent %q, err=%v", sent, err)
+			}
+		})
 	}
 }
 
@@ -1588,32 +1805,292 @@ func TestManualPriceRecoveryAfterRestart(t *testing.T) {
 	}
 }
 
-func TestManualPriceRecoveryWithUpstreamSyncDisabled(t *testing.T) {
-	t.Setenv("TOKENPULSE_PRICING_SYNC", "false")
-	app, svc := newPricingTestEnv(t, false)
-	user, device := seedTestUserAndDevice(t, app, "offline-price")
-	const model = "offline-model"
-	insertUsageRecord(t, app, "retained", user, device, model, 1_000_000, 0, 0, 0, 2)
-	if _, err := app.DB().NewQuery(`CREATE TRIGGER fail_reprice BEFORE UPDATE OF cost_usd ON usage_records
-		BEGIN SELECT RAISE(ABORT, 'fixture reprice failure'); END`).Execute(); err != nil {
+func TestManualPriceRetryKeepsOnlyItsOwnVariants(t *testing.T) {
+	for _, action := range []string{"release", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			app, svc := newCostTestService(t)
+			off := false
+			const model = "manual-model-long"
+			const variant = "provider/manual-model"
+			if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "manual-model-a", InputCostPerToken: 7e-6, IsOverride: &off}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 2e-6}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.DB().NewQuery(`INSERT INTO usage_records
+				(id, dedup_key, model, input_tokens, cost_usd) VALUES ('detail', 'detail', {:variant}, 1000000, 2);
+				CREATE TRIGGER interrupt_cost BEFORE UPDATE OF cost_usd ON usage_records
+				BEGIN SELECT RAISE(ABORT, 'interrupted cost'); END`).Bind(dbx.Params{"variant": variant}).Execute(); err != nil {
+				t.Fatal(err)
+			}
+			change := func() error {
+				if action == "delete" {
+					return svc.ResetManualOverride(model)
+				}
+				_, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 9e-6, IsOverride: &off})
+				return err
+			}
+			if err := change(); err == nil || !strings.Contains(err.Error(), "interrupted cost") {
+				t.Fatalf("expected interruption, got %v", err)
+			}
+			if _, err := app.DB().NewQuery("DROP TRIGGER interrupt_cost").Execute(); err != nil {
+				t.Fatal(err)
+			}
+			var version string
+			if action == "delete" {
+				if err := app.DB().NewQuery(`SELECT version FROM pricing_pending_recalculations
+					WHERE model={:model} AND reset_target=1`).Bind(dbx.Params{"model": model}).Row(&version); err != nil || version == "" {
+					t.Fatalf("missing pending deletion: version=%q err=%v", version, err)
+				}
+			}
+			if err := svc.ResetManualOverride(variant); !errors.Is(err, sql.ErrNoRows) || !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("reset of variant without a price returned %v", err)
+			}
+			if action == "delete" {
+				var remaining int
+				if err := app.DB().NewQuery(`SELECT COUNT(*) FROM pricing_pending_recalculations
+					WHERE version={:version} AND ((model={:model} AND reset_target=1)
+					OR (model={:variant} AND parent_model={:model} AND reset_target=0))`).
+					Bind(dbx.Params{"version": version, "model": model, "variant": variant}).Row(&remaining); err != nil || remaining != 2 {
+					t.Fatalf("variant reset disturbed the deletion: remaining=%d err=%v", remaining, err)
+				}
+				if err := svc.ResetManualOverride(model); err != nil {
+					t.Fatalf("retry original deletion: %v", err)
+				}
+			} else if err := change(); err != nil {
+				t.Fatal(err)
+			}
+			var detail float64
+			var pending int
+			if err := app.DB().NewQuery(`SELECT cost_usd, (SELECT COUNT(*) FROM pricing_pending_recalculations)
+				FROM usage_records WHERE id='detail'`).Row(&detail, &pending); err != nil || detail != 7 || pending != 0 {
+				t.Fatalf("after retry: cost=%g pending=%d err=%v, want 7/0/nil", detail, pending, err)
+			}
+		})
+	}
+}
+
+func TestPendingDeletionSurvivesAnotherPriceCapturingItAsVariant(t *testing.T) {
+	app, svc := newCostTestService(t)
+	const deleted = "retry-model-high"
+	for _, model := range []string{"retry-model", deleted} {
+		if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 2e-6}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_records (id, dedup_key, model, input_tokens, cost_usd)
+		VALUES ('detail', 'detail', 'retry-model-high', 1000000, 2);
+		CREATE TRIGGER interrupt_cost BEFORE UPDATE OF cost_usd ON usage_records
+		BEGIN SELECT RAISE(ABORT, 'interrupted cost'); END`).Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 9e-6}); err == nil {
-		t.Fatal("expected recalculation failure")
+	if err := svc.ResetManualOverride(deleted); err == nil || !strings.Contains(err.Error(), "interrupted cost") {
+		t.Fatalf("expected interrupted deletion, got %v", err)
 	}
-	if _, err := app.DB().NewQuery("DROP TRIGGER fail_reprice").Execute(); err != nil {
+	var version string
+	if err := app.DB().NewQuery(`SELECT version FROM pricing_pending_recalculations
+		WHERE model='retry-model-high' AND reset_target=1`).Row(&version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery("DROP TRIGGER interrupt_cost").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: "retry-model", InputCostPerToken: 7e-6, IsOverride: &off}); err != nil {
+		t.Fatal(err)
+	}
+	var cost float64
+	var pending int
+	if err := app.DB().NewQuery(`SELECT cost_usd, (SELECT COUNT(*) FROM pricing_pending_recalculations
+		WHERE model='retry-model-high' AND version={:version} AND parent_model='' AND reset_target=1)
+		FROM usage_records`).Bind(dbx.Params{"version": version}).Row(&cost, &pending); err != nil || cost != 7 || pending != 1 {
+		t.Fatalf("after base change: cost=%g deletion=%d err=%v", cost, pending, err)
+	}
+	if err := svc.ResetManualOverride(deleted); err != nil {
+		t.Fatalf("retry deletion: %v", err)
+	}
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM pricing_pending_recalculations").Row(&pending); err != nil || pending != 0 {
+		t.Fatalf("after deletion retry: pending=%d err=%v", pending, err)
+	}
+}
+
+func seedPendingCursorBatches(t *testing.T) (core.App, *pricing.Service) {
+	t.Helper()
+	app, svc := newCostTestService(t)
+	if _, err := app.DB().NewQuery(`CREATE TABLE pricing_pending_recalculations (model TEXT PRIMARY KEY);
+		INSERT INTO pricing_pending_recalculations VALUES ('legacy');
+		WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2001)
+		INSERT INTO usage_records (id, dedup_key, model, input_tokens, cost_usd)
+		SELECT printf('%015d', n), n, 'provider/cursor-model-high', 1000000, 1 FROM seq;
+		CREATE TRIGGER fail_second_batch BEFORE UPDATE OF cost_usd ON usage_records WHEN OLD.rowid > 2000
+		BEGIN SELECT RAISE(ABORT, 'second batch'); END`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ResetManualOverride("legacy"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("legacy marker treated as a deletion: %v", err)
+	}
+	return app, svc
+}
+
+func TestPendingCursorRestartsForMoreSpecificQuote(t *testing.T) {
+	app, svc := seedPendingCursorBatches(t)
+	const base = `"cursor-model":{"input_cost_per_token":0.000002}`
+	payload := "{" + base + "}"
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newPricingTestResponse(req, http.StatusOK, payload, ""), nil
+	}))
+	if synced, n, err := svc.SyncAndRecalculate(t.Context()); synced != 1 || n != 2000 || err == nil || !strings.Contains(err.Error(), "second batch") {
+		t.Fatalf("first sync: synced=%d rows=%d err=%v", synced, n, err)
+	}
+	var cursor, priced int
+	if err := app.DB().NewQuery(`SELECT last_row_id, (SELECT COUNT(*) FROM usage_records WHERE cost_usd=2)
+		FROM pricing_pending_recalculations WHERE model='provider/cursor-model-high' AND parent_model='cursor-model'`).
+		Row(&cursor, &priced); err != nil || cursor != 2000 || priced != 2000 {
+		t.Fatalf("committed cursor=%d priced=%d err=%v", cursor, priced, err)
+	}
+	if _, err := app.DB().NewQuery("DROP TRIGGER fail_second_batch").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	payload = "{" + base + `,"cursor-model-high":{"input_cost_per_token":0.000007}}`
+	if synced, n, err := svc.SyncAndRecalculate(t.Context()); err != nil || synced != 1 || n != 2001 {
+		t.Fatalf("more specific quote: synced=%d rows=%d err=%v", synced, n, err)
+	}
+	var pending int
+	if err := app.DB().NewQuery(`SELECT COUNT(*), (SELECT COUNT(*) FROM pricing_pending_recalculations)
+		FROM usage_records WHERE cost_usd=7`).Row(&priced, &pending); err != nil || priced != 2001 || pending != 0 {
+		t.Fatalf("new quote: priced=%d pending=%d err=%v", priced, pending, err)
+	}
+}
+
+func TestPendingCursorResumesCommittedBatches(t *testing.T) {
+	app, svc := seedPendingCursorBatches(t)
+	req := protocol.UpdateModelPriceRequest{Model: "cursor-model", InputCostPerToken: 2e-6}
+	if _, err := svc.UpsertManualPrice(req); err == nil || !strings.Contains(err.Error(), "second batch") {
+		t.Fatalf("expected second batch failure, got %v", err)
+	}
+	var cursor, priced int
+	if err := app.DB().NewQuery(`SELECT last_row_id, (SELECT COUNT(*) FROM usage_records WHERE cost_usd = 2)
+		FROM pricing_pending_recalculations WHERE model='provider/cursor-model-high'`).Row(&cursor, &priced); err != nil || cursor != 2000 || priced != 2000 {
+		t.Fatalf("committed cursor=%d priced=%d err=%v", cursor, priced, err)
+	}
+	if _, err := app.DB().NewQuery(`DROP TRIGGER fail_second_batch;
+		CREATE TRIGGER reject_replay BEFORE UPDATE OF cost_usd ON usage_records WHEN OLD.rowid <= 2000
+		BEGIN SELECT RAISE(ABORT, 'replayed batch'); END`).Execute(); err != nil {
 		t.Fatal(err)
 	}
 	svc = pricing.NewService(app)
 	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		t.Error("unexpected upstream request")
-		return nil, errors.New("offline")
+		return newPricingTestResponse(req, http.StatusNotModified, "", ""), nil
 	}))
-	svc.StartSyncLoop(t.Context())
-	svc.WaitSyncLoop()
+	if _, n, err := svc.SyncAndRecalculate(t.Context()); err != nil || n != 1 {
+		t.Fatalf("resumed rows=%d err=%v, want 1/nil", n, err)
+	}
+	if err := app.DB().NewQuery("SELECT COUNT(*) FROM pricing_pending_recalculations").Row(&priced); err != nil || priced != 0 {
+		t.Fatalf("remaining markers=%d err=%v", priced, err)
+	}
+}
+
+type recoveryProbe struct {
+	core.App
+	failures int
+}
+
+func (p *recoveryProbe) RunInTransaction(fn func(core.App) error) error {
+	err := p.App.RunInTransaction(fn)
+	if err != nil && strings.Contains(err.Error(), "fixture reprice failure") {
+		p.failures++
+	}
+	return err
+}
+
+func TestManualPriceRecoveryWithUpstreamSyncDisabled(t *testing.T) {
+	t.Setenv("TOKENPULSE_PRICING_SYNC", "false")
+	app, svc := newCostTestService(t)
+	const model = "offline-model"
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_records (id, dedup_key, model, input_tokens, cost_usd)
+		VALUES ('retained', 'retained', {:model}, 1000000, 2);
+		CREATE TRIGGER fail_reprice BEFORE UPDATE OF cost_usd ON usage_records
+		BEGIN SELECT RAISE(ABORT, 'fixture reprice failure'); END`).Bind(dbx.Params{"model": model}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 9e-6}); err == nil || !strings.Contains(err.Error(), "fixture reprice failure") {
+		t.Fatalf("expected recalculation failure, got %v", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		probe := &recoveryProbe{App: app}
+		svc := pricing.NewService(probe)
+		svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Error("unexpected upstream request")
+			return nil, errors.New("offline")
+		}))
+		recovered, release := make(chan struct{}), make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		svc.SetOnPricingChanged(func() {
+			close(recovered)
+			select {
+			case <-release: // Hold the sync semaphore until the canceled caller returns.
+			case <-ctx.Done():
+			}
+		})
+		svc.StartSyncLoop(ctx)
+		stopped := make(chan struct{})
+		go func() { svc.WaitSyncLoop(); close(stopped) }()
+		synctest.Wait()
+		if probe.failures != 1 {
+			t.Fatalf("background reprice failures at startup=%d, want 1", probe.failures)
+		}
+		if _, err := app.DB().NewQuery("DROP TRIGGER fail_reprice").Execute(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5*time.Minute - time.Second)
+		synctest.Wait()
+		select {
+		case <-recovered:
+			t.Fatal("local recovery ran before the five-minute retry")
+		default:
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case <-recovered:
+		default:
+			t.Fatal("local recovery did not run at the five-minute retry")
+		}
+		canceled, stop := context.WithCancel(t.Context())
+		stop()
+		result := make(chan error, 1)
+		go func() { _, _, err := svc.SyncAndRecalculate(canceled); result <- err }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if err != canceled.Err() {
+				t.Errorf("already canceled sync returned %v, want %v", err, canceled.Err())
+			}
+		default:
+			t.Error("already canceled sync waited for the semaphore")
+		}
+		close(release)
+		synctest.Wait() // The loop must now be waiting for its periodic retry.
+		select {
+		case <-stopped:
+			t.Fatal("local recovery exited before cancellation")
+		default:
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("local recovery did not exit immediately on cancellation")
+		}
+	})
 	var cost float64
-	if err := app.DB().NewQuery("SELECT cost_usd FROM usage_records").Row(&cost); err != nil || cost != 9 {
-		t.Fatalf("after restart: cost=%g err=%v, want 9", cost, err)
+	var pending int
+	if err := app.DB().NewQuery(`SELECT cost_usd, (SELECT COUNT(*) FROM pricing_pending_recalculations)
+		FROM usage_records WHERE id='retained'`).Row(&cost, &pending); err != nil || cost != 9 || pending != 0 {
+		t.Fatalf("after retry: cost=%g pending=%d err=%v, want 9/0/nil", cost, pending, err)
 	}
 }
 
@@ -1663,8 +2140,9 @@ func TestManualPriceMarkersAreAtomicAndVersioned(t *testing.T) {
 		t.Fatal(err)
 	}
 	var version string
-	if err := app.DB().NewQuery("SELECT version FROM pricing_pending_recalculations").Row(&version); err != nil || version != "newer" {
-		t.Errorf("newer marker lost: version=%q err=%v", version, err)
+	var cursor int64
+	if err := app.DB().NewQuery("SELECT version, last_row_id FROM pricing_pending_recalculations").Row(&version, &cursor); err != nil || version != "newer" || cursor != 0 {
+		t.Errorf("newer marker changed: version=%q cursor=%d err=%v", version, cursor, err)
 	}
 	if _, err := app.DB().NewQuery(`DROP TRIGGER newer_task;
 		CREATE TRIGGER fail_marker BEFORE INSERT ON pricing_pending_recalculations
@@ -1916,6 +2394,33 @@ func TestBackfillZeroCostsContinuesPastConcurrentFirstBatch(t *testing.T) {
 	}
 }
 
+func TestSyncCapturesBodyLimitBeforeRequest(t *testing.T) {
+	_, svc := newCostTestService(t)
+	svc.SetMaxBodyBytes(8)
+	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		svc.SetMaxBodyBytes(1)
+		return newPricingTestResponse(req, http.StatusOK, "{}", ""), nil
+	}))
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err != nil {
+		t.Fatalf("in-flight limit changed: %v", err)
+	}
+	if _, err := svc.SyncFromLiteLLM(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("new limit not applied: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 1000 {
+			svc.SetMaxBodyBytes(int64(8 + i))
+		}
+	}()
+	_, err := svc.SyncFromLiteLLM(t.Context())
+	<-done
+	if err != nil && !strings.Contains(err.Error(), "exceeds") {
+		t.Fatal(err)
+	}
+}
+
 func TestSyncRejectsTrailingJSONAndWhitespaceBeyondLimit(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1939,7 +2444,9 @@ func TestSyncRejectsTrailingJSONAndWhitespaceBeyondLimit(t *testing.T) {
 	_, svc := newPricingTestEnv(t, false)
 	svc.SetMaxBodyBytes(8)
 	svc.SetHTTPTransport(pricingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return newPricingTestResponse(req, http.StatusOK, "{}"+strings.Repeat(" ", 16), ""), nil
+		resp := newPricingTestResponse(req, http.StatusOK, "", "")
+		resp.Body = io.NopCloser(io.MultiReader(strings.NewReader("{}"), strings.NewReader(strings.Repeat(" ", 16))))
+		return resp, nil
 	}))
 	if _, err := svc.SyncFromLiteLLM(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("whitespace overflow error = %v, want body limit error", err)
@@ -2022,6 +2529,23 @@ func TestSyncAndRecalculateSerializesCancelableRuns(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() { _, _, err := svc.SyncAndRecalculate(firstCtx); firstDone <- err }()
 	<-firstStarted
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelWait()
+	waiters := make(chan error, 2)
+	go func() { _, err := svc.SyncFromLiteLLM(waitCtx); waiters <- err }()
+	go func() { _, _, err := svc.SyncAndRecalculate(waitCtx); waiters <- err }()
+	for range 2 {
+		select {
+		case err := <-waiters:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("waiting sync returned %v, want deadline exceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseFirst)
+			<-firstDone
+			t.Fatal("canceled sync blocked on the preceding run")
+		}
+	}
 	secondDone := make(chan error, 1)
 	go func() { _, _, err := svc.SyncAndRecalculate(context.Background()); secondDone <- err }()
 	close(releaseFirst)

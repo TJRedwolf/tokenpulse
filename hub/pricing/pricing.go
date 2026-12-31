@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/shared/protocol"
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -79,7 +80,7 @@ type Service struct {
 	lookupCache map[string]lookupCacheEntry
 
 	loopWG sync.WaitGroup
-	syncMu sync.Mutex
+	syncMu chan struct{}
 
 	pendingMu      sync.Mutex
 	pendingVersion int64
@@ -106,6 +107,7 @@ func NewService(app core.App) *Service {
 		},
 		sourceURL:    srcURL,
 		syncEnabled:  syncEnabled,
+		syncMu:       make(chan struct{}, 1),
 		maxBodyBytes: maxLiteLLMBodyBytes,
 		rates:        make(map[string]ModelRate),
 		dbRatesStale: app != nil,
@@ -163,6 +165,55 @@ func (s *Service) ensureDBRatesFresh() error {
 		return err
 	}
 	return nil
+}
+
+// RateSnapshot is a read-only view of one pricing catalog generation.
+// A nil or zero-value snapshot has no matching rates.
+type RateSnapshot struct {
+	index *Service
+}
+
+// Snapshot refreshes rates before the caller opens a read transaction. Published
+// indexes are immutable. The view has its own lookup cache and no database handle.
+func (s *Service) Snapshot() (*RateSnapshot, error) {
+	if s == nil {
+		return nil, errors.New("pricing service is not configured")
+	}
+	for {
+		if err := s.ensureDBRatesFresh(); err != nil {
+			return nil, err
+		}
+		s.mu.RLock()
+		if s.dbRatesStale {
+			s.mu.RUnlock()
+			continue
+		}
+		index := &Service{
+			rates:         s.rates,
+			normIndex:     s.normIndex,
+			strippedIndex: s.strippedIndex,
+			prefixEntries: s.prefixEntries,
+			lookupCache:   make(map[string]lookupCacheEntry),
+		}
+		s.mu.RUnlock()
+		return &RateSnapshot{index: index}, nil
+	}
+}
+
+// LookupRate resolves a model using only the captured rates.
+func (r *RateSnapshot) LookupRate(model string) (ModelRate, bool) {
+	if r == nil || r.index == nil {
+		return ModelRate{}, false
+	}
+	return r.index.LookupRate(model)
+}
+
+// CalculateCostQuoted computes the cost and reports whether the snapshot has a matching rate.
+func (r *RateSnapshot) CalculateCostQuoted(model string, in, out, cacheRead, cacheWrite int64) (float64, bool) {
+	if r == nil || r.index == nil {
+		return 0, false
+	}
+	return r.index.CalculateCostQuoted(model, in, out, cacheRead, cacheWrite)
 }
 
 // RunPricedTransaction prices a batch outside SQLite and retries only the
@@ -245,7 +296,9 @@ func (s *Service) SetHTTPTransport(transport http.RoundTripper) {
 // SetMaxBodyBytes overrides the LiteLLM response size cap when positive (useful for testing).
 func (s *Service) SetMaxBodyBytes(limit int64) {
 	if limit > 0 {
+		s.mu.Lock()
 		s.maxBodyBytes = limit
+		s.mu.Unlock()
 	}
 }
 
@@ -496,6 +549,15 @@ func (s *Service) changeManualPrice(model string, req *protocol.UpdateModelPrice
 				return nil
 			})
 		}
+		// After releasing an override, its old variants may already resolve
+		// to another price. Carry them forward before replacing the marker.
+		var previous []string
+		if err := tx.DB().NewQuery("SELECT model FROM " + pendingRecalculationTable +
+			" WHERE parent_model = {:model} AND version = (SELECT version FROM " + pendingRecalculationTable + " WHERE model = {:model})").
+			Bind(dbx.Params{"model": model}).Column(&previous); err != nil {
+			return fmt.Errorf("load pending price variants: %w", err)
+		}
+		models = mergeModelNames(models, previous...)
 		if rate.Model == "" {
 			if err := tx.Delete(rec); err != nil {
 				return fmt.Errorf("delete manual price: %w", err)
@@ -516,10 +578,14 @@ func (s *Service) changeManualPrice(model string, req *protocol.UpdateModelPrice
 		}
 		pending = make([]pendingRecalculation, 0, len(models))
 		for _, name := range models {
-			if err := markPendingRecalculation(tx, name, version); err != nil {
+			marker := pendingRecalculation{Model: name, Version: version}
+			if name != model {
+				marker.ParentModel = model
+			}
+			if err := markPendingRecalculation(tx, marker, name == model && rate.Model == ""); err != nil {
 				return err
 			}
-			pending = append(pending, pendingRecalculation{Model: name, Version: version})
+			pending = append(pending, marker)
 		}
 		if captureVariants {
 			s.mu.Lock()

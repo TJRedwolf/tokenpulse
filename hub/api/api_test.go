@@ -198,11 +198,11 @@ func (env *testEnv) addDeviceUsage(test *testing.T, token string, records ...pro
 	return device
 }
 
-func TestResetPricingRetriesPendingDeletion(t *testing.T) {
+func pendingPricingDeletion(t *testing.T, model string) (*testEnv, func(string, int)) {
+	t.Helper()
 	env := newTestEnv(t)
 	_, admin := env.createUser(t, "pricing-retry@example.invalid", "admin", "", false)
 	const path = "/api/tokenpulse/pricing"
-	const model = "manual-only"
 	if res := env.doJSON(t, http.MethodPut, path, admin, protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 9e-6}); res.Code != http.StatusOK {
 		t.Fatalf("manual price: HTTP %d", res.Code)
 	}
@@ -211,18 +211,42 @@ func TestResetPricingRetriesPendingDeletion(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'fixture reset failure'); END`).Execute(); err != nil {
 		t.Fatal(err)
 	}
-	reset := func(want int) {
+	reset := func(target string, want int) {
 		t.Helper()
-		if res := env.doJSON(t, http.MethodDelete, path+"?model="+model, admin, nil); res.Code != want {
-			t.Fatalf("reset: HTTP %d, want %d", res.Code, want)
+		if res := env.doJSON(t, http.MethodDelete, path+"?model="+target, admin, nil); res.Code != want {
+			t.Fatalf("reset %s: HTTP %d, want %d", target, res.Code, want)
 		}
 	}
-	reset(http.StatusInternalServerError)
+	reset(model, http.StatusInternalServerError)
 	if _, err := env.app.DB().NewQuery("DROP TRIGGER fail_reset").Execute(); err != nil {
 		t.Fatal(err)
 	}
-	reset(http.StatusNoContent)
-	reset(http.StatusNotFound)
+	return env, reset
+}
+
+func TestDeletePricingVariantDuringPendingDeletion(t *testing.T) {
+	const model = "manual-only"
+	env, reset := pendingPricingDeletion(t, model)
+	var prices, linkedJobs int
+	err := env.app.DB().NewQuery(`SELECT
+		(SELECT COUNT(*) FROM model_prices WHERE model = {:model}),
+		(SELECT COUNT(*) FROM pricing_pending_recalculations p
+		 JOIN pricing_pending_recalculations v ON v.parent_model = p.model AND v.version = p.version
+		 WHERE p.model = {:model} AND p.parent_model = '' AND p.reset_target = 1 AND p.version != ''
+		   AND v.model = {:variant} AND v.reset_target = 0)`).
+		Bind(dbx.Params{"model": model, "variant": model + "-high"}).Row(&prices, &linkedJobs)
+	if err != nil || prices != 0 || linkedJobs != 1 {
+		t.Fatalf("after failed reset: parent prices=%d linked pending jobs=%d err=%v", prices, linkedJobs, err)
+	}
+	reset(model+"-high", http.StatusNotFound)
+	reset(model, http.StatusNoContent)
+}
+
+func TestResetPricingRetriesPendingDeletion(t *testing.T) {
+	const model = "manual-only"
+	env, reset := pendingPricingDeletion(t, model)
+	reset(model, http.StatusNoContent)
+	reset(model, http.StatusNotFound)
 	var raw, hourly float64
 	if err := env.app.DB().NewQuery(`SELECT r.cost_usd, h.cost_usd FROM usage_records r
 		JOIN usage_hourly_rollups h ON r.model=h.model`).Row(&raw, &hourly); err != nil || raw != 0 || hourly != 0 {
