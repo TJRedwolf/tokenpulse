@@ -15,7 +15,6 @@ import (
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
-	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 func diagnoseCmd(args []string) error {
@@ -67,8 +66,7 @@ func diagnoseCmd(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// Use an ephemeral in-memory-like temp store that is never saved to the real state file.
-	tmpState := &ephemeralOffsetStore{deviceID: "dry-run"}
+	beginCollection := store.NewMemoryCheckpoints("dry-run")
 
 	type modelSummary struct {
 		records    int
@@ -87,19 +85,19 @@ func diagnoseCmd(args []string) error {
 			continue
 		}
 		start := time.Now()
-		recs, err := a.Collect(ctx, roots, tmpState)
+		checkpoint := beginCollection(a.Name(), scanScope(cfg.ScanRoots, a.Name()))
+		recs, err := a.Collect(ctx, roots, checkpoint)
 		dur := time.Since(start).Round(time.Millisecond)
 		fmt.Printf("\n[%s] detected=%v readable=%v files=%d duration=%s\n", a.Name(), det.Detected, det.Readable, det.FileCount, dur)
-		if len(det.Paths) > 0 {
-			fmt.Printf("  paths: %s\n", strings.Join(det.Paths, ", "))
-		}
+		// Detection and collection errors may contain local paths or input text.
 		if det.Error != "" {
-			fmt.Printf("  detect_error: %s\n", det.Error)
+			fmt.Println("  detect_error: true")
 		}
 		if err != nil {
-			fmt.Printf("  collect_error: %v\n", err)
+			fmt.Println("  collect_error: true")
 			continue
 		}
+		checkpoint.Commit(nil)
 		totalRecords += len(recs)
 		byModel := make(map[string]*modelSummary)
 		for _, r := range recs {
@@ -275,41 +273,3 @@ func redactSchemaValue(v any, depth int) any {
 		return "<value>"
 	}
 }
-
-type ephemeralOffsetStore struct {
-	deviceID   string
-	offsets    map[string]int64
-	watermarks map[string]store.TokenWatermark
-}
-
-func (e *ephemeralOffsetStore) DeviceID() string { return e.deviceID }
-func (e *ephemeralOffsetStore) GetOffset(path string) int64 {
-	if e.offsets == nil {
-		return 0
-	}
-	return e.offsets[path]
-}
-func (e *ephemeralOffsetStore) SetOffset(path string, offset int64) {
-	if e.offsets == nil {
-		e.offsets = make(map[string]int64)
-	}
-	e.offsets[path] = offset
-}
-func (e *ephemeralOffsetStore) GetWatermark(key string) (store.TokenWatermark, bool) {
-	if e.watermarks == nil {
-		return store.TokenWatermark{}, false
-	}
-	wm, ok := e.watermarks[key]
-	return wm, ok
-}
-func (e *ephemeralOffsetStore) SetWatermark(key string, wm store.TokenWatermark) {
-	if e.watermarks == nil {
-		e.watermarks = make(map[string]store.TokenWatermark)
-	}
-	e.watermarks[key] = wm
-}
-func (e *ephemeralOffsetStore) CanReadFile(string) bool { return true }
-func (e *ephemeralOffsetStore) ClaimFile(string)        {}
-
-var _ adapters.OffsetStore = (*ephemeralOffsetStore)(nil)
-var _ = protocol.UsageRecordDTO{}

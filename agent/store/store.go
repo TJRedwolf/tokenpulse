@@ -484,6 +484,17 @@ type Checkpoint struct {
 	onFileCommit []func()
 }
 
+// NewMemoryCheckpoints shares reader ownership across dry-run collections without
+// opening a state path or exposing Save. Commit(nil) retains progress only.
+func NewMemoryCheckpoints(deviceID string) func(string, ScanScope) *Checkpoint {
+	s := &Store{
+		nowFn:        time.Now,
+		maxQueueSize: DefaultMaxQueueSize,
+		state:        persistedState{DeviceID: deviceID, Offsets: make(map[string]FileOffset)},
+	}
+	return s.BeginCollection
+}
+
 func (s *Store) BeginCollection(tool string, scope ScanScope) *Checkpoint {
 	return &Checkpoint{store: s, tool: tool, scope: scope, offsets: make(map[string]int64), fingerprints: make(map[string]string), watermarks: make(map[string]TokenWatermark)}
 }

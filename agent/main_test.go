@@ -129,6 +129,81 @@ func TestCollectionSharedRootFailure(test *testing.T) {
 	}
 }
 
+func TestDiagnoseSharedRoots(t *testing.T) {
+	for _, tc := range []struct{ tool, log string }{
+		{protocol.ToolCodex, `{"type":"token_usage_record","model":"fixture","payload":{"id":"private-id","usage":{"input_tokens":31}}}`},
+		{protocol.ToolClaudeCode, `{"type":"assistant","sessionId":"private-id","message":{"id":"one","model":"fixture","usage":{"input_tokens":31}}}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			root, home := t.TempDir(), t.TempDir()
+			path := filepath.Join(home, "state.json")
+			t.Setenv("AGENT_HOST_HOME", home)
+			t.Setenv("AGENT_SCAN_ROOTS", root)
+			t.Setenv("TOKENPULSE_STATE_PATH", path)
+			t.Setenv("TOKENPULSE_DISABLED_TOOLS", "")
+			t.Setenv("TOKENPULSE_TOKEN_FILE", "")
+			t.Setenv("TOKENPULSE_TOKEN", "")
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("diagnosis contacted Hub")
+			}))
+			defer server.Close()
+			t.Setenv("TOKENPULSE_URL", server.URL)
+			if err := os.WriteFile(filepath.Join(root, "fixture.jsonl"), []byte(tc.log+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"", tc.tool} {
+				args := []string{"--config", filepath.Join(home, "agent.yaml"), "--dry-run"}
+				if tool != "" {
+					args = append(args, "--tool", tool)
+				}
+				out, err := os.CreateTemp(t.TempDir(), "stdout")
+				if err != nil {
+					t.Fatal(err)
+				}
+				func() {
+					prev := os.Stdout
+					os.Stdout = out
+					defer func() { os.Stdout = prev; out.Close() }()
+					if err := diagnoseCmd(args); err != nil {
+						t.Fatal(err)
+					}
+				}()
+				data, err := os.ReadFile(out.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				output := string(data)
+				if !strings.HasSuffix(output, "Total dry-run records extracted: 1\n") || !strings.Contains(output, "sample[0]: tool="+tc.tool+" model=fixture in=31 ") {
+					_, total, _ := strings.Cut(output, "Total dry-run records extracted: ")
+					t.Errorf("filter %q: expected one %s record, got %s", tool, tc.tool, strings.TrimSpace(total))
+				}
+				if strings.Contains(output, "private-id") || strings.Contains(output, root) {
+					t.Errorf("filter %q: raw identifier or path in summary", tool)
+				}
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("diagnosis wrote state")
+			}
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			roots := config.ScanRootsConfig{Global: []string{root}}
+			for _, a := range adapters.DefaultAdapters() {
+				cp := st.BeginCollection(a.Name(), scanScope(roots, a.Name()))
+				recs, _, err := adapters.CollectWithDiagnostics(t.Context(), a, roots.RootsFor(a.Name()), cp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				enqueueCollected(t.Context(), st, cp, false, nil, nil, recs)
+			}
+			if got := st.PeekBatch(10); len(got) != 1 || got[0].Tool != tc.tool || got[0].InputTokens != 31 {
+				t.Errorf("unexpected regular collection: %+v", got)
+			}
+		})
+	}
+}
+
 func TestFlushQueueHealth(test *testing.T) {
 	state, err := store.Open(filepath.Join(test.TempDir(), "state.json"))
 	if err != nil {
