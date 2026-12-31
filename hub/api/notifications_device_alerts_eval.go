@@ -310,6 +310,11 @@ func (n *notifier) evaluateDeviceAlertWithDispatch(
 		online := isDeviceOnline(d, now)
 
 		if !online {
+			// Going offline breaks a pending streak but cannot confirm recovery.
+			if !st.HealthAlerted {
+				st.HealthSig = ""
+				st.HealthSeenCount = 0
+			}
 			if now.Sub(lastSeen) >= offlineThreshold && !st.OfflineAlerted {
 				if len(channelIDs) > 0 {
 					msg := n.buildDeviceOfflineMessage(rec, d, lastSeen, now, loc)

@@ -1526,7 +1526,8 @@ func TestStartNotificationLoopWaitsForCanceledGeneration(t *testing.T) {
 	}
 }
 
-func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
+func newDeviceHealthAlertFixture(t *testing.T) (*testEnv, *core.Record, *core.Record) {
+	t.Helper()
 	env := newTestEnv(t)
 	owner, auth := env.createUser(t, "health@example.com", "member", "", false)
 	id := env.createDevice(t, auth, "collector").DeviceID
@@ -1534,17 +1535,6 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
-	health := protocol.CollectionHealth{
-		StartedAt: now.Add(-time.Hour), HeartbeatIntervalMS: 30000, Tools: []protocol.ToolHealth{},
-	}
-	anomaly := health
-	anomaly.SharedRootError = true
-	stale := storedCollectionHealth{ReceivedAt: now.Add(-2 * time.Minute), Health: &anomaly}
-	fresh := storedCollectionHealth{ReceivedAt: now, Health: &health}
-	dev.Set("last_seen", now)
-	dev.Set("offline", false)
-
 	create := func(collection string, fields map[string]any) *core.Record {
 		t.Helper()
 		col, err := env.app.FindCollectionByNameOrId(collection)
@@ -1564,11 +1554,28 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 		return rec
 	}
 	channel := create("notification_channels", map[string]any{"type": protocol.NotifyChannelWebhook})
-	active := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 2, HealthAlerted: true}
 	rule := create("device_alerts", map[string]any{
 		"scope": protocol.NotifyScopePersonal, "tz": "UTC", "locale": "en",
+		"offline_minutes": 15, "notify_recovery": true,
 		"include_health_errors": true, "channels": []string{channel.Id},
 	})
+	return env, dev, rule
+}
+
+func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
+	env, dev, rule := newDeviceHealthAlertFixture(t)
+	id := dev.Id
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	health := protocol.CollectionHealth{
+		StartedAt: now.Add(-time.Hour), HeartbeatIntervalMS: 30000, Tools: []protocol.ToolHealth{},
+	}
+	anomaly := health
+	anomaly.SharedRootError = true
+	stale := storedCollectionHealth{ReceivedAt: now.Add(-2 * time.Minute), Health: &anomaly}
+	fresh := storedCollectionHealth{ReceivedAt: now, Health: &health}
+	dev.Set("last_seen", now)
+	dev.Set("offline", false)
+	active := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 2, HealthAlerted: true}
 	n := newNotifier(env.app, env.pricingSvc)
 	n.now = func() time.Time { return now }
 	var events []string
@@ -1597,6 +1604,7 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 		if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
 			t.Fatal(err)
 		}
+		var err error
 		rule, err = env.app.FindRecordById("device_alerts", rule.Id)
 		if err != nil {
 			t.Fatal(err)
@@ -1649,6 +1657,96 @@ func TestDeviceHealthAlertRequiresFreshSnapshotForRecovery(t *testing.T) {
 	if got := evaluate(storedCollectionHealth{ReceivedAt: now, Health: &anomaly}); got != pending || len(events) != 0 {
 		t.Fatalf("fresh anomaly should restart at one: state=%+v events=%v", got, events)
 	}
+}
+
+func TestDeviceHealthAlertOfflineTransitions(t *testing.T) {
+	env, dev, rule := newDeviceHealthAlertFixture(t)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	n := newNotifier(env.app, env.pricingSvc)
+	n.now = func() time.Time { return now }
+	health := protocol.CollectionHealth{StartedAt: now.Add(-time.Hour), Tools: []protocol.ToolHealth{}}
+	anomaly := health
+	anomaly.SharedRootError = true
+	bad := storedCollectionHealth{ReceivedAt: now, Health: &anomaly}
+	good := storedCollectionHealth{ReceivedAt: now, Health: &health}
+	dev.Set("last_seen", now)
+	dev.Set("offline", false)
+
+	var deliveryErr string
+	check := func(snapshot storedCollectionHealth, want deviceAlertState, wantEvents ...string) {
+		t.Helper()
+		dev.Set("collection_health", snapshot)
+		if err := env.app.Save(dev); err != nil {
+			t.Fatal(err)
+		}
+		var events []string
+		dispatch := func(_ context.Context, _ string, _ []string, msg notify.Message) (int, int, string) {
+			events = append(events, msg.Event)
+			if deliveryErr != "" {
+				return 1, 0, deliveryErr
+			}
+			return 1, 1, ""
+		}
+		if err := n.evaluateDeviceAlertWithDispatch(t.Context(), rule, dispatch); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		rule, err = env.app.FindRecordById("device_alerts", rule.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := decodeDeviceAlertStates(rule)[dev.Id]
+		if got != want || !slices.Equal(events, wantEvents) || rule.GetString("last_error") != deliveryErr {
+			t.Fatalf("state=%+v events=%v error=%q, want %+v %v %q", got, events, rule.GetString("last_error"), want, wantEvents, deliveryErr)
+		}
+		deliveryErr = ""
+	}
+
+	empty := deviceAlertState{}
+	pending := deviceAlertState{HealthSig: "shared_root_error", HealthSeenCount: 1}
+	active := deviceAlertState{HealthSig: pending.HealthSig, HealthSeenCount: 2, HealthAlerted: true}
+	check(bad, pending)
+	check(good, empty)
+	check(bad, pending)
+	check(storedCollectionHealth{}, empty)
+	check(bad, pending)
+	dev.Set("offline", true)
+	check(bad, empty)
+	dev.Set("offline", false)
+	check(bad, pending)
+	now = now.Add(2 * time.Minute)
+	check(bad, empty)
+	dev.Set("last_seen", now)
+	bad.ReceivedAt = now
+	check(bad, pending)
+	check(bad, active, "device.health_error")
+
+	// Even a fresh healthy snapshot on a shutdown heartbeat cannot confirm recovery.
+	dev.Set("offline", true)
+	good.ReceivedAt = now
+	check(good, active)
+	offline := active
+	offline.OfflineSince = now.Format(time.RFC3339)
+	offline.OfflineAlerted = true
+	now = now.Add(15 * time.Minute)
+	deliveryErr = "delivery failed"
+	check(good, active, "device.offline")
+	check(good, offline, "device.offline")
+	check(good, offline)
+	dev.Set("offline", false)
+	dev.Set("last_seen", now)
+	check(good, active, "device.recovered")
+	good.ReceivedAt = now
+	deliveryErr = "delivery failed"
+	check(good, active, "device.health_recovered")
+	check(good, empty, "device.health_recovered")
+	check(good, empty)
+
+	bad.ReceivedAt = now
+	check(bad, pending)
+	deliveryErr = "delivery failed"
+	check(bad, deviceAlertState{HealthSig: pending.HealthSig, HealthSeenCount: 2}, "device.health_error")
+	check(bad, deviceAlertState{HealthSig: pending.HealthSig, HealthSeenCount: 3, HealthAlerted: true}, "device.health_error")
 }
 
 func TestBudgetThresholdReachedTokens(t *testing.T) {
