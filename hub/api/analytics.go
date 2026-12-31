@@ -368,22 +368,19 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 	scope.rankings = !isGuest
 	scope.rhythm = includeExportJSON
 	if drilldown.active() {
-		scope = drilldown.retainedScope(scope)
-		scope.rollupsReady = false
+		scope = drilldown.retainedScope(scope).withRetainedOnly()
 	}
 	// Explicit date-range queries from guests are restricted to retained raw records across
 	// every response section (KPI, period, heatmap); normal rolling presets still use hourly
 	// rollups so public stats stay complete with retention enabled.
-	guestRetainedOnly := isGuest && (strings.TrimSpace(q.Get("from")) != "" || strings.TrimSpace(q.Get("to")) != "")
+	if isGuest && (strings.TrimSpace(q.Get("from")) != "" || strings.TrimSpace(q.Get("to")) != "") {
+		scope = scope.withRetainedOnly()
+	}
 	today := calendarDay(now.In(current.location))
 	todayStart := localTimeOn(today, today, current.location)
 	heatStart := today.AddDate(0, 0, -364)
 	heatWindow := analyticsWindow{location: current.location, from: localTimeOn(heatStart, heatStart, current.location), to: now}
 	if export {
-		if guestRetainedOnly {
-			scope.archived = false
-			scope.rollupsReady = false
-		}
 		if current.from.After(heatWindow.from) {
 			heatWindow.from = current.from
 		}
@@ -393,11 +390,6 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 		if current.from.After(todayStart) {
 			todayStart = current.from
 		}
-	}
-	periodScope := scope
-	if guestRetainedOnly {
-		periodScope.archived = false
-		periodScope.rollupsReady = false
 	}
 
 	// Execute independent read-only analytics sections concurrently on WAL ConcurrentDB.
@@ -438,7 +430,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			}
 			heatmap = hm
 			todayByDev = tbd
-		}(periodScope)
+		}(scope)
 	} else {
 		heatmap = []protocol.HeatmapDay{}
 	}
@@ -452,7 +444,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 			return
 		}
 		selected = res
-	}(periodScope)
+	}(scope)
 
 	if prior != nil {
 		qWG.Add(1)
@@ -464,7 +456,7 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 				return
 			}
 			previous = &protocol.AnalyticsPrevious{Period: baseline.period, KPI: baseline.kpi, Timeseries: baseline.timeseries, Available: baseline.kpi.RecordCount > 0}
-		}(periodScope, *prior)
+		}(scope, *prior)
 	}
 
 	if !export {
@@ -477,14 +469,13 @@ func computeAnalytics(e *core.RequestEvent, pricingSvc *pricing.Service, updates
 				return
 			}
 			deviceSparklines = sp
-		}(periodScope)
+		}(scope)
 	}
 
 	qWG.Wait()
 	if qErr != nil {
 		return protocol.AnalyticsResponse{}, http.StatusInternalServerError, qErrMsg, qErr
 	}
-	scope = periodScope
 
 	callerIsAdmin := !isGuest && auth.IsAdmin(e)
 	callerID := ""

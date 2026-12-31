@@ -670,8 +670,25 @@ func queryProfileActivity(ctx context.Context, app core.App, pricingSvc *pricing
 		byDay[row.Day] = row.Tokens
 	}
 	if activity.totalTokens > 0 {
+		var adjustment costAdjustment
+		if archived {
+			// Match the totals above: historicalUsage reads the current hour
+			// from raw records only. Archived usage is already in the totals.
+			_, end := (analyticsWindow{to: now}).enclosingHours()
+			if source == historicalUsage {
+				end = now.UTC().Truncate(time.Hour)
+			}
+			ownerParams["end_hour"] = end.Format(rollupHourLayout)
+			archiveQuery := `SELECT COALESCE(SUM(archived_free_tokens), 0),
+				COALESCE(MAX(archived_unpriced_tokens), 0) > 0
+				FROM usage_hourly_rollups WHERE ` + ownerWhere + ` AND bucket_hour < {:end_hour}
+				AND (archived_free_tokens > 0 OR archived_unpriced_tokens > 0)`
+			if err := reader.NewQuery(archiveQuery).WithContext(ctx).Bind(ownerParams).
+				Row(&adjustment.knownZeroTokens, &adjustment.unpriced); err != nil {
+				return profileActivity{}, err
+			}
+		}
 		if pricingSvc != nil {
-			fbWhere, fbParams := buildRangeWhere(ownerWhere, ownerParams, time.Time{}, now)
 			var fbRows []struct {
 				Model            string `db:"model"`
 				InputTokens      int64  `db:"input_tokens"`
@@ -686,30 +703,23 @@ func queryProfileActivity(ctx context.Context, app core.App, pricingSvc *pricing
 				COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 				COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
 				FROM usage_records
-				WHERE ` + fbWhere + ` AND cost_usd <= 0
+				WHERE ` + where + ` AND cost_usd <= 0
 				GROUP BY model`
-			if err := reader.NewQuery(fbQuery).WithContext(ctx).Bind(fbParams).All(&fbRows); err != nil {
+			if err := reader.NewQuery(fbQuery).WithContext(ctx).Bind(params).All(&fbRows); err != nil {
 				return profileActivity{}, err
 			}
-			var fallbackCost float64
-			var knownZeroTokens int64
-			unpriced := false
 			for _, row := range fbRows {
 				tokens := row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheWriteTokens
 				cost, quoted := pricingSvc.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
-				fallbackCost += cost
+				adjustment.amount += cost
 				if quoted {
-					knownZeroTokens += tokens
+					adjustment.knownZeroTokens += tokens
 				} else if cost == 0 && tokens > 0 {
-					unpriced = true
+					adjustment.unpriced = true
 				}
 			}
-			activity.totalCostUSD += fallbackCost
-			activity.costUnavailable = activity.totalCostUSD == 0 && (unpriced || (archived && knownZeroTokens < activity.totalTokens))
-			activity.costPartial = activity.totalCostUSD > 0 && unpriced
-		} else {
-			activity.costUnavailable = activity.totalCostUSD == 0 && archived
 		}
+		activity.totalCostUSD, activity.costUnavailable, activity.costPartial = adjustment.apply(activity.totalCostUSD, activity.totalTokens, archived)
 	}
 	streak := 0
 	for index := range activity.days {

@@ -1136,6 +1136,67 @@ func TestProfileCardCostStates(test *testing.T) {
 	})
 }
 
+func TestProfileCardArchivedPricing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		free    bool
+		legacy  bool
+		wantUSD float64
+		label   string
+	}{
+		{name: "free archive", free: true, label: "$0.00"},
+		{name: "legacy zero archive", free: true, legacy: true, label: "—"},
+		{name: "unpriced archive with paid detail", wantUSD: 1.25, label: "$1.25+"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			user, auth := env.createUser(t, "archive-card"+"@example.invalid", "member", "", false)
+			const model = "card-archive"
+			if tc.free {
+				if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().UTC()
+			device := env.addDeviceUsage(t, auth, protocol.UsageRecordDTO{
+				Model: model, InputTokens: 30, RecordedAt: now.AddDate(0, 0, -45),
+			})
+			prunePricingRecords(t, env, 1)
+			if tc.legacy {
+				// Older rollups stored the zero amount without pricing provenance.
+				if _, err := env.app.DB().NewQuery(`UPDATE usage_hourly_rollups
+					SET archived_free_tokens = 0, archived_unpriced_tokens = 0
+					WHERE owner = {:owner} AND cost_usd = 0`).Bind(dbx.Params{"owner": user.Id}).Execute(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A later price for the same model must not reprice the archive.
+			if _, err := env.pricingSvc.UpsertManualPrice(protocol.UpdateModelPriceRequest{Model: model, InputCostPerToken: 0.125}); err != nil {
+				t.Fatal(err)
+			}
+			wantTokens := int64(30)
+			if !tc.free {
+				env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{{
+					DedupKey: "recent", Tool: "codex", Model: model, InputTokens: 10, RecordedAt: now.Add(-time.Hour),
+				}})
+				wantTokens += 10
+			}
+			got, err := queryProfileActivity(t.Context(), env.app, env.pricingSvc, user.Id, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.totalTokens != wantTokens || got.totalCostUSD != tc.wantUSD || got.costUnavailable != tc.legacy || got.costPartial != !tc.free {
+				t.Fatalf("tokens=%d cost=%g unavailable=%t partial=%t, want %d and %s",
+					got.totalTokens, got.totalCostUSD, got.costUnavailable, got.costPartial, wantTokens, tc.label)
+			}
+			svg := renderProfileCard(protocol.ProfileCardQuery{Kind: "stats", Locale: "en", ShowCost: true}, got)
+			if !strings.Contains(string(svg), ">"+tc.label+"</text>") {
+				t.Errorf("missing archived cost label %q", tc.label)
+			}
+		})
+	}
+}
+
 func TestProfileCardUnifiedPricingFallbackUnavailableAndCacheInvalidation(test *testing.T) {
 	test.Setenv("TOKENPULSE_PUBLIC_READONLY", "false")
 	test.Setenv("TOKENPULSE_RATE_LIMIT", "false")

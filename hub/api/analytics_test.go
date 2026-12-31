@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -638,6 +640,140 @@ func TestAnalyticsArchivedPricing(t *testing.T) {
 	}
 }
 
+func newPeriodSnapshotFixture(t *testing.T, cost float64) (core.App, analyticsWindow) {
+	t.Helper()
+	app := core.NewBaseApp(core.BaseAppConfig{
+		DataDir: ".",
+		DBConnect: func(path string) (*dbx.DB, error) {
+			return dbx.Open("sqlite", "file:"+t.Name()+"-"+filepath.Base(path)+"?mode=memory&cache=shared")
+		},
+	})
+	t.Cleanup(func() { app.ResetBootstrapState() })
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.EnsureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().AddDate(0, 0, -45).Truncate(time.Hour)
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_records
+		(id, dedup_key, device, owner, tool, model, input_tokens, cache_read_tokens, cost_usd, recorded_at)
+		VALUES ('period', 'period', 'device-a', 'owner-a', 'codex', 'period-model', 1000000, 4000000, {:cost}, {:at})`).
+		Bind(dbx.Params{"cost": cost, "at": at.Format(sqliteTimeLayout)}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	return app, analyticsWindow{from: at, to: at.Add(time.Hour), location: time.UTC, hourly: true}
+}
+
+func TestAnalyticsPeriodSnapshotWithStalePricing(t *testing.T) {
+	app, window := newPeriodSnapshotFixture(t, 0)
+	prices, err := app.FindCollectionByNameOrId("model_prices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	price := core.NewRecord(prices)
+	price.Set("model", "period-model")
+	price.Set("input_cost_per_token", 1e-6)
+	if err := app.SaveNoValidate(price); err != nil {
+		t.Fatal(err)
+	}
+	svc := pricing.NewService(app)
+	db := app.ConcurrentDB().(*dbx.DB)
+	db.DB().SetMaxOpenConns(1)
+	before := db.DB().Stats().WaitCount
+	previous := db.QueryLogFunc
+	defer func() { db.QueryLogFunc = previous }()
+	changed := false
+	db.QueryLogFunc = func(_ context.Context, _ time.Duration, query string, _ *sql.Rows, _ error) {
+		if !changed && strings.Contains(query, "FROM usage_records") {
+			changed = true
+			// The writer invalidates the live catalog while the only reader is busy.
+			price.Set("input_cost_per_token", 2e-6)
+			if err := app.RunInTransaction(func(tx core.App) error { return tx.SaveNoValidate(price) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	scope := analyticsScope{app: app, pricing: svc, where: "1=1", rhythm: true, now: window.to}
+	stats, err := scope.queryPeriod(ctx, window, true)
+	if err != nil || !changed || ctx.Err() != nil || db.DB().Stats().WaitCount != before {
+		t.Fatalf("changed=%t pool=%+v ctx=%v err=%v", changed, db.DB().Stats(), ctx.Err(), err)
+	}
+	if stats.kpi.TotalCostUSD != 2 || len(stats.timeseries) != 1 || stats.timeseries[0].CostUSD != 2 {
+		t.Fatalf("expected the pre-update quote: KPI=%+v series=%+v", stats.kpi, stats.timeseries)
+	}
+	if rate, ok := svc.LookupRate("period-model"); !ok || rate.InputCostPerToken != 2e-6 {
+		t.Fatal("live pricing did not observe the update")
+	}
+}
+
+func TestAnalyticsPeriodFirstPruneAfterCostMismatch(t *testing.T) {
+	app, window := newPeriodSnapshotFixture(t, 1)
+	if _, err := app.DB().NewQuery(`INSERT INTO usage_hourly_rollups
+		(bucket_hour, device, owner, tool, model, input_tokens, cache_read_tokens, cost_usd, record_count)
+		SELECT {:hour}, device, owner, tool, model, input_tokens, cache_read_tokens, 2, 1 FROM usage_records`).
+		Bind(dbx.Params{"hour": window.from.Format(rollupHourLayout)}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	ready, archived, err := rollupCoverage(t.Context(), app)
+	if err != nil || ready || archived {
+		t.Fatalf("initial coverage: ready=%t archived=%t err=%v", ready, archived, err)
+	}
+	scope := analyticsScope{app: app, where: "1=1", rollupsReady: ready, archived: archived, now: window.to}
+	// The first prune commits between the request-level check and the period read.
+	if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != 1 {
+		t.Fatalf("pruned=%d err=%v", n, err)
+	}
+	stats, err := scope.queryPeriod(t.Context(), window, true)
+	if err != nil || !stats.period.Approximate || stats.kpi.RecordCount != 1 || stats.kpi.TotalTokens != 5_000_000 ||
+		stats.kpi.TotalCostUSD != 2 || len(stats.timeseries) != 1 || stats.timeseries[0].TotalTokens != 5_000_000 {
+		t.Fatalf("first archive: approximate=%t KPI=%+v series=%+v err=%v", stats.period.Approximate, stats.kpi, stats.timeseries, err)
+	}
+	detail, err := scope.withRetainedOnly().queryPeriod(t.Context(), window, true)
+	if err != nil || detail.period.Approximate || detail.kpi.RecordCount != 0 || len(detail.timeseries) != 0 {
+		t.Fatalf("retained only: approximate=%t KPI=%+v series=%+v err=%v", detail.period.Approximate, detail.kpi, detail.timeseries, err)
+	}
+}
+
+func TestAnalyticsPeriodSnapshotDuringRetention(t *testing.T) {
+	env := newTestEnv(t)
+	_, auth := env.createUser(t, "period-snapshot"+"@example.invalid", "member", "", false)
+	at := time.Now().UTC().AddDate(0, 0, -45).Truncate(time.Hour)
+	// An archive outside the window enables the per-window archive probe.
+	device := env.addDeviceUsage(t, auth, protocol.UsageRecordDTO{
+		Model: "snapshot-missing", InputTokens: 10, RecordedAt: at.Add(-time.Hour),
+	})
+	prunePricingRecords(t, env, 1)
+	env.ingestRecords(t, device.DeviceToken, []protocol.UsageRecordDTO{{
+		DedupKey: "in-window", Tool: "codex", Model: "snapshot-missing", InputTokens: 20, RecordedAt: at.Add(time.Minute),
+	}})
+
+	db := env.app.ConcurrentDB().(*dbx.DB)
+	previous := db.QueryLogFunc
+	defer func() { db.QueryLogFunc = previous }()
+	pruned := false
+	db.QueryLogFunc = func(_ context.Context, _ time.Duration, query string, _ *sql.Rows, _ error) {
+		if strings.Contains(query, "SELECT (SELECT COALESCE(SUM(record_count)") && !pruned {
+			pruned = true
+			prunePricingRecords(t, env, 1)
+		}
+	}
+	window := analyticsWindow{from: at, to: at.Add(time.Hour), location: time.UTC, hourly: true}
+	scope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: "1=1", archived: true, rollupsReady: true, rhythm: true, now: window.to}
+	for _, after := range []bool{false, true} {
+		stats, err := scope.queryPeriod(t.Context(), window, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pruned || stats.period.Approximate != after || stats.kpi.RecordCount != 1 || stats.kpi.TotalTokens != 20 ||
+			!stats.kpi.CostUnavailable || len(stats.timeseries) != 1 || stats.timeseries[0].TotalTokens != 20 || !stats.timeseries[0].CostUnavailable {
+			t.Fatalf("after=%t pruned=%t approximate=%t KPI=%+v series=%+v", after, pruned, stats.period.Approximate, stats.kpi, stats.timeseries)
+		}
+	}
+}
+
 func TestAnalyticsArchivedPricingScopes(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TOKENPULSE_RETENTION_DAYS", "30")
@@ -819,7 +955,8 @@ func TestArchivedPricingWaitsForRecalculation(t *testing.T) {
 				if _, err := env.app.DB().NewQuery("DROP TRIGGER hold_price").Execute(); err != nil {
 					t.Fatal(err)
 				}
-				check(1, 0, 1, oldUSD)
+				// Parent model and matched variant each persist a pending recalculation cursor.
+				check(1, 0, 2, oldUSD)
 			}
 			var app core.App = env.app
 			if oldUSD == 0 {
@@ -831,7 +968,7 @@ func TestArchivedPricingWaitsForRecalculation(t *testing.T) {
 			if n, err := migrations.PruneExpiredUsageRecords(t.Context(), app, 30); err != nil || n != 0 {
 				t.Errorf("pending recalculation: pruned=%d err=%v", n, err)
 			}
-			check(1, 0, 1, oldUSD)
+			check(1, 0, 2, oldUSD)
 			if synced, updated, err := env.pricingSvc.SyncAndRecalculate(t.Context()); err != nil || synced != 0 || updated != 1 {
 				t.Fatalf("recover recalculation: synced=%d updated=%d err=%v", synced, updated, err)
 			}
@@ -1621,9 +1758,12 @@ func TestAnalyticsActivityRhythm(t *testing.T) {
 	}
 
 	// 5. Archived hourly rollups + non-whole-hour timezone fallback.
-	if deleted, err := migrations.PruneExpiredUsageRecords(t.Context(), env.app, 30); err != nil || deleted != 5 {
-		t.Fatalf("prune usage records: deleted=%d err=%v", deleted, err)
+	// Retain the zeroed gpt-4o row until its positive cost reaches the rollup.
+	prunePricingRecords(t, env, 4)
+	if updated, err := env.pricingSvc.RecalculateModelCostsContext(t.Context(), "gpt-4o"); err != nil || updated != 1 {
+		t.Fatalf("recalculate gpt-4o: updated=%d, want 1, err=%v", updated, err)
 	}
+	prunePricingRecords(t, env, 1)
 	archived := read("/api/tokenpulse/analytics?range=all&tz=UTC", tok)
 	if !archived.Period.Approximate || len(archived.ActivityRhythm) != 5 {
 		t.Fatalf("archived UTC rhythm: approximate=%v slots=%+v", archived.Period.Approximate, archived.ActivityRhythm)
@@ -3732,7 +3872,7 @@ func TestQueryPlanPartialIndexesAndSplicedRollups(t *testing.T) {
 	win := analyticsWindow{location: time.UTC, from: from, to: now}
 
 	splicedScope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: visWhere, params: visParams, archived: false, rollupsReady: true, rankings: true, rhythm: true, now: now}
-	rawScope := analyticsScope{app: env.app, pricing: env.pricingSvc, where: visWhere, params: visParams, archived: false, rollupsReady: false, rankings: true, rhythm: true, now: now}
+	rawScope := splicedScope.withRetainedOnly()
 
 	gotSpliced, err := splicedScope.queryPeriod(ctx, win, true)
 	if err != nil {

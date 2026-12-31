@@ -2,8 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/hub/pricing"
@@ -19,10 +20,18 @@ type analyticsScope struct {
 	params         dbx.Params
 	archived       bool
 	rollupsReady   bool
+	retainedOnly   bool
 	rankings       bool
 	rhythm         bool
 	skipTimeseries bool
 	now            time.Time
+}
+
+func (scope analyticsScope) withRetainedOnly() analyticsScope {
+	scope.retainedOnly = true
+	scope.archived = false
+	scope.rollupsReady = false
+	return scope
 }
 
 type periodStats struct {
@@ -48,6 +57,39 @@ type deviceAggRow struct {
 
 func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWindow, breakdowns bool) (periodStats, error) {
 	stats := periodStats{period: window.metadata()}
+	// Refreshing a stale catalog may need another connection from the read pool.
+	var rates costQuoter
+	if scope.pricing != nil {
+		snapshot, err := scope.pricing.Snapshot()
+		if err != nil {
+			return stats, err
+		}
+		rates = snapshot
+	}
+	var readTx *dbx.Tx
+	switch db := scope.app.ConcurrentDB().(type) {
+	case *dbx.DB:
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return stats, err
+		}
+		defer tx.Rollback()
+		readTx = tx
+		scope.app = periodSnapshotApp{App: scope.app, tx: tx}
+	case *dbx.Tx:
+		scope.app = periodSnapshotApp{App: scope.app, tx: db}
+	default:
+		return stats, fmt.Errorf("cannot open analytics snapshot on %T", db)
+	}
+	// A cost mismatch can leave both coverage flags false before the first prune.
+	// Only explicit detail-only queries may skip the in-transaction check.
+	if !scope.retainedOnly {
+		ready, archived, err := rollupCoverage(ctx, scope.app)
+		if err != nil {
+			return stats, err
+		}
+		scope.rollupsReady, scope.archived = ready, archived
+	}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
 	baseArchived := scope.archived
 	archived, err := scope.hasArchiveIn(ctx, window)
@@ -84,118 +126,49 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 		fallbackBucketExpr = `''`
 	}
 
-	// Execute independent read queries concurrently on PocketBase's WAL ConcurrentDB pool.
-	qCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	setErr := func(e error) {
-		if e == nil {
-			return
-		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = e
-			cancel()
-		}
-		errMu.Unlock()
-	}
-
+	// Periods can run in parallel, but each SQLite snapshot owns one connection.
 	var multi multiBreakdownResult
 	var tsModelRows []timeseriesModelRow
-	var fallbackRows []fallbackCost
-
 	if breakdowns {
-		wg.Add(1)
-		go func(p dbx.Params) {
-			defer wg.Done()
-			res, e := queryMultiBreakdown(qCtx, scope.app, source, where, p, scope.rhythm)
-			if e != nil {
-				setErr(e)
-				return
-			}
-			multi = res
-		}(cloneParams(params))
-
-		if scope.rankings {
-			wg.Add(1)
-			go func(p dbx.Params) {
-				defer wg.Done()
-				res, e := queryBreakdown(qCtx, scope.app, rawUsage, "project_hash", where, p)
-				if e != nil {
-					setErr(e)
-					return
-				}
-				stats.byProject = res
-			}(cloneParams(params))
+		multi, err = queryMultiBreakdown(ctx, scope.app, source, where, params, scope.rhythm)
+		if err != nil {
+			return stats, err
 		}
-		if scope.rhythm {
-			wg.Add(1)
-			go func(p dbx.Params) {
-				defer wg.Done()
-				res, e := queryActivityRhythm(qCtx, scope.app, source, where, p, rhythmExpr)
-				if e != nil {
-					setErr(e)
-					return
-				}
-				stats.activityRhythm = res
-			}(cloneParams(params))
-		}
-	} else {
-		wg.Add(1)
-		go func(p dbx.Params) {
-			defer wg.Done()
-			res, e := queryBreakdown(qCtx, scope.app, source, "model", where, p)
-			if e != nil {
-				setErr(e)
-				return
-			}
-			stats.byModel = res
-		}(cloneParams(params))
-	}
-
-	if !scope.skipTimeseries && !(breakdowns && scope.rhythm) {
-		wg.Add(1)
-		go func(p dbx.Params) {
-			defer wg.Done()
-			pts, mRows, e := queryTimeseries(qCtx, scope.app, source, where, p, bucketExpr)
-			if e != nil {
-				setErr(e)
-				return
-			}
-			stats.timeseries = pts
-			tsModelRows = mRows
-		}(cloneParams(params))
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		rows, e := scope.fallbackCosts(qCtx, window, fallbackBucketExpr, rhythmExpr, breakdowns && scope.rankings)
-		if e != nil {
-			setErr(e)
-			return
-		}
-		fallbackRows = rows
-	}()
-
-	wg.Wait()
-	if firstErr != nil {
-		return stats, firstErr
-	}
-
-	if breakdowns {
 		stats.byModel = multi.byModel
 		stats.byTool = multi.byTool
 		stats.byDevice = multi.byDevice
+		if scope.rankings {
+			stats.byProject, err = queryBreakdown(ctx, scope.app, rawUsage, "project_hash", where, params)
+			if err != nil {
+				return stats, err
+			}
+		}
 		if scope.rhythm {
 			stats.byOwner = multi.byOwner
 			stats.byToolModel = multi.byToolModel
+			stats.activityRhythm, err = queryActivityRhythm(ctx, scope.app, source, where, params, rhythmExpr)
+			if err != nil {
+				return stats, err
+			}
+		}
+	} else {
+		stats.byModel, err = queryBreakdown(ctx, scope.app, source, "model", where, params)
+		if err != nil {
+			return stats, err
 		}
 	}
+
+	if !scope.skipTimeseries && !(breakdowns && scope.rhythm) {
+		stats.timeseries, tsModelRows, err = queryTimeseries(ctx, scope.app, source, where, params, bucketExpr)
+		if err != nil {
+			return stats, err
+		}
+	}
+	fallbackRows, err := scope.fallbackCostsWithRates(ctx, window, fallbackBucketExpr, rhythmExpr, breakdowns && scope.rankings, rates)
+	if err != nil {
+		return stats, err
+	}
+
 	if breakdowns && scope.rhythm {
 		toolKeys := make([]string, 0, len(stats.byTool))
 		for _, item := range stats.byTool {
@@ -220,45 +193,20 @@ func (scope analyticsScope) queryPeriod(ctx context.Context, window analyticsWin
 				return stats, err
 			}
 		} else {
-			tsCtx, tsCancel := context.WithCancel(ctx)
-			defer tsCancel()
-			var tsWG sync.WaitGroup
-			var tsErrMu sync.Mutex
-			var tsErr error
-			setTSErr := func(e error) {
-				if e == nil {
-					return
-				}
-				tsErrMu.Lock()
-				if tsErr == nil {
-					tsErr = e
-					tsCancel()
-				}
-				tsErrMu.Unlock()
+			stats.toolTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "tool", where, params, bucketExpr, toolKeys, stats.topTools, stats.hasOtherTool, false)
+			if err != nil {
+				return stats, err
 			}
-			tsWG.Add(2)
-			go func(p dbx.Params) {
-				defer tsWG.Done()
-				res, e := queryDimensionTimeseries(tsCtx, scope.app, source, "tool", where, p, bucketExpr, toolKeys, stats.topTools, stats.hasOtherTool, false)
-				if e != nil {
-					setTSErr(e)
-					return
-				}
-				stats.toolTimeseries = res
-			}(cloneParams(params))
-			go func(p dbx.Params) {
-				defer tsWG.Done()
-				res, e := queryDimensionTimeseries(tsCtx, scope.app, source, "model", where, p, bucketExpr, modelKeys, stats.topModels, stats.hasOtherModel, true)
-				if e != nil {
-					setTSErr(e)
-					return
-				}
-				stats.modelTimeseries = res
-			}(cloneParams(params))
-			tsWG.Wait()
-			if tsErr != nil {
-				return stats, tsErr
+			stats.modelTimeseries, err = queryDimensionTimeseries(ctx, scope.app, source, "model", where, params, bucketExpr, modelKeys, stats.topModels, stats.hasOtherModel, true)
+			if err != nil {
+				return stats, err
 			}
+		}
+	}
+	// Release our connection before breakdown and savings helpers use live rates.
+	if readTx != nil {
+		if err := readTx.Commit(); err != nil {
+			return stats, err
 		}
 	}
 	scope.applyFallbackCostRows(fallbackRows, rhythmExpr, &stats)

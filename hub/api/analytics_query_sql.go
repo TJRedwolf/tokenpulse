@@ -151,6 +151,16 @@ const historicalUsageSpliced = `(
 	FROM usage_records WHERE recorded_at >= substr({:current_hour}, 1, 19) || '.000Z'
 )`
 
+// Period query helpers accept core.App and read through DB(). Keep all their
+// reads on the same transaction without reserving PocketBase's writer.
+type periodSnapshotApp struct {
+	core.App
+	tx *dbx.Tx
+}
+
+func (app periodSnapshotApp) DB() dbx.Builder           { return app.tx }
+func (app periodSnapshotApp) ConcurrentDB() dbx.Builder { return app.tx }
+
 func (scope analyticsScope) hasArchiveIn(ctx context.Context, window analyticsWindow) (bool, error) {
 	if !scope.archived || !window.from.Before(window.to) {
 		return false, nil

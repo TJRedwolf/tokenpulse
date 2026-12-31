@@ -96,8 +96,20 @@ type fallbackCost struct {
 	ArchivedUnpriced   bool  `db:"archived_unpriced"`
 }
 
+type costQuoter interface {
+	CalculateCostQuoted(model string, in, out, cacheRead, cacheWrite int64) (float64, bool)
+}
+
 func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, groupProjects bool) ([]fallbackCost, error) {
-	if scope.pricing == nil && !scope.archived {
+	var rates costQuoter
+	if scope.pricing != nil {
+		rates = scope.pricing
+	}
+	return scope.fallbackCostsWithRates(ctx, window, bucketExpr, slotExpr, groupProjects, rates)
+}
+
+func (scope analyticsScope) fallbackCostsWithRates(ctx context.Context, window analyticsWindow, bucketExpr, slotExpr string, groupProjects bool, rates costQuoter) ([]fallbackCost, error) {
+	if rates == nil && !scope.archived {
 		return nil, nil
 	}
 	where, params := buildRangeWhere(scope.where, scope.params, window.from, window.to)
@@ -145,7 +157,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 				AND (archived_free_tokens > 0 OR archived_unpriced_tokens > 0)
 		) WHERE %s
 		GROUP BY model, tool, owner, device_id, bucket, slot`, bucketExpr, rhythmSelect, where)
-		if scope.pricing == nil {
+		if rates == nil {
 			query = archive
 		} else {
 			query += " UNION ALL " + archive
@@ -161,7 +173,7 @@ func (scope analyticsScope) fallbackCosts(ctx context.Context, window analyticsW
 		if row.ArchivedUnpriced || row.ArchivedFreeTokens > 0 {
 			continue
 		}
-		row.CostUSD, row.Quoted = scope.pricing.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
+		row.CostUSD, row.Quoted = rates.CalculateCostQuoted(row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens)
 	}
 	return rows, nil
 }
