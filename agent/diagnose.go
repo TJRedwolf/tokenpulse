@@ -4,17 +4,23 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/TJRedwolf/tokenpulse/agent/adapters"
 	"github.com/TJRedwolf/tokenpulse/agent/config"
 	"github.com/TJRedwolf/tokenpulse/agent/store"
+	"github.com/TJRedwolf/tokenpulse/shared/protocol"
 )
 
 func diagnoseCmd(args []string) error {
@@ -43,9 +49,10 @@ func diagnoseCmd(args []string) error {
 		dryRun = true
 	}
 
+	opts.SuppressPermissionWarnings = true
 	cfg, err := config.Load(opts)
 	if err != nil {
-		return err
+		return diagnoseFileError("failed to load configuration", err)
 	}
 	configureLogger(cfg.LogLevel)
 
@@ -65,7 +72,10 @@ func diagnoseCmd(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	return diagnoseDryRun(ctx, cfg, list, toolFilter, limit)
+}
 
+func diagnoseDryRun(ctx context.Context, cfg *config.Config, list []adapters.AgentAdapter, toolFilter string, limit int) error {
 	beginCollection := store.NewMemoryCheckpoints("dry-run")
 
 	type modelSummary struct {
@@ -79,6 +89,9 @@ func diagnoseCmd(args []string) error {
 	fmt.Println("=== TokenPulse Read-Only Diagnose (dry-run; no state written, no data uploaded) ===")
 	totalRecords := 0
 	for _, a := range list {
+		if ctx.Err() != nil {
+			break
+		}
 		roots := cfg.ScanRoots.RootsFor(a.Name())
 		det := a.Detect(roots)
 		if !det.Detected && toolFilter == "" && det.Error == "" {
@@ -101,10 +114,11 @@ func diagnoseCmd(args []string) error {
 		totalRecords += len(recs)
 		byModel := make(map[string]*modelSummary)
 		for _, r := range recs {
-			ms := byModel[r.Model]
+			model := diagnoseModel(r.Model)
+			ms := byModel[model]
 			if ms == nil {
 				ms = &modelSummary{}
-				byModel[r.Model] = ms
+				byModel[model] = ms
 			}
 			ms.records++
 			ms.input += r.InputTokens
@@ -127,11 +141,66 @@ func diagnoseCmd(args []string) error {
 		for i := 0; i < show; i++ {
 			r := recs[i]
 			fmt.Printf("    sample[%d]: tool=%s model=%s in=%d out=%d cr=%d cw=%d at=%s\n",
-				i, r.Tool, r.Model, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.RecordedAt.UTC().Format(time.RFC3339))
+				i, r.Tool, diagnoseModel(r.Model), r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, r.RecordedAt.UTC().Format(time.RFC3339))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		fmt.Printf("\nDry-run results incomplete: %d records extracted (%v)\n", totalRecords, err)
+		return fmt.Errorf("dry-run incomplete: %w", err)
 	}
 	fmt.Printf("\nTotal dry-run records extracted: %d\n", totalRecords)
 	return nil
+}
+
+// Allow provider/model, optional tags and dated revisions, but no path prefixes,
+// URL schemes, email domains or free-form text.
+var (
+	diagnoseModelID    = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*(:[A-Za-z0-9][A-Za-z0-9._-]*)?(@[0-9]{4}([0-9]{4}|-[0-9]{2}-[0-9]{2}))?$`)
+	diagnoseHost       = regexp.MustCompile(`(?i)^(www\.|([a-z0-9-]+\.)+[a-z]{2,}(:|@|$)|(https?|ftp|file|mailto):)`)
+	diagnoseFileSuffix = regexp.MustCompile(`(?i)\.(jsonl?|txt|log|ya?ml|csv|db|sqlite|env|key|pem|conf|cfg|ini|zst|gz)(:|@|$)`)
+)
+
+func diagnoseModel(model string) string {
+	if len(model) > protocol.MaxModelLen || !diagnoseModelID.MatchString(model) ||
+		diagnoseHost.MatchString(model) || diagnoseFileSuffix.MatchString(model) {
+		return "<redacted-model>"
+	}
+	name := model[strings.LastIndexByte(model, '/')+1:]
+	if i := strings.IndexAny(name, ":@"); i >= 0 {
+		name = name[:i]
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return "<redacted-model>"
+	}
+	return model
+}
+
+// Only propagate OS error codes. Paths and decoder messages may contain input data.
+func diagnoseFileError(action string, err error) error {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Errorf("%s: %w", action, errno)
+	}
+	return errors.New(action)
+}
+
+// O_NONBLOCK | O_NOFOLLOW are platform-specific and unavailable in syscall on Windows.
+func sampleOpenFlags() int {
+	switch runtime.GOOS {
+	case "linux", "android":
+		switch runtime.GOARCH {
+		case "arm", "arm64", "ppc64", "ppc64le":
+			return 0x800 | 0x8000
+		case "mips", "mipsle", "mips64", "mips64le":
+			return 0x80 | 0x20000
+		default:
+			return 0x800 | 0x20000
+		}
+	case "darwin", "ios", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return 0x4 | 0x100
+	default:
+		return 0
+	}
 }
 
 // printRedactedSample emits a strictly privacy-safe structural schema of a JSON/JSONL file.
@@ -140,25 +209,32 @@ func printRedactedSample(path string, maxLines int) error {
 	if maxLines <= 0 {
 		maxLines = 5
 	}
-	f, err := os.Open(path)
+	before, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return diagnoseFileError("failed to stat sample", err)
+	}
+	if !before.Mode().IsRegular() {
+		return errors.New("sample is not a regular file")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|sampleOpenFlags(), 0)
+	if err != nil {
+		return diagnoseFileError("failed to open sample", err)
 	}
 	defer f.Close()
 
-	// Try reading as single JSON document first if small (<= 1 MiB).
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return diagnoseFileError("failed to stat sample", err)
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("sample path %s is not a regular file", path)
+	if !info.Mode().IsRegular() || !os.SameFile(before, info) {
+		return errors.New("sample is not a regular file or changed during open")
 	}
+	// Try reading as single JSON document first if small (<= 1 MiB).
 	const maxSampleBytes = 1 << 20
 	if info.Size() <= maxSampleBytes {
 		data, err := io.ReadAll(io.LimitReader(f, maxSampleBytes+1))
 		if err != nil {
-			return err
+			return diagnoseFileError("failed to read sample", err)
 		}
 		if len(data) <= maxSampleBytes {
 			var doc any
@@ -170,7 +246,7 @@ func printRedactedSample(path string, maxLines int) error {
 		}
 		// Reset and parse as JSONL.
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
+			return diagnoseFileError("failed to rewind sample", err)
 		}
 	}
 
@@ -190,23 +266,32 @@ func printRedactedSample(path string, maxLines int) error {
 		fmt.Printf("line %d: %s\n", printed+1, string(out))
 		printed++
 	}
-	if printed == 0 {
-		return fmt.Errorf("no valid JSON/JSONL records found in %s", path)
+	if err := sc.Err(); err != nil {
+		return diagnoseFileError("failed to scan sample", err)
 	}
-	return sc.Err()
+	if printed == 0 {
+		return errors.New("no valid JSON/JSONL records found")
+	}
+	return nil
 }
 
 func isSafeSchemaKey(k string) bool {
-	if k == "" || len(k) > 48 {
-		return false
+	switch k {
+	case "type", "role", "model", "id", "timestamp", "session_id", "sessionId",
+		"message", "messages", "prompt", "content", "items", "payload", "data", "info",
+		"usage", "tokens", "input_tokens", "output_tokens", "total_tokens",
+		"prompt_tokens", "completion_tokens", "cached_input_tokens", "reasoning_output_tokens",
+		"cache_read_input_tokens", "cache_creation_input_tokens", "last_token_usage", "total_token_usage",
+		"projectHash", "usageMetadata", "promptTokenCount", "candidatesTokenCount",
+		"cachedContentTokenCount", "thoughtsTokenCount", "totalTokenCount",
+		"input", "output", "cached", "thoughts", "tool", "total",
+		"sessionID", "providerID", "modelID", "cost", "time", "created", "completed",
+		"reasoning", "cache", "read", "write", "cache_read_tokens", "cache_write_tokens",
+		"path", "cwd", "root",
+		"safe_key.v1-ok":
+		return true
 	}
-	for _, r := range k {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
-			continue
-		}
-		return false
-	}
-	return true
+	return false
 }
 
 func mergeRedactedSchema(existing, incoming any) any {
@@ -215,6 +300,10 @@ func mergeRedactedSchema(existing, incoming any) any {
 	}
 	existingMap, ok1 := existing.(map[string]any)
 	incomingMap, ok2 := incoming.(map[string]any)
+	// A scalar under an earlier dynamic key must not hide a later object's fields.
+	if !ok1 && ok2 {
+		return incomingMap
+	}
 	if ok1 && ok2 {
 		for k, v := range incomingMap {
 			if cur, exists := existingMap[k]; exists {

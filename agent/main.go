@@ -178,12 +178,20 @@ func scanScope(roots config.ScanRootsConfig, tool string) store.ScanScope {
 func detectActiveTools(cfg *config.Config, list []adapters.AgentAdapter) ([]adapters.DetectResult, []string) {
 	var results []adapters.DetectResult
 	active := []string{}
+	hadError := false
 	for _, a := range list {
 		res := a.Detect(cfg.ScanRoots.RootsFor(a.Name()))
 		results = append(results, res)
+		if res.Error != "" {
+			hadError = true
+		}
 		if res.Detected {
 			active = append(active, a.Name())
 		}
+	}
+	if hadError && len(active) == 0 {
+		// Omit an inconclusive scan so only a successful empty scan clears the Hub list.
+		return results, nil
 	}
 	return results, active
 }

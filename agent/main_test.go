@@ -845,7 +845,6 @@ func TestApplyStagedUpdateResetsUpdatingOnInitialSaveFailure(t *testing.T) {
 	done, applyErr := rc.applyStagedUpdate(
 		pendingSelfUpdate{
 			cmd:    protocol.AgentUpdateCommand{TargetVersion: "9.9.9"},
-			tools:  []string{"codex"},
 			staged: &updater.StagedUpdate{TmpPath: stagedTmp, ExePath: filepath.Join(dir, "agent")},
 		},
 		func() {},
@@ -868,6 +867,134 @@ func TestApplyStagedUpdateResetsUpdatingOnInitialSaveFailure(t *testing.T) {
 	}
 	if strings.Contains(gotErr, dir) {
 		t.Fatalf("reported UpdateError leaked local directory path %q: %q", dir, gotErr)
+	}
+}
+
+type heartbeatAdapter struct {
+	adapters.AgentAdapter
+	result adapters.DetectResult
+}
+
+func (a heartbeatAdapter) Name() string                          { return a.result.Tool }
+func (a heartbeatAdapter) Detect([]string) adapters.DetectResult { return a.result }
+
+type heartbeatRecorder struct {
+	req protocol.HeartbeatRequest
+}
+
+func (*heartbeatRecorder) BaseURL() string { return "https://example.invalid" }
+
+func (r *heartbeatRecorder) Heartbeat(_ context.Context, req protocol.HeartbeatRequest) (*protocol.HeartbeatResponse, error) {
+	r.req = req
+	return nil, nil
+}
+
+func checkActiveToolsJSON(t *testing.T, req protocol.HeartbeatRequest, want string) {
+	t.Helper()
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fields["active_tools"]); got != want {
+		t.Errorf("active_tools JSON = %q, want %q", got, want)
+	}
+}
+
+func TestDetectActiveToolsRuntimeAndStatusHeartbeats(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		scanErr  string
+		detected bool
+		wantJSON string
+	}{
+		{"failed empty scan", "root unreadable", false, ""},
+		{"successful empty scan", "", false, "[]"},
+		{"partial success", "root unreadable", true, `["codex"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := &heartbeatRecorder{}
+			cfg := &config.Config{HubURL: cli.BaseURL()}
+			cfg.ScanRoots.Global = []string{"logs"}
+			list := []adapters.AgentAdapter{
+				heartbeatAdapter{result: adapters.DetectResult{Tool: protocol.ToolClaudeCode, Error: tc.scanErr}},
+				heartbeatAdapter{result: adapters.DetectResult{Tool: protocol.ToolCodex, Detected: tc.detected, Readable: tc.detected}},
+			}
+			monitor := newCollectionMonitor(list, time.Minute)
+			rc := newRuntimeCoordinator(cfg, &store.Store{}, cli, "", protocol.DeployModeDocker, false, list, monitor, nil, nil)
+			rc.setCachedActiveTools([]string{protocol.ToolClaudeCode})
+			rc.sendHeartbeat(t.Context())
+			checkActiveToolsJSON(t, cli.req, tc.wantJSON)
+			if health := cli.req.CollectionHealth; health == nil || health.SharedRootError != (tc.scanErr != "") {
+				t.Error("heartbeat did not preserve shared root health")
+			}
+			checkActiveToolsJSON(t, detectStatusHeartbeat(cfg, list, ""), tc.wantJSON)
+		})
+	}
+}
+
+func TestActiveToolsHeartbeatRecovery(t *testing.T) {
+	cli := &heartbeatRecorder{}
+	cfg := &config.Config{HubURL: cli.BaseURL()}
+	cfg.ScanRoots.Global = []string{"logs"}
+	adapter := &heartbeatAdapter{result: adapters.DetectResult{Tool: protocol.ToolCodex}}
+	list := []adapters.AgentAdapter{adapter}
+	monitor := newCollectionMonitor(list, time.Minute)
+	rc := newRuntimeCoordinator(cfg, &store.Store{}, cli, "", protocol.DeployModeDocker, false, list, monitor, nil, nil)
+
+	for _, step := range []struct {
+		name      string
+		detected  bool
+		scanErr   string
+		wantCache []string
+		wantJSON  string
+	}{
+		{"detected", true, "", []string{protocol.ToolCodex}, `["codex"]`},
+		{"temporary root error", false, "root unreadable", nil, ""},
+		{"recovered empty", false, "", []string{}, "[]"},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			adapter.result.Detected = step.detected
+			adapter.result.Readable = step.detected
+			adapter.result.Error = step.scanErr
+			rc.refreshDetectedTools()
+			rc.sendHeartbeat(t.Context())
+			cached := rc.getCachedActiveTools()
+			if (cached == nil) != (step.wantCache == nil) || !slices.Equal(cached, step.wantCache) {
+				t.Errorf("cached active tools=%#v, want %#v", cached, step.wantCache)
+			}
+			if health := cli.req.CollectionHealth; health == nil || health.SharedRootError != (step.scanErr != "") {
+				t.Error("shared root health did not follow the scan result")
+			}
+			checkActiveToolsJSON(t, cli.req, step.wantJSON)
+			offline := rc.buildHeartbeatReq(true, cached)
+			if cli.req.Offline || !offline.Offline {
+				t.Error("incorrect online or offline heartbeat flag")
+			}
+			checkActiveToolsJSON(t, offline, step.wantJSON)
+		})
+	}
+}
+
+func TestReportUpdateStatusOmitsActiveTools(t *testing.T) {
+	cli := &heartbeatRecorder{}
+	cfg := &config.Config{HubURL: cli.BaseURL()}
+	rc := newRuntimeCoordinator(cfg, &store.Store{}, cli, "", protocol.DeployModeDocker, true, nil, newCollectionMonitor(nil, time.Minute), nil, nil)
+	for _, tools := range [][]string{nil, {}, {protocol.ToolCodex}} {
+		rc.setCachedActiveTools(tools)
+		for _, status := range []string{protocol.UpdateStatusDownloading, protocol.UpdateStatusApplying, protocol.UpdateStatusFailed} {
+			rc.reportUpdateStatus(status, "", "1.0.0")
+			if cli.req.UpdateStatus != status || cli.req.UpdateTargetVersion != "1.0.0" {
+				t.Fatalf("missing update heartbeat for %s", status)
+			}
+			checkActiveToolsJSON(t, cli.req, "")
+			if got := rc.getCachedActiveTools(); (got == nil) != (tools == nil) || !slices.Equal(got, tools) {
+				t.Errorf("%s changed the active tools cache from %#v to %#v", status, tools, got)
+			}
+		}
 	}
 }
 
@@ -895,17 +1022,18 @@ func TestRuntimeCoordinatorActiveToolsHeartbeat(t *testing.T) {
 	cli := client.New(srv.URL, "fixture")
 	monitor := newCollectionMonitor(list, time.Minute)
 	rc := newRuntimeCoordinator(cfg, st, cli, "", protocol.DeployModeDocker, false, list, monitor, nil, nil)
-	check := func(want []string, offline bool, status string) {
+	check := func(wantCache, wantSent []string, offline bool, status string) {
 		t.Helper()
 		select {
 		case req := <-requests:
 			if req.Offline != offline || req.UpdateStatus != status {
 				t.Errorf("unexpected heartbeat offline=%v update_status=%q", req.Offline, req.UpdateStatus)
 			}
-			for source, got := range map[string][]string{"cache": rc.getCachedActiveTools(), "heartbeat": req.ActiveTools} {
-				if (got == nil) != (want == nil) || !slices.Equal(got, want) {
-					t.Errorf("%s active tools=%#v, want %#v", source, got, want)
-				}
+			if got := rc.getCachedActiveTools(); (got == nil) != (wantCache == nil) || !slices.Equal(got, wantCache) {
+				t.Errorf("cached active tools=%#v, want %#v", got, wantCache)
+			}
+			if got := req.ActiveTools; (got == nil) != (wantSent == nil) || !slices.Equal(got, wantSent) {
+				t.Errorf("heartbeat active tools=%#v, want %#v", got, wantSent)
 			}
 		default:
 			t.Fatal("missing heartbeat")
@@ -916,22 +1044,22 @@ func TestRuntimeCoordinatorActiveToolsHeartbeat(t *testing.T) {
 		cfg.ScanRoots.Global = []string{dir}
 		rc.refreshDetectedTools()
 		rc.sendHeartbeat(t.Context())
-		check(want, false, "")
+		check(want, want, false, "")
 	}
 
-	rc.reportUpdateStatus(rc.getCachedActiveTools(), protocol.UpdateStatusDownloading, "", "1.0.0")
-	check(nil, false, protocol.UpdateStatusDownloading)
+	rc.reportUpdateStatus(protocol.UpdateStatusDownloading, "", "1.0.0")
+	check(nil, nil, false, protocol.UpdateStatusDownloading)
 	refresh(root, []string{protocol.ToolCodex})
 	refresh(empty, []string{})
-	rc.reportUpdateStatus(rc.getCachedActiveTools(), protocol.UpdateStatusApplying, "", "1.0.0")
-	check([]string{}, false, protocol.UpdateStatusApplying)
+	rc.reportUpdateStatus(protocol.UpdateStatusApplying, "", "1.0.0")
+	check([]string{}, nil, false, protocol.UpdateStatusApplying)
 	refresh(root, []string{protocol.ToolCodex})
 
 	rc.setCachedActiveTools(nil)
 	if err := rc.shutdown(&sync.WaitGroup{}, func() {}, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	check(nil, true, "")
+	check(nil, nil, true, "")
 }
 
 func TestRuntimeCoordinatorCachedActiveToolsConcurrentAccess(t *testing.T) {

@@ -81,14 +81,18 @@ func verifyTarget(ctx context.Context, cli *client.Client, st *store.Store, targ
 
 type pendingSelfUpdate struct {
 	cmd    protocol.AgentUpdateCommand
-	tools  []string
 	staged *updater.StagedUpdate
+}
+
+type heartbeatClient interface {
+	BaseURL() string
+	Heartbeat(context.Context, protocol.HeartbeatRequest) (*protocol.HeartbeatResponse, error)
 }
 
 type runtimeCoordinator struct {
 	cfg           *config.Config
 	st            *store.Store
-	cli           *client.Client
+	cli           heartbeatClient
 	targetHash    string
 	deployMode    string
 	canSelfUpdate bool
@@ -111,7 +115,7 @@ type runtimeCoordinator struct {
 func newRuntimeCoordinator(
 	cfg *config.Config,
 	st *store.Store,
-	cli *client.Client,
+	cli heartbeatClient,
 	targetHash string,
 	deployMode string,
 	canSelfUpdate bool,
@@ -201,14 +205,15 @@ func (rc *runtimeCoordinator) buildHeartbeatReq(offline bool, tools []string) pr
 	}
 }
 
-func (rc *runtimeCoordinator) reportUpdateStatus(tools []string, status, errMsg, targetVer string) {
+func (rc *runtimeCoordinator) reportUpdateStatus(status, errMsg, targetVer string) {
 	if rc.cfg.HubURL == "" {
 		return
 	}
 	if errMsg != "" {
 		errMsg = updater.SanitizeError(errors.New(errMsg))
 	}
-	req := rc.buildHeartbeatReq(false, tools)
+	// An asynchronous update can outlive the tool snapshot that triggered it.
+	req := rc.buildHeartbeatReq(false, nil)
 	req.UpdateStatus = status
 	req.UpdateError = errMsg
 	req.UpdateTargetVersion = targetVer
@@ -219,7 +224,7 @@ func (rc *runtimeCoordinator) reportUpdateStatus(tools []string, status, errMsg,
 	}
 }
 
-func (rc *runtimeCoordinator) startSelfUpdate(ctx context.Context, cmd protocol.AgentUpdateCommand, tools []string) {
+func (rc *runtimeCoordinator) startSelfUpdate(ctx context.Context, cmd protocol.AgentUpdateCommand) {
 	defer rc.updateWg.Done()
 	handedOff := false
 	defer func() {
@@ -230,11 +235,11 @@ func (rc *runtimeCoordinator) startSelfUpdate(ctx context.Context, cmd protocol.
 
 	fail := func(err error) {
 		log.Printf("self-update to %s failed: %v", cmd.TargetVersion, err)
-		rc.reportUpdateStatus(tools, protocol.UpdateStatusFailed, updater.SanitizeError(err), cmd.TargetVersion)
+		rc.reportUpdateStatus(protocol.UpdateStatusFailed, updater.SanitizeError(err), cmd.TargetVersion)
 	}
 
 	if rc.deployMode == protocol.DeployModeDocker {
-		rc.reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
+		rc.reportUpdateStatus(protocol.UpdateStatusApplying, "", cmd.TargetVersion)
 		if err := updater.TriggerWebhookUpdateWithOptions(ctx, rc.updaterHTTPOptions(), version, cmd.TargetVersion); err != nil {
 			if ctx.Err() != nil {
 				return
@@ -254,7 +259,7 @@ func (rc *runtimeCoordinator) startSelfUpdate(ctx context.Context, cmd protocol.
 		}
 	}
 
-	rc.reportUpdateStatus(tools, protocol.UpdateStatusDownloading, "", cmd.TargetVersion)
+	rc.reportUpdateStatus(protocol.UpdateStatusDownloading, "", cmd.TargetVersion)
 
 	u, err := updater.NewWithOptions(rc.cli.BaseURL(), rc.updaterHTTPOptions())
 	if err != nil {
@@ -267,10 +272,10 @@ func (rc *runtimeCoordinator) startSelfUpdate(ctx context.Context, cmd protocol.
 		return
 	}
 
-	rc.reportUpdateStatus(tools, protocol.UpdateStatusApplying, "", cmd.TargetVersion)
+	rc.reportUpdateStatus(protocol.UpdateStatusApplying, "", cmd.TargetVersion)
 
 	select {
-	case rc.applyUpdateCh <- pendingSelfUpdate{cmd: cmd, tools: tools, staged: staged}:
+	case rc.applyUpdateCh <- pendingSelfUpdate{cmd: cmd, staged: staged}:
 		handedOff = true
 	case <-ctx.Done():
 		staged.Cleanup()
@@ -286,8 +291,7 @@ func (rc *runtimeCoordinator) sendHeartbeat(ctx context.Context) {
 	}
 	hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	activeTools := rc.getCachedActiveTools()
-	resp, err := rc.cli.Heartbeat(hbCtx, rc.buildHeartbeatReq(false, activeTools))
+	resp, err := rc.cli.Heartbeat(hbCtx, rc.buildHeartbeatReq(false, rc.getCachedActiveTools()))
 	if err != nil {
 		log.Printf("heartbeat failed: %v", err)
 		return
@@ -307,7 +311,7 @@ func (rc *runtimeCoordinator) sendHeartbeat(ctx context.Context) {
 			protocol.IsNewerVersion(cmd.TargetVersion, version) &&
 			rc.updating.CompareAndSwap(false, true) {
 			rc.updateWg.Add(1)
-			go rc.startSelfUpdate(ctx, cmd, activeTools)
+			go rc.startSelfUpdate(ctx, cmd)
 		}
 	}
 }
@@ -323,7 +327,7 @@ func (rc *runtimeCoordinator) applyStagedUpdate(
 		upd.staged.Cleanup()
 		rc.updating.Store(false)
 		log.Printf("self-update to %s aborted before stop: save state failed: %v", upd.cmd.TargetVersion, err)
-		rc.reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, updater.SanitizeError(fmt.Errorf("save state before update: %w", err)), upd.cmd.TargetVersion)
+		rc.reportUpdateStatus(protocol.UpdateStatusFailed, updater.SanitizeError(fmt.Errorf("save state before update: %w", err)), upd.cmd.TargetVersion)
 		return false, nil
 	}
 	stopDebounceTimers()
@@ -340,7 +344,7 @@ func (rc *runtimeCoordinator) applyStagedUpdate(
 	if err := rc.st.Save(); err != nil {
 		upd.staged.Cleanup()
 		log.Printf("self-update to %s failed: final state save error: %v", upd.cmd.TargetVersion, err)
-		rc.reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, updater.SanitizeError(fmt.Errorf("save state before update: %w", err)), upd.cmd.TargetVersion)
+		rc.reportUpdateStatus(protocol.UpdateStatusFailed, updater.SanitizeError(fmt.Errorf("save state before update: %w", err)), upd.cmd.TargetVersion)
 		return true, err
 	}
 	releaseLock()
@@ -348,7 +352,7 @@ func (rc *runtimeCoordinator) applyStagedUpdate(
 	if err != nil {
 		upd.staged.Cleanup()
 		log.Printf("self-update to %s failed: %v", upd.cmd.TargetVersion, err)
-		rc.reportUpdateStatus(upd.tools, protocol.UpdateStatusFailed, updater.SanitizeError(err), upd.cmd.TargetVersion)
+		rc.reportUpdateStatus(protocol.UpdateStatusFailed, updater.SanitizeError(err), upd.cmd.TargetVersion)
 		return true, err
 	}
 	if res.RestartViaExit {

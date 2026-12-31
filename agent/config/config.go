@@ -125,6 +125,9 @@ type LoadOptions struct {
 	TokenFile  string
 	Interval   time.Duration
 	Listen     string
+
+	// SuppressPermissionWarnings keeps local paths out of read-only diagnostics.
+	SuppressPermissionWarnings bool
 }
 
 // DefaultConfigPath returns ~/.config/tokenpulse/config.yaml.
@@ -227,7 +230,7 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := decodeConfig(f, cfg); err != nil {
 			return nil, err
 		}
-		if cfg.Token != "" || cfg.Receiver.Token != "" {
+		if !opts.SuppressPermissionWarnings && (cfg.Token != "" || cfg.Receiver.Token != "") {
 			if permErr := fileperm.VerifyOwnerOnlyReadable(cfgPath); permErr != nil {
 				log.Printf("WARNING: config file %s contains credentials with overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600 or 400)", cfgPath, permErr)
 			}
@@ -251,7 +254,7 @@ func applyOverrides(cfg *Config, opts LoadOptions) (*Config, error) {
 	if value != "" {
 		cfg.Token = value
 	} else if path != "" {
-		tok, err := readTokenFile(path)
+		tok, err := readTokenFile(path, opts.SuppressPermissionWarnings)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", source, err)
 		}
@@ -376,14 +379,14 @@ func (cfg *Config) validate() error {
 	return nil
 }
 
-func readTokenFile(path string) (string, error) {
+func readTokenFile(path string, suppressPermissionWarnings bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 
-	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+	if info, statErr := f.Stat(); !suppressPermissionWarnings && statErr == nil && info.Mode().IsRegular() {
 		if permErr := fileperm.VerifyOwnerOnlyReadable(path); permErr != nil {
 			log.Printf("WARNING: token file %s has overly permissive permissions (%v); restrict it to owner-only (e.g. chmod 600 or 400)", path, permErr)
 		}

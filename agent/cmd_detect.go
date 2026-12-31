@@ -82,6 +82,18 @@ func detectCmd(args []string) error {
 	return nil
 }
 
+func detectStatusHeartbeat(cfg *config.Config, list []adapters.AgentAdapter, deviceID string) protocol.HeartbeatRequest {
+	_, activeTools := detectActiveTools(cfg, list)
+	return protocol.HeartbeatRequest{
+		DeviceID:     deviceID,
+		DeviceName:   cfg.DeviceName,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		AgentVersion: version,
+		ActiveTools:  activeTools,
+	}
+}
+
 func statusCmd(args []string) error {
 	opts, err := parseCommonFlags("status", args)
 	if err != nil {
@@ -102,7 +114,7 @@ func statusCmd(args []string) error {
 		_ = st.Save()
 	}
 
-	_, activeTools := detectActiveTools(cfg, buildAdapters(cfg))
+	req := detectStatusHeartbeat(cfg, buildAdapters(cfg), st.DeviceID())
 
 	hubStatus := "unconfigured"
 	if cfg.HubURL != "" {
@@ -114,18 +126,11 @@ func statusCmd(args []string) error {
 			canSelfUpdate := updater.TrustedUpdateHub(cfg.HubURL) && updater.CanSelfUpdate(deployMode)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_, err := cli.Heartbeat(ctx, protocol.HeartbeatRequest{
-				DeviceID:      st.DeviceID(),
-				DeviceName:    cfg.DeviceName,
-				OS:            runtime.GOOS,
-				OSDistro:      detectOSDistro(deployMode),
-				Arch:          runtime.GOARCH,
-				AgentVersion:  version,
-				ActiveTools:   activeTools,
-				Timestamp:     time.Now().UTC(),
-				DeployMode:    deployMode,
-				CanSelfUpdate: &canSelfUpdate,
-			})
+			req.OSDistro = detectOSDistro(deployMode)
+			req.Timestamp = time.Now().UTC()
+			req.DeployMode = deployMode
+			req.CanSelfUpdate = &canSelfUpdate
+			_, err := cli.Heartbeat(ctx, req)
 			if err != nil {
 				hubStatus = fmt.Sprintf("unreachable (%v)", err)
 			} else {
@@ -140,6 +145,6 @@ func statusCmd(args []string) error {
 	fmt.Printf("Hub Status:     %s\n", hubStatus)
 	fmt.Printf("Today Sent:     %d\n", st.TodaySent())
 	fmt.Printf("Offline Queue:  %d\n", st.QueueLen())
-	fmt.Printf("Active Tools:   %s\n", strings.Join(activeTools, ", "))
+	fmt.Printf("Active Tools:   %s\n", strings.Join(req.ActiveTools, ", "))
 	return nil
 }
