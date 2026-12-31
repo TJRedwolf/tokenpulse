@@ -177,7 +177,7 @@ func scanScope(roots config.ScanRootsConfig, tool string) store.ScanScope {
 
 func detectActiveTools(cfg *config.Config, list []adapters.AgentAdapter) ([]adapters.DetectResult, []string) {
 	var results []adapters.DetectResult
-	var active []string
+	active := []string{}
 	for _, a := range list {
 		res := a.Detect(cfg.ScanRoots.RootsFor(a.Name()))
 		results = append(results, res)

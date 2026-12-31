@@ -71,7 +71,7 @@ type HeartbeatRequest struct {
 	OSDistro            string    `json:"os_distro,omitempty"`
 	Arch                string    `json:"arch,omitempty"`
 	AgentVersion        string    `json:"agent_version,omitempty"`
-	ActiveTools         []string  `json:"active_tools,omitempty"`
+	ActiveTools         []string  `json:"active_tools,omitzero"` // nil preserves the previous snapshot, [] clears it.
 	Offline             bool      `json:"offline,omitempty"`
 	Timestamp           time.Time `json:"timestamp"`
 	DeployMode          string    `json:"deploy_mode,omitempty"`

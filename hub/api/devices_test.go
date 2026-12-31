@@ -728,6 +728,34 @@ func TestHeartbeatLifecycleAndGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("active_tools_snapshot", func(t *testing.T) {
+		dev := createDevice(t, "tools")
+		heartbeat := func(payload any, want string) {
+			t.Helper()
+			resp := env.doJSON(t, http.MethodPost, "/api/tokenpulse/heartbeat", dev.DeviceToken, payload)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("heartbeat status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			stored, err := env.app.FindRecordById("devices", dev.DeviceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := stored.GetString("active_tools"); got != want {
+				t.Errorf("stored active_tools=%q, want %q", got, want)
+			}
+		}
+		const initial = `["codex"]`
+		heartbeat(protocol.HeartbeatRequest{ActiveTools: []string{protocol.ToolCodex}}, initial)
+		heartbeat(protocol.HeartbeatRequest{Timestamp: time.Now().UTC()}, initial)
+		heartbeat(protocol.HeartbeatRequest{Offline: true}, initial)
+		heartbeat(protocol.HeartbeatRequest{UpdateStatus: protocol.UpdateStatusApplying}, initial)
+		heartbeat(map[string]any{"active_tools": nil}, initial)
+		heartbeat(map[string]any{"active_tools": []string{}}, "[]")
+		heartbeat(protocol.HeartbeatRequest{ActiveTools: []string{protocol.ToolCodex}}, initial)
+		heartbeat(protocol.HeartbeatRequest{ActiveTools: []string{}}, "[]")
+		heartbeat(protocol.HeartbeatRequest{ActiveTools: []string{protocol.ToolCursor}}, `["cursor"]`)
+	})
+
 	t.Run("upgrade_self_healing_from_failed", func(t *testing.T) {
 		dev := createDevice(t, "heal-device")
 		rec, err := env.app.FindRecordById("devices", dev.DeviceID)

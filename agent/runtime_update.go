@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,16 +150,16 @@ func (rc *runtimeCoordinator) getFatalErr() error {
 }
 
 func (rc *runtimeCoordinator) setCachedActiveTools(tools []string) {
-	cp := append([]string(nil), tools...)
+	cp := slices.Clone(tools)
 	rc.cachedActiveTools.Store(&cp)
 }
 
 func (rc *runtimeCoordinator) getCachedActiveTools() []string {
 	p := rc.cachedActiveTools.Load()
-	if p == nil || len(*p) == 0 {
+	if p == nil {
 		return nil
 	}
-	return append([]string(nil), (*p)...)
+	return slices.Clone(*p)
 }
 
 func (rc *runtimeCoordinator) updaterHTTPOptions() updater.HTTPOptions {
@@ -305,9 +306,8 @@ func (rc *runtimeCoordinator) sendHeartbeat(ctx context.Context) {
 			(rc.deployMode == protocol.DeployModeBinary || rc.deployMode == protocol.DeployModeDocker) &&
 			protocol.IsNewerVersion(cmd.TargetVersion, version) &&
 			rc.updating.CompareAndSwap(false, true) {
-			toolsSnapshot := append([]string(nil), activeTools...)
 			rc.updateWg.Add(1)
-			go rc.startSelfUpdate(ctx, cmd, toolsSnapshot)
+			go rc.startSelfUpdate(ctx, cmd, activeTools)
 		}
 	}
 }

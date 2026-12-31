@@ -56,6 +56,29 @@ func TestMakeDedupKey(t *testing.T) {
 	}
 }
 
+func TestHeartbeatRequestActiveToolsJSON(t *testing.T) {
+	for _, tc := range []struct {
+		tools []string
+		want  string
+	}{
+		{nil, ""},
+		{[]string{}, "[]"},
+		{[]string{ToolCodex}, `["codex"]`},
+	} {
+		body, err := json.Marshal(HeartbeatRequest{ActiveTools: tc.tools})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(fields["active_tools"]); got != tc.want {
+			t.Errorf("ActiveTools=%#v encoded as %q, want %q", tc.tools, got, tc.want)
+		}
+	}
+}
+
 func TestValidateCollectionHealth(test *testing.T) {
 	legacy, err := json.Marshal(HeartbeatRequest{Timestamp: time.Now().UTC()})
 	if err != nil || strings.Contains(string(legacy), "collection_health") {

@@ -871,6 +871,69 @@ func TestApplyStagedUpdateResetsUpdatingOnInitialSaveFailure(t *testing.T) {
 	}
 }
 
+func TestRuntimeCoordinatorActiveToolsHeartbeat(t *testing.T) {
+	root, empty := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "fixture.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan protocol.HeartbeatRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		requests <- req
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	cfg := &config.Config{HubURL: srv.URL}
+	list := []adapters.AgentAdapter{&adapters.CodexAdapter{}}
+	cli := client.New(srv.URL, "fixture")
+	monitor := newCollectionMonitor(list, time.Minute)
+	rc := newRuntimeCoordinator(cfg, st, cli, "", protocol.DeployModeDocker, false, list, monitor, nil, nil)
+	check := func(want []string, offline bool, status string) {
+		t.Helper()
+		select {
+		case req := <-requests:
+			if req.Offline != offline || req.UpdateStatus != status {
+				t.Errorf("unexpected heartbeat offline=%v update_status=%q", req.Offline, req.UpdateStatus)
+			}
+			for source, got := range map[string][]string{"cache": rc.getCachedActiveTools(), "heartbeat": req.ActiveTools} {
+				if (got == nil) != (want == nil) || !slices.Equal(got, want) {
+					t.Errorf("%s active tools=%#v, want %#v", source, got, want)
+				}
+			}
+		default:
+			t.Fatal("missing heartbeat")
+		}
+	}
+	refresh := func(dir string, want []string) {
+		t.Helper()
+		cfg.ScanRoots.Global = []string{dir}
+		rc.refreshDetectedTools()
+		rc.sendHeartbeat(t.Context())
+		check(want, false, "")
+	}
+
+	rc.reportUpdateStatus(rc.getCachedActiveTools(), protocol.UpdateStatusDownloading, "", "1.0.0")
+	check(nil, false, protocol.UpdateStatusDownloading)
+	refresh(root, []string{protocol.ToolCodex})
+	refresh(empty, []string{})
+	rc.reportUpdateStatus(rc.getCachedActiveTools(), protocol.UpdateStatusApplying, "", "1.0.0")
+	check([]string{}, false, protocol.UpdateStatusApplying)
+	refresh(root, []string{protocol.ToolCodex})
+
+	rc.setCachedActiveTools(nil)
+	if err := rc.shutdown(&sync.WaitGroup{}, func() {}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	check(nil, true, "")
+}
+
 func TestRuntimeCoordinatorCachedActiveToolsConcurrentAccess(t *testing.T) {
 	rc := &runtimeCoordinator{}
 	var wg sync.WaitGroup
