@@ -1202,6 +1202,29 @@ describe('multi-select dimension query helpers', async () => {
     assert.deepEqual(clearDimensions(all), base);
   });
 
+  it('drops oversized legacy CSV groups before counting selections and keeps valid groups removable', () => {
+    const atLimit = '组'.repeat(42) + 'ab';
+    const tooLong = '组'.repeat(43);
+    assert.equal(Buffer.byteLength(atLimit), 128);
+    assert.equal(Buffer.byteLength(tooLong), 129);
+    const oversized = parseAnalyticsQuery('group=' + tooLong);
+    assert.ok(!Object.hasOwn(oversized, 'group'));
+    assert.equal(buildAnalyticsParams(oversized).has('group'), false);
+    for (const group of [atLimit + ',' + tooLong, tooLong + ',' + atLimit]) {
+      const mixed = parseAnalyticsQuery(new URLSearchParams({ group }).toString());
+      assert.equal(mixed.group, atLimit);
+      assert.equal(buildAnalyticsParams(mixed).get('group'), atLimit);
+      assert.ok(!Object.hasOwn(toggleDimensionValue(mixed, 'group', atLimit, true), 'group'));
+    }
+
+    const invalid = Array.from({ length: MAX_MULTI_FILTER_ITEMS }, (_, i) => tooLong + i).join(',');
+    const group = invalid + ', A,\u0085' + atLimit + '\u2003,A,' + tooLong;
+    const query = parseAnalyticsQuery(new URLSearchParams({ group }).toString());
+    assert.equal(query.group, 'A,' + atLimit);
+    assert.equal(toggleDimensionValue(query, 'group', 'A', true).group, atLimit);
+    assert.equal(buildAnalyticsParams({ ...query, group }).get('group'), query.group);
+  });
+
   it('counts complete group names, preserves punctuation and rejects malformed repeated group filters', () => {
     const base = { range: '7d', tz: 'UTC' };
     const names = [
@@ -1320,7 +1343,7 @@ describe('multi-select dimension query helpers', async () => {
   // Mount Dashboard with its real URL, draft and keyboard effects. Capture child props
   // at the JSX boundary so the tests need neither a browser layout nor chart rendering.
   const entry = 'virtual:dashboard-filters';
-  const { module: { Dashboard, FilterBar, MobileFilterDrawer, view } } = await runnerImport(entry, {
+  const { module: { Dashboard, FilterBar, MobileFilterDrawer, BudgetsTab, ReportsTab, view } } = await runnerImport(entry, {
     configFile: false,
     envDir: false,
     resolve: { alias: [
@@ -1339,12 +1362,16 @@ describe('multi-select dimension query helpers', async () => {
           export { Dashboard } from '@/components/dashboard/Dashboard';
           export { FilterBar } from '@/components/dashboard/FilterBar';
           export { MobileFilterDrawer } from '@/components/dashboard/filter-bar/MobileFilterDrawer';
+          export { BudgetsTab } from '@/components/notifications/BudgetsTab';
+          export { ReportsTab } from '@/components/notifications/ReportsTab';
           export { view } from '${entry}/mocks';
         `;
         if (id === entry + '/mocks') return `
           export const view = {};
           export const useAuth = () => ({ isGuest: view.guest, isAuthenticated: !view.guest });
-          export const useI18n = () => ({ t: k => k }), useCurrency = () => ({});
+          export const useI18n = () => ({ t: k => k }), useCurrency = () => ({ currency: 'USD' });
+          export const createBudget = payload => { view.created = payload; }, createReportSchedule = createBudget;
+          export const updateBudget = (id, payload) => { view.updated = payload; }, updateReportSchedule = updateBudget;
           export const usePolling = () => {}, fetchUpdates = async () => null;
           export const fetchAnalyticsConditional = async () => ({ notModified: true });
           export const Fragment = Symbol();
@@ -1355,6 +1382,11 @@ describe('multi-select dimension query helpers', async () => {
             if (props.chips) view.chips = props.chips;
             if (props.groupOptions) view.drawer = props;
             if (props.title === 'filter.chip.group') view.groups = props.values;
+            if (props.type === 'button' && props.onClick && !props.variant) view.add = props.onClick;
+            if (props['aria-label'] === 'notify.edit') view.edit = props.onClick;
+            if (props.options?.[0]?.value === 'personal') view.setScope = props.onValueChange;
+            if (props.placeholder === 'notify.teamGroupPlaceholder') view.team = props;
+            if (type === 'form') view.submit = props.onSubmit;
             return null;
           }
           export { capture as jsx, capture as jsxs, capture as jsxDEV };
@@ -1363,35 +1395,18 @@ describe('multi-select dimension query helpers', async () => {
     }],
   });
 
-  async function withDashboard(search, guest, run) {
+  const change = (action) => act(async () => { await action(); });
+
+  async function withRoot(win, run) {
     const previousWindow = globalThis.window;
     const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
-    const location = { pathname: '/', search: '?' + search, hash: '' };
-    function navigate(state, title, url) {
-      this.state = state;
-      if (url) location.search = url.slice(location.pathname.length);
-    }
-    const history = { pushState: navigate, replaceState: navigate };
-    const win = Object.assign(new EventTarget(), { location, history, HTMLIFrameElement: class {} });
     const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', ownerDocument: new EventTarget() });
-    const change = (action) => act(async () => { action(); });
-    const release = () => change(() => win.dispatchEvent(Object.assign(new Event('keyup'), { key: 'Shift' })));
-    const preset = (range) => change(() => view.filter.onChange(withPreset(view.filter.query, range)));
-    const url = () => parseAnalyticsQuery(location.search);
     let root;
-    const mount = (isGuest) => change(() => {
-      delete view.filter;
-      delete view.tab;
-      delete view.command;
-      view.guest = isGuest;
-      root.render(createElement(Dashboard, { key: isGuest ? 'guest' : 'member' }));
-    });
     try {
-      globalThis.window = win;
+      globalThis.window = Object.assign(win, { HTMLIFrameElement: class {} });
       globalThis.IS_REACT_ACT_ENVIRONMENT = true;
       root = createRoot(container);
-      await mount(guest);
-      await run({ change, release, preset, url, login: () => mount(false) });
+      await run(root);
     } finally {
       await change(() => root?.unmount());
       if (previousWindow === undefined) delete globalThis.window;
@@ -1399,6 +1414,79 @@ describe('multi-select dimension query helpers', async () => {
       if (previousAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT;
       else globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
     }
+  }
+
+  async function withDashboard(search, guest, run) {
+    const location = { pathname: '/', search: '?' + search, hash: '' };
+    function navigate(state, title, url) {
+      this.state = state;
+      if (url) location.search = url.slice(location.pathname.length);
+    }
+    const history = { pushState: navigate, replaceState: navigate };
+    const win = Object.assign(new EventTarget(), { location, history });
+    const release = () => change(() => win.dispatchEvent(Object.assign(new Event('keyup'), { key: 'Shift' })));
+    const preset = (range) => change(() => view.filter.onChange(withPreset(view.filter.query, range)));
+    const url = () => parseAnalyticsQuery(location.search);
+    await withRoot(win, async (root) => {
+      const mount = (isGuest) => change(() => {
+        delete view.filter;
+        delete view.tab;
+        delete view.command;
+        view.guest = isGuest;
+        root.render(createElement(Dashboard, { key: isGuest ? 'guest' : 'member' }));
+      });
+      await mount(guest);
+      await run({ change, release, preset, url, login: () => mount(false) });
+    });
+  }
+
+  for (const [label, Tab] of [['budget', BudgetsTab], ['report', ReportsTab]]) {
+    it('preserves team BOMs when an admin creates and edits a ' + label, async () => {
+      await withRoot(new EventTarget(), async (root) => {
+        const render = (rows) => change(() => root.render(createElement(Tab, {
+          isAdmin: true, userTeamGroup: 'Default', channels: [], budgets: rows, reports: rows, onReload: async () => {},
+        })));
+        const submit = () => change(() => view.submit({ preventDefault() {} }));
+        const team = '\uFEFFTeam\uFEFF';
+        view.created = view.updated = undefined;
+        await render([]);
+        await change(view.add);
+        await change(() => view.setScope('team'));
+        await change(() => view.team.onChange({ target: { value: '\u0085' + team + '\u2003' } }));
+        await submit();
+        assert.equal(view.created.team_group, team);
+
+        await render([{ ...view.created, id: 'row', team_group: '\uFEFFEdited\uFEFF' }]);
+        await change(view.edit);
+        assert.equal(view.team.value, '\uFEFFEdited\uFEFF');
+        await submit();
+        assert.equal(view.updated.team_group, '\uFEFFEdited\uFEFF');
+      });
+    });
+
+    it('submits the unchanged user team when a non-admin creates and edits a ' + label, async () => {
+      await withRoot(new EventTarget(), async (root) => {
+        const userTeamGroup = '\u0085\uFEFFTeam\uFEFF\u2003';
+        const render = (rows) => change(() => root.render(createElement(Tab, {
+          isAdmin: false, userShareTeamView: true, userTeamGroup,
+          channels: [], budgets: rows, reports: rows, onReload: async () => {},
+        })));
+        const submit = () => change(() => view.submit({ preventDefault() {} }));
+        view.created = view.updated = undefined;
+        await render([]);
+        await change(view.add);
+        await change(() => view.setScope('team'));
+        assert.equal(view.team.readOnly, true);
+        await submit();
+        assert.equal(view.created.team_group, userTeamGroup);
+
+        await render([{ ...view.created, id: 'row', team_group: 'Previous' }]);
+        await change(view.edit);
+        assert.equal(view.team.value, userTeamGroup);
+        await submit();
+        assert.equal(view.updated.team_group, userTeamGroup);
+      });
+    });
   }
 
   it('keeps comma groups intact in commands, filter chips, mobile drafts and chip removal', async () => {
@@ -3208,6 +3296,54 @@ describe('demo cards and management requests', async () => {
     return response.json();
   }
 
+  it('intersects group, device IDs and mixed-case tags while keeping all device options', async () => {
+    const state = groupState(['A', 'A', 'A', 'B'], 'Team');
+    state.devices[0].name = 'dev1';
+    state.devices[3].online = false;
+    state.devices.forEach((d, i) => { d.tags = [i === 2 ? 'other' : 'work']; });
+    for (const [group, ids, tokens] of [['A', ['dev1'], 2], ['Team', ['dev1', 'dev3'], 10]]) {
+      const data = await queryAnalytics(state, { group, device: 'dev1,dev2,dev3', tag: 'WoRk' });
+      assert.deepEqual(data.by_device.map((d) => d.device_id), ids);
+      assert.equal(data.kpi.total_tokens, tokens);
+      assert.equal(data.kpi.active_devices, 1);
+      assert.equal(data.by_owner[0].device_count, ids.length);
+      assert.equal(data.by_owner[0].online_devices, 1);
+      assert.deepEqual(data.filters.devices.map((d) => d.device_id), ['dev0', 'dev1', 'dev2', 'dev3']);
+    }
+  });
+
+  it('omits demo owners when a device filter or visible group matches nothing', async () => {
+    const state = groupState(['A'], 'Team');
+    for (const target of ['api', 'export']) {
+      for (const [name, authed] of [['Missing', true], ['Team', false]]) {
+        const data = await filteredGroups(state, [name], authed, target);
+        assert.ok(!Object.hasOwn(data, 'by_owner'));
+        assert.equal(data.kpi.active_devices, 0);
+        assert.deepEqual(data.by_device, []);
+        assert.equal(data.filters.devices.length, 1);
+      }
+    }
+    for (const params of [{ device: 'missing' }, { group: 'Team', tag: 'missing' }]) {
+      assert.ok(!Object.hasOwn(await queryAnalytics(state, params), 'by_owner'));
+    }
+    const emptyTeam = await filteredGroups(groupState([], 'Team'), ['team']);
+    assert.equal(emptyTeam.by_owner[0].device_count, 0);
+  });
+
+  it('matches whole demo tags using Unicode simple folding, literal punctuation and Go whitespace', async () => {
+    const tags = ['\u0085ΟΣ.*\u2003', 'οσZZ', 'ſ', 'ß', '\uFEFFS'];
+    const state = groupState(tags.map(() => 'A'));
+    state.devices.forEach((d, i) => { d.tags = [tags[i]]; });
+    for (const [tag, tokens, count] of [
+      ['ος.*', 1, 1], ['\u0085S,ẞ', 12, 2], ['SS', 0, 0], ['\uFEFFs', 16, 1],
+    ]) {
+      const data = await queryAnalytics(state, { tag });
+      assert.equal(data.kpi.total_tokens, tokens, tag);
+      assert.equal(data.by_device.length, count, tag);
+      assert.equal(data.kpi.active_devices, count, tag);
+    }
+  });
+
   it('matches whole device groups with Unicode simple folding and literal punctuation', async () => {
     const symbols = 'A.*+?^${}()|[]\\,T';
     const state = groupState(['ΟΣ,Α', 'οσ,α', 'ſ,T', 'ß,T', 'İ,T', symbols, 'A.*,T', 'AX,T', 'prefixA.*,T']);
@@ -3781,5 +3917,417 @@ describe('demo cards and management requests', async () => {
     assert.equal(state.deviceAlertsState[0].id, alert.id);
     assert.equal(state.deviceAlertsState[0].offline_minutes, 5);
     assert.equal(state.deviceAlertsState[0].unknown, undefined);
+  });
+});
+
+describe('pricing refresh, decimal limits and demo round trips', async () => {
+  // Keep the real page, API client and demo handler. Capture the latest render
+  // including form submissions, toolbar actions and text in both layouts.
+  const entry = 'virtual:pricing-boundaries';
+  const { module: { PricingPage, handleManageRequest, view } } = await runnerImport(entry, {
+    configFile: false, envDir: false,
+    resolve: { alias: [
+      { find: '@/contexts/I18nContext', replacement: entry + '/view' },
+      { find: '@', replacement: fileURLToPath(new URL('../src', import.meta.url)) },
+    ] },
+    oxc: { jsx: { importSource: entry } },
+    plugins: [{
+      name: 'pricing-boundaries',
+      resolveId(id) {
+        if (id === entry) return id;
+        if (id.startsWith(entry + '/')) return entry + '/view';
+      },
+      load(id) {
+        if (id === entry) return `
+          export { PricingPage } from '@/components/pricing/PricingModal';
+          export { handleManageRequest } from '@/demo/mockManage';
+          export { view } from '${entry}/view';
+        `;
+        if (id === entry + '/view') return `
+          const t = key => key;
+          export const useI18n = () => ({ t }), view = {}, Fragment = Symbol();
+          let items = [];
+          function capture(type, props) {
+            items.push(props);
+            if (props.title === 'pricing.title') {
+              view.items = items;
+              items = [];
+            }
+            return null;
+          }
+          export { capture as jsx, capture as jsxs, capture as jsxDEV };
+        `;
+      },
+    }],
+  });
+
+  const endpoint = '/api/tokenpulse/pricing';
+  const request = (state, method, body = {}, url = endpoint) => {
+    const [pathname, query] = url.split('?');
+    return handleManageRequest(state, method, pathname, new URLSearchParams(query), true, body);
+  };
+  const matches = (label) => view.items.filter((p) =>
+    p['aria-label'] === label || [p.children].flat().join('') === label);
+  const click = (label, index = 0) => act(async () => matches(label)[index].onClick());
+  const change = (label, value) => act(async () => matches(label)[0].onChange({ target: { value } }));
+  const submit = () => act(async () => view.items.find((p) => p.onSubmit).onSubmit({ preventDefault() {} }));
+  const edit = 'pricing.overrideRate';
+  const input = 'A pricing.colInput';
+
+  async function mount(t) {
+    const state = { pricingState: new Map() };
+    request(state, 'PUT', {
+      model: 'A', input_cost_per_token: 9.345794392523365e-9, output_cost_per_token: 9.345794392523365e-9,
+      cache_read_cost_per_token: 4e-11, cache_write_cost_per_token: 0,
+    });
+    request(state, 'PUT', { model: 'B', input_cost_per_token: 1e-6 });
+    const puts = [];
+    let gate;
+    t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', body }) => {
+      const data = body ? JSON.parse(body) : {};
+      if (method === 'PUT') puts.push(data);
+      if (gate) await gate.promise;
+      return request(state, method, data, url);
+    });
+    const win = globalThis.window;
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.window = { setTimeout, clearTimeout, HTMLIFrameElement: class {} };
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const root = createRoot(Object.assign(new EventTarget(), {
+      nodeType: 1, tagName: 'DIV', ownerDocument: new EventTarget(),
+    }));
+    t.after(async () => {
+      await act(async () => root.unmount());
+      if (win === undefined) delete globalThis.window;
+      else globalThis.window = win;
+      if (prevAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      else globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+    });
+    await act(async () => root.render(createElement(PricingPage)));
+    async function pause(label) {
+      gate = Promise.withResolvers();
+      let done;
+      await act(async () => { done = matches(label)[0].onClick(); });
+      return () => act(async () => {
+        gate.resolve();
+        gate = undefined;
+        await done;
+      });
+    }
+    return { state, puts, pause };
+  }
+
+  it('locks both edit buttons and handlers during refresh, sync, reset and save', async (t) => {
+    const { pause } = await mount(t);
+    await click(edit);
+    await change(input, '2.5');
+    for (const action of ['common.refresh', 'pricing.syncLitellm', 'common.save', 'pricing.resetOverride']) {
+      const finish = await pause(action);
+      const buttons = matches(edit);
+      assert.equal(buttons.length, action === 'pricing.resetOverride' ? 4 : 2);
+      assert.ok(buttons.every((p) => p.disabled));
+      await act(async () => buttons.at(-1).onClick());
+      assert.equal(matches('B pricing.colInput').length, 0);
+      await finish();
+      assert.ok(matches(edit).every((p) => !p.disabled));
+      if (action === 'common.refresh' || action === 'pricing.syncLitellm') {
+        assert.equal(matches(input)[1].value, '2.5');
+      }
+    }
+  });
+
+  it('keeps a later edit session when an earlier save resolves, even for the same row', async (t) => {
+    const { pause } = await mount(t);
+    const [openA, openB] = matches(edit).map((p) => p.onClick);
+    await click(edit);
+    const finishA = await pause('common.save');
+    // Simulate an event already dispatched from the preceding render.
+    await act(async () => openB());
+    await change('B pricing.colInput', '7');
+    await finishA();
+    assert.equal(matches('B pricing.colInput')[1].value, '7');
+    await act(async () => openA());
+    const finishAgain = await pause('common.save');
+    await act(async () => openA());
+    await change(input, '8');
+    await finishAgain();
+    assert.equal(matches(input)[0].value, '8');
+  });
+
+  it('keeps unrelated drafts and invalidates changed or deleted snapshots when reloading', async (t) => {
+    const { state, puts } = await mount(t);
+    await click(edit);
+    await change(input, '3');
+    await click('pricing.resetOverride');
+    assert.equal(matches(input)[0].value, '3');
+    const row = state.pricingState.get('A');
+    row.perToken.input_cost_per_token = 2e-6;
+    await click('common.refresh');
+    assert.equal(matches('common.save').length, 0);
+    await click(edit);
+    assert.equal(matches(input)[0].value, '2');
+    state.pricingState.delete('A');
+    await click('pricing.syncLitellm');
+    state.pricingState.set('A', row);
+    await click('common.refresh');
+    assert.equal(matches(input).length, 0);
+    assert.equal(puts.length, 0);
+  });
+
+  it('distinguishes tiny cache rates from zero and preserves equivalent decimal edits exactly', async (t) => {
+    const { puts } = await mount(t);
+    assert.equal(matches('$0.00004').length, 2);
+    await click(edit);
+    await change(input, matches(input)[0].value + '0');
+    await change('A pricing.colOutput', '+0009.34579439252336600e-3');
+    await change('A pricing.colCacheWrite', '1000000.0000000001');
+    await click('common.save');
+    assert.equal(puts.length, 0);
+    assert.equal(matches('pricing.invalidPrice').length, 1);
+    await change('A pricing.colCacheWrite', '10.000e+5');
+    await click('common.save', 1);
+    assert.equal(puts[0].input_cost_per_token, 9.345794392523365e-9);
+    assert.equal(puts[0].output_cost_per_token, 9.345794392523365e-9);
+    assert.equal(puts[0].cache_write_cost_per_token, 1);
+  });
+
+  it('applies exact scaling, underflow and upper bounds to custom prices before PUT', async (t) => {
+    const { puts } = await mount(t);
+    await click('pricing.addCustom');
+    await change('pricing.colModel', 'custom');
+    await change('pricing.colInput', '0.47');
+    await change('pricing.colOutput', '1.23456');
+    await change('pricing.colCacheWrite', '0');
+    for (const invalid of ['1e-320', '1.0000000000000001e6', '1000000.0000000001']) {
+      await change('pricing.colCacheRead', invalid);
+      await submit();
+      assert.equal(puts.length, 0);
+      assert.equal(matches('pricing.invalidPrice').length, 1);
+    }
+    await change('pricing.colCacheRead', '4e-5');
+    await submit();
+    assert.deepEqual(puts, [{
+      model: 'custom', input_cost_per_token: 4.7e-7, output_cost_per_token: 1.23456e-6,
+      cache_read_cost_per_token: 4e-11, cache_read_price_set: true, cache_write_cost_per_token: 0,
+      is_override: true,
+    }]);
+  });
+
+  it('returns original demo prices on PUT and GET and rejects each excessive rate without mutation', async () => {
+    const state = { pricingState: new Map() };
+    const rates = {
+      input_cost_per_token: 4.7e-7, output_cost_per_token: 1.23456e-6,
+      cache_read_cost_per_token: 4e-11, cache_write_cost_per_token: 9.345794392523365e-9,
+    };
+    const body = { model: 'test-model', ...rates };
+    const saved = await request(state, 'PUT', body).json();
+    for (const field of Object.keys(rates)) {
+      assert.equal(saved[field], rates[field]);
+      assert.equal(request(state, 'PUT', { ...body, [field]: 1 + Number.EPSILON }).status, 400);
+    }
+    assert.deepEqual(await request(state, 'GET').json(), [saved]);
+    assert.equal(request(state, 'PUT', { ...body, input_cost_per_token: 1 }).status, 200);
+  });
+
+  it('accepts exactly 1000000 per million and rejects a decimal just above it before PUT', async (t) => {
+    const { puts } = await mount(t);
+    await click(edit);
+    await change(input, '1000000');
+    await click('common.save');
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].input_cost_per_token, 1);
+
+    await click(edit);
+    await change(input, '1000000.0000000001');
+    await click('common.save');
+    assert.equal(puts.length, 1);
+    assert.equal(matches('pricing.invalidPrice').length, 1);
+    assert.equal(matches(input)[0].value, '1000000.0000000001');
+  });
+
+  it('saves explicit zero and cleared cache prices and exits both edit layouts after each save', async (t) => {
+    const { puts } = await mount(t);
+    const cache = 'A pricing.colCacheRead';
+    for (const [value, isSet] of [['0', true], ['', false]]) {
+      await click(edit);
+      if (!isSet) assert.equal(matches(cache)[0].value, '0');
+      await change(cache, value);
+      await click('common.save');
+      assert.equal(puts.at(-1).cache_read_cost_per_token, 0);
+      assert.equal(puts.at(-1).cache_read_price_set, isSet);
+      assert.equal(matches(cache).length, 0);
+      assert.equal(matches('common.save').length, 0);
+      assert.equal(matches(edit).length, 4);
+    }
+    assert.equal(puts.length, 2);
+    await click(edit);
+    assert.equal(matches(cache)[0].value, '');
+  });
+
+  it('keeps the active draft through a failed save and allows a corrected retry', async (t) => {
+    const { puts } = await mount(t);
+    await click(edit);
+    await change(input, '2.75');
+    await change('A pricing.colCacheRead', '0');
+    const pending = Promise.withResolvers();
+    globalThis.fetch.mock.mockImplementationOnce(() => pending.promise);
+    let saving;
+    await act(async () => { saving = matches('common.save')[0].onClick(); });
+    assert.ok(matches(edit).every((p) => p.disabled));
+    await click(edit);
+    await act(async () => {
+      pending.resolve(Response.json({ message: 'Price update failed' }, { status: 500 }));
+      await saving;
+    });
+    assert.equal(matches('Price update failed').length, 1);
+    assert.deepEqual(matches(input).map((p) => p.value), ['2.75', '2.75']);
+    assert.equal(matches('A pricing.colCacheRead')[0].value, '0');
+    assert.ok(matches('common.save').every((p) => !p.disabled));
+    await change(input, '2.5');
+    await click('common.save', 1);
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].model, 'A');
+    assert.equal(puts[0].input_cost_per_token, 2.5e-6);
+    assert.equal(puts[0].cache_read_price_set, true);
+    assert.equal(matches('Price update failed').length, 0);
+    assert.equal(matches(input).length, 0);
+  });
+
+  it('lets only the latest overlapping load unlock editing or change prices, drafts and errors', async (t) => {
+    const { state } = await mount(t);
+    await click(edit);
+    await change(input, '2.75');
+    const refresh = matches('common.refresh')[0].onClick;
+    async function startLoad() {
+      const pending = Promise.withResolvers();
+      globalThis.fetch.mock.mockImplementationOnce(() => pending.promise);
+      let done;
+      await act(async () => { done = refresh(); });
+      return (response) => act(async () => {
+        pending.resolve(response);
+        await done;
+      });
+    }
+
+    const early = await startLoad();
+    const late = await startLoad();
+    const latest = await startLoad();
+    await early(Response.json({ message: 'Stale load failed' }, { status: 500 }));
+    assert.equal(matches('Stale load failed').length, 0);
+    assert.equal(matches('common.refresh')[0].disabled, true);
+    assert.ok(matches('common.save').every((p) => p.disabled));
+
+    request(state, 'PUT', { model: 'B', input_cost_per_token: 3e-6 });
+    await latest(request(state, 'GET'));
+    assert.equal(matches('common.refresh')[0].disabled, false);
+    assert.equal(matches('$3').length, 2);
+    await late(Response.json([]));
+    assert.equal(matches('$3').length, 2);
+    assert.deepEqual(matches(input).map((p) => p.value), ['2.75', '2.75']);
+  });
+
+  it('disables both edit layouts and all custom model fields while saving', async (t) => {
+    const { pause } = await mount(t);
+    const fields = ['pricing.colInput', 'pricing.colOutput', 'pricing.colCacheRead', 'pricing.colCacheWrite'];
+    await click(edit);
+    const finish = await pause('common.save');
+    for (const field of fields) {
+      assert.deepEqual(matches('A ' + field).map((p) => p.disabled), [true, true], field);
+    }
+    await finish();
+
+    await click('pricing.addCustom');
+    await change('pricing.colModel', 'custom');
+    await change('pricing.colInput', '1');
+    await change('pricing.colOutput', '2');
+    const pending = Promise.withResolvers();
+    globalThis.fetch.mock.mockImplementationOnce(() => pending.promise);
+    let saving;
+    await act(async () => {
+      saving = view.items.find((p) => p.onSubmit).onSubmit({ preventDefault() {} });
+    });
+    for (const field of ['pricing.colModel', ...fields]) assert.equal(matches(field)[0].disabled, true, field);
+    await act(async () => {
+      pending.resolve(Response.json({ message: 'Save failed' }, { status: 500 }));
+      await saving;
+    });
+    for (const field of ['pricing.colModel', ...fields]) assert.equal(matches(field)[0].disabled, false, field);
+    assert.equal(matches('pricing.colModel')[0].value, 'custom');
+  });
+
+  it('shows a positive cache estimate in both layouts for the smallest positive input rate', async (t) => {
+    const { state } = await mount(t);
+    request(state, 'PUT', { model: 'B', input_cost_per_token: Number.MIN_VALUE });
+    await click('common.refresh');
+    const estimate = Number.MIN_VALUE * 1_000_000 * 0.25;
+    assert.equal(matches('≈$' + estimate).length, 2);
+  });
+
+  it('removes deleted device usage from all days and balances demo totals with and without a team filter', async () => {
+    const src = fileURLToPath(new URL('../src', import.meta.url));
+    const { module: { handleAnalyticsRequest } } = await runnerImport(path.join(src, 'demo/mockAnalytics.ts'), {
+      configFile: false, envDir: false, resolve: { alias: { '@': src } },
+    });
+    const devices = ['keep', 'remove', 'other'].map((id) => ({
+      id, tools: ['cli'], tags: [], online: true, lastSeenMinAgo: 0,
+    }));
+    const dayRecords = ['2024-01-01', '2024-01-02'].map((dateKey, isoWeekday) => ({
+      dateKey, date: new Date(dateKey), isoWeekday,
+      entries: devices.map(({ id }, i) => {
+        const inT = (i + 1) * 1_000_000;
+        return { device: id, tool: 'cli', model: 'A', inT, outT: 0, crT: 0, cwT: 0, totT: inT, rec: 1 };
+      }),
+    }));
+    const state = {
+      devices, dayRecords, todayStart: dayRecords.at(-1).date,
+      demoUser: { id: 'one', team_group: 'core' }, pricingState: new Map(),
+    };
+    request(state, 'PUT', { model: 'A', input_cost_per_token: 3e-6 });
+    const before = structuredClone({ devices, dayRecords });
+    assert.equal(request(state, 'DELETE', {}, '/api/tokenpulse/devices/missing').status, 404);
+    assert.deepEqual(state.devices, before.devices);
+    assert.deepEqual(state.dayRecords, before.dayRecords);
+
+    assert.equal(request(state, 'DELETE', {}, '/api/tokenpulse/devices/remove').status, 204);
+    assert.deepEqual(state.devices, before.devices.filter((d) => d.id !== 'remove'));
+    assert.deepEqual(state.dayRecords, before.dayRecords.map((day) => ({
+      ...day, entries: day.entries.filter((e) => e.device !== 'remove'),
+    })));
+    for (const filter of [{}, { group: 'core' }]) {
+      const params = new URLSearchParams({ range: 'all', tz: 'UTC', ...filter });
+      const res = handleAnalyticsRequest(state, '/api/tokenpulse/analytics', params, true);
+      assert.equal(res.status, 200);
+      const { kpi, by_device } = await res.json();
+      assert.equal(by_device.length, 2);
+      assert.deepEqual(Object.fromEntries(by_device.map((d) => [d.device_id, [d.total_tokens, d.cost_usd]])), {
+        keep: [2_000_000, 6], other: [6_000_000, 18],
+      });
+      assert.equal(kpi.total_tokens, 8_000_000);
+      assert.equal(kpi.total_cost_usd, 24);
+      assert.equal(kpi.record_count, 4);
+      assert.equal(kpi.total_tokens, by_device.reduce((sum, d) => sum + d.total_tokens, 0));
+      assert.equal(kpi.total_cost_usd, by_device.reduce((sum, d) => sum + d.cost_usd, 0));
+    }
+  });
+
+  it('keeps the latest load error, prices and draft when an older request succeeds later', async (t) => {
+    const { state, pause } = await mount(t);
+    await click(edit);
+    await change(input, '2.75');
+    const refresh = matches('common.refresh')[0].onClick;
+    const finishOlder = await pause('common.refresh');
+    globalThis.fetch.mock.mockImplementationOnce(() => Promise.reject(new Error('Latest load failed')));
+    await act(async () => refresh());
+
+    function assertLatestFailure() {
+      assert.equal(matches('Latest load failed').length, 1);
+      assert.equal(matches('common.refresh')[0].disabled, false);
+      assert.equal(matches('$1').length, 2);
+      assert.deepEqual(matches(input).map((p) => p.value), ['2.75', '2.75']);
+    }
+    assertLatestFailure();
+    state.pricingState.clear();
+    await finishOlder();
+    assertLatestFailure();
   });
 });

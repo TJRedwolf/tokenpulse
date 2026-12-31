@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
-import { browserTimeZone } from '@/lib/analyticsQuery';
+import { browserTimeZone, trimDimensionValue } from '@/lib/analyticsQuery';
 import { createBudget, deleteBudget, updateBudget } from '@/lib/api';
 import { parseThresholdsInput } from '@/lib/budget';
 import { formatTokens, formatUSD } from '@/lib/utils';
@@ -146,7 +146,7 @@ export function BudgetsTab({
       const payload = {
         name: name.trim(),
         scope,
-        team_group: scope === 'team' ? (isAdmin ? teamGroup.trim() : userTeamGroup || '') : '',
+        team_group: scope === 'team' ? (isAdmin ? trimDimensionValue(teamGroup) : userTeamGroup || '') : '',
         metric,
         period,
         limit: metric === 'tokens' ? Math.round(limit) : limit,

@@ -47,6 +47,10 @@ function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+function isTokenPrice(value: unknown): boolean {
+  return isFiniteNonNegative(value) && value <= 1;
+}
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
@@ -102,16 +106,27 @@ function isValidAccent(value: unknown): boolean {
 
 const stringOrEmpty = (value: unknown, fallback: string): string => (typeof value === 'string' ? value.trim() : fallback);
 
+// Analytics uses per-million rates. Keep manual API values alongside them to
+// avoid a second rounding when returning the price to the editor.
+type DemoRate = (typeof BASE_PRICING)[string] & {
+  updatedAt: string;
+  perToken?: Pick<ModelPrice,
+    'input_cost_per_token' | 'output_cost_per_token' | 'cache_read_cost_per_token' | 'cache_write_cost_per_token'
+  >;
+};
+
 function getPricingList(state: DemoState): ModelPrice[] {
   return [...state.pricingState.entries()]
-    .map(([model, r]) => ({
+    .map(([model, r]: [string, DemoRate]) => ({
       id: `price-${model}`,
       model,
-      input_cost_per_token: r.input / 1e6,
-      output_cost_per_token: r.output / 1e6,
-      cache_read_cost_per_token: r.cacheRead / 1e6,
+      ...(r.perToken ?? {
+        input_cost_per_token: r.input / 1e6,
+        output_cost_per_token: r.output / 1e6,
+        cache_read_cost_per_token: r.cacheRead / 1e6,
+        cache_write_cost_per_token: r.cacheWrite / 1e6,
+      }),
       cache_read_price_set: r.cacheReadPriceSet !== false || r.cacheRead > 0,
-      cache_write_cost_per_token: r.cacheWrite / 1e6,
       source: r.source,
       is_override: r.isOverride,
       updated_at: r.updatedAt,
@@ -250,6 +265,9 @@ function handleDevicesRequest(
   if (sub === '' && method === 'DELETE') {
     const idx = devices.findIndex((d) => d.id === id);
     if (idx >= 0) devices.splice(idx, 1);
+    for (const day of state.dayRecords) {
+      day.entries = day.entries.filter((entry) => entry.device !== id);
+    }
     return new Response(null, { status: 204 });
   }
   if (sub !== '' || method !== 'GET') return jsonResp({ message: 'Device not found.' }, 404);
@@ -271,11 +289,11 @@ function handlePricingAndUpdatesRequest(
     if (method === 'PUT') {
       const invalid = validateFields(body, {
         model: isNonEmptyString,
-        input_cost_per_token: isFiniteNonNegative,
-        output_cost_per_token: isFiniteNonNegative,
-        cache_read_cost_per_token: isFiniteNonNegative,
+        input_cost_per_token: isTokenPrice,
+        output_cost_per_token: isTokenPrice,
+        cache_read_cost_per_token: isTokenPrice,
         cache_read_price_set: (value) => typeof value === 'boolean',
-        cache_write_cost_per_token: isFiniteNonNegative,
+        cache_write_cost_per_token: isTokenPrice,
       });
       if (invalid || !isNonEmptyString(body.model)) return invalid ?? invalidField('model');
       const model = body.model.trim();
@@ -283,17 +301,23 @@ function handlePricingAndUpdatesRequest(
       const outputPerToken = typeof body.output_cost_per_token === 'number' ? body.output_cost_per_token : 0;
       const cacheReadPerToken = typeof body.cache_read_cost_per_token === 'number' ? body.cache_read_cost_per_token : 0;
       const cacheWritePerToken = typeof body.cache_write_cost_per_token === 'number' ? body.cache_write_cost_per_token : 0;
-      const cacheReadPerM = cacheReadPerToken * 1e6;
-      pricingState.set(model, {
+      const rate: DemoRate = {
+        perToken: {
+          input_cost_per_token: inputPerToken,
+          output_cost_per_token: outputPerToken,
+          cache_read_cost_per_token: cacheReadPerToken,
+          cache_write_cost_per_token: cacheWritePerToken,
+        },
         input: inputPerToken * 1e6,
         output: outputPerToken * 1e6,
-        cacheRead: cacheReadPerM,
-        cacheReadPriceSet: Boolean(body.cache_read_price_set) || cacheReadPerM > 0,
+        cacheRead: cacheReadPerToken * 1e6,
+        cacheReadPriceSet: Boolean(body.cache_read_price_set) || cacheReadPerToken > 0,
         cacheWrite: cacheWritePerToken * 1e6,
         source: 'manual',
         isOverride: true,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      pricingState.set(model, rate);
       return jsonResp(getPricingList(state).find((p) => p.model === model));
     }
     if (method === 'DELETE') {

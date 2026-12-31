@@ -1,4 +1,4 @@
-import { parseGroupParams, trimDimensionValue, zonedDate } from '@/lib/analyticsQuery';
+import { parseGroupParams, splitDimensionValues, trimDimensionValue, zonedDate } from '@/lib/analyticsQuery';
 import type {
   AnalyticsPrevious,
   AnalyticsResponse,
@@ -195,10 +195,10 @@ function dayHours(dateKey: string, tz: string, clock: Intl.DateTimeFormat) {
   return { hours, shares, end };
 }
 
-function groupPattern(names: string[]): RegExp | null {
+function literalPattern(names: string[]): RegExp | null {
   if (!names.length) return null;
   // Match strings.EqualFold with Unicode simple folding (/iu). Each alternative
-  // is one literal group name, including any punctuation and embedded commas.
+  // is one literal value, including punctuation and embedded group commas.
   const literals = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   return new RegExp(`^(?:${literals.join('|')})$`, 'iu');
 }
@@ -214,22 +214,21 @@ function buildProjectLedger(
   const tools = split('tool');
   const models = split('model');
   const canonicalModels = new Set(models.map(canonicalDisplayModel));
-  const devFilters = split('device');
-  const tags = split('tag');
+  const devFilters = splitDimensionValues(params.get('device') ?? '');
+  const tagFilter = literalPattern(splitDimensionValues(params.get('tag') ?? ''));
   const projects = new Set(split('project'));
-  const devices = groupFilter
-    ? state.devices.filter((d) => groupFilter.test(trimDimensionValue(d.group_name ?? '')))
-    : state.devices;
-  const devMap = new Map(devices.map((d) => [d.id, d]));
+  const hasDeviceFilter = Boolean(groupFilter || devFilters.length || tagFilter);
+  const devices = state.devices.filter((d) =>
+    (!groupFilter || groupFilter.test(trimDimensionValue(d.group_name ?? ''))) &&
+    (!devFilters.length || devFilters.includes(d.id)) &&
+    (!tagFilter || d.tags.some((tag) => tagFilter.test(trimDimensionValue(tag))))
+  );
+  const deviceIds = new Set(devices.map((d) => d.id));
 
   const matches = (e: LedgerEntry): boolean => {
     if (tools.length && !tools.includes(displayTool(e.tool))) return false;
     if (models.length && !models.includes(e.model.trim()) && !canonicalModels.has(canonicalDisplayModel(e.model))) return false;
-    const dev = devMap.get(e.device);
-    if (devFilters.length && !devFilters.includes(e.device) && !(dev && devFilters.includes(dev.name))) return false;
-    if (groupFilter && !dev) return false;
-    if (tags.length && (!dev || !dev.tags.some((t) => tags.includes(t)))) return false;
-    return true;
+    return !hasDeviceFilter || deviceIds.has(e.device);
   };
 
   const selected = PROJECTS.map((p) => !projects.size || projects.has(p.hash));
@@ -311,7 +310,7 @@ function buildProjectLedger(
   const by_project = PROJECTS.map((p, i) => aggToBreakdown(p.hash, totals[i]))
     .filter((_, i) => selected[i])
     .sort((a, b) => b.total_tokens - a.total_tokens);
-  return { ledger: { ...state, devices, dayRecords }, by_project, activity, rollingDevices, sessions };
+  return { ledger: { ...state, devices, dayRecords }, hasDeviceFilter, by_project, activity, rollingDevices, sessions };
 }
 
 function buildDeviceSummaries(
@@ -564,7 +563,7 @@ function buildAnalytics(
   const teamGroup = isAuthed ? trimDimensionValue(demoUser.team_group ?? '') : '';
   const groupOptions = new Set(devices.map((d) => trimDimensionValue(d.group_name ?? '')).filter(Boolean));
   if (teamGroup) groupOptions.add(teamGroup);
-  const groups = groupPattern(groupNames);
+  const groups = literalPattern(groupNames);
   // The demo has one owner. A match on their visible team includes all devices.
   const deviceGroupFilter = teamGroup && groups?.test(teamGroup) ? null : groups;
   const window = selectDayRange(state, range, params, tz);
@@ -573,7 +572,7 @@ function buildAnalytics(
   const compare = params.get('compare') === 'previous' && isAuthed;
   const prevStart = window.previousStartIdx ?? Math.max(0, startIdx - Math.max(1, endIdx - startIdx));
   const hourlyStartIdx = window.hourly ? (compare ? prevStart : startIdx) : endIdx;
-  const { ledger, by_project, activity, rollingDevices, sessions } = buildProjectLedger(
+  const { ledger, hasDeviceFilter, by_project, activity, rollingDevices, sessions } = buildProjectLedger(
     state, params, startIdx, endIdx, hourlyStartIdx, tz, deviceGroupFilter, range === '24h' ? window.bounds : undefined
   );
   const cur = aggregateWindow(ledger, startIdx, endIdx, window.hourly, tz, window.bounds);
@@ -616,7 +615,7 @@ function buildAnalytics(
       owner_name: demoUser.name ?? 'Alex',
       ...(isAuthed ? { email: demoUser.email, team_group: demoUser.team_group } : {}),
       device_count: ledger.devices.length,
-      online_devices: ledger.devices.filter((d) => d.online).length,
+      online_devices: cur.kpi.active_devices,
       input_tokens: cur.kpi.input_tokens,
       output_tokens: cur.kpi.output_tokens,
       cache_read_tokens: cur.kpi.cache_read_tokens,
@@ -638,7 +637,7 @@ function buildAnalytics(
     by_tool: cur.by_tool,
     by_model: cur.by_model,
     by_tool_model: cur.by_tool_model,
-    by_owner,
+    ...(!hasDeviceFilter || ledger.devices.length ? { by_owner } : {}),
     by_project,
     by_session,
     ...(isAuthed

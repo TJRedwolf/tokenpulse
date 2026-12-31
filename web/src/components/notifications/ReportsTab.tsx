@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
-import { browserTimeZone } from '@/lib/analyticsQuery';
+import { browserTimeZone, trimDimensionValue } from '@/lib/analyticsQuery';
 import {
   createReportSchedule,
   deleteReportSchedule,
@@ -172,7 +172,7 @@ export function ReportsTab({
       const payload = {
         name: name.trim(),
         scope,
-        team_group: scope === 'team' ? (isAdmin ? teamGroup.trim() : userTeamGroup || '') : '',
+        team_group: scope === 'team' ? (isAdmin ? trimDimensionValue(teamGroup) : userTeamGroup || '') : '',
         frequency,
         hour: Number(hour),
         weekday: frequency === 'weekly' ? Number(weekday) : 1,

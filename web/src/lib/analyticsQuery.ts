@@ -74,16 +74,17 @@ export function modelFilterValues(values: string[], selected?: ReadonlySet<strin
 
 function normalizedDimension(key: string, raw?: string): string | null {
   if (key === 'model') return modelFilterValues([raw ?? ''])?.sort().join(',') ?? null;
+  if (key === 'group') return splitValues(raw, MAX_MULTI_FILTER_ITEMS, fitsGroupLimit).sort().join(',');
   return joinDimensionValues(splitDimensionValues(raw));
 }
 
-function splitValues(raw: string | undefined, limit: number): string[] {
+function splitValues(raw: string | undefined, limit: number, accept?: (value: string) => boolean): string[] {
   if (!raw) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of raw.split(',')) {
     const trimmed = trimDimensionValue(part);
-    if (!trimmed || seen.has(trimmed)) continue;
+    if (!trimmed || seen.has(trimmed) || (accept && !accept(trimmed))) continue;
     seen.add(trimmed);
     out.push(trimmed);
     if (out.length >= limit) break;
@@ -98,12 +99,16 @@ export function splitDimensionValues(raw?: string): string[] {
 const MAX_GROUP_FILTER_BYTES = 128;
 const groupEncoder = new TextEncoder();
 
+function fitsGroupLimit(value: string): boolean {
+  return groupEncoder.encode(value).length <= MAX_GROUP_FILTER_BYTES;
+}
+
 function normalizeGroups(names: string[]): string[] | null {
   if (names.length > MAX_MULTI_FILTER_ITEMS * 2) return null;
   const groups = new Set<string>();
   for (const name of names) {
     const value = trimDimensionValue(name);
-    if (!value || groupEncoder.encode(value).length > MAX_GROUP_FILTER_BYTES) return null;
+    if (!value || !fitsGroupLimit(value)) return null;
     groups.add(value);
     if (groups.size > MAX_MULTI_FILTER_ITEMS) return null;
   }
