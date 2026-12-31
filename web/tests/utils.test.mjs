@@ -1174,6 +1174,52 @@ describe('analytics ETag cache', () => {
 });
 
 describe('multi-select dimension query helpers', async () => {
+  it('keeps comma groups distinct from legacy multi-selects in URLs, API requests, exports and cache keys', () => {
+    const base = { range: '30d', tz: 'UTC' };
+    const legacy = new URLSearchParams({ group: ['A', 'B'].join(',') });
+    assert.equal(legacy.toString(), 'group=A%2CB');
+    const pair = setDimensionValues(base, 'group', ['B', 'A']);
+    const single = setDimensionValues(base, 'group', ['A,B']);
+    const all = setDimensionValues(pair, 'group', ['B', 'A,B', 'A', 'A,B']);
+    assert.deepEqual(parseAnalyticsQuery('tz=UTC&' + legacy), pair);
+    assert.deepEqual(parseAnalyticsQuery('tz=UTC&group=A,B'), pair);
+    assert.notDeepEqual(single, pair);
+    const keys = new Set();
+    for (const [query, values] of [[single, ['', 'A,B']], [pair, ['A,B']], [all, ['', 'A', 'A,B', 'B']]]) {
+      for (const target of ['url', 'api', 'export']) {
+        const params = buildAnalyticsParams(query, target);
+        assert.deepEqual(params.getAll('group'), values);
+        assert.deepEqual(parseAnalyticsQuery(params.toString()), query);
+        assert.deepEqual(buildAnalyticsParams(guestAnalyticsQuery(query), target).getAll('group'), values);
+      }
+      keys.add(buildAnalyticsEtagKey(null, buildAnalyticsParams(query).toString()));
+    }
+    assert.equal(keys.size, 3);
+    assert.deepEqual(toggleDimensionValue(base, 'group', 'A,B'), single);
+    assert.deepEqual(withDimension(base, 'group', 'A,B'), single);
+    assert.deepEqual(toggleDimensionValue(pair, 'group', 'A,B', true), all);
+    assert.deepEqual(toggleDimensionValue(all, 'group', 'A,B', true), pair);
+    assert.deepEqual(clearDimensions(all), base);
+  });
+
+  it('counts complete group names, preserves punctuation and rejects malformed repeated group filters', () => {
+    const base = { range: '7d', tz: 'UTC' };
+    const names = [
+      'A%2CB', 'A,B', 'A+B & C', ',', '组,,名', ',["A"]',
+      ...Array.from({ length: MAX_MULTI_FILTER_ITEMS - 6 }, (_, i) => 'g,' + i),
+    ];
+    const full = setDimensionValues(base, 'group', names);
+    const params = buildAnalyticsParams(full);
+    assert.deepEqual(params.getAll('group'), ['', ...names.toSorted()]);
+    assert.deepEqual(parseAnalyticsQuery(params.toString()), full);
+    assert.equal(setDimensionValues(full, 'group', [...names, 'more']), full);
+    assert.equal(toggleDimensionValue(full, 'group', 'more', true), full);
+    assert.equal(buildAnalyticsParams(parseAnalyticsQuery('group=A%252CB')).get('group'), 'A%2CB');
+    for (const invalid of ['group=A&group=B', 'group=&group=A&group=', 'group=&group=' + '组'.repeat(43), params + '&group=more']) {
+      assert.equal(parseAnalyticsQuery(invalid).group, undefined);
+    }
+  });
+
   it('accepts 16 distinct models and rejects an entire overflowing selection or addition', () => {
     const models = Array.from({ length: 16 }, (_, i) => `model-${String(i).padStart(2, '0')}`);
     const selected = new Set(models);
@@ -1274,7 +1320,7 @@ describe('multi-select dimension query helpers', async () => {
   // Mount Dashboard with its real URL, draft and keyboard effects. Capture child props
   // at the JSX boundary so the tests need neither a browser layout nor chart rendering.
   const entry = 'virtual:dashboard-filters';
-  const { module: { Dashboard, view } } = await runnerImport(entry, {
+  const { module: { Dashboard, FilterBar, MobileFilterDrawer, view } } = await runnerImport(entry, {
     configFile: false,
     envDir: false,
     resolve: { alias: [
@@ -1291,6 +1337,8 @@ describe('multi-select dimension query helpers', async () => {
       load(id) {
         if (id === entry) return `
           export { Dashboard } from '@/components/dashboard/Dashboard';
+          export { FilterBar } from '@/components/dashboard/FilterBar';
+          export { MobileFilterDrawer } from '@/components/dashboard/filter-bar/MobileFilterDrawer';
           export { view } from '${entry}/mocks';
         `;
         if (id === entry + '/mocks') return `
@@ -1304,6 +1352,9 @@ describe('multi-select dimension query helpers', async () => {
             if (props.onSelectModels) view.tab = props;
             if (props.query && props.onChange) view.filter = props;
             if (props.onClearFilters) view.command = props;
+            if (props.chips) view.chips = props.chips;
+            if (props.groupOptions) view.drawer = props;
+            if (props.title === 'filter.chip.group') view.groups = props.values;
             return null;
           }
           export { capture as jsx, capture as jsxs, capture as jsxDEV };
@@ -1349,6 +1400,29 @@ describe('multi-select dimension query helpers', async () => {
       else globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
     }
   }
+
+  it('keeps comma groups intact in commands, filter chips, mobile drafts and chip removal', async () => {
+    await withDashboard('tz=UTC&group=A%2CB', false, async ({ change, url }) => {
+      const pair = url();
+      await change(() => view.command.onFilterGroup('A,B'));
+      const single = url();
+      assert.notDeepEqual(single, pair);
+      const showFilters = () => {
+        renderToStaticMarkup(createElement(FilterBar, view.filter));
+        renderToStaticMarkup(createElement(MobileFilterDrawer, { ...view.drawer, open: true }));
+        assert.deepEqual(view.groups, view.chips.map((chip) => chip.valueLabel));
+        return view.groups;
+      };
+      assert.deepEqual(showFilters(), ['A,B']);
+      await change(() => view.filter.onChange(setDimensionValues(single, 'group', ['A', 'B', 'A,B'])));
+      assert.deepEqual(showFilters(), ['A', 'A,B', 'B']);
+      await change(() => view.chips[0].onRemove());
+      assert.deepEqual(showFilters(), ['A,B', 'B']);
+      await change(() => view.chips[0].onRemove());
+      assert.deepEqual(showFilters(), ['B']);
+      assert.equal(url().group, 'B');
+    });
+  });
 
   it('keeps the draft and session after invalid single clicks, command filters and oversized model lists', async () => {
     await withDashboard(scoped + '&tab=analytics', false, async ({ change, release, url }) => {
@@ -3087,6 +3161,87 @@ describe('demo cards and management requests', async () => {
     assert.equal(response.status, 200);
     return response.json();
   }
+
+  function groupState(names, teamGroup) {
+    const date = new Date('2024-01-31');
+    const devices = names.map((group_name, i) => ({
+      id: 'dev' + i, group_name, online: true, tools: ['cli'], tags: [], lastSeenMinAgo: 0,
+    }));
+    const entries = devices.map(({ id }, i) => ({ ...entry('fixture', 1 << i), device: id }));
+    return {
+      devices, demoUser: { id: 'one', team_group: teamGroup }, todayStart: date, pricingState: new Map(),
+      dayRecords: [{ date, dateKey: '2024-01-31', isoWeekday: 2, entries }],
+    };
+  }
+
+  it('filters comma groups consistently in demo analytics and exports without exposing team groups to guests', async () => {
+    const state = groupState(['A,B', 'A', 'B'], 'Team,Only');
+    for (const [query, authed, tokens, count] of [
+      ['group=&group=A%2CB', true, 1, 1], ['group=A%2CB', true, 6, 2],
+      ['group=&group=A&group=A%2CB&group=B', true, 7, 3], ['group=&group=a%2Cb', false, 1, 1],
+      ['group=&group=Team%2COnly', false, 0, 0], ['group=&group=Team%2COnly', true, 7, 3],
+    ]) {
+      for (const suffix of ['', '/export']) {
+        const params = new URLSearchParams('range=all&tz=UTC&format=json&' + query);
+        const response = handleAnalyticsRequest(state, '/api/tokenpulse/analytics' + suffix, params, authed);
+        const data = await response.json();
+        assert.equal(data.kpi.total_tokens, tokens, query);
+        assert.equal(data.by_device.length, count, query);
+        assert.equal(data.filters.devices.length, 3);
+        assert.equal(data.filters.groups.includes('Team,Only'), authed);
+        if (!authed) assert.ok(!JSON.stringify(data).includes('Team,Only'));
+      }
+    }
+    for (const bad of ['group=&group=A&group=', 'group=' + Array.from({ length: 17 }, (_, i) => 'g' + i).join(',')]) {
+      const invalid = new URLSearchParams(bad);
+      assert.equal(handleAnalyticsRequest(state, '/api/tokenpulse/analytics', invalid, true).status, 400);
+    }
+  });
+
+  async function filteredGroups(state, names, authed = true, target = 'api') {
+    const query = setDimensionValues({ range: 'all', tz: 'UTC' }, 'group', names);
+    const params = buildAnalyticsParams(query, target);
+    if (target === 'export') params.set('format', 'json');
+    const path = '/api/tokenpulse/analytics' + (target === 'export' ? '/export' : '');
+    const response = handleAnalyticsRequest(state, path, params, authed);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  it('matches whole device groups with Unicode simple folding and literal punctuation', async () => {
+    const symbols = 'A.*+?^${}()|[]\\,T';
+    const state = groupState(['ΟΣ,Α', 'οσ,α', 'ſ,T', 'ß,T', 'İ,T', symbols, 'A.*,T', 'AX,T', 'prefixA.*,T']);
+    for (const [names, tokens] of [
+      [['ΟΣ,Α'], 3], [['οσ,α'], 3], [['ος,α'], 3], [['S,T', 'ẞ,T'], 12],
+      [['SS,T'], 0], [['i\u0307,T'], 0], [[symbols], 32], [['a.*,t'], 64], [['AX'], 0],
+    ]) {
+      const data = await filteredGroups(state, names);
+      assert.equal(data.kpi.total_tokens, tokens, JSON.stringify(names));
+    }
+  });
+
+  it('trims Go whitespace but keeps BOM distinct in demo group options and exports', async () => {
+    const state = groupState(['\uFEFFQ,T', 'Q,T', '\u0085R,T\u2003']);
+    for (const [name, tokens] of [['\uFEFFQ,T', 1], ['Q,T', 2], ['R,T', 4]]) {
+      const data = await filteredGroups(state, [name], false, 'export');
+      assert.equal(data.kpi.total_tokens, tokens, name);
+      assert.deepEqual(data.filters.groups.toSorted(), ['Q,T', 'R,T', '\uFEFFQ,T']);
+    }
+  });
+
+  it('folds visible team groups like device groups without expanding guest visibility', async () => {
+    const team = '\uFEFFΟΣ,Team';
+    const state = groupState(['A,B', 'C,D'], '\u0085' + team + '\u2003');
+    for (const target of ['api', 'export']) {
+      const member = await filteredGroups(state, ['\uFEFFοσ,team'], true, target);
+      assert.equal(member.kpi.total_tokens, 3);
+      assert.ok(member.filters.groups.includes(team));
+      assert.equal((await filteredGroups(state, ['οσ,team'], true, target)).kpi.total_tokens, 0);
+      const guest = await filteredGroups(state, ['\uFEFFοσ,team', 'a,b'], false, target);
+      assert.equal(guest.kpi.total_tokens, 1);
+      assert.ok(!JSON.stringify(guest).includes('ΟΣ,Team'));
+    }
+  });
 
   it('filters and merges display aliases while preferring each raw model price', async () => {
     const raw = 'route/us.openai.gpt-5-20260101-high';

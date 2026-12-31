@@ -22,6 +22,7 @@ import {
   queryInZone,
   setDimensionValues,
   splitDimensionValues,
+  splitGroupValues,
   withPreset,
   zonedDate,
 } from '@/lib/analyticsQuery';
@@ -104,7 +105,7 @@ export function FilterBar({
     };
   }, [updateRangeScrollCue, t]);
 
-  const selectedGroups = React.useMemo(() => splitDimensionValues(query.group), [query.group]);
+  const selectedGroups = React.useMemo(() => splitGroupValues(query.group), [query.group]);
   const selectedTags = React.useMemo(() => splitDimensionValues(query.tag), [query.tag]);
   const selectedOwners = React.useMemo(() => splitDimensionValues(query.owner), [query.owner]);
   const selectedDevices = React.useMemo(() => splitDimensionValues(query.device), [query.device]);

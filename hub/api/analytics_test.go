@@ -3114,6 +3114,110 @@ func TestProjectAliasesSyncAndExport(t *testing.T) {
 	}
 }
 
+func TestAnalyticsCommaGroupFilters(t *testing.T) {
+	t.Setenv("TOKENPULSE_PUBLIC_READONLY", "true")
+	t.Setenv("TOKENPULSE_RATE_LIMIT", "false")
+	env := newTestEnv(t)
+	_, member := env.createUser(t, "groups@example.invalid", "member", "Private,Team", true)
+	_, peer := env.createUser(t, "peer@example.invalid", "member", "Private,Team", true)
+	_, private := env.createUser(t, "private@example.invalid", "member", "Private,Team", false)
+	now := time.Now().UTC().Add(-time.Minute)
+	for i, group := range []string{"A,B", "A", "B"} {
+		token := member
+		if group == "B" {
+			token = peer
+		}
+		dev := env.addDeviceUsage(t, token, protocol.UsageRecordDTO{InputTokens: 1 << i, RecordedAt: now})
+		resp := env.doJSON(t, http.MethodPatch, "/api/tokenpulse/devices/"+dev.DeviceID, token, map[string]string{"group_name": group})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("set group %q: HTTP %d", group, resp.Code)
+		}
+	}
+
+	const path = "/api/tokenpulse/analytics"
+	const exact = "group=&group=A%2CB"
+	const legacy = "group=A%2CB"
+	const all = "group=&group=A&group=A%2CB&group=B"
+	const team = "group=&group=Private%2CTeam"
+	for _, tc := range []struct {
+		query, token string
+		tokens       int64
+		devices      int
+	}{
+		{legacy, member, 6, 2},
+		{exact, member, 1, 1},
+		{all, member, 7, 3},
+		{"group=A,B", member, 6, 2},
+		{"group=&group=a%2Cb&group=A%2CB", member, 1, 1},
+		{"group=&group=A%252CB", member, 0, 0},
+		{team, member, 7, 3},
+		{exact, private, 0, 0},
+		{team, "", 0, 0},
+		{exact, "", 1, 1},
+	} {
+		for _, route := range []string{"?", "/export?format=json&", "/export?format=csv&"} {
+			target := path + route + "range=all&tz=UTC&" + tc.query
+			resp := env.doJSON(t, http.MethodGet, target, tc.token, nil)
+			if resp.Code != http.StatusOK {
+				t.Errorf("%s: HTTP %d, want 200", target, resp.Code)
+				continue
+			}
+			if tc.token == "" && strings.Contains(resp.Body.String(), "Private,Team") {
+				t.Errorf("%s: guest saw private team name", target)
+			}
+			if strings.Contains(route, "csv") {
+				want := fmt.Sprintf("kpi,total,%d,0,0,0,%d,", tc.tokens, tc.tokens)
+				if !strings.Contains(resp.Body.String(), want) {
+					t.Errorf("%s: missing CSV total %q", target, want)
+				}
+				continue
+			}
+			var data protocol.AnalyticsResponse
+			if err := json.Unmarshal(resp.Body.Bytes(), &data); err != nil {
+				t.Fatal(err)
+			}
+			if data.KPI.TotalTokens != tc.tokens || len(data.ByDevice) != tc.devices {
+				t.Errorf("%s: got %d tokens/%d devices, want %d/%d", target, data.KPI.TotalTokens, len(data.ByDevice), tc.tokens, tc.devices)
+			}
+		}
+	}
+
+	// A validator from the two-group request must not suppress the exact result.
+	const base = path + "?range=all&tz=UTC&"
+	etag := env.doJSON(t, http.MethodGet, base+legacy, member, nil).Header().Get("ETag")
+	req := httptest.NewRequest(http.MethodGet, base+exact, nil)
+	req.Header.Set("Authorization", "Bearer "+member)
+	req.Header.Set("If-None-Match", etag)
+	resp := httptest.NewRecorder()
+	env.handler.ServeHTTP(resp, req)
+	exactETag := resp.Header().Get("ETag")
+	if etag == "" || resp.Code != http.StatusOK || exactETag == "" || exactETag == etag {
+		t.Errorf("exact group must return a distinct response and ETag, got HTTP %d", resp.Code)
+	}
+}
+
+func TestAnalyticsCommaGroupLimits(t *testing.T) {
+	values := url.Values{"group": {""}}
+	for i := range maxDimensionFilterItems {
+		values.Add("group", fmt.Sprintf("a,%d", i))
+	}
+	if got, err := parseDimensionQueryParam(values, "group"); err != nil || len(got) != maxDimensionFilterItems {
+		t.Fatalf("each group counts once: got %v, err %v", got, err)
+	}
+	for _, bad := range [][]string{
+		{"A", "B"}, {"", "A,B", " "}, {"", strings.Repeat("x", maxDimensionFilterItemLen+1)},
+		append(values["group"], "extra"),
+		append([]string{""}, slices.Repeat([]string{"A,B"}, maxDimensionFilterItems*2+1)...),
+	} {
+		if _, err := parseDimensionQueryParam(url.Values{"group": bad}, "group"); err == nil {
+			t.Errorf("accepted invalid group filter %q", bad)
+		}
+	}
+	if _, err := parseDimensionQueryParam(url.Values{"tag": {"", "A,B"}}, "tag"); err == nil {
+		t.Error("exact group syntax must not apply to other dimensions")
+	}
+}
+
 func TestAnalyticsMultiDimensionFilters(t *testing.T) {
 	env := newTestEnv(t)
 

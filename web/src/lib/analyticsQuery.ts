@@ -17,7 +17,7 @@ export type MultiDimensionKey = (typeof DIMENSIONS)[number];
 
 // Match Go strings.TrimSpace for both model aliases and filter chips.
 // Unicode White_Space includes NEL and excludes BOM, unlike JS trim().
-function trimDimensionValue(value: string): string {
+export function trimDimensionValue(value: string): string {
   return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
 }
 
@@ -95,8 +95,44 @@ export function splitDimensionValues(raw?: string): string[] {
   return splitValues(raw, MAX_MULTI_FILTER_ITEMS);
 }
 
+const MAX_GROUP_FILTER_BYTES = 128;
+const groupEncoder = new TextEncoder();
+
+function normalizeGroups(names: string[]): string[] | null {
+  if (names.length > MAX_MULTI_FILTER_ITEMS * 2) return null;
+  const groups = new Set<string>();
+  for (const name of names) {
+    const value = trimDimensionValue(name);
+    if (!value || groupEncoder.encode(value).length > MAX_GROUP_FILTER_BYTES) return null;
+    groups.add(value);
+    if (groups.size > MAX_MULTI_FILTER_ITEMS) return null;
+  }
+  return [...groups].sort();
+}
+
+// A lone group is always legacy CSV, even when URLSearchParams encoded the
+// separators as %2C. An empty first parameter marks subsequent names as literal.
+export function parseGroupParams(values: string[]): string[] | null {
+  if (values.length <= 1) {
+    const csv = trimDimensionValue(values[0] ?? '');
+    return csv ? normalizeGroups(csv.split(',', MAX_MULTI_FILTER_ITEMS * 2 + 1)) : [];
+  }
+  return values[0] === '' ? normalizeGroups(values.slice(1)) : null;
+}
+
+// Keep query equality string-based. A normalized CSV never starts with a comma,
+// so only internally packed lists can take the JSON branch, never raw URL input.
+function joinGroupValues(groups: string[]): string {
+  return groups.some((name) => name.includes(',')) ? ',' + JSON.stringify(groups) : groups.join(',');
+}
+
+export function splitGroupValues(raw?: string): string[] {
+  return raw?.startsWith(',[') ? JSON.parse(raw.slice(1)) : splitDimensionValues(raw);
+}
+
 // Interactive changes must detect overflow before the capped URL helpers run.
 export function dimensionFilterValues(key: MultiDimensionKey, raw: string): string[] | null {
+  if (key === 'group') return raw ? normalizeGroups([raw]) : [];
   if (key === 'model') return modelFilterValues([raw]);
   const values = splitValues(raw, MAX_MULTI_FILTER_ITEMS + 1);
   return values.length > MAX_MULTI_FILTER_ITEMS ? null : values;
@@ -204,6 +240,9 @@ export function parseAnalyticsQuery(search: string, now = Date.now()): Analytics
     if (values.length === 1) {
       const normalized = normalizedDimension(key, values[0]);
       if (normalized) query[key] = normalized;
+    } else if (key === 'group' && values.length > 1) {
+      const groups = parseGroupParams(values);
+      if (groups) query.group = joinGroupValues(groups);
     }
   }
   const projects = params.getAll('project');
@@ -233,6 +272,7 @@ export function withDimension(
   key: MultiDimensionKey | 'project' | 'session',
   value: string
 ): AnalyticsQuery {
+  if (key === 'group') return setDimensionValues(selection, key, value ? [value] : []);
   const normalized = MULTI_DIMENSION_SET.has(key) ? normalizedDimension(key, value) : value;
   if (normalized === null) return selection;
   return applyDimension(selection, key, normalized);
@@ -265,6 +305,10 @@ export function setDimensionValues(
   key: MultiDimensionKey,
   values: string[]
 ): AnalyticsQuery {
+  if (key === 'group') {
+    const groups = normalizeGroups(values);
+    return groups ? applyDimension(selection, key, joinGroupValues(groups)) : selection;
+  }
   if (key === 'tool' || key === 'model') {
     // Expand before the capped join. Only an explicit empty list clears the filter.
     const expanded = dimensionFilterValues(key, values.join(','));
@@ -287,7 +331,9 @@ export function toggleDimensionValue(
     if (additive || (value !== '' && (key === 'tool' || key === 'model'))) return selection;
     return withDimension(selection, key, '');
   }
-  const current = dimensionFilterValues(key, selection[key] ?? '');
+  const current = key === 'group'
+    ? splitGroupValues(selection.group)
+    : dimensionFilterValues(key, selection[key] ?? '');
   if (!current) return selection;
   const allPresent = values.every((item) => current.includes(item));
   if (additive) {
@@ -356,6 +402,11 @@ export function buildAnalyticsParams(query: AnalyticsQuery, target: 'url' | 'api
   if (target !== 'export' && query.range !== 'all' && query.compare) params.set('compare', query.compare);
   if (query.tz) params.set('tz', ianaZone(query.tz) ?? browserTimeZone());
   for (const key of DIMENSIONS) {
+    if (key === 'group' && query.group?.startsWith(',[')) {
+      params.append('group', '');
+      for (const name of splitGroupValues(query.group)) params.append('group', name);
+      continue;
+    }
     const normalized = normalizedDimension(key, query[key]);
     if (normalized) params.set(key, normalized);
   }

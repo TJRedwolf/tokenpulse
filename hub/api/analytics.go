@@ -74,7 +74,10 @@ func parseMultiDimensionFilter(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	parts := strings.SplitN(raw, ",", maxDimensionFilterItems*2+1)
+	return validateDimensionValues(strings.SplitN(raw, ",", maxDimensionFilterItems*2+1))
+}
+
+func validateDimensionValues(parts []string) ([]string, error) {
 	if len(parts) > maxDimensionFilterItems*2 {
 		return nil, fmt.Errorf("too many filter values (max %d)", maxDimensionFilterItems)
 	}
@@ -102,6 +105,11 @@ func parseMultiDimensionFilter(raw string) ([]string, error) {
 
 func parseDimensionQueryParam(q url.Values, key string) ([]string, error) {
 	if len(q[key]) > 1 {
+		// Old links encode both CSV separators and literal commas as %2C.
+		// An empty first group opts into one whole name per subsequent value.
+		if key == "group" && q[key][0] == "" {
+			return validateDimensionValues(q[key][1:])
+		}
 		return nil, fmt.Errorf("duplicate %s filter parameter", key)
 	}
 	if !q.Has(key) {

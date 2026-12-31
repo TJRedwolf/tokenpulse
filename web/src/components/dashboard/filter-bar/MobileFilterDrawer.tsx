@@ -3,7 +3,7 @@ import { RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { MultiSelectOption } from '@/components/ui/multi-select';
 import { useI18n } from '@/contexts/I18nContext';
-import { clearDimensions, setDimensionValues, splitDimensionValues } from '@/lib/analyticsQuery';
+import { clearDimensions, setDimensionValues, splitDimensionValues, splitGroupValues } from '@/lib/analyticsQuery';
 import type { AnalyticsQuery } from '@/types/api';
 import { MobileDimensionSection } from './MobileDimensionSection';
 
@@ -149,7 +149,7 @@ export function MobileFilterDrawer({
             <MobileDimensionSection
               title={t('filter.chip.group')}
               options={groupOptions}
-              values={splitDimensionValues(draft.group)}
+              values={splitGroupValues(draft.group)}
               onValuesChange={(vals) => onDraftChange((prev) => setDimensionValues(prev, 'group', vals))}
               {...sectionCommonProps}
             />

@@ -75,7 +75,7 @@ export function buildActiveFilterChips({
   t,
 }: BuildActiveFilterChipsParams): FilterChip[] {
   const removeSingleValue = (key: MultiDimensionKey, val: string) => {
-    const current = splitDimensionValues(selection[key]);
+    const current = key === 'group' ? selectedGroups : splitDimensionValues(selection[key]);
     onChange(setDimensionValues(selection, key, current.filter((item) => item !== val)));
   };
 
