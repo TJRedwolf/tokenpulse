@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -165,10 +166,15 @@ func fileDiagnostics(ctx context.Context, state OffsetStore, path string) *ScanD
 	if diagnostics == nil || ctx.Err() != nil {
 		return nil
 	}
-	if checkpoint, ok := state.(*store.Checkpoint); ok && !checkpoint.CanDiagnoseFile(path) {
+	if !canDiagnoseTrackedFile(state, path) {
 		return nil
 	}
 	return diagnostics
+}
+
+func canDiagnoseTrackedFile(state OffsetStore, path string) bool {
+	checkpoint, ok := state.(interface{ CanDiagnoseFile(string) bool })
+	return !ok || checkpoint.CanDiagnoseFile(path)
 }
 
 func noteReadFailure(ctx context.Context, state OffsetStore, path string, err error) {
@@ -270,11 +276,14 @@ func scanJSONLIncrementalFiltered(ctx context.Context, path string, state Offset
 	})
 }
 
+type fileClaimer interface {
+	CanReadFile(path string) bool
+	ClaimFile(path string)
+}
+
 func canReadTrackedFile(state OffsetStore, path string) bool {
-	if checkpoint, ok := state.(*store.Checkpoint); ok {
-		return checkpoint.CanReadFile(path)
-	}
-	return true
+	checkpoint, ok := state.(fileClaimer)
+	return !ok || checkpoint.CanReadFile(path)
 }
 
 type fileFingerprintStore interface {
@@ -310,23 +319,9 @@ func openJSONLScan(path string, state OffsetStore) (*jsonlScan, error) {
 		state.SetOffset(path, 0)
 	}
 	if tracked {
-		s.digest = sha256.New()
-		if s.start > 0 {
-			if _, err := io.CopyN(s.digest, f, s.start); err != nil {
-				f.Close()
-				return nil, err
-			}
-			current := hex.EncodeToString(s.digest.Sum(nil))
-			stored := fingerprints.GetFileFingerprint(path)
-			if stored == "" {
-				// Preserve a legacy cursor and establish its first fingerprint.
-				state.SetOffset(path, s.start)
-				fingerprints.SetFileFingerprint(path, current)
-			} else if stored != current {
-				s.start = 0
-				s.digest.Reset()
-				state.SetOffset(path, 0)
-			}
+		if err := s.verifyPrefix(f, path, state, fingerprints); err != nil {
+			f.Close()
+			return nil, err
 		}
 	}
 	if s.start == info.Size() {
@@ -335,6 +330,28 @@ func openJSONLScan(path string, state OffsetStore) (*jsonlScan, error) {
 	}
 	s.file = f
 	return s, nil
+}
+
+func (s *jsonlScan) verifyPrefix(r io.Reader, path string, state OffsetStore, fingerprints fileFingerprintStore) error {
+	s.digest = sha256.New()
+	if s.start == 0 {
+		return nil
+	}
+	if _, err := io.CopyN(s.digest, r, s.start); err != nil {
+		return err
+	}
+	current := hex.EncodeToString(s.digest.Sum(nil))
+	stored := fingerprints.GetFileFingerprint(path)
+	if stored == "" {
+		// Preserve a legacy cursor and establish its first fingerprint.
+		state.SetOffset(path, s.start)
+		fingerprints.SetFileFingerprint(path, current)
+	} else if stored != current {
+		s.start = 0
+		s.digest.Reset()
+		state.SetOffset(path, 0)
+	}
+	return nil
 }
 
 // Session adapters need the verified offset before consulting path-based caches.
@@ -368,20 +385,19 @@ func (s *jsonlScan) readFiltered(ctx context.Context, path string, state OffsetS
 }
 
 func claimTrackedFile(state OffsetStore, path string) {
-	if checkpoint, ok := state.(*store.Checkpoint); ok {
+	if checkpoint, ok := state.(fileClaimer); ok {
 		checkpoint.ClaimFile(path)
 	}
 }
 
 func scanTrackedFile(ctx context.Context, path string, state OffsetStore, records *[]protocol.UsageRecordDTO, scan func() error) error {
-	checkpoint, tracked := state.(*store.Checkpoint)
-	if tracked && !checkpoint.CanReadFile(path) {
+	if !canReadTrackedFile(state, path) {
 		return nil
 	}
 	before := len(*records)
 	err := scan()
-	if tracked && len(*records) > before {
-		checkpoint.ClaimFile(path)
+	if len(*records) > before {
+		claimTrackedFile(state, path)
 	}
 	noteReadFailure(ctx, state, path, err)
 	return err
@@ -417,17 +433,44 @@ func (s *jsonlScan) read(ctx context.Context, path string, state OffsetStore, ma
 	}
 	reader := acquireJSONLReader(s.file)
 	defer releaseJSONLReader(reader)
+	return s.readLines(ctx, reader, path, state, maxLineBytes, maxOversizedLineDrainBytes, prefilter, handleLine)
+}
+
+// A nonzero marker is valid only for the exact cursor inside the oversized line.
+// Offset-only stores need the same protection as fingerprint-capable stores.
+const jsonlDrainPrefix = "jsonl-drain\x00"
+
+func resumableLineDrain(state OffsetStore, path string, err error) bool {
+	if state == nil || !errors.Is(err, errLineDrainExceeded) {
+		return false
+	}
+	end := state.GetOffset(jsonlDrainPrefix + path)
+	return end > 0 && end == state.GetOffset(path)
+}
+
+func (s *jsonlScan) readLines(ctx context.Context, reader *bufio.Reader, path string, state OffsetStore, maxLineBytes int, maxDrainBytes int64, prefilter func([]byte) bool, handleLine func([]byte, int64) error) error {
 	curOffset := s.start
+	var drainEnd int64
+	if state != nil {
+		drainEnd = state.GetOffset(jsonlDrainPrefix + path)
+	}
+	draining := drainEnd > 0 && drainEnd == s.start
+	var scanErr error
 
 	for {
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		line, n, oversized, hasNewline, readErr := readLineBoundedWithDigest(ctx, reader, maxLineBytes, maxOversizedLineDrainBytes, s.digest)
+		limit := maxLineBytes
+		if draining {
+			limit = 0
+		}
+		line, n, oversized, hasNewline, readErr := readLineBoundedWithDigest(ctx, reader, limit, maxDrainBytes, s.digest)
 		if n > 0 {
 			if oversized {
 				// The reader already hashed the discarded fragments.
 				curOffset += n
+				draining = !hasNewline
 			} else if readErr == nil || readErr == io.EOF {
 				trimmed := bytes.TrimSpace(line)
 				if !hasNewline && len(trimmed) > 0 && !json.Valid(trimmed) {
@@ -448,17 +491,23 @@ func (s *jsonlScan) read(ctx context.Context, path string, state OffsetStore, ma
 			}
 		}
 		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
 			if errors.Is(readErr, errLineDrainExceeded) {
-				s.advance(state, path, curOffset)
+				scanErr = readErr
+			} else if readErr != io.EOF {
+				return readErr
 			}
-			return readErr
+			break
 		}
 	}
 	s.advance(state, path, curOffset)
-	return nil
+	var nextDrainEnd int64
+	if draining {
+		nextDrainEnd = curOffset
+	}
+	if state != nil && nextDrainEnd != drainEnd {
+		state.SetOffset(jsonlDrainPrefix+path, nextDrainEnd)
+	}
+	return scanErr
 }
 
 func (s *jsonlScan) advance(state OffsetStore, path string, end int64) {

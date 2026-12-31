@@ -159,6 +159,8 @@ func readLineBoundedCtx(ctx context.Context, r *bufio.Reader, maxBytes int, maxD
 
 // Only oversized lines are hashed here, as their fragments are discarded.
 // The caller decides whether to consume and hash a returned line at EOF.
+// A zero limit resumes discarding an oversized line, including a short tail
+// that would otherwise fit in one fragment and look like a complete record.
 func readLineBoundedWithDigest(ctx context.Context, r *bufio.Reader, maxBytes int, maxDrainBytes int64, digest hash.Hash) (line []byte, n int64, oversized bool, hasNewline bool, err error) {
 	if ctx != nil {
 		if cerr := ctx.Err(); cerr != nil {
@@ -183,14 +185,12 @@ func readLineBoundedWithDigest(ctx context.Context, r *bufio.Reader, maxBytes in
 	}
 
 	var buf []byte
-	var drained int64
 	for {
 		if len(frag) > 0 {
 			n += int64(len(frag))
 			if !oversized {
-				if len(buf)+len(frag) > maxBytes {
+				if n > int64(maxBytes) {
 					oversized = true
-					drained = int64(len(buf)) + int64(len(frag)) - int64(maxBytes)
 					if digest != nil {
 						digest.Write(buf)
 					}
@@ -198,8 +198,6 @@ func readLineBoundedWithDigest(ctx context.Context, r *bufio.Reader, maxBytes in
 				} else {
 					buf = append(buf, frag...)
 				}
-			} else {
-				drained += int64(len(frag))
 			}
 			if oversized && digest != nil {
 				digest.Write(frag)
@@ -216,7 +214,7 @@ func readLineBoundedWithDigest(ctx context.Context, r *bufio.Reader, maxBytes in
 				return nil, n, oversized, hasNewline, cerr
 			}
 		}
-		if oversized && maxDrainBytes > 0 && drained >= maxDrainBytes {
+		if oversized && maxDrainBytes > 0 && n-int64(maxBytes) >= maxDrainBytes {
 			return nil, n, true, hasNewline, errLineDrainExceeded
 		}
 		frag, rerr = r.ReadSlice('\n')

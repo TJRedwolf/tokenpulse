@@ -53,7 +53,7 @@ type CustomRulesAdapter struct {
 
 type customJSONFile struct {
 	sig     fileSizeMtimeSig
-	emitted *fileEmittedIndices
+	emitted *customJSONState
 }
 
 type ruleOffsets struct {
@@ -63,6 +63,26 @@ type ruleOffsets struct {
 
 func (s ruleOffsets) GetOffset(path string) int64      { return s.OffsetStore.GetOffset(s.prefix + path) }
 func (s ruleOffsets) SetOffset(path string, off int64) { s.OffsetStore.SetOffset(s.prefix+path, off) }
+
+func (s ruleOffsets) GetFileFingerprint(path string) string {
+	if store, ok := s.OffsetStore.(fileFingerprintStore); ok {
+		return store.GetFileFingerprint(s.prefix + path)
+	}
+	return ""
+}
+
+func (s ruleOffsets) SetFileFingerprint(path, fingerprint string) {
+	if store, ok := s.OffsetStore.(fileFingerprintStore); ok {
+		store.SetFileFingerprint(s.prefix+path, fingerprint)
+	}
+}
+
+// Ownership and diagnostics concern the physical file shared by the rules.
+func (s ruleOffsets) CanReadFile(path string) bool { return canReadTrackedFile(s.OffsetStore, path) }
+func (s ruleOffsets) ClaimFile(path string)        { claimTrackedFile(s.OffsetStore, path) }
+func (s ruleOffsets) CanDiagnoseFile(path string) bool {
+	return canDiagnoseTrackedFile(s.OffsetStore, path)
+}
 
 // NewCustomRulesAdapter constructs an adapter for the given declarative rules.
 func NewCustomRulesAdapter(rules []config.CustomRule) *CustomRulesAdapter {
@@ -301,8 +321,8 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 			switch rule.Format {
 			case "json":
 				sigKey := path
-				if scoped != nil {
-					sigKey = scoped.(ruleOffsets).prefix + path
+				if scoped, ok := readerState.(ruleOffsets); ok {
+					sigKey = scoped.prefix + path
 				}
 				prev, cached := previous[sigKey]
 				if cached {
@@ -321,13 +341,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 				if err != nil {
 					continue
 				}
-				prevEmitted := prev.emitted
-				if prevEmitted == nil {
-					prevEmitted = loadCustomJSONMessageState(state, sigKey)
-				}
-				// Before per-item checkpoints, the Hub only knew idx-N. Replay those
-				// keys until this pass commits, even when the file length is unchanged.
-				legacyIndex := prevEmitted == nil && state != nil && state.GetOffset(sigKey) > 0
+				prevEmitted, legacyIndex, backup := customJSONHistory(state, sigKey, prev.emitted)
 				recs, valid, nextEmitted := extractCustomJSONIncremental(deviceID, rule.Name, path, compiledFields, data, prevEmitted, legacyIndex)
 				if !valid {
 					continue
@@ -338,10 +352,7 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 					next.sig = sig
 				}
 				pending[sigKey] = next
-				if readerState != nil {
-					readerState.SetOffset(path, int64(len(data)))
-				}
-				saveCustomJSONMessageState(state, sigKey, nextEmitted)
+				saveCustomJSONCheckpoint(state, sigKey, backup, int64(len(data)), nextEmitted)
 			default: // "jsonl"
 				if err := scanJSONLIncremental(ctx, path, readerState, &records, func(line []byte, lineOffset int64) error {
 					var obj map[string]any
@@ -353,6 +364,11 @@ func (a *CustomRulesAdapter) Collect(ctx context.Context, roots []string, state 
 					}
 					return nil
 				}); err != nil && ctx.Err() == nil {
+					// scanTrackedFile already counted the warning. Only a checkpoint
+					// inside the discarded line makes this a resumable scan.
+					if resumableLineDrain(readerState, path, err) {
+						continue
+					}
 					scanErr = errors.Join(scanErr, fmt.Errorf("custom rule %q JSONL scan failed: %w", rule.Name, err))
 				}
 			}
@@ -424,10 +440,51 @@ func decodeCustomJSON(data []byte, dst any) bool {
 	return dec.Decode(dst) == nil && len(bytes.TrimSpace(data[dec.InputOffset():])) == 0
 }
 
-const customJSONMessageStatePrefix = "v1:"
+const (
+	customJSONMessageStatePrefix = "v1:"
+	customJSONPending            = "pending:"
+	customJSONMigrated           = "migrated:"
+	maxCustomJSONBackupBytes     = 64 << 10
+)
+
+type customJSONState struct {
+	// Only index-backed usage slots need a migration marker. A pending slot
+	// can still be confirmed by the original v1 body on a subsequent pass.
+	emittedKeys  map[string]string
+	awaitingRows bool
+}
 
 func customJSONMessageStateKey(path string) string {
 	return path
+}
+
+func customJSONHistory(state OffsetStore, path string, prev *customJSONState) (*customJSONState, bool, string) {
+	if state == nil {
+		return prev, false, ""
+	}
+	if prev == nil || prev.awaitingRows {
+		prev = loadCustomJSONMessageState(state, path)
+	}
+	// Missing-file pruning checks the final path component after the last NUL.
+	// Tie a migration snapshot to the containing directory so a temporary
+	// disappearance of the file cannot erase its known idx-N identities.
+	dir := filepath.Dir(path[strings.LastIndexByte(path, 0)+1:])
+	backup := "custom-json-legacy:" + protocol.HashOneWay(path) + "\x00" + dir
+	if prev == nil {
+		prev = loadCustomJSONMessageState(state, backup)
+	}
+	if prev == nil {
+		if state.GetOffset(path) > 0 || state.GetOffset(backup) > 0 {
+			return nil, true, backup
+		}
+	} else {
+		for key := range prev.emittedKeys {
+			if strings.HasPrefix(key, "body:") {
+				return prev, false, backup
+			}
+		}
+	}
+	return prev, false, ""
 }
 
 func customJSONItemKey(fields compiledCustomFields, obj map[string]any) string {
@@ -454,7 +511,7 @@ func customJSONItemKey(fields compiledCustomFields, obj map[string]any) string {
 	return "usage:" + protocol.HashOneWay(string(data))
 }
 
-func loadCustomJSONMessageState(state OffsetStore, path string) *fileEmittedIndices {
+func loadCustomJSONMessageState(state OffsetStore, path string) *customJSONState {
 	store, ok := state.(fileFingerprintStore)
 	if !ok {
 		return nil
@@ -463,25 +520,80 @@ func loadCustomJSONMessageState(state OffsetStore, path string) *fileEmittedIndi
 	if !strings.HasPrefix(encoded, customJSONMessageStatePrefix) {
 		return nil
 	}
-	emitted := make(map[string]struct{})
+	emitted := make(map[string]string)
 	for _, key := range strings.Split(strings.TrimPrefix(encoded, customJSONMessageStatePrefix), ",") {
+		marker := ""
+		if strings.HasPrefix(key, customJSONPending) {
+			marker = customJSONPending
+		} else if strings.HasPrefix(key, customJSONMigrated) {
+			marker = customJSONMigrated
+		}
+		key = strings.TrimPrefix(key, marker)
 		if key != "" {
-			emitted[key] = struct{}{}
+			emitted[key] = marker
 		}
 	}
-	return &fileEmittedIndices{emittedKeys: emitted}
+	return &customJSONState{emittedKeys: emitted}
 }
 
-func saveCustomJSONMessageState(state OffsetStore, path string, emitted *fileEmittedIndices) {
+func saveCustomJSONCheckpoint(state OffsetStore, path, backup string, size int64, emitted *customJSONState) {
+	if state == nil {
+		return
+	}
+	if emitted != nil && emitted.awaitingRows {
+		// An empty pass cannot establish which idx-N records were sent.
+		// Keep the old offset even if the file is pruned before it returns.
+		if old := state.GetOffset(path); old > 0 && backup != "" {
+			state.SetOffset(backup, old)
+		}
+		return
+	}
+	state.SetOffset(path, size)
+	if emitted == nil {
+		return
+	}
+	if backup != "" {
+		state.SetOffset(backup, size)
+	}
 	store, ok := state.(fileFingerprintStore)
-	if !ok || emitted == nil {
+	if !ok {
 		return
 	}
 	keys := make([]string, 0, len(emitted.emittedKeys))
+	hasBodies := false
 	for key := range emitted.emittedKeys {
 		keys = append(keys, key)
+		hasBodies = hasBodies || strings.HasPrefix(key, "body:")
 	}
 	sort.Strings(keys)
+	if backup != "" {
+		// New usage and explicit IDs replay with stable Hub keys. Only retain
+		// index-backed slots and outstanding legacy hashes after file pruning.
+		var saved strings.Builder
+		saved.WriteString(customJSONMessageStatePrefix)
+		// Walk backwards so usage slots take priority over body hashes.
+		for i := len(keys) - 1; i >= 0; i-- {
+			key := keys[i]
+			marker := emitted.emittedKeys[key]
+			if marker == "" && !strings.HasPrefix(key, "body:") {
+				continue
+			}
+			if saved.Len()+1+len(marker)+len(key) > maxCustomJSONBackupBytes {
+				break
+			}
+			if saved.Len() > len(customJSONMessageStatePrefix) {
+				saved.WriteByte(',')
+			}
+			saved.WriteString(marker)
+			saved.WriteString(key)
+		}
+		store.SetFileFingerprint(backup, saved.String())
+	}
+	if hasBodies {
+		for i, key := range keys {
+			keys[i] = emitted.emittedKeys[key] + key
+		}
+	}
 	store.SetFileFingerprint(customJSONMessageStateKey(path), customJSONMessageStatePrefix+strings.Join(keys, ","))
 }
 
@@ -495,9 +607,18 @@ func nextCustomJSONOccurrence(counts map[string]int, key string) string {
 	return key + ":" + strconv.Itoa(counts[key])
 }
 
-// Each distinct v1 body was already sent once. Reserve a free occurrence for
-// every match before assigning keys to this array, even across partial replays.
-func migrateCustomJSONBodies(fields compiledCustomFields, items []map[string]any, emitted map[string]struct{}, remaining int) {
+// Match exact bodies before allocating new occurrences. An earlier index
+// replay of the same usage already reserved a slot for the returning body.
+func migrateCustomJSONBodies(fields compiledCustomFields, items []map[string]any, emitted map[string]string, remaining int) (start, missing int) {
+	width := remaining
+	for key, marker := range emitted {
+		if marker == customJSONMigrated || strings.HasPrefix(key, "id:") {
+			width++
+		}
+	}
+	// v1 stored unordered hashes, not positions. For unresolved edits assume
+	// excess rows were prepended. Byte length cannot identify a changed row.
+	start = max(0, len(items)-width)
 	reserved := make(map[string]int)
 	for _, obj := range items {
 		if lookupStringParts(obj, fields.messageID) != "" {
@@ -517,20 +638,26 @@ func migrateCustomJSONBodies(fields compiledCustomFields, items []map[string]any
 		}
 		for {
 			slot := nextCustomJSONOccurrence(reserved, key)
-			if _, used := emitted[slot]; !used {
-				emitted[slot] = struct{}{}
+			if marker, used := emitted[slot]; !used || marker == customJSONPending {
+				emitted[slot] = customJSONMigrated
 				break
 			}
 		}
 		delete(emitted, old)
 		remaining--
 		if remaining == 0 {
-			return
+			break
 		}
 	}
+	for _, marker := range emitted {
+		if marker == customJSONPending {
+			remaining--
+		}
+	}
+	return start, max(0, remaining)
 }
 
-func extractCustomJSONIncremental(deviceID, toolName, path string, fields compiledCustomFields, data []byte, prev *fileEmittedIndices, legacyIndex bool) ([]protocol.UsageRecordDTO, bool, *fileEmittedIndices) {
+func extractCustomJSONIncremental(deviceID, toolName, path string, fields compiledCustomFields, data []byte, prev *customJSONState, legacyIndex bool) ([]protocol.UsageRecordDTO, bool, *customJSONState) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return nil, false, nil
@@ -540,18 +667,19 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 		if !decodeCustomJSON(trimmed, &items) {
 			return nil, false, nil
 		}
-		emitted := make(map[string]struct{})
+		emitted := make(map[string]string)
 		legacyBodies := 0
 		if prev != nil {
-			for key := range prev.emittedKeys {
-				emitted[key] = struct{}{}
+			for key, marker := range prev.emittedKeys {
+				emitted[key] = marker
 				if strings.HasPrefix(key, "body:") {
 					legacyBodies++
 				}
 			}
 		}
+		var start, missing int
 		if legacyBodies > 0 {
-			migrateCustomJSONBodies(fields, items, emitted, legacyBodies)
+			start, missing = migrateCustomJSONBodies(fields, items, emitted, legacyBodies)
 		}
 		occurrences := make(map[string]int)
 		var out []protocol.UsageRecordDTO
@@ -560,22 +688,34 @@ func extractCustomJSONIncremental(deviceID, toolName, path string, fields compil
 			if key == "" {
 				continue
 			}
-			if strings.HasPrefix(key, "usage:") {
+			usage := strings.HasPrefix(key, "usage:")
+			first := usage && occurrences[key] == 0
+			if usage {
 				key = nextCustomJSONOccurrence(occurrences, key)
 			}
 			if _, already := emitted[key]; already {
 				continue
 			}
-			fallback := key
-			if legacyIndex {
+			fallback, marker := key, ""
+			if legacyIndex && usage {
 				fallback = fmt.Sprintf("idx-%d", i)
+				marker = customJSONMigrated
+			} else if missing > 0 && i >= start && first {
+				fallback = fmt.Sprintf("idx-%d", i-start)
+				marker = customJSONPending
 			}
 			if rec, ok := extractCustomRecord(deviceID, toolName, path, fallback, fields, obj); ok {
 				out = append(out, rec)
-				emitted[key] = struct{}{}
+				emitted[key] = marker
+				if marker == customJSONPending {
+					missing--
+				}
 			}
 		}
-		return out, true, &fileEmittedIndices{emittedKeys: emitted}
+		if legacyIndex && len(emitted) == 0 {
+			return nil, true, &customJSONState{awaitingRows: true}
+		}
+		return out, true, &customJSONState{emittedKeys: emitted}
 	}
 
 	var obj map[string]any

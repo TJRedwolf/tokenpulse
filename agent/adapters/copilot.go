@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,11 +25,102 @@ type copilotFileCovered struct {
 	responses map[string]struct{}
 }
 
+type copilotCandidate struct {
+	isChat     bool
+	traceID    string
+	responseID string
+	rec        protocol.UsageRecordDTO
+}
+
+func (c *copilotFileCovered) covers(span copilotCandidate) bool {
+	_, trace := c.traces[span.traceID]
+	_, response := c.responses[span.responseID]
+	return trace || response
+}
+
+func (c *copilotFileCovered) replay(ctx context.Context, prefix io.Reader, deviceID, fileSession string) error {
+	reader := acquireJSONLReader(prefix)
+	defer releaseJSONLReader(reader)
+	// The verified section already bounds the drain. Never advance the live cursor.
+	return (&jsonlScan{}).readLines(ctx, reader, "", nil, maxJSONLLineBytes, 0, nil, func(line []byte, offset int64) error {
+		if bytes.Contains(line, []byte("gen_ai.usage")) && !bytes.Contains(line, []byte(`"session.usage_record"`)) {
+			c.parseSpan(line, offset, deviceID, fileSession)
+		}
+		return nil
+	})
+}
+
+func (c *copilotFileCovered) parseSpan(line []byte, lineOffset int64, deviceID, fileSession string) (copilotCandidate, bool) {
+	var raw struct {
+		Name              string         `json:"name"`
+		TraceID           string         `json:"traceId"`
+		SpanID            string         `json:"spanId"`
+		StartTimeUnixNano any            `json:"startTimeUnixNano"`
+		TimeUnixNano      any            `json:"timeUnixNano"`
+		Timestamp         any            `json:"timestamp"`
+		Attributes        map[string]any `json:"attributes"`
+	}
+	if err := json.Unmarshal(line, &raw); err != nil || len(raw.Attributes) == 0 {
+		return copilotCandidate{}, false
+	}
+
+	attrs := raw.Attributes
+	rawIn := attrInt64(attrs, "gen_ai.usage.input_tokens")
+	outTok := attrInt64(attrs, "gen_ai.usage.output_tokens")
+	crTok := attrInt64(attrs, "gen_ai.usage.cache_read.input_tokens")
+	cwTok := attrFirstInt64(attrs, "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens")
+	thinkTok := attrFirstInt64(attrs, "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens")
+
+	inTok := rawIn - crTok
+	if inTok < 0 {
+		inTok = 0
+	}
+	outTok = satAddTokens(outTok, thinkTok)
+	if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
+		return copilotCandidate{}, false
+	}
+
+	model := firstNonEmpty(
+		attrStr(attrs, "gen_ai.response.model"),
+		attrStr(attrs, "gen_ai.request.model"),
+		attrStr(attrs, "model"),
+		"unknown",
+	)
+	sessionID := firstNonEmpty(
+		attrStr(attrs, "gen_ai.conversation.id"),
+		attrStr(attrs, "session.id"),
+		raw.TraceID,
+		fileSession,
+	)
+	respID := attrStr(attrs, "gen_ai.response.id")
+	msgID := firstNonEmpty(respID, raw.SpanID, fmt.Sprintf("off-%d", lineOffset))
+
+	ts := firstValidTime(raw.StartTimeUnixNano, raw.TimeUnixNano, raw.Timestamp)
+	rec, ok := buildRecord(deviceID, protocol.ToolCopilot, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts)
+	if !ok {
+		return copilotCandidate{}, false
+	}
+
+	opName := strings.ToLower(attrStr(attrs, "gen_ai.operation.name"))
+	spanName := strings.ToLower(strings.TrimSpace(raw.Name))
+	isChat := opName == "chat" || strings.HasPrefix(spanName, "chat")
+	if isChat {
+		if raw.TraceID != "" && len(c.traces) < maxCopilotCoveredEntries {
+			c.traces[raw.TraceID] = struct{}{}
+		}
+		if respID != "" && len(c.responses) < maxCopilotCoveredEntries {
+			c.responses[respID] = struct{}{}
+		}
+	}
+	return copilotCandidate{isChat: isChat, traceID: raw.TraceID, responseID: respID, rec: rec}, true
+}
+
 // CopilotAdapter is a read-only adapter for GitHub Copilot session event logs (~/.copilot/session-state/*/events.jsonl)
 // and OpenTelemetry JSONL logs (~/.copilot/otel).
 type CopilotAdapter struct {
 	mu      sync.Mutex
 	covered map[string]*copilotFileCovered
+	open    sessionLogOpener
 }
 
 func (a *CopilotAdapter) Name() string {
@@ -53,7 +146,7 @@ func (a *CopilotAdapter) Detect(roots []string) DetectResult {
 
 func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
 	resolved := resolveRoots(roots, copilotDefaultRoots())
-	files, _, err := collectMatchingFiles(resolved, isCopilotFile)
+	files, err := sessionLogPaths(resolved, isCopilotFile, a.open != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +160,7 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 			break
 		}
 		activePaths[path] = struct{}{}
-		scan := prepareTrackedJSONL(ctx, path, state, func() {
+		scan := a.open.prepare(ctx, path, state, func() {
 			a.mu.Lock()
 			delete(a.covered, path)
 			a.mu.Unlock()
@@ -77,27 +170,27 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 		}
 		fileSession := strings.TrimSuffix(filepathBaseNoExt(path), "")
 
-		type candidate struct {
-			isChat     bool
-			traceID    string
-			responseID string
-			rec        protocol.UsageRecordDTO
-		}
-		coveredTraces := make(map[string]struct{})
-		coveredResponses := make(map[string]struct{})
 		a.mu.Lock()
-		if prev := a.covered[path]; prev != nil {
-			for k := range prev.traces {
-				coveredTraces[k] = struct{}{}
-			}
-			for k := range prev.responses {
-				coveredResponses[k] = struct{}{}
+		prev, cached := a.covered[path]
+		a.mu.Unlock()
+		covered := &copilotFileCovered{}
+		if cached {
+			covered.traces = maps.Clone(prev.traces)
+			covered.responses = maps.Clone(prev.responses)
+		} else {
+			covered.traces = make(map[string]struct{})
+			covered.responses = make(map[string]struct{})
+			if scan.start > 0 {
+				if err := covered.replay(ctx, scan.prefix(), deviceID, fileSession); err != nil {
+					scan.file.Close()
+					noteReadFailure(ctx, state, path, err)
+					continue
+				}
 			}
 		}
-		a.mu.Unlock()
-		var fallbacks []candidate
+		var fallbacks []copilotCandidate
 
-		_ = scan.readFiltered(ctx, path, state, &records, func(line []byte) bool {
+		readErr := scan.readFiltered(ctx, path, state, &records, func(line []byte) bool {
 			return bytes.Contains(line, []byte("gen_ai.usage")) || bytes.Contains(line, []byte(`"session.usage_record"`))
 		}, func(line []byte, lineOffset int64) error {
 			if bytes.Contains(line, []byte(`"session.usage_record"`)) {
@@ -160,87 +253,21 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 				return nil
 			}
 
-			var raw struct {
-				Name              string         `json:"name"`
-				TraceID           string         `json:"traceId"`
-				SpanID            string         `json:"spanId"`
-				StartTimeUnixNano any            `json:"startTimeUnixNano"`
-				TimeUnixNano      any            `json:"timeUnixNano"`
-				Timestamp         any            `json:"timestamp"`
-				Attributes        map[string]any `json:"attributes"`
-			}
-			if err := json.Unmarshal(line, &raw); err != nil || len(raw.Attributes) == 0 {
-				return nil
-			}
-
-			attrs := raw.Attributes
-			rawIn := attrInt64(attrs, "gen_ai.usage.input_tokens")
-			outTok := attrInt64(attrs, "gen_ai.usage.output_tokens")
-			crTok := attrInt64(attrs, "gen_ai.usage.cache_read.input_tokens")
-			cwTok := attrFirstInt64(attrs, "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens")
-			thinkTok := attrFirstInt64(attrs, "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens")
-
-			inTok := rawIn - crTok
-			if inTok < 0 {
-				inTok = 0
-			}
-			outTok = satAddTokens(outTok, thinkTok)
-			if inTok == 0 && outTok == 0 && crTok == 0 && cwTok == 0 {
-				return nil
-			}
-
-			model := firstNonEmpty(
-				attrStr(attrs, "gen_ai.response.model"),
-				attrStr(attrs, "gen_ai.request.model"),
-				attrStr(attrs, "model"),
-				"unknown",
-			)
-			sessionID := firstNonEmpty(
-				attrStr(attrs, "gen_ai.conversation.id"),
-				attrStr(attrs, "session.id"),
-				raw.TraceID,
-				fileSession,
-			)
-			respID := attrStr(attrs, "gen_ai.response.id")
-			msgID := firstNonEmpty(respID, raw.SpanID, fmt.Sprintf("off-%d", lineOffset))
-
-			ts := firstValidTime(raw.StartTimeUnixNano, raw.TimeUnixNano, raw.Timestamp)
-			rec, ok := buildRecord(deviceID, protocol.ToolCopilot, model, sessionID, msgID, "", inTok, outTok, crTok, cwTok, ts)
+			span, ok := covered.parseSpan(line, lineOffset, deviceID, fileSession)
 			if !ok {
 				return nil
 			}
-
-			opName := strings.ToLower(attrStr(attrs, "gen_ai.operation.name"))
-			spanName := strings.ToLower(strings.TrimSpace(raw.Name))
-			isChat := opName == "chat" || strings.HasPrefix(spanName, "chat")
-			if isChat {
-				if raw.TraceID != "" && len(coveredTraces) < maxCopilotCoveredEntries {
-					coveredTraces[raw.TraceID] = struct{}{}
-				}
-				if respID != "" && len(coveredResponses) < maxCopilotCoveredEntries {
-					coveredResponses[respID] = struct{}{}
-				}
-				records = append(records, rec)
+			if span.isChat {
+				records = append(records, span.rec)
 			} else {
-				fallbacks = append(fallbacks, candidate{
-					traceID:    raw.TraceID,
-					responseID: respID,
-					rec:        rec,
-				})
+				fallbacks = append(fallbacks, span)
 			}
 			return nil
 		})
 
 		for _, fb := range fallbacks {
-			if fb.traceID != "" {
-				if _, ok := coveredTraces[fb.traceID]; ok {
-					continue
-				}
-			}
-			if fb.responseID != "" {
-				if _, ok := coveredResponses[fb.responseID]; ok {
-					continue
-				}
+			if covered.covers(fb) {
+				continue
 			}
 			records = append(records, fb.rec)
 			if c, ok := state.(*store.Checkpoint); ok {
@@ -248,15 +275,13 @@ func (a *CopilotAdapter) Collect(ctx context.Context, roots []string, state Offs
 			}
 		}
 
-		if ctx.Err() == nil && (len(coveredTraces) > 0 || len(coveredResponses) > 0) {
+		// An empty set also certifies that the prefix was already parsed.
+		if ctx.Err() == nil && readErr == nil {
 			a.mu.Lock()
 			if a.covered == nil {
 				a.covered = make(map[string]*copilotFileCovered)
 			}
-			a.covered[path] = &copilotFileCovered{
-				traces:    coveredTraces,
-				responses: coveredResponses,
-			}
+			a.covered[path] = covered
 			a.mu.Unlock()
 		}
 	}

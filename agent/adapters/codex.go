@@ -3,6 +3,8 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,9 +18,11 @@ import (
 )
 
 const (
-	maxCodexZstdPassBytes   = 64 * 1024 * 1024  // 64 MiB per pass
-	maxCodexZstdTotalBytes  = 512 * 1024 * 1024 // 512 MiB hard ceiling per archive
-	minCodexZstdRatioFloor  = 16 * 1024 * 1024  // 16 MiB floor before ratio cap applies
+	codexZstdPrefixBytes    = 64 * 1024                  // compressed bytes checked on each poll
+	maxCodexZstdPassBytes   = 64 * 1024 * 1024           // 64 MiB per pass
+	maxCodexZstdTotalBytes  = 512 * 1024 * 1024          // 512 MiB hard ceiling per archive
+	codexZstdDone           = maxCodexZstdTotalBytes + 1 // Outside the range of valid resume offsets.
+	minCodexZstdRatioFloor  = 16 * 1024 * 1024           // 16 MiB floor before ratio cap applies
 	maxCodexZstdDecompRatio = 100
 )
 
@@ -46,6 +50,7 @@ type codexFileMeta struct {
 type CodexAdapter struct {
 	mu        sync.Mutex
 	metaCache map[string]codexFileMeta
+	scanZstd  func(context.Context, string, OffsetStore, int64, func([]byte, int64, bool) error) error
 }
 
 func (a *CodexAdapter) Name() string {
@@ -167,9 +172,53 @@ func codexUsageTuple(u *codexTokenUsage) codexUsageKey {
 	}
 }
 
+// A duplicate total is a no-op, even when it includes last_token_usage.
+// Only a fresh snapshot may consume a pending token_usage_record.
+func (m *codexFileMeta) snapshotUsage(total, last *codexTokenUsage) *codexTokenUsage {
+	var delta codexUsageKey
+	var hasDelta bool
+	if total != nil {
+		current := codexUsageTuple(total)
+		if m.hasPrevTCTot {
+			if current == m.prevTCTot {
+				return nil
+			}
+			delta = codexUsageKey{
+				input:      current.input - m.prevTCTot.input,
+				output:     current.output - m.prevTCTot.output,
+				cacheRead:  current.cacheRead - m.prevTCTot.cacheRead,
+				cacheWrite: current.cacheWrite - m.prevTCTot.cacheWrite,
+			}
+			hasDelta = delta.input >= 0 && delta.output >= 0 && delta.cacheRead >= 0 && delta.cacheWrite >= 0
+		}
+		m.prevTCTot = current
+		m.hasPrevTCTot = true
+	}
+	if last == nil {
+		return nil
+	}
+	lastKey := codexUsageTuple(last)
+	if m.hasPendingTUR {
+		m.hasPendingTUR = false
+		if lastKey == m.pendingTUR {
+			return nil
+		}
+	} else if hasDelta && delta != lastKey &&
+		delta.input >= lastKey.input && delta.output >= lastKey.output &&
+		delta.cacheRead >= lastKey.cacheRead && delta.cacheWrite >= lastKey.cacheWrite {
+		return &codexTokenUsage{
+			InputTokens:           delta.input,
+			OutputTokens:          delta.output,
+			CachedInputTokens:     delta.cacheRead,
+			CacheWriteInputTokens: delta.cacheWrite,
+		}
+	}
+	return last
+}
+
 func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state OffsetStore) ([]protocol.UsageRecordDTO, error) {
 	resolved := resolveRoots(roots, codexDefaultRoots())
-	files, _, err := collectMatchingFiles(resolved, isCodexFile)
+	files, err := sessionLogPaths(resolved, isCodexFile, a.scanZstd != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -253,49 +302,7 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 				msgID = firstNonEmpty(entry.ID, entry.Payload.ResponseID, entry.Payload.ID)
 			case entry.Payload != nil && entry.Payload.Info != nil:
 				info := entry.Payload.Info
-				var deltaUsage codexUsageKey
-				var hasDelta bool
-				if info.TotalTokenUsage != nil {
-					totKey := codexUsageTuple(info.TotalTokenUsage)
-					if meta.hasPrevTCTot && totKey == meta.prevTCTot {
-						return nil
-					}
-					if meta.hasPrevTCTot {
-						deltaUsage = codexUsageKey{
-							input:      totKey.input - meta.prevTCTot.input,
-							output:     totKey.output - meta.prevTCTot.output,
-							cacheRead:  totKey.cacheRead - meta.prevTCTot.cacheRead,
-							cacheWrite: totKey.cacheWrite - meta.prevTCTot.cacheWrite,
-						}
-						hasDelta = deltaUsage.input >= 0 && deltaUsage.output >= 0 && deltaUsage.cacheRead >= 0 && deltaUsage.cacheWrite >= 0
-					}
-					meta.prevTCTot = totKey
-					meta.hasPrevTCTot = true
-				}
-				if info.LastTokenUsage == nil {
-					return nil
-				}
-				usage = info.LastTokenUsage
-				lastKey := codexUsageTuple(usage)
-				if meta.hasPendingTUR {
-					matched := lastKey == meta.pendingTUR
-					meta.hasPendingTUR = false
-					if matched {
-						return nil
-					}
-				} else if hasDelta &&
-					deltaUsage.input >= lastKey.input &&
-					deltaUsage.output >= lastKey.output &&
-					deltaUsage.cacheRead >= lastKey.cacheRead &&
-					deltaUsage.cacheWrite >= lastKey.cacheWrite &&
-					deltaUsage != lastKey {
-					usage = &codexTokenUsage{
-						InputTokens:           deltaUsage.input,
-						OutputTokens:          deltaUsage.output,
-						CachedInputTokens:     deltaUsage.cacheRead,
-						CacheWriteInputTokens: deltaUsage.cacheWrite,
-					}
-				}
+				usage = meta.snapshotUsage(info.TotalTokenUsage, info.LastTokenUsage)
 				msgID = firstNonEmpty(entry.ID, entry.Payload.ID)
 			case entry.Payload != nil && entry.Payload.Usage != nil:
 				usage = entry.Payload.Usage
@@ -344,8 +351,12 @@ func (a *CodexAdapter) Collect(ctx context.Context, roots []string, state Offset
 		}
 
 		if strings.HasSuffix(strings.ToLower(path), ".zst") {
+			scan := a.scanZstd
+			if scan == nil {
+				scan = scanCodexZstd
+			}
 			_ = scanTrackedFile(ctx, path, state, &records, func() error {
-				return scanCodexZstd(ctx, path, state, maxCodexZstdPassBytes, func(line []byte, offset int64, emit bool) error {
+				return scan(ctx, path, state, maxCodexZstdPassBytes, func(line []byte, offset int64, emit bool) error {
 					if len(line) == 0 || !codexLineMatches(line) {
 						return nil
 					}
@@ -453,50 +464,66 @@ func codexZstdMaxAllowed(compressedSize int64) int64 {
 }
 
 func scanCodexZstd(ctx context.Context, path string, state OffsetStore, budget int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
-	info, err := statRegularFile(path)
+	return scanCodexZstdWithCeiling(ctx, path, nil, state, budget, maxCodexZstdTotalBytes, handleLine)
+}
+
+func scanCodexZstdWithCeiling(ctx context.Context, path string, _ fs.FileInfo, state OffsetStore, budget, maxAllowed int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
+	f, info, err := openRegularReadOnly(path)
 	if err != nil {
 		return err
 	}
-	return scanCodexZstdWithCeiling(ctx, path, info, state, budget, codexZstdMaxAllowed(info.Size()), handleLine)
+	defer f.Close()
+	return scanCodexZstdReader(ctx, path, f, info.Size(), info.ModTime().UnixNano(), state, budget, maxAllowed, handleLine)
 }
 
-func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo, state OffsetStore, budget, maxAllowed int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
+func scanCodexZstdReader(ctx context.Context, path string, f io.ReaderAt, size, mtime int64, state OffsetStore, budget, maxAllowed int64, handleLine func(line []byte, lineOffset int64, emit bool) error) error {
 	if budget <= 0 {
 		budget = maxCodexZstdPassBytes
 	}
 	if maxAllowed <= 0 {
 		maxAllowed = maxCodexZstdTotalBytes
 	}
-	// A zero resume position marks true EOF (or ceiling reached) for this version of the archive.
+	maxAllowed = min(maxAllowed, codexZstdMaxAllowed(size))
+	// A missing (evicted) progress key reads as zero and must restart the archive.
 	mtimeKey, progressKey := "zstd-mtime\x00"+path, "zstd-progress\x00"+path
-	var resume int64
-	if state != nil && state.GetOffset(path) == info.Size() && state.GetOffset(mtimeKey) == info.ModTime().UnixNano() {
-		resume = state.GetOffset(progressKey)
-		if resume == 0 {
-			return nil
+	fingerprintKey := "zstd-fingerprint\x00" + path
+	var resume, fingerprint int64
+	if state != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Check a bounded compressed prefix on the same handle as the decoder.
+		prefixSize := min(size, codexZstdPrefixBytes)
+		digest := sha256.New()
+		if _, err := io.CopyN(digest, io.NewSectionReader(f, 0, prefixSize), prefixSize); err != nil {
+			return err
+		}
+		fingerprint = int64(binary.BigEndian.Uint64(digest.Sum(nil))>>1) | 1
+		if state.GetOffset(path) == size && state.GetOffset(mtimeKey) == mtime && state.GetOffset(fingerprintKey) == fingerprint {
+			resume = state.GetOffset(progressKey)
+			if resume == codexZstdDone {
+				return nil
+			}
+		}
+	}
+	saveProgress := func(next int64) {
+		if state != nil {
+			state.SetOffset(path, size)
+			state.SetOffset(mtimeKey, mtime)
+			state.SetOffset(fingerprintKey, fingerprint)
+			state.SetOffset(progressKey, next)
 		}
 	}
 	if resume >= maxAllowed {
-		if state != nil {
-			state.SetOffset(path, info.Size())
-			state.SetOffset(mtimeKey, info.ModTime().UnixNano())
-			state.SetOffset(progressKey, 0)
-		}
+		saveProgress(codexZstdDone)
 		return errCodexZstdLimitExceeded
 	}
-
-	f, finfo, err := openRegularReadOnly(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info = finfo
 
 	zr, err := acquireZstdDecoder()
 	if err != nil {
 		return err
 	}
-	if err := zr.Reset(f); err != nil {
+	if err := zr.Reset(io.NewSectionReader(f, 0, size)); err != nil {
 		releaseZstdDecoder(zr)
 		return err
 	}
@@ -514,7 +541,8 @@ func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo
 	window := &io.LimitedReader{R: zr, N: windowLimit}
 	reader := acquireJSONLReader(window)
 	defer releaseJSONLReader(reader)
-	var offset, next int64
+	var offset int64
+	next := int64(codexZstdDone)
 	var hitCeiling bool
 	for {
 		if err := ctx.Err(); err != nil {
@@ -537,7 +565,7 @@ func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo
 				return perr
 			}
 		}
-		if !oversized && len(line) > 0 && (newline || (next == 0 && !hitCeiling)) {
+		if !oversized && len(line) > 0 && (newline || (next == codexZstdDone && !hitCeiling)) {
 			trimmed := bytes.TrimSpace(line)
 			if !newline && bytes.HasPrefix(trimmed, []byte("{")) && !json.Valid(trimmed) {
 				break
@@ -551,11 +579,7 @@ func scanCodexZstdWithCeiling(ctx context.Context, path string, info fs.FileInfo
 			break
 		}
 	}
-	if state != nil {
-		state.SetOffset(path, info.Size())
-		state.SetOffset(mtimeKey, info.ModTime().UnixNano())
-		state.SetOffset(progressKey, next)
-	}
+	saveProgress(next)
 	if hitCeiling {
 		return errCodexZstdLimitExceeded
 	}
@@ -606,17 +630,8 @@ func peekCodexSessionMeta(ctx context.Context, prefix io.Reader) codexFileMeta {
 								meta.hasPendingTUR = true
 							}
 						default:
-							if entry.Payload.Info != nil {
-								if entry.Payload.Info.TotalTokenUsage != nil {
-									totKey := codexUsageTuple(entry.Payload.Info.TotalTokenUsage)
-									if !meta.hasPrevTCTot || totKey != meta.prevTCTot {
-										meta.prevTCTot = totKey
-										meta.hasPrevTCTot = true
-									}
-								}
-								if entry.Payload.Info.LastTokenUsage != nil && meta.hasPendingTUR {
-									meta.hasPendingTUR = false
-								}
+							if info := entry.Payload.Info; info != nil {
+								meta.snapshotUsage(info.TotalTokenUsage, info.LastTokenUsage)
 							}
 						}
 						if entry.Payload.Model != "" {
