@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Check, Code2, Download, ImageDown, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DialogFooter } from '@/components/ui/dialog';
+import { SmoothDisclosure } from '@/components/ui/smooth-height';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
 import { ApiError, fetchProfileCard } from '@/lib/api';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -245,12 +246,16 @@ export function ProfileCardPreview(props: PreviewProps) {
         )}
       </div>
       {download && (
-        <DialogFooter className="sticky bottom-0 z-10 -mx-4 mt-3 flex-wrap items-center justify-between gap-2.5 border-t border-border/80 bg-card/95 px-4 pt-2.5 pb-1 backdrop-blur-xs sm:-mx-6 sm:px-6">
-          <details className="min-w-0 flex-1 basis-48 text-xs leading-relaxed text-muted-foreground">
-            <summary className="cursor-pointer break-words py-1.5 hover:text-foreground">{translate('cards.rules', { tz })}</summary>
+        <DialogFooter className="sticky bottom-0 z-10 -mx-4 mt-3 flex-wrap items-start justify-between gap-2.5 border-t border-border/80 bg-card/95 px-4 pt-2.5 pb-1 backdrop-blur-xs sm:-mx-6 sm:px-6">
+          <SmoothDisclosure
+            summary={translate('cards.rules', { tz })}
+            className="min-w-0 flex-1 basis-48 text-xs leading-relaxed text-muted-foreground"
+            summaryClassName="break-words py-1.5 hover:text-foreground"
+            contentClassName="space-y-1.5 pt-0.5 pb-1"
+          >
             <p>{translate('cards.activity')}</p>
-            <p className="mt-1.5">{translate('cards.archive')}</p>
-          </details>
+            <p>{translate('cards.archive')}</p>
+          </SmoothDisclosure>
           <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
             {pngError && <span role="alert" className="w-full text-right text-xs text-destructive">{translate('cards.pngFailed')}</span>}
             <Button

@@ -23,6 +23,7 @@ import type {
   CalendarComponentOption,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
+import { isLayoutTransitioning, subscribeLayoutTransitionEnd } from '@/lib/motion';
 import { cn } from '@/lib/utils';
 
 echarts.use([
@@ -117,18 +118,37 @@ export function EChartBox({ option, className, height = 280, onClick, ariaLabel 
     el.addEventListener('mouseleave', handleMouseLeave);
 
     let rafId: number | null = null;
+    let deferredResize = false;
+
+    const scheduleResize = () => {
+      if (chart.isDisposed() || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (!chart.isDisposed()) chart.resize();
+      });
+    };
+
+    const unsubscribeLayoutEnd = subscribeLayoutTransitionEnd(() => {
+      if (!deferredResize) return;
+      deferredResize = false;
+      scheduleResize();
+    });
+
     const ro = typeof ResizeObserver === 'undefined'
       ? null
       : new ResizeObserver(() => {
-        if (chart.isDisposed() || rafId !== null) return;
-        rafId = window.requestAnimationFrame(() => {
-          rafId = null;
-          if (!chart.isDisposed()) chart.resize();
-        });
+        if (chart.isDisposed()) return;
+        if (isLayoutTransitioning()) {
+          deferredResize = true;
+          return;
+        }
+        deferredResize = false;
+        scheduleResize();
       });
     ro?.observe(el);
 
     return () => {
+      unsubscribeLayoutEnd();
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;

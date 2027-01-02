@@ -4,6 +4,7 @@ import { ToolIcon } from '@/components/icons/BrandIcon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { SmoothDisclosure } from '@/components/ui/smooth-height';
 import { useI18n } from '@/contexts/I18nContext';
 import { fetchDeviceHealth } from '@/lib/api';
 import { deviceHealthState } from '@/lib/utils';
@@ -146,10 +147,13 @@ function HealthSnapshot({ data }: { data: DeviceHealthResponse }) {
           </p>
           <ul>{tools.filter((tool) => tool.status !== 'not_found').map(renderTool)}</ul>
           {missing.length > 0 && (
-            <details>
-              <summary className="cursor-pointer py-1 font-medium">{t('health.status.not_found')} ({missing.length})</summary>
+            <SmoothDisclosure
+              summary={`${t('health.status.not_found')} (${missing.length})`}
+              summaryClassName="py-1 font-medium text-foreground"
+              contentClassName="pt-1"
+            >
               <ul>{missing.map(renderTool)}</ul>
-            </details>
+            </SmoothDisclosure>
           )}
         </SnapshotDetails>
       )}
@@ -163,10 +167,14 @@ function SnapshotDetails({ historical, children }: React.PropsWithChildren<{ his
   return (
     <>
       <p>{t('health.historical')}</p>
-      <details className="space-y-3 text-muted-foreground">
-        <summary className="cursor-pointer font-medium text-foreground">{t('health.previous')}</summary>
+      <SmoothDisclosure
+        summary={t('health.previous')}
+        className="text-muted-foreground"
+        summaryClassName="py-0.5 font-medium text-foreground"
+        contentClassName="space-y-3 pt-2.5"
+      >
         {children}
-      </details>
+      </SmoothDisclosure>
     </>
   );
 }

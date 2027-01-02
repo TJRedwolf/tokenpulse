@@ -214,7 +214,7 @@ export function ToolModelRankingView({
           <ChevronDown
             aria-hidden="true"
             className={cn(
-              'h-3.5 w-3.5 transition-transform duration-200',
+              'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
               showAllPairs && 'rotate-180'
             )}
           />

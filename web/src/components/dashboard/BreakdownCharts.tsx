@@ -61,7 +61,9 @@ export function BreakdownCharts({
   const [showOtherDetails, setShowOtherDetails] = React.useState(false);
   const [showAllModels, setShowAllModels] = React.useState(false);
   const [canScrollModelsDown, setCanScrollModelsDown] = React.useState(false);
-  const [modelListMaxHeight, setModelListMaxHeight] = React.useState(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+  const modelListMaxHeightRef = React.useRef(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+  const maxHeightRafRef = React.useRef<number | null>(null);
+  const scrollHintRafRef = React.useRef<number | null>(null);
   const toolCardRef = React.useRef<HTMLDivElement | null>(null);
   const modelCardRef = React.useRef<HTMLDivElement | null>(null);
   const [toolNaturalContentEl, setToolNaturalContentEl] = React.useState<HTMLDivElement | null>(null);
@@ -71,10 +73,13 @@ export function BreakdownCharts({
 
   const attachModelListScrollRef = React.useCallback((el: HTMLDivElement | null) => {
     modelListScrollRef.current = el;
+    if (el) {
+      el.style.setProperty('--model-list-max-h', `${modelListMaxHeightRef.current}px`);
+    }
     setModelListScrollEl(el);
   }, []);
 
-  const updateModelListScrollHint = React.useCallback(() => {
+  const updateModelListScrollHintNow = React.useCallback(() => {
     const el = modelListScrollRef.current;
     if (!el) {
       setCanScrollModelsDown(false);
@@ -84,18 +89,47 @@ export function BreakdownCharts({
     setCanScrollModelsDown(remaining > 6);
   }, []);
 
-  const updateModelListMaxHeight = React.useCallback(() => {
+  const updateModelListScrollHint = React.useCallback(() => {
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      updateModelListScrollHintNow();
+      return;
+    }
+    if (scrollHintRafRef.current !== null) return;
+    scrollHintRafRef.current = window.requestAnimationFrame(() => {
+      scrollHintRafRef.current = null;
+      updateModelListScrollHintNow();
+    });
+  }, [updateModelListScrollHintNow]);
+
+  const applyModelListMaxHeight = React.useCallback(
+    (next: number) => {
+      const listEl = modelListScrollRef.current;
+      if (Math.abs(modelListMaxHeightRef.current - next) > 1) {
+        modelListMaxHeightRef.current = next;
+      }
+      if (listEl) {
+        const value = `${modelListMaxHeightRef.current}px`;
+        if (listEl.style.getPropertyValue('--model-list-max-h') !== value) {
+          listEl.style.setProperty('--model-list-max-h', value);
+        }
+      }
+      updateModelListScrollHintNow();
+    },
+    [updateModelListScrollHintNow]
+  );
+
+  const updateModelListMaxHeightNow = React.useCallback(() => {
     const toolCard = toolCardRef.current;
     const modelCard = modelCardRef.current;
     const listEl = modelListScrollRef.current;
     if (!toolCard || !modelCard || !toolNaturalContentEl || !listEl) {
-      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      applyModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
       return;
     }
     const toolCardRect = toolCard.getBoundingClientRect();
     const modelCardRect = modelCard.getBoundingClientRect();
     if (Math.abs(toolCardRect.top - modelCardRect.top) > 8) {
-      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      applyModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
       return;
     }
     const toolBottom = toolNaturalContentEl.getBoundingClientRect().bottom;
@@ -105,42 +139,72 @@ export function BreakdownCharts({
       : 0;
     const available = Math.floor(toolBottom - listTop - toggleReserve);
     const next = Math.max(DEFAULT_MODEL_LIST_MAX_HEIGHT, available);
-    setModelListMaxHeight((prev) => (Math.abs(prev - next) <= 1 ? prev : next));
-  }, [toolNaturalContentEl]);
+    applyModelListMaxHeight(next);
+  }, [toolNaturalContentEl, applyModelListMaxHeight]);
+
+  const scheduleMaxHeightSync = React.useCallback(() => {
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      updateModelListMaxHeightNow();
+      return;
+    }
+    if (maxHeightRafRef.current !== null) return;
+    maxHeightRafRef.current = window.requestAnimationFrame(() => {
+      maxHeightRafRef.current = null;
+      updateModelListMaxHeightNow();
+    });
+  }, [updateModelListMaxHeightNow]);
 
   React.useEffect(() => {
     if (!toolNaturalContentEl || !modelListScrollEl) {
-      setModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
+      applyModelListMaxHeight(DEFAULT_MODEL_LIST_MAX_HEIGHT);
       return;
     }
-    updateModelListMaxHeight();
-    window.addEventListener('resize', updateModelListMaxHeight);
+    updateModelListMaxHeightNow();
+    window.addEventListener('resize', scheduleMaxHeightSync);
     let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(updateModelListMaxHeight);
+      ro = new ResizeObserver(scheduleMaxHeightSync);
       ro.observe(toolNaturalContentEl);
       if (toolCardRef.current) ro.observe(toolCardRef.current);
       if (modelCardRef.current) ro.observe(modelCardRef.current);
     }
     return () => {
-      window.removeEventListener('resize', updateModelListMaxHeight);
+      window.removeEventListener('resize', scheduleMaxHeightSync);
       ro?.disconnect();
+      if (maxHeightRafRef.current !== null) {
+        window.cancelAnimationFrame(maxHeightRafRef.current);
+        maxHeightRafRef.current = null;
+      }
     };
-  }, [toolNaturalContentEl, modelListScrollEl, modelView, showOtherDetails, updateModelListMaxHeight]);
+  }, [
+    toolNaturalContentEl,
+    modelListScrollEl,
+    modelView,
+    showOtherDetails,
+    applyModelListMaxHeight,
+    updateModelListMaxHeightNow,
+    scheduleMaxHeightSync,
+  ]);
 
   React.useEffect(() => {
     if (!modelListScrollEl) {
       setCanScrollModelsDown(false);
       return;
     }
-    updateModelListScrollHint();
+    updateModelListScrollHintNow();
     const ro = new ResizeObserver(updateModelListScrollHint);
     ro.observe(modelListScrollEl);
     for (const child of Array.from(modelListScrollEl.children)) {
       ro.observe(child);
     }
-    return () => ro.disconnect();
-  }, [modelListScrollEl, modelView, showAllModels, modelListMaxHeight, updateModelListScrollHint]);
+    return () => {
+      ro.disconnect();
+      if (scrollHintRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollHintRafRef.current);
+        scrollHintRafRef.current = null;
+      }
+    };
+  }, [modelListScrollEl, modelView, showAllModels, updateModelListScrollHintNow, updateModelListScrollHint]);
 
   const handleToggleAllModels = React.useCallback(() => {
     setShowAllModels((prev) => !prev);
@@ -188,7 +252,6 @@ export function BreakdownCharts({
         toggleModelsBtnRef={toggleModelsBtnRef}
         onScrollList={updateModelListScrollHint}
         canScrollModelsDown={canScrollModelsDown}
-        modelListMaxHeight={modelListMaxHeight}
         byModel={byModel}
         selectedModels={selectedModels}
         isDark={isDark}

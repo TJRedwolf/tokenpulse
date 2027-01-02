@@ -13,6 +13,7 @@ import {
 import { cn, formatTokens } from '@/lib/utils';
 import type { BreakdownItem } from '@/types/api';
 import {
+  DEFAULT_MODEL_LIST_MAX_HEIGHT,
   DEFAULT_VISIBLE_MODELS,
   type BreakdownMetric,
   type FormatItemCostFn,
@@ -237,7 +238,6 @@ export interface ModelBreakdownCardProps {
   toggleModelsBtnRef: React.RefObject<HTMLButtonElement | null>;
   onScrollList: () => void;
   canScrollModelsDown: boolean;
-  modelListMaxHeight: number;
   byModel: BreakdownItem[];
   selectedModels: Set<string>;
   isDark: boolean;
@@ -259,7 +259,6 @@ export function ModelBreakdownCard({
   toggleModelsBtnRef,
   onScrollList,
   canScrollModelsDown,
-  modelListMaxHeight,
   byModel,
   selectedModels,
   isDark,
@@ -366,7 +365,7 @@ export function ModelBreakdownCard({
                 <div
                   ref={attachModelListScrollRef}
                   onScroll={onScrollList}
-                  style={{ maxHeight: `${modelListMaxHeight}px` }}
+                  style={{ maxHeight: `var(--model-list-max-h, ${DEFAULT_MODEL_LIST_MAX_HEIGHT}px)` }}
                   className={cn(
                     'overflow-y-auto',
                     hasOverflow && 'pr-1 [scrollbar-gutter:stable]'
@@ -458,7 +457,7 @@ export function ModelBreakdownCard({
                   <ChevronDown
                     aria-hidden="true"
                     className={cn(
-                      'h-3.5 w-3.5 transition-transform duration-200',
+                      'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
                       showAllModels && 'rotate-180'
                     )}
                   />

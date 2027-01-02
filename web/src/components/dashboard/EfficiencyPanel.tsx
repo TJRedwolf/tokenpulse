@@ -11,6 +11,7 @@ import {
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { splitDimensionValues } from '@/lib/analyticsQuery';
 import {
   computeEfficiencyRows,
@@ -65,6 +66,7 @@ export function EfficiencyPanel({
   const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
   const [scrollEdge, setScrollEdge] = React.useState({ left: false, right: false });
   const toggleBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  const isDesktop = useMediaQuery('(min-width: 640px)');
 
   const handleToggleShowAll = React.useCallback(() => {
     setShowAll((prev) => !prev);
@@ -280,7 +282,8 @@ export function EfficiencyPanel({
               </div>
             ) : (
               <div>
-                {/* Mobile Card List (<sm): show all efficiency metrics cleanly with zero horizontal scrolling */}
+                {/* Mobile Card List (<sm): mounted only below sm breakpoint */}
+                {!isDesktop ? (
                 <div className="sm:hidden">
                   <div className="space-y-2">
                     {primaryMobileRows.map((row) => {
@@ -540,7 +543,7 @@ export function EfficiencyPanel({
                     </CollapsibleSection>
                   )}
                 </div>
-
+                ) : (
                 <div ref={tableCollapseRef} className="relative hidden sm:block">
                   {scrollEdge.right && (
                     <div
@@ -743,6 +746,7 @@ export function EfficiencyPanel({
                     </table>
                   </div>
                 </div>
+                )}
 
                 {sortedRows.length > DEFAULT_VISIBLE_ROWS && (
                   <button
@@ -755,7 +759,7 @@ export function EfficiencyPanel({
                     <ChevronDown
                       aria-hidden="true"
                       className={cn(
-                        'h-3.5 w-3.5 transition-transform duration-200',
+                        'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
                         showAll && 'rotate-180'
                       )}
                     />

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Check, Copy, ExternalLink, Globe, Lock } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { SmoothDisclosure } from '@/components/ui/smooth-height';
 import { TabsContent } from '@/components/ui/tabs';
 import { useAuth } from '@/contexts/AuthContext';
 import { useI18n, type TranslationKey } from '@/contexts/I18nContext';
@@ -598,11 +599,13 @@ function PublishedLinks({
         {copyButton(translate('page.copyLink'), links.link)}
       </div>
       {links.cards.length > 0 && (
-        <details className="border-t border-border/60 pt-1.5">
-          <summary className="cursor-pointer select-none py-1 text-xs font-medium text-muted-foreground hover:text-foreground">
-            {translate('page.embedCodes', { count: links.cards.length })}
-          </summary>
-          <div className="mt-1.5 space-y-2">
+        <SmoothDisclosure
+          summary={translate('page.embedCodes', { count: links.cards.length })}
+          className="border-t border-border/60 pt-1.5"
+          summaryClassName="select-none py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+          contentClassName="pt-1.5"
+        >
+          <div className="space-y-2">
             {links.cards.map(({ kind, markdown, html }) => (
               <div key={kind} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
                 <span className="min-w-0 flex flex-wrap items-center gap-1.5">
@@ -620,7 +623,7 @@ function PublishedLinks({
               </div>
             ))}
           </div>
-        </details>
+        </SmoothDisclosure>
       )}
       {fallback && (
         <label className="block">

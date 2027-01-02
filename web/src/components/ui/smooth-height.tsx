@@ -1,10 +1,11 @@
 import * as React from 'react';
+import { ChevronDown } from 'lucide-react';
 import {
   computeAnchorScrollY,
+  computeClippedCollapsibleHeight,
   computeMotionDuration,
   easeOutDecel,
-  MOTION_EASING,
-  parseTranslateY,
+  lerp,
 } from '@/lib/motion';
 import { cn } from '@/lib/utils';
 
@@ -23,34 +24,108 @@ interface SmoothHeightProps {
 
 const CURTAIN_EXPAND_OFFSET_PX = -6;
 const CURTAIN_COLLAPSE_OFFSET_PX = -4;
+const MAX_ANIMATED_TABLE_ROWS = 24;
 
 function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-/**
- * Schedules a callback after the browser has committed and painted the locked
- * starting frame, preventing heavy DOM-mount frames from swallowing the start
- * of a CSS transition.
- */
-function scheduleAfterPaint(callback: () => void): () => void {
-  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
-    const id = setTimeout(callback, 0);
-    return () => clearTimeout(id);
+function nowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
   }
-  let raf1 = 0;
-  let raf2 = 0;
-  raf1 = window.requestAnimationFrame(() => {
-    raf1 = 0;
-    raf2 = window.requestAnimationFrame(() => {
-      raf2 = 0;
-      callback();
-    });
-  });
+  return Date.now();
+}
+
+interface MotionLoopOptions {
+  durationMs: number;
+  /**
+   * Wait one animation frame before starting the clock so a heavy initial DOM
+   * mount frame doesn't eat the beginning of an expand animation. Set to false
+   * for collapses and mid-flight reversals for instant response.
+   */
+  deferFirstFrame?: boolean;
+  onFrame: (eased: number, rawProgress: number) => void;
+  onComplete: () => void;
+}
+
+/**
+ * Single-timeline rAF animation driver so height, opacity, transform, inner
+ * scrollTop, and window scroll anchoring all advance in exact lockstep within
+ * the same paint frame (zero phase lag, zero transitionend races).
+ */
+function runMotionLoop({
+  durationMs,
+  deferFirstFrame = false,
+  onFrame,
+  onComplete,
+}: MotionLoopOptions): () => void {
+  if (
+    durationMs <= 0 ||
+    typeof window === 'undefined' ||
+    typeof window.requestAnimationFrame !== 'function'
+  ) {
+    onFrame(1, 1);
+    onComplete();
+    return () => {};
+  }
+
+  let rafId = 0;
+  let fallbackTimer: number | null = null;
+  let finished = false;
+  let startTime: number | null = deferFirstFrame ? null : nowMs();
+  let waitingMountFrame = deferFirstFrame;
+
+  const cleanup = () => {
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const finishNow = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onFrame(1, 1);
+    onComplete();
+  };
+
+  const tick = (frameNow: number) => {
+    if (finished) return;
+    if (waitingMountFrame) {
+      waitingMountFrame = false;
+      startTime = frameNow;
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
+    if (startTime === null) {
+      startTime = frameNow;
+    }
+    const elapsed = Math.max(0, frameNow - startTime);
+    const raw = Math.min(1, elapsed / durationMs);
+    const eased = easeOutDecel(raw);
+    onFrame(eased, raw);
+    if (raw < 1) {
+      rafId = window.requestAnimationFrame(tick);
+    } else {
+      finished = true;
+      cleanup();
+      onComplete();
+    }
+  };
+
+  rafId = window.requestAnimationFrame(tick);
+  fallbackTimer = window.setTimeout(finishNow, durationMs + 180);
+
   return () => {
-    if (raf1) window.cancelAnimationFrame(raf1);
-    if (raf2) window.cancelAnimationFrame(raf2);
+    finished = true;
+    cleanup();
   };
 }
 
@@ -60,16 +135,48 @@ interface CollapseScrollAnchor {
 }
 
 let cancelActiveCollapseAnchor: (() => void) | null = null;
+let overflowAnchorLockCount = 0;
+let savedOverflowAnchor: string | null = null;
+
+/**
+ * Temporarily disables browser CSS scroll anchoring (`overflow-anchor: none`)
+ * during collapse animations and React unmount commits so Chromium doesn't
+ * silently shift window.scrollY and cause ratchet drift across repeated toggles.
+ */
+function acquireOverflowAnchorLock(): () => void {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return () => {};
+  }
+  const root = document.documentElement;
+  if (overflowAnchorLockCount === 0) {
+    savedOverflowAnchor = root.style.overflowAnchor;
+    root.style.overflowAnchor = 'none';
+  }
+  overflowAnchorLockCount += 1;
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    overflowAnchorLockCount = Math.max(0, overflowAnchorLockCount - 1);
+    if (overflowAnchorLockCount === 0 && savedOverflowAnchor !== null) {
+      root.style.overflowAnchor = savedOverflowAnchor;
+      savedOverflowAnchor = null;
+    }
+  };
+}
+
+const ANCHOR_TOP_BREATHING_PX = 24;
 
 /**
  * Keeps a collapse/expand toggle button pinned at its pre-collapse viewport Y
- * while content above it shrinks, so the user's pointer stays right on the
- * button without jumping to an arbitrary page position. Stops automatically
- * when reaching scrollY=0, when the collapse finishes, or on manual user scroll.
+ * ONLY when the collapsing subject has actually scrolled above the viewport
+ * (`subjectTop < 0`). When the subject is already visible on screen, returns
+ * null so repeated expand/collapse toggles never ratchet the card downward.
  */
 function createCollapseScrollAnchor(
   anchorEl: HTMLElement | null | undefined,
-  animateFrames: boolean
+  subjectEl?: HTMLElement | null
 ): CollapseScrollAnchor | null {
   cancelActiveCollapseAnchor?.();
   cancelActiveCollapseAnchor = null;
@@ -77,17 +184,40 @@ function createCollapseScrollAnchor(
   if (!anchorEl || typeof window === 'undefined' || window.scrollY <= 0) {
     return null;
   }
+  if (anchorEl.getClientRects().length === 0) {
+    return null;
+  }
+
+  let minScrollY = 0;
+  if (subjectEl) {
+    if (subjectEl.getClientRects().length === 0) {
+      return null;
+    }
+    const subjectTop = subjectEl.getBoundingClientRect().top;
+    // Subject starts inside the viewport: user did not scroll past it, so do not
+    // pull scrollY upward (which would push the card progressively lower each cycle).
+    if (subjectTop >= 0) {
+      return null;
+    }
+    minScrollY = Math.max(0, window.scrollY + subjectTop - ANCHOR_TOP_BREATHING_PX);
+  }
 
   const anchorTop = anchorEl.getBoundingClientRect().top;
   let active = true;
-  let rafId = 0;
+  const releaseAnchorLock = acquireOverflowAnchorLock();
 
   const sync = () => {
     if (!active || !anchorEl.isConnected) return;
+    if (window.scrollY <= minScrollY) {
+      stop();
+      return;
+    }
     const nextY = computeAnchorScrollY(
       window.scrollY,
       anchorEl.getBoundingClientRect().top,
-      anchorTop
+      anchorTop,
+      0.25,
+      minScrollY
     );
     if (nextY !== null) {
       window.scrollTo(0, nextY);
@@ -97,16 +227,14 @@ function createCollapseScrollAnchor(
   const stop = () => {
     if (!active) return;
     active = false;
-    if (rafId) {
-      window.cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
     window.removeEventListener('wheel', stop);
     window.removeEventListener('touchstart', stop);
+    window.removeEventListener('pointerdown', stop);
     window.removeEventListener('keydown', onKeyDown);
     if (cancelActiveCollapseAnchor === stop) {
       cancelActiveCollapseAnchor = null;
     }
+    releaseAnchorLock();
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -125,63 +253,11 @@ function createCollapseScrollAnchor(
 
   window.addEventListener('wheel', stop, { passive: true });
   window.addEventListener('touchstart', stop, { passive: true });
+  window.addEventListener('pointerdown', stop, { passive: true });
   window.addEventListener('keydown', onKeyDown);
   cancelActiveCollapseAnchor = stop;
 
-  if (animateFrames && typeof window.requestAnimationFrame === 'function') {
-    const tick = () => {
-      if (!active) return;
-      sync();
-      if (window.scrollY <= 0) {
-        stop();
-        return;
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-  }
-
   return { sync, stop };
-}
-
-/**
- * Smoothly animates a scroll container's scrollTop back to 0 in lockstep with
- * a collapse transition so scrollTop never fights against shrinking height.
- */
-function animateScrollTopToZero(el: HTMLElement, durationMs: number): () => void {
-  const startTop = el.scrollTop;
-  if (startTop <= 1) return () => {};
-  if (prefersReducedMotion() || typeof window.requestAnimationFrame !== 'function') {
-    el.scrollTop = 0;
-    return () => {};
-  }
-
-  // Finish slightly ahead of height hitting 0 so scrollTop never collides with maxScrollTop.
-  const dur = Math.max(120, Math.round(durationMs * 0.85));
-  let rafId = 0;
-  let startTime: number | null = null;
-
-  const cancel = () => {
-    if (rafId) {
-      window.cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-  };
-
-  const step = (now: number) => {
-    if (startTime === null) startTime = now;
-    const progress = Math.min(1, (now - startTime) / dur);
-    const eased = easeOutDecel(progress);
-    el.scrollTop = Math.max(0, startTop * (1 - eased));
-    if (progress < 1) {
-      rafId = window.requestAnimationFrame(step);
-    } else {
-      rafId = 0;
-    }
-  };
-
-  rafId = window.requestAnimationFrame(step);
-  return cancel;
 }
 
 /**
@@ -202,23 +278,18 @@ export function SmoothHeight({
   const prevWidthRef = React.useRef<number | null>(null);
   const prevKeyRef = React.useRef<string | number | undefined>(transitionKey);
   const animatingRef = React.useRef(false);
-  const timerRef = React.useRef<number | null>(null);
-  const cancelFrameRef = React.useRef<(() => void) | null>(null);
+  const currentHeightRef = React.useRef<number | null>(null);
+  const cancelLoopRef = React.useRef<(() => void) | null>(null);
   const keyedMode = transitionKey !== undefined;
 
   const clearStyles = React.useCallback((outer: HTMLDivElement, inner: HTMLDivElement) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    cancelFrameRef.current?.();
-    cancelFrameRef.current = null;
+    cancelLoopRef.current?.();
+    cancelLoopRef.current = null;
     animatingRef.current = false;
-    outer.style.transition = '';
+    currentHeightRef.current = null;
     outer.style.height = '';
     outer.style.overflow = '';
     outer.style.contain = '';
-    inner.style.transition = '';
     inner.style.opacity = '';
     inner.style.willChange = '';
     prevHeightRef.current = inner.getBoundingClientRect().height;
@@ -233,12 +304,8 @@ export function SmoothHeight({
       nextHeight: number,
       crossfadeContent: boolean
     ) => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      cancelFrameRef.current?.();
-      cancelFrameRef.current = null;
+      cancelLoopRef.current?.();
+      cancelLoopRef.current = null;
 
       const delta = Math.abs(nextHeight - fromHeight);
       if (prefersReducedMotion()) {
@@ -252,30 +319,32 @@ export function SmoothHeight({
           return;
         }
         // Subtle content settle fade even when tab height happens to match.
-        inner.style.transition = 'none';
         inner.style.opacity = '0.68';
         inner.style.willChange = 'opacity';
-        cancelFrameRef.current = scheduleAfterPaint(() => {
-          cancelFrameRef.current = null;
-          inner.style.transition = 'opacity 160ms ease-out';
-          inner.style.opacity = '1';
-          timerRef.current = window.setTimeout(() => {
-            clearStyles(outer, inner);
-          }, 220);
-        });
+        animatingRef.current = true;
         prevHeightRef.current = nextHeight;
+
+        cancelLoopRef.current = runMotionLoop({
+          durationMs: 160,
+          deferFirstFrame: false,
+          onFrame: (eased) => {
+            inner.style.opacity = String(lerp(0.68, 1, eased));
+          },
+          onComplete: () => {
+            clearStyles(outer, inner);
+          },
+        });
         return;
       }
 
       const dur = computeMotionDuration(delta, 'resize', durationMs);
 
-      outer.style.transition = 'none';
       outer.style.height = `${fromHeight}px`;
       outer.style.overflow = 'hidden';
       outer.style.contain = 'layout';
+      currentHeightRef.current = fromHeight;
 
       if (crossfadeContent) {
-        inner.style.transition = 'none';
         inner.style.opacity = '0.68';
         inner.style.willChange = 'opacity';
       }
@@ -283,21 +352,32 @@ export function SmoothHeight({
       animatingRef.current = true;
       prevHeightRef.current = nextHeight;
 
-      cancelFrameRef.current = scheduleAfterPaint(() => {
-        cancelFrameRef.current = null;
-        const settledTarget = inner.getBoundingClientRect().height;
-        outer.style.transition = `height ${dur}ms ${MOTION_EASING}`;
-        outer.style.height = `${settledTarget}px`;
-        prevHeightRef.current = settledTarget;
+      let targetHeight = nextHeight;
+      let targetMeasured = false;
 
-        if (crossfadeContent) {
-          inner.style.transition = `opacity ${Math.min(180, Math.round(dur * 0.75))}ms ease-out`;
-          inner.style.opacity = '1';
-        }
-
-        timerRef.current = window.setTimeout(() => {
+      cancelLoopRef.current = runMotionLoop({
+        durationMs: dur,
+        deferFirstFrame: crossfadeContent,
+        onFrame: (eased, raw) => {
+          if (!targetMeasured) {
+            targetMeasured = true;
+            const liveTarget = inner.getBoundingClientRect().height;
+            if (liveTarget > 0) {
+              targetHeight = liveTarget;
+              prevHeightRef.current = liveTarget;
+            }
+          }
+          const h = lerp(fromHeight, targetHeight, eased);
+          currentHeightRef.current = h;
+          outer.style.height = `${h}px`;
+          if (crossfadeContent) {
+            const fadeT = Math.min(1, raw / 0.75);
+            inner.style.opacity = String(lerp(0.68, 1, easeOutDecel(fadeT)));
+          }
+        },
+        onComplete: () => {
           clearStyles(outer, inner);
-        }, dur + 90);
+        },
       });
     },
     [durationMs, clearStyles]
@@ -307,13 +387,6 @@ export function SmoothHeight({
     const outer = outerRef.current;
     const inner = innerRef.current;
     if (!outer || !inner || typeof ResizeObserver === 'undefined') return;
-
-    const handleTransitionEnd = (e: TransitionEvent) => {
-      if (e.target !== outer || e.propertyName !== 'height') return;
-      clearStyles(outer, inner);
-    };
-
-    outer.addEventListener('transitionend', handleTransitionEnd);
 
     const ro = new ResizeObserver(() => {
       const nextHeight = inner.getBoundingClientRect().height;
@@ -339,7 +412,7 @@ export function SmoothHeight({
       }
 
       const fromHeight = animatingRef.current
-        ? outer.getBoundingClientRect().height
+        ? (currentHeightRef.current ?? outer.getBoundingClientRect().height)
         : prevHeightRef.current;
       prevWidthRef.current = currentWidth;
       animateHeight(outer, inner, fromHeight, nextHeight, false);
@@ -348,7 +421,6 @@ export function SmoothHeight({
     ro.observe(inner);
 
     return () => {
-      outer.removeEventListener('transitionend', handleTransitionEnd);
       ro.disconnect();
       clearStyles(outer, inner);
     };
@@ -364,7 +436,7 @@ export function SmoothHeight({
     if (!outer || !inner) return;
 
     const fromHeight = animatingRef.current
-      ? outer.getBoundingClientRect().height
+      ? (currentHeightRef.current ?? outer.getBoundingClientRect().height)
       : (prevHeightRef.current ?? inner.getBoundingClientRect().height);
     const nextHeight = inner.getBoundingClientRect().height;
     prevWidthRef.current = outer.getBoundingClientRect().width;
@@ -393,7 +465,8 @@ interface CollapsibleSectionProps {
   resetKey?: string | number;
   /**
    * Optional scroll container whose scrollTop should glide back to 0 in sync
-   * with the collapse animation.
+   * with the collapse animation and whose visible viewport clamps off-screen
+   * height so clipped regions never animate invisibly.
    */
   scrollContainerRef?: React.RefObject<HTMLElement | null>;
   /**
@@ -403,11 +476,19 @@ interface CollapsibleSectionProps {
   anchorRef?: React.RefObject<HTMLElement | null>;
 }
 
+interface CollapsibleAnimState {
+  active: boolean;
+  height: number;
+  opacity: number;
+  translateY: number;
+}
+
 /**
- * True curtain-style expand/collapse container: keeps children mounted and
- * visible while folding shut, locks the start frame before starting the
- * transition on the next paint frame, seamlessly handles mid-flight reversals,
- * and keeps the wrapper locked at height 0 until React unmounts it.
+ * True curtain-style expand/collapse container driven on a single rAF timeline:
+ * - Instant collapse and mid-flight reversal without double-rAF lag
+ * - Lockstep height, opacity, transform, inner scrollTop, and page scroll anchor
+ * - Viewport-aware clamping when nested inside a max-height scroll container
+ * - Automatic short-circuit when hidden (e.g. inactive responsive breakpoint)
  */
 export function CollapsibleSection({
   open,
@@ -428,35 +509,45 @@ export function CollapsibleSection({
   const innerRef = React.useRef<HTMLDivElement | null>(null);
   const prevOpenRef = React.useRef(open);
   const prevResetKeyRef = React.useRef(resetKey);
-  const timerRef = React.useRef<number | null>(null);
-  const cancelFrameRef = React.useRef<(() => void) | null>(null);
-  const cancelScrollRef = React.useRef<(() => void) | null>(null);
+  const cancelLoopRef = React.useRef<(() => void) | null>(null);
   const anchorHandleRef = React.useRef<CollapseScrollAnchor | null>(null);
-  const cleanupListenerRef = React.useRef<(() => void) | null>(null);
+  const releaseOverflowLockRef = React.useRef<(() => void) | null>(null);
+  const animStateRef = React.useRef<CollapsibleAnimState>({
+    active: false,
+    height: 0,
+    opacity: open ? 1 : 0,
+    translateY: 0,
+  });
 
   const cancelPending = React.useCallback((stopAnchor = true) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    cancelFrameRef.current?.();
-    cancelFrameRef.current = null;
-    cancelScrollRef.current?.();
-    cancelScrollRef.current = null;
-    cleanupListenerRef.current?.();
-    cleanupListenerRef.current = null;
+    cancelLoopRef.current?.();
+    cancelLoopRef.current = null;
+    animStateRef.current.active = false;
     if (stopAnchor) {
       anchorHandleRef.current?.stop();
       anchorHandleRef.current = null;
+      releaseOverflowLockRef.current?.();
+      releaseOverflowLockRef.current = null;
     }
   }, []);
 
-  // Final synchronous anchor sync right after collapsed content unmounts.
+  // Final synchronous anchor sync & post-paint overflow-anchor unlock right after collapsed content unmounts.
   React.useLayoutEffect(() => {
-    if (rendered || open || !anchorHandleRef.current) return;
-    anchorHandleRef.current.sync();
-    anchorHandleRef.current.stop();
-    anchorHandleRef.current = null;
+    if (rendered || open) return;
+    if (anchorHandleRef.current) {
+      anchorHandleRef.current.sync();
+      anchorHandleRef.current.stop();
+      anchorHandleRef.current = null;
+    }
+    if (releaseOverflowLockRef.current) {
+      const release = releaseOverflowLockRef.current;
+      releaseOverflowLockRef.current = null;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => release());
+      } else {
+        release();
+      }
+    }
   }, [rendered, open]);
 
   React.useLayoutEffect(() => {
@@ -467,157 +558,240 @@ export function CollapsibleSection({
 
     if (wasOpen === open) return;
 
+    const wasAnimating = animStateRef.current.active;
+    const prevState = { ...animStateRef.current };
     cancelPending(true);
 
     const outer = outerRef.current;
     const inner = innerRef.current;
+    const isHidden = !outer || !inner || outer.getClientRects().length === 0;
     const reduced = prefersReducedMotion();
 
-    if (!outer || !inner || reduced || (!open && resetChanged)) {
+    if (isHidden || reduced || (!open && resetChanged)) {
       if (outer && inner && open) {
-        outer.style.transition = '';
         outer.style.height = '';
         outer.style.overflow = '';
         outer.style.contain = '';
-        inner.style.transition = '';
         inner.style.opacity = '';
         inner.style.transform = '';
         inner.style.willChange = '';
       }
       if (!open) {
-        if (!resetChanged && reduced) {
-          anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, false);
+        if (!isHidden && !resetChanged) {
+          releaseOverflowLockRef.current = acquireOverflowAnchorLock();
+          if (reduced) {
+            anchorHandleRef.current = createCollapseScrollAnchor(
+              anchorRef?.current,
+              scrollContainerRef?.current ?? outer
+            );
+          }
         }
         if (scrollContainerRef?.current) {
           scrollContainerRef.current.scrollTop = 0;
         }
+        animStateRef.current = { active: false, height: 0, opacity: 0, translateY: 0 };
         setRendered(false);
+      } else {
+        animStateRef.current = { active: false, height: 0, opacity: 1, translateY: 0 };
       }
       return;
     }
 
-    if (open) {
-      const fromHeight = outer.style.height ? outer.getBoundingClientRect().height : 0;
-      const computedInner = window.getComputedStyle(inner);
-      const fromOpacity =
-        fromHeight > 0 ? Number.parseFloat(computedInner.opacity) || 0 : 0;
-      const fromTranslateY =
-        fromHeight > 0 ? parseTranslateY(computedInner.transform) : CURTAIN_EXPAND_OFFSET_PX;
-      const initialTargetHeight = inner.getBoundingClientRect().height;
+    const scrollContainer = scrollContainerRef?.current ?? null;
 
-      outer.style.transition = 'none';
+    if (open) {
+      const fromHeight = wasAnimating ? prevState.height : 0;
+      const fromOpacity = wasAnimating ? prevState.opacity : 0;
+      const fromTranslateY = wasAnimating ? prevState.translateY : CURTAIN_EXPAND_OFFSET_PX;
+
+      const fullTargetHeight = inner.getBoundingClientRect().height;
+      let targetHeight = fullTargetHeight;
+
+      // When expanding inside a bounded scroll container, animate only through the
+      // visible slice (then release height to auto on completion) so tall overflow
+      // lists don't rush past the fold in 30ms and spin invisibly for 300ms.
+      if (scrollContainer && fullTargetHeight > 1) {
+        const containerMaxHeight = Number.parseFloat(
+          window.getComputedStyle(scrollContainer).maxHeight
+        );
+        if (Number.isFinite(containerMaxHeight) && containerMaxHeight > 0) {
+          const containerRect = scrollContainer.getBoundingClientRect();
+          const outerTopInContainer =
+            outer.getBoundingClientRect().top - containerRect.top + scrollContainer.scrollTop;
+          const remainingVisible = Math.max(0, containerMaxHeight - outerTopInContainer);
+          if (remainingVisible > 0) {
+            targetHeight = computeClippedCollapsibleHeight(
+              fullTargetHeight,
+              remainingVisible,
+              scrollContainer.scrollTop
+            );
+          }
+        }
+      }
+
+      if (Math.abs(targetHeight - fromHeight) <= 1) {
+        outer.style.height = '';
+        outer.style.overflow = '';
+        outer.style.contain = '';
+        inner.style.opacity = '';
+        inner.style.transform = '';
+        inner.style.willChange = '';
+        animStateRef.current = { active: false, height: fullTargetHeight, opacity: 1, translateY: 0 };
+        return;
+      }
+
       outer.style.height = `${fromHeight}px`;
       outer.style.overflow = 'hidden';
       outer.style.contain = 'layout';
 
-      inner.style.transition = 'none';
       inner.style.opacity = String(fromOpacity);
       inner.style.transform = `translate3d(0, ${fromTranslateY}px, 0)`;
       inner.style.willChange = 'transform, opacity';
 
+      const dur = computeMotionDuration(Math.abs(targetHeight - fromHeight), 'expand', durationMs);
+      animStateRef.current = {
+        active: true,
+        height: fromHeight,
+        opacity: fromOpacity,
+        translateY: fromTranslateY,
+      };
+
       const finishOpen = () => {
         cancelPending();
-        outer.style.transition = '';
         outer.style.height = '';
         outer.style.overflow = '';
         outer.style.contain = '';
-        inner.style.transition = '';
         inner.style.opacity = '';
         inner.style.transform = '';
         inner.style.willChange = '';
+        animStateRef.current = { active: false, height: fullTargetHeight, opacity: 1, translateY: 0 };
       };
 
-      cancelFrameRef.current = scheduleAfterPaint(() => {
-        cancelFrameRef.current = null;
-        const targetHeight = inner.getBoundingClientRect().height || initialTargetHeight;
-        const dur = computeMotionDuration(Math.abs(targetHeight - fromHeight), 'expand', durationMs);
+      cancelLoopRef.current = runMotionLoop({
+        durationMs: dur,
+        // Defer 1 frame only on fresh mount; mid-flight reversals start immediately.
+        deferFirstFrame: !wasAnimating,
+        onFrame: (eased, raw) => {
+          const curHeight = lerp(fromHeight, targetHeight, eased);
+          const fadeEased = easeOutDecel(Math.min(1, raw / 0.85));
+          const curOpacity = lerp(fromOpacity, 1, fadeEased);
+          const curTranslateY = lerp(fromTranslateY, 0, eased);
 
-        if (Math.abs(targetHeight - fromHeight) <= 1) {
-          finishOpen();
-          return;
-        }
+          animStateRef.current = {
+            active: true,
+            height: curHeight,
+            opacity: curOpacity,
+            translateY: curTranslateY,
+          };
 
-        outer.style.transition = `height ${dur}ms ${MOTION_EASING}`;
-        outer.style.height = `${targetHeight}px`;
-
-        inner.style.transition = `opacity ${Math.round(dur * 0.85)}ms ease-out, transform ${dur}ms ${MOTION_EASING}`;
-        inner.style.opacity = '1';
-        inner.style.transform = 'translate3d(0, 0, 0)';
-
-        const onEnd = (e: TransitionEvent) => {
-          if (e.target !== outer || e.propertyName !== 'height') return;
-          finishOpen();
-        };
-        outer.addEventListener('transitionend', onEnd);
-        cleanupListenerRef.current = () => outer.removeEventListener('transitionend', onEnd);
-        timerRef.current = window.setTimeout(finishOpen, dur + 90);
+          outer.style.height = `${curHeight}px`;
+          inner.style.opacity = String(curOpacity);
+          inner.style.transform = `translate3d(0, ${curTranslateY}px, 0)`;
+        },
+        onComplete: finishOpen,
       });
     } else {
-      const fromHeight = outer.getBoundingClientRect().height;
-      if (fromHeight <= 1) {
-        if (scrollContainerRef?.current) {
-          scrollContainerRef.current.scrollTop = 0;
+      const measuredHeight = wasAnimating ? prevState.height : outer.getBoundingClientRect().height;
+      if (measuredHeight <= 1) {
+        if (scrollContainer) {
+          scrollContainer.scrollTop = 0;
         }
+        animStateRef.current = { active: false, height: 0, opacity: 0, translateY: 0 };
         setRendered(false);
         return;
       }
 
-      const computedInner = window.getComputedStyle(inner);
-      const fromOpacity = Number.parseFloat(computedInner.opacity);
-      const safeOpacity = Number.isFinite(fromOpacity) ? fromOpacity : 1;
-      const fromTranslateY = parseTranslateY(computedInner.transform);
+      const startScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+      let fromHeight = measuredHeight;
 
-      outer.style.transition = 'none';
+      // Clamp off-screen clipped tail before collapsing so the visible bottom
+      // edge starts moving immediately instead of stalling behind faded blank space.
+      if (scrollContainer) {
+        const containerRect = scrollContainer.getBoundingClientRect();
+        const outerRect = outer.getBoundingClientRect();
+        const visibleSlice = Math.max(0, containerRect.bottom - Math.max(outerRect.top, containerRect.top));
+        if (visibleSlice > 0) {
+          fromHeight = computeClippedCollapsibleHeight(
+            measuredHeight,
+            visibleSlice,
+            startScrollTop
+          );
+        }
+      }
+
+      const fromOpacity = wasAnimating ? prevState.opacity : 1;
+      const fromTranslateY = wasAnimating ? prevState.translateY : 0;
+
       outer.style.height = `${fromHeight}px`;
       outer.style.overflow = 'hidden';
       outer.style.contain = 'layout';
 
-      inner.style.transition = 'none';
-      inner.style.opacity = String(safeOpacity);
+      inner.style.opacity = String(fromOpacity);
       inner.style.transform = `translate3d(0, ${fromTranslateY}px, 0)`;
       inner.style.willChange = 'transform, opacity';
 
       const dur = computeMotionDuration(fromHeight, 'collapse', durationMs);
-      anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, true);
+      releaseOverflowLockRef.current = acquireOverflowAnchorLock();
+      anchorHandleRef.current = createCollapseScrollAnchor(
+        anchorRef?.current,
+        scrollContainer ?? outer
+      );
+
+      animStateRef.current = {
+        active: true,
+        height: fromHeight,
+        opacity: fromOpacity,
+        translateY: fromTranslateY,
+      };
 
       const finishClose = () => {
         cancelPending(false);
         // Keep height: 0px / overflow: hidden / opacity: 0 intact until React
         // unmounts the wrapper so collapsed content never flashes back open.
-        outer.style.transition = 'none';
         outer.style.height = '0px';
         outer.style.overflow = 'hidden';
         outer.style.contain = 'layout';
-        inner.style.transition = 'none';
         inner.style.opacity = '0';
         inner.style.willChange = '';
-        anchorHandleRef.current?.sync();
-        if (scrollContainerRef?.current && scrollContainerRef.current.scrollTop > 0) {
-          scrollContainerRef.current.scrollTop = 0;
+        if (scrollContainer && scrollContainer.scrollTop > 0) {
+          scrollContainer.scrollTop = 0;
         }
+        anchorHandleRef.current?.sync();
+        animStateRef.current = { active: false, height: 0, opacity: 0, translateY: 0 };
         setRendered(false);
       };
 
-      cancelFrameRef.current = scheduleAfterPaint(() => {
-        cancelFrameRef.current = null;
-        outer.style.transition = `height ${dur}ms ${MOTION_EASING}`;
-        outer.style.height = '0px';
+      cancelLoopRef.current = runMotionLoop({
+        durationMs: dur,
+        deferFirstFrame: false,
+        onFrame: (eased, raw) => {
+          const curHeight = lerp(fromHeight, 0, eased);
+          const fadeEased = easeOutDecel(Math.min(1, raw / 0.65));
+          const slideEased = easeOutDecel(Math.min(1, raw / 0.85));
+          const curOpacity = lerp(fromOpacity, 0, fadeEased);
+          const curTranslateY = lerp(fromTranslateY, CURTAIN_COLLAPSE_OFFSET_PX, slideEased);
 
-        inner.style.transition = `opacity ${Math.round(dur * 0.65)}ms ease-out, transform ${Math.round(dur * 0.85)}ms ${MOTION_EASING}`;
-        inner.style.opacity = '0';
-        inner.style.transform = `translate3d(0, ${CURTAIN_COLLAPSE_OFFSET_PX}px, 0)`;
+          animStateRef.current = {
+            active: true,
+            height: curHeight,
+            opacity: curOpacity,
+            translateY: curTranslateY,
+          };
 
-        if (scrollContainerRef?.current && scrollContainerRef.current.scrollTop > 0) {
-          cancelScrollRef.current = animateScrollTopToZero(scrollContainerRef.current, dur);
-        }
+          outer.style.height = `${curHeight}px`;
+          inner.style.opacity = String(curOpacity);
+          inner.style.transform = `translate3d(0, ${curTranslateY}px, 0)`;
 
-        const onEnd = (e: TransitionEvent) => {
-          if (e.target !== outer || e.propertyName !== 'height') return;
-          finishClose();
-        };
-        outer.addEventListener('transitionend', onEnd);
-        cleanupListenerRef.current = () => outer.removeEventListener('transitionend', onEnd);
-        timerRef.current = window.setTimeout(finishClose, dur + 90);
+          if (scrollContainer && startScrollTop > 1) {
+            // Glide scrollTop to 0 slightly ahead of height reaching 0.
+            const scrollEased = easeOutDecel(Math.min(1, raw / 0.85));
+            scrollContainer.scrollTop = Math.max(0, startScrollTop * (1 - scrollEased));
+          }
+
+          // Synchronize scroll anchor in the same frame before paint (0 phase lag).
+          anchorHandleRef.current?.sync();
+        },
+        onComplete: finishClose,
       });
     }
   }, [open, durationMs, resetKey, scrollContainerRef, anchorRef, cancelPending]);
@@ -635,19 +809,80 @@ export function CollapsibleSection({
   );
 }
 
+export interface SmoothDisclosureProps {
+  summary: React.ReactNode;
+  children: React.ReactNode;
+  defaultOpen?: boolean;
+  className?: string;
+  summaryClassName?: string;
+  contentClassName?: string;
+  chevronClassName?: string;
+}
+
+/**
+ * Accessible smooth replacement for native `<details>` with rotating chevron
+ * and single-timeline CollapsibleSection animation.
+ */
+export function SmoothDisclosure({
+  summary,
+  children,
+  defaultOpen = false,
+  className,
+  summaryClassName,
+  contentClassName,
+  chevronClassName,
+}: SmoothDisclosureProps) {
+  const [open, setOpen] = React.useState(defaultOpen);
+  const contentId = React.useId();
+
+  return (
+    <div className={cn('min-w-0', className)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={contentId}
+        onClick={() => setOpen((prev) => !prev)}
+        className={cn(
+          'inline-flex max-w-full cursor-pointer items-center gap-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-strong rounded-sm',
+          summaryClassName
+        )}
+      >
+        <ChevronDown
+          aria-hidden="true"
+          className={cn(
+            'h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+            !open && '-rotate-90',
+            chevronClassName
+          )}
+        />
+        <span className="min-w-0">{summary}</span>
+      </button>
+      <CollapsibleSection open={open} contentClassName={contentClassName}>
+        <div id={contentId}>{children}</div>
+      </CollapsibleSection>
+    </div>
+  );
+}
+
 interface SmoothTableCollapseOptions {
   durationMs?: number;
   resetKey?: string | number;
   anchorRef?: React.RefObject<HTMLElement | null>;
 }
 
+interface TableAnimState {
+  active: boolean;
+  height: number;
+  opacity: number;
+  footOffset: number;
+}
+
 /**
- * Smooth curtain expand/collapse for HTML <table> wrappers: keeps overflow <tr>
- * rows mounted while animating the wrapper by the exact net height of the
- * overflow rows (preserving horizontal scrollbars and borders), glides any
- * <tfoot> seamlessly along the moving bottom edge, softly fades overflow rows,
- * optionally keeps the toggle button pinned under the user's pointer while
- * collapsing, and only releases locked styles AFTER React commits sliced rows.
+ * Smooth curtain expand/collapse for HTML <table> wrappers on a single rAF
+ * timeline: keeps overflow <tr> rows mounted while animating wrapper height,
+ * translates <tfoot> cells individually so sticky left-0 columns stay pinned
+ * during horizontal scroll, avoids per-row getComputedStyle layout thrashing,
+ * and synchronizes scroll anchoring in the same paint frame.
  */
 export function useSmoothTableCollapse(
   expanded: boolean,
@@ -663,47 +898,51 @@ export function useSmoothTableCollapse(
   }
   const prevExpandedRef = React.useRef(expanded);
   const prevResetKeyRef = React.useRef(resetKey);
+  const prevTotalCountRef = React.useRef(totalCount);
   const pendingStyleClearRef = React.useRef(false);
-  const timerRef = React.useRef<number | null>(null);
-  const cancelFrameRef = React.useRef<(() => void) | null>(null);
+  const cancelLoopRef = React.useRef<(() => void) | null>(null);
   const anchorHandleRef = React.useRef<CollapseScrollAnchor | null>(null);
-  const cleanupListenerRef = React.useRef<(() => void) | null>(null);
+  const releaseOverflowLockRef = React.useRef<(() => void) | null>(null);
+  const animStateRef = React.useRef<TableAnimState>({
+    active: false,
+    height: 0,
+    opacity: expanded ? 1 : 0,
+    footOffset: 0,
+  });
 
   const cancelPending = React.useCallback((stopAnchor = true) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    cancelFrameRef.current?.();
-    cancelFrameRef.current = null;
-    cleanupListenerRef.current?.();
-    cleanupListenerRef.current = null;
+    cancelLoopRef.current?.();
+    cancelLoopRef.current = null;
+    animStateRef.current.active = false;
     if (stopAnchor) {
       anchorHandleRef.current?.stop();
       anchorHandleRef.current = null;
+      releaseOverflowLockRef.current?.();
+      releaseOverflowLockRef.current = null;
     }
   }, []);
 
   const clearTableAnimStyles = React.useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
-    el.style.transition = '';
     el.style.height = '';
     el.style.overflow = '';
     el.style.contain = '';
 
     const tfoot = el.querySelector('tfoot') as HTMLElement | null;
     if (tfoot) {
-      tfoot.style.transition = '';
-      tfoot.style.transform = '';
-      tfoot.style.position = '';
       tfoot.style.zIndex = '';
-      tfoot.style.willChange = '';
+      const cells = tfoot.querySelectorAll('tr > td, tr > th');
+      cells.forEach((node) => {
+        const cell = node as HTMLElement;
+        cell.style.transform = '';
+        cell.style.willChange = '';
+        cell.style.zIndex = '';
+      });
     }
 
     const rows = el.querySelectorAll('tbody > tr');
     rows.forEach((node) => {
       const tr = node as HTMLElement;
-      tr.style.transition = '';
       tr.style.opacity = '';
     });
   }, []);
@@ -716,15 +955,30 @@ export function useSmoothTableCollapse(
     anchorHandleRef.current?.sync();
     anchorHandleRef.current?.stop();
     anchorHandleRef.current = null;
+    if (releaseOverflowLockRef.current) {
+      const release = releaseOverflowLockRef.current;
+      releaseOverflowLockRef.current = null;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => release());
+      } else {
+        release();
+      }
+    }
   }, [keepExpanded, expanded, clearTableAnimStyles]);
 
   React.useLayoutEffect(() => {
     const wasExpanded = prevExpandedRef.current;
     const resetChanged = prevResetKeyRef.current !== resetKey;
+    const totalChanged = prevTotalCountRef.current !== totalCount;
     prevExpandedRef.current = expanded;
     prevResetKeyRef.current = resetKey;
+    prevTotalCountRef.current = totalCount;
 
     if (totalCount <= defaultCount) {
+      if (animStateRef.current.active) {
+        cancelPending(true);
+        clearTableAnimStyles(containerRef.current);
+      }
       if (!expanded && keepExpanded) {
         cancelPending(true);
         pendingStyleClearRef.current = true;
@@ -732,8 +986,24 @@ export function useSmoothTableCollapse(
       }
       return;
     }
-    if (wasExpanded === expanded) return;
 
+    // If data refreshed while an animation is in flight, release height locks
+    // cleanly so the table settles to its new natural row count without clipping.
+    if (wasExpanded === expanded) {
+      if (totalChanged && animStateRef.current.active) {
+        cancelPending(true);
+        if (expanded) {
+          clearTableAnimStyles(containerRef.current);
+        } else {
+          pendingStyleClearRef.current = true;
+          setKeepExpanded(false);
+        }
+      }
+      return;
+    }
+
+    const wasAnimating = animStateRef.current.active;
+    const prevState = { ...animStateRef.current };
     cancelPending(true);
     pendingStyleClearRef.current = false;
 
@@ -746,8 +1016,11 @@ export function useSmoothTableCollapse(
         clearTableAnimStyles(el);
       }
       if (!expanded) {
-        if (!isHidden && !resetChanged && reduced) {
-          anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, false);
+        if (!isHidden && !resetChanged) {
+          releaseOverflowLockRef.current = acquireOverflowAnchorLock();
+          if (reduced) {
+            anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, el);
+          }
         }
         pendingStyleClearRef.current = true;
         setKeepExpanded(false);
@@ -788,152 +1061,189 @@ export function useSmoothTableCollapse(
     }
 
     const tfoot = table.querySelector('tfoot') as HTMLElement | null;
-    const overflowRows: HTMLElement[] = [];
+    // Transform individual tfoot cells instead of <tfoot> itself so a `sticky left-0`
+    // first column keeps its sticky containing block during horizontal scroll.
+    const tfootCells: HTMLElement[] = tfoot
+      ? (Array.from(tfoot.querySelectorAll('tr > td, tr > th')) as HTMLElement[])
+      : [];
+
+    const animatedOverflowRows: HTMLElement[] = [];
+    const tailOverflowRows: HTMLElement[] = [];
     for (let i = defaultCount; i < bodyRows.length; i++) {
-      overflowRows.push(bodyRows[i] as HTMLElement);
+      const tr = bodyRows[i] as HTMLElement;
+      if (animatedOverflowRows.length < MAX_ANIMATED_TABLE_ROWS) {
+        animatedOverflowRows.push(tr);
+      } else {
+        tailOverflowRows.push(tr);
+      }
     }
 
+    const applyFootOffset = (offsetPx: number) => {
+      if (tfootCells.length === 0) return;
+      const transform = `translate3d(0, ${offsetPx}px, 0)`;
+      for (let i = 0; i < tfootCells.length; i++) {
+        tfootCells[i].style.transform = transform;
+      }
+    };
+
+    const applyRowsOpacity = (op: number) => {
+      const val = String(op);
+      for (let i = 0; i < animatedOverflowRows.length; i++) {
+        animatedOverflowRows[i].style.opacity = val;
+      }
+    };
+
     if (expanded) {
-      const wasLocked = Boolean(el.style.height);
-      const fromHeight = wasLocked ? el.getBoundingClientRect().height : collapsedHeight;
+      const fromHeight = wasAnimating ? prevState.height : collapsedHeight;
       if (Math.abs(fullHeight - fromHeight) <= 1) {
         clearTableAnimStyles(el);
         return;
       }
 
-      const startFootOffset = wasLocked
-        ? -(fullHeight - fromHeight)
-        : -overflowHeight;
+      const startFootOffset = wasAnimating ? prevState.footOffset : -overflowHeight;
+      const fromOpacity = wasAnimating ? prevState.opacity : 0;
 
-      el.style.transition = 'none';
       el.style.height = `${fromHeight}px`;
       el.style.overflow = 'hidden';
       el.style.contain = 'layout';
 
-      if (tfoot) {
-        tfoot.style.transition = 'none';
-        tfoot.style.position = 'relative';
-        tfoot.style.zIndex = '15';
-        tfoot.style.transform = `translate3d(0, ${startFootOffset}px, 0)`;
-        tfoot.style.willChange = 'transform';
+      if (tfootCells.length > 0) {
+        for (let i = 0; i < tfootCells.length; i++) {
+          tfootCells[i].style.willChange = 'transform';
+          tfootCells[i].style.zIndex = i === 0 ? '20' : '15';
+        }
+        applyFootOffset(startFootOffset);
       }
 
-      overflowRows.forEach((tr) => {
-        const curOp = wasLocked ? (window.getComputedStyle(tr).opacity || '0') : '0';
-        tr.style.transition = 'none';
-        tr.style.opacity = curOp;
-      });
+      applyRowsOpacity(fromOpacity);
+      for (let i = 0; i < tailOverflowRows.length; i++) {
+        tailOverflowRows[i].style.opacity = '1';
+      }
 
       const dur = computeMotionDuration(Math.abs(fullHeight - fromHeight), 'expand', durationMs);
+      animStateRef.current = {
+        active: true,
+        height: fromHeight,
+        opacity: fromOpacity,
+        footOffset: startFootOffset,
+      };
 
       const finish = () => {
         cancelPending();
         clearTableAnimStyles(el);
+        animStateRef.current = { active: false, height: fullHeight, opacity: 1, footOffset: 0 };
       };
 
-      cancelFrameRef.current = scheduleAfterPaint(() => {
-        cancelFrameRef.current = null;
-        el.style.transition = `height ${dur}ms ${MOTION_EASING}`;
-        el.style.height = `${fullHeight}px`;
+      cancelLoopRef.current = runMotionLoop({
+        durationMs: dur,
+        deferFirstFrame: !wasAnimating,
+        onFrame: (eased, raw) => {
+          const curHeight = lerp(fromHeight, fullHeight, eased);
+          const curFootOffset = lerp(startFootOffset, 0, eased);
+          const fadeEased = easeOutDecel(Math.min(1, raw / 0.85));
+          const curOpacity = lerp(fromOpacity, 1, fadeEased);
 
-        if (tfoot) {
-          tfoot.style.transition = `transform ${dur}ms ${MOTION_EASING}`;
-          tfoot.style.transform = 'translate3d(0, 0, 0)';
-        }
+          animStateRef.current = {
+            active: true,
+            height: curHeight,
+            opacity: curOpacity,
+            footOffset: curFootOffset,
+          };
 
-        const fadeDur = Math.round(dur * 0.85);
-        overflowRows.forEach((tr) => {
-          tr.style.transition = `opacity ${fadeDur}ms ease-out`;
-          tr.style.opacity = '1';
-        });
-
-        const onEnd = (e: TransitionEvent) => {
-          if (e.target !== el || e.propertyName !== 'height') return;
-          finish();
-        };
-        el.addEventListener('transitionend', onEnd);
-        cleanupListenerRef.current = () => el.removeEventListener('transitionend', onEnd);
-        timerRef.current = window.setTimeout(finish, dur + 90);
+          el.style.height = `${curHeight}px`;
+          applyFootOffset(curFootOffset);
+          applyRowsOpacity(curOpacity);
+        },
+        onComplete: finish,
       });
     } else {
-      const fromHeight = el.getBoundingClientRect().height;
+      const fromHeight = wasAnimating ? prevState.height : el.getBoundingClientRect().height;
       if (Math.abs(fromHeight - collapsedHeight) <= 1) {
         pendingStyleClearRef.current = true;
         setKeepExpanded(false);
         return;
       }
 
-      const startFootOffset = el.style.height
-        ? -(fullHeight - fromHeight)
-        : 0;
+      const startFootOffset = wasAnimating ? prevState.footOffset : 0;
+      const fromOpacity = wasAnimating ? prevState.opacity : 1;
 
-      el.style.transition = 'none';
       el.style.height = `${fromHeight}px`;
       el.style.overflow = 'hidden';
       el.style.contain = 'layout';
 
-      if (tfoot) {
-        tfoot.style.transition = 'none';
-        tfoot.style.position = 'relative';
-        tfoot.style.zIndex = '15';
-        tfoot.style.transform = `translate3d(0, ${startFootOffset}px, 0)`;
-        tfoot.style.willChange = 'transform';
+      if (tfootCells.length > 0) {
+        for (let i = 0; i < tfootCells.length; i++) {
+          tfootCells[i].style.willChange = 'transform';
+          tfootCells[i].style.zIndex = i === 0 ? '20' : '15';
+        }
+        applyFootOffset(startFootOffset);
       }
 
-      overflowRows.forEach((tr) => {
-        const curOp = window.getComputedStyle(tr).opacity || '1';
-        tr.style.transition = 'none';
-        tr.style.opacity = curOp;
-      });
+      applyRowsOpacity(fromOpacity);
+      for (let i = 0; i < tailOverflowRows.length; i++) {
+        tailOverflowRows[i].style.opacity = '0';
+      }
 
       const dur = computeMotionDuration(Math.abs(fromHeight - collapsedHeight), 'collapse', durationMs);
-      anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, true);
+      releaseOverflowLockRef.current = acquireOverflowAnchorLock();
+      anchorHandleRef.current = createCollapseScrollAnchor(anchorRef?.current, el);
+
+      animStateRef.current = {
+        active: true,
+        height: fromHeight,
+        opacity: fromOpacity,
+        footOffset: startFootOffset,
+      };
 
       const finish = () => {
         cancelPending(false);
-        // Keep wrapper locked at collapsedHeight and footer at -overflowHeight
+        // Keep wrapper locked at collapsedHeight and footer cells at -overflowHeight
         // until React commits keepExpanded=false and unmounts overflow <tr> rows.
-        el.style.transition = 'none';
         el.style.height = `${collapsedHeight}px`;
         el.style.overflow = 'hidden';
         el.style.contain = 'layout';
-        if (tfoot) {
-          tfoot.style.transition = 'none';
-          tfoot.style.transform = `translate3d(0, ${-overflowHeight}px, 0)`;
-          tfoot.style.willChange = '';
+        if (tfootCells.length > 0) {
+          applyFootOffset(-overflowHeight);
+          for (let i = 0; i < tfootCells.length; i++) {
+            tfootCells[i].style.willChange = '';
+          }
         }
-        overflowRows.forEach((tr) => {
-          tr.style.transition = 'none';
-          tr.style.opacity = '0';
-        });
+        applyRowsOpacity(0);
         anchorHandleRef.current?.sync();
+        animStateRef.current = {
+          active: false,
+          height: collapsedHeight,
+          opacity: 0,
+          footOffset: -overflowHeight,
+        };
         pendingStyleClearRef.current = true;
         setKeepExpanded(false);
       };
 
-      cancelFrameRef.current = scheduleAfterPaint(() => {
-        cancelFrameRef.current = null;
-        el.style.transition = `height ${dur}ms ${MOTION_EASING}`;
-        el.style.height = `${collapsedHeight}px`;
+      cancelLoopRef.current = runMotionLoop({
+        durationMs: dur,
+        deferFirstFrame: false,
+        onFrame: (eased, raw) => {
+          const curHeight = lerp(fromHeight, collapsedHeight, eased);
+          const curFootOffset = lerp(startFootOffset, -overflowHeight, eased);
+          const fadeEased = easeOutDecel(Math.min(1, raw / 0.65));
+          const curOpacity = lerp(fromOpacity, 0, fadeEased);
 
-        if (tfoot) {
-          tfoot.style.transition = `transform ${dur}ms ${MOTION_EASING}`;
-          tfoot.style.transform = `translate3d(0, ${-overflowHeight}px, 0)`;
-        }
+          animStateRef.current = {
+            active: true,
+            height: curHeight,
+            opacity: curOpacity,
+            footOffset: curFootOffset,
+          };
 
-        const fadeDur = Math.round(dur * 0.65);
-        overflowRows.forEach((tr) => {
-          tr.style.transition = `opacity ${fadeDur}ms ease-out`;
-          tr.style.opacity = '0';
-        });
+          el.style.height = `${curHeight}px`;
+          applyFootOffset(curFootOffset);
+          applyRowsOpacity(curOpacity);
 
-        const onEnd = (e: TransitionEvent) => {
-          if (e.target !== el || e.propertyName !== 'height') return;
-          finish();
-        };
-        el.addEventListener('transitionend', onEnd);
-        cleanupListenerRef.current = () => el.removeEventListener('transitionend', onEnd);
-        timerRef.current = window.setTimeout(finish, dur + 90);
+          // Same-frame scroll anchoring before browser paint (0 phase lag).
+          anchorHandleRef.current?.sync();
+        },
+        onComplete: finish,
       });
     }
   }, [expanded, defaultCount, totalCount, durationMs, resetKey, anchorRef, keepExpanded, cancelPending, clearTableAnimStyles]);

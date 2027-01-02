@@ -15,6 +15,7 @@ import {
 import { useCurrency } from '@/contexts/CurrencyContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { useTheme } from '@/contexts/ThemeContext';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { canonicalFilterModel, modelFilterValues, splitDimensionValues } from '@/lib/analyticsQuery';
 import {
   buildToolModelMatrix,
@@ -92,6 +93,7 @@ export function ToolModelMatrix({
     null
   );
   const [popover, setPopover] = React.useState<PopoverTarget | null>(null);
+  const isDesktop = useMediaQuery('(min-width: 640px)');
 
   const selectedTools = React.useMemo(
     () => new Set(splitDimensionValues(selectedTool)),
@@ -659,50 +661,52 @@ export function ToolModelMatrix({
               />
             ) : (
               <>
-                {/* Mobile Card View (<sm) */}
-                <ToolModelMobileCards
-                  rows={matrix.rows}
-                  showAllRows={showAllRows}
-                  resetKey={matrixTransitionKey}
-                  toggleAnchorRef={toggleRowsBtnRef}
-                  columns={matrix.columns}
-                  metric={metric}
-                  isDark={isDark}
-                  selectedTools={selectedTools}
-                  selectedModels={selectedModels}
-                  resolveColumnLabel={resolveColumnLabel}
-                  formatAmount={formatAmount}
-                  formatCellPrimary={formatCellPrimary}
-                  formatCellSecondary={formatCellSecondary}
-                  onSelectTool={onSelectTool}
-                  onCellClick={handleCellClick}
-                />
-
-                {/* Desktop Cross-Attribution Heatmap Matrix (sm+) */}
-                <div ref={matrixTableCollapseRef}>
-                  <ToolModelMatrixTable
-                    matrix={matrix}
-                    visibleRows={visibleRows}
+                {!isDesktop ? (
+                  /* Mobile Card View (<sm) */
+                  <ToolModelMobileCards
+                    rows={matrix.rows}
+                    showAllRows={showAllRows}
+                    resetKey={matrixTransitionKey}
+                    toggleAnchorRef={toggleRowsBtnRef}
+                    columns={matrix.columns}
                     metric={metric}
                     isDark={isDark}
                     selectedTools={selectedTools}
                     selectedModels={selectedModels}
-                    hoveredMatrix={hoveredMatrix}
-                    scrollEdge={scrollEdge}
-                    tableWidthStyle={tableWidthStyle}
-                    setScrollEl={setScrollEl}
-                    onScroll={updateScrollEdge}
                     resolveColumnLabel={resolveColumnLabel}
                     formatAmount={formatAmount}
                     formatCellPrimary={formatCellPrimary}
                     formatCellSecondary={formatCellSecondary}
-                    onOpenCellPopover={openCellPopover}
-                    onClosePopover={closePopover}
                     onSelectTool={onSelectTool}
                     onCellClick={handleCellClick}
-                    onColumnClick={handleColumnClick}
                   />
-                </div>
+                ) : (
+                  /* Desktop Cross-Attribution Heatmap Matrix (sm+) */
+                  <div ref={matrixTableCollapseRef}>
+                    <ToolModelMatrixTable
+                      matrix={matrix}
+                      visibleRows={visibleRows}
+                      metric={metric}
+                      isDark={isDark}
+                      selectedTools={selectedTools}
+                      selectedModels={selectedModels}
+                      hoveredMatrix={hoveredMatrix}
+                      scrollEdge={scrollEdge}
+                      tableWidthStyle={tableWidthStyle}
+                      setScrollEl={setScrollEl}
+                      onScroll={updateScrollEdge}
+                      resolveColumnLabel={resolveColumnLabel}
+                      formatAmount={formatAmount}
+                      formatCellPrimary={formatCellPrimary}
+                      formatCellSecondary={formatCellSecondary}
+                      onOpenCellPopover={openCellPopover}
+                      onClosePopover={closePopover}
+                      onSelectTool={onSelectTool}
+                      onCellClick={handleCellClick}
+                      onColumnClick={handleColumnClick}
+                    />
+                  </div>
+                )}
 
                 {matrix.rows.length > DEFAULT_MATRIX_MAX_ROWS && (
                   <button
@@ -715,7 +719,7 @@ export function ToolModelMatrix({
                     <ChevronDown
                       aria-hidden="true"
                       className={cn(
-                        'h-3.5 w-3.5 transition-transform duration-200',
+                        'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
                         showAllRows && 'rotate-180'
                       )}
                     />

@@ -55,10 +55,16 @@ import { BoundedEtagCache, buildAnalyticsEtagKey } from '../.tmp-test/lib/etagCa
 import { canAccessTab, isManagementTab, isMonitoringTab, parseTabFromSearch } from '../.tmp-test/lib/dashboardNav.js';
 import { computeBudgetProjection, computeHeatmapStreaks } from '../.tmp-test/lib/dashboardMetrics.js';
 import {
+  beginLayoutTransition,
   computeAnchorScrollY,
+  computeClippedCollapsibleHeight,
   computeMotionDuration,
   easeOutDecel,
+  evalCubicBezier,
+  isLayoutTransitioning,
+  lerp,
   parseTranslateY,
+  subscribeLayoutTransitionEnd,
 } from '../.tmp-test/lib/motion.js';
 import { buildToolModelMatrix, MATRIX_OTHER_KEY } from '../.tmp-test/lib/toolModelMatrix.js';
 import { getTokenPalette } from '../.tmp-test/lib/tokenPalette.js';
@@ -2978,6 +2984,53 @@ describe('motion helpers for smooth card expand/collapse', () => {
     assert.equal(computeAnchorScrollY(500, 540, 520), null);
     assert.equal(computeAnchorScrollY(500, 480, 520), 460);
     assert.equal(computeAnchorScrollY(20, 470, 520), 0);
+    // Respects minScrollY floor so visible cards do not ratchet downward
+    assert.equal(computeAnchorScrollY(500, 400, 520, 0.25, 450), 450);
+    assert.equal(computeAnchorScrollY(450, 400, 520, 0.25, 450), null);
+  });
+
+  it('evaluates exact cubic-bezier curves and linear interpolation accurately', () => {
+    assert.equal(evalCubicBezier(0, 0.22, 1, 0.36, 1), 0);
+    assert.equal(evalCubicBezier(1, 0.22, 1, 0.36, 1), 1);
+    // Linear bezier (0, 0, 1, 1) must match identity
+    assert.ok(Math.abs(evalCubicBezier(0.35, 0, 0, 1, 1) - 0.35) < 1e-5);
+    assert.ok(Math.abs(evalCubicBezier(0.8, 0, 0, 1, 1) - 0.8) < 1e-5);
+    assert.equal(lerp(100, 250, 0), 100);
+    assert.equal(lerp(100, 250, 0.5), 175);
+    assert.equal(lerp(100, 250, 1), 250);
+  });
+
+  it('clamps clipped collapsible heights to visible slice plus scrollTop without blank stalls', () => {
+    assert.equal(computeClippedCollapsibleHeight(700, 80, 0), 80);
+    assert.equal(computeClippedCollapsibleHeight(700, 80, 120), 200);
+    assert.equal(computeClippedCollapsibleHeight(150, 200, 0), 150);
+    assert.equal(computeClippedCollapsibleHeight(700, 0, 0), 700);
+    assert.equal(computeClippedCollapsibleHeight(Number.NaN, 80, 0), 0);
+  });
+
+  it('coordinates overlapping layout transitions idempotently and notifies once when settled', () => {
+    let notified = 0;
+    const unsubscribe = subscribeLayoutTransitionEnd(() => {
+      notified += 1;
+    });
+    try {
+      assert.equal(isLayoutTransitioning(), false);
+      const end1 = beginLayoutTransition();
+      const end2 = beginLayoutTransition();
+      assert.equal(isLayoutTransitioning(), true);
+
+      end1();
+      // Repeated release on the same handle must be a no-op
+      end1();
+      assert.equal(isLayoutTransitioning(), true);
+      assert.equal(notified, 0);
+
+      end2();
+      assert.equal(isLayoutTransitioning(), false);
+      assert.equal(notified, 1);
+    } finally {
+      unsubscribe();
+    }
   });
 });
 

@@ -187,7 +187,7 @@ export function DeviceCard({
             {isToolsExpanded && hiddenTools.length > 0 && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute left-0 top-full z-20 mt-1.5 w-60 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-2.5 text-card-foreground shadow-xl"
+                className="tp-popover-enter absolute left-0 top-full z-20 mt-1.5 w-60 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-2.5 text-card-foreground shadow-xl"
               >
                 <div className="mb-1.5 text-[10.5px] font-medium text-muted-foreground">
                   {t('device.allToolsTitle')} ({sortedTools.length})
